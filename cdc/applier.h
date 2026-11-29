@@ -8,6 +8,8 @@
 namespace myduck::cdc
 {
 
+class TableSelection;
+
 struct Checkpoint
 {
   uint64_t sequence = 0;
@@ -28,10 +30,11 @@ class Applier
 public:
   Applier(const std::string &database, const std::string &stream,
           const std::string &identity, const std::string &initial_file,
-          uint64_t initial_position);
+          uint64_t initial_position, const TableSelection *selection = nullptr);
   ~Applier();
   Checkpoint Current();
   ApplyTimings Timings() const;
+  void Recover();
   size_t Apply(const std::vector<SpoolRecord> &records);
 
 private:

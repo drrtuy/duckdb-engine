@@ -106,7 +106,7 @@ class Gdb:
 
 def main():
     global debugger
-    for path in ('/usr/bin/gdb', '/git/BuildOf_mdb-w-duckdb/sql/mariadbd', str(c.PLUGIN)):
+    for path in ('/usr/bin/gdb', os.environ.get('CDC_TEST_TARGET_BINARY', '/git/BuildOf_mdb-w-duckdb/sql/mariadbd'), str(c.PLUGIN)):
         c.check('exists ' + path, Path(path).is_file())
     c.setup()
     c.stop('target')

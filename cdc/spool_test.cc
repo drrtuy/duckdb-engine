@@ -126,6 +126,39 @@ void Normal()
   }
 }
 
+void ReadBudgets()
+{
+  Temp temp;
+  const std::string file = "bin.001", payload(900, 'x');
+  const uint64_t first_size = myduck::cdc::SPOOL_RECORD_HEADER_BYTES + file.size() + payload.size();
+  uint64_t total_size;
+  {
+    Spool spool(temp.path, "source", 1, LIMIT);
+    bool full = true;
+    Check(spool.ReadAfter(0, 1024, &full).empty() && !full);
+    spool.Append(file, 10, payload);
+    Check(spool.ReadAfter(0, 1024, &full).size() == 1 && !full);
+    Check(spool.ReadAfter(0, first_size, &full).size() == 1 && full);
+    Check(spool.ReadAfter(0, 1, &full).size() == 1 && full);
+    spool.Append("archive/source-long-file.000002", 20, std::string(100, 'y'));
+    total_size = spool.Bytes();
+    auto batch = spool.ReadAfter(0, 1024, &full);
+    Check(batch.size() == 1 && batch[0].payload.size() < 1024 && full);
+    Check(spool.ReadAfter(0, total_size - 1, &full).size() == 1 && full);
+    Check(spool.ReadAfter(0, total_size, &full).size() == 2 && full);
+    Check(spool.ReadAfter(0, total_size + 1, &full).size() == 2 && !full);
+    Check(spool.ReadAfter(1, 1024, &full).size() == 1 && !full);
+    full = true;
+    Check(spool.ReadAfter(2, 1024, &full).empty() && !full);
+    full = true;
+    Check(spool.ReadAfter(0, 0, &full).empty() && !full);
+  }
+  Spool reopened(temp.path, "source", 1, LIMIT);
+  bool full = false;
+  Check(reopened.ReadAfter(0, total_size - 1, &full).size() == 1 && full);
+  Check(reopened.ReadAfter(0, total_size + 1, &full).size() == 2 && !full);
+}
+
 void Capacity()
 {
   Temp temp;
@@ -300,7 +333,7 @@ int main()
 {
   try
   {
-    Normal(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
+    Normal(); ReadBudgets(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

@@ -2,6 +2,7 @@
 #include "ddl.h"
 #include "ddl_recovery.h"
 #include "events.h"
+#include "table_filter.h"
 #include "duckdb_manager.h"
 
 #include <mysql/service_sql.h>
@@ -86,7 +87,9 @@ struct Applier::Impl
   Checkpoint checkpoint;
   ApplyTimings timings;
   uint64_t packet = std::numeric_limits<unsigned long>::max();
-  std::set<std::string> validated;
+  std::set<std::pair<std::string, std::string>> validated;
+  std::unique_ptr<TableSelection> selection;
+  bool recovered = false;
   bool failed = false;
 
   ~Impl()
@@ -143,18 +146,26 @@ struct Applier::Impl
     Require(rows.size() == 1 && Number(rows[0][0]) > 0, "target table requires a primary key");
   }
   void Init(const std::string &db, const std::string &name, const std::string &binding,
-            const std::string &file, uint64_t position)
+            const std::string &file, uint64_t position, const TableSelection *filter)
   {
-    Quote(db);
-    for (unsigned char c : db)
-      Require(c >= 32 && c <= 126 && c != '\\' && c != '/' && c != '.',
-              "source database must use unambiguous ASCII identifiers");
-    Require(db.back() != ' ' && db.rfind("#mysql50#", 0) != 0,
-            "legacy source database aliases are unsupported");
-    std::string lower = db;
-    for (char &c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    Require(lower != "mysql" && lower != "information_schema" && lower != "performance_schema" &&
-            lower != "sys" && lower != "_duckdb_cdc", "reserved source database");
+    if (filter)
+    {
+      Require(db.empty(), "database and include_tables are mutually exclusive");
+      selection = std::make_unique<TableSelection>(*filter);
+    }
+    else
+    {
+      Quote(db);
+      for (unsigned char c : db)
+        Require(c >= 32 && c <= 126 && c != '\\' && c != '/' && c != '.',
+                "source database must use unambiguous ASCII identifiers");
+      Require(db.back() != ' ' && db.rfind("#mysql50#", 0) != 0,
+              "legacy source database aliases are unsupported");
+      std::string lower = db;
+      for (char &c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      Require(lower != "mysql" && lower != "information_schema" && lower != "performance_schema" &&
+              lower != "sys" && lower != "_duckdb_cdc", "reserved source database");
+    }
     Require(!name.empty() && name.size() <= 255 && !binding.empty() && binding.size() <= 65536 &&
             file.size() <= 4096 && position >= 4, "invalid stream binding or position");
     database = db; stream = name; identity = binding;
@@ -207,7 +218,7 @@ struct Applier::Impl
     }
     Require(checkpoint.file.size() <= 4096 && checkpoint.position >= 4,
             "invalid stored checkpoint coordinates");
-    Recover();
+    if (!selection) { Recover(); recovered = true; }
   }
   void CheckBinlog(const std::string &bytes)
   {
@@ -230,22 +241,31 @@ struct Applier::Impl
         std::to_string(record.source_position) + predicate);
     Require(mysql_affected_rows(mysql) == 1, "checkpoint row changed or disappeared");
   }
-  std::string Snapshot(const std::string &table)
+  std::string Snapshot(const std::string &db, const std::string &table)
   {
     if (table.empty()) return {};
-    auto filter = TableFilter(database, table);
-    auto tables = Sql("SELECT ENGINE FROM information_schema.TABLES WHERE " + filter, 1);
-    Require(tables.empty() || (tables.size() == 1 && IsDuckdb(tables[0][0])),
+    const bool folded = selection && selection->CaseMode();
+    auto lookup_db = db, lookup_table = table;
+    if (folded)
+      for (auto *name : {&lookup_db, &lookup_table})
+        for (char &c : *name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    auto filter = folded ? "LOWER(TABLE_SCHEMA)=" + Hex(lookup_db) +
+                          " AND LOWER(TABLE_NAME)=" + Hex(lookup_table) : TableFilter(db, table);
+    auto tables = Sql("SELECT TABLE_SCHEMA,TABLE_NAME,ENGINE FROM information_schema.TABLES WHERE " + filter, 3);
+    Require(tables.empty() || (tables.size() == 1 && IsDuckdb(tables[0][2])),
             "DDL target table must use DuckDB");
-    auto sql_rows = Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE " + filter +
-                        " ORDER BY ORDINAL_POSITION", 1);
+    auto actual_db = tables.empty() ? db : tables[0][0];
+    auto actual_table = tables.empty() ? table : tables[0][1];
+    auto sql_rows = Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE " +
+                        TableFilter(actual_db, actual_table) + " ORDER BY ORDINAL_POSITION", 1);
     auto connection = DuckdbManager::CreateConnection();
     Require(bool(connection), "DuckDB catalog connection unavailable");
     auto prepared = connection->Prepare("SELECT column_name,data_type,is_nullable,column_default "
-        "FROM information_schema.columns WHERE table_catalog=current_database() "
-        "AND table_schema=? AND table_name=? ORDER BY ordinal_position");
+        "FROM information_schema.columns WHERE table_catalog=current_database() AND " +
+        std::string(folded ? "lower(table_schema)=? AND lower(table_name)=?" : "table_schema=? AND table_name=?") +
+        " ORDER BY ordinal_position");
     Require(!prepared->HasError(), "DuckDB catalog prepare failed");
-    auto result = prepared->Execute(database, table);
+    auto result = prepared->Execute(lookup_db, lookup_table);
     Require(!result->HasError() && result->RowCount() == sql_rows.size() &&
             (tables.empty() ? sql_rows.empty() : !sql_rows.empty()), "DDL catalog mismatch");
     std::string snapshot;
@@ -264,9 +284,9 @@ struct Applier::Impl
       }
     }
     if (tables.empty()) return {};
-    auto definition = Sql("SHOW CREATE TABLE " + Quote(database) + "." + Quote(table), 2);
+    auto definition = Sql("SHOW CREATE TABLE " + Quote(actual_db) + "." + Quote(actual_table), 2);
     Require(definition.size() == 1, "missing table definition");
-    Cell(snapshot, SchemaDefinition(definition[0][1], table));
+    Cell(snapshot, SchemaDefinition(definition[0][1], actual_table));
     return snapshot;
   }
   void VerifyDdl(const DdlPlan &plan, const std::string &current, const std::string &current_new)
@@ -292,8 +312,8 @@ struct Applier::Impl
   void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
     Sql(plan.sql);
-    auto after = Snapshot(plan.table);
-    auto after_new = Snapshot(plan.new_table);
+    auto after = Snapshot(plan.database, plan.table);
+    auto after_new = Snapshot(plan.new_database, plan.new_table);
     VerifyDdl(plan, after, after_new);
     Sql(std::string("UPDATE ") + JOURNAL + " SET `after_table`=" + Hex(after) +
         ",`after_new`=" + Hex(after_new) + ",`done`=1" + predicate);
@@ -313,10 +333,11 @@ struct Applier::Impl
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
             record.sequence == checkpoint.sequence + 1 && (row[8] == "0" || row[8] == "1"),
             "DDL journal checkpoint mismatch");
-    auto plan = PlanDdl(row[3], database, database);
+    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database);
+    Require(plan.selected, "DDL journal outside table selection");
     Require(plan.sql == row[3], "noncanonical DDL journal");
-    auto current = Snapshot(plan.table);
-    auto current_new = Snapshot(plan.new_table);
+    auto current = Snapshot(plan.database, plan.table);
+    auto current_new = Snapshot(plan.new_database, plan.new_table);
     auto action = RecoveryAction(plan.operation, row[8] == "1", row[4], row[5],
                                  row[6], row[7], current, current_new);
     if (action == DdlRecoveryAction::Execute) ExecuteDdl(plan, record);
@@ -329,9 +350,18 @@ struct Applier::Impl
   void Ddl(const SpoolRecord &record, const Effects &effects)
   {
     Duration duration{timings.ddl_us};
-    auto plan = PlanDdl(effects.ddl.query, effects.ddl.database, database);
-    auto before = Snapshot(plan.table);
-    auto before_new = Snapshot(plan.new_table);
+    auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection) :
+                            PlanDdl(effects.ddl.query, effects.ddl.database, database);
+    if (!plan.selected)
+    {
+      Sql("BEGIN");
+      Save(record);
+      Commit();
+      checkpoint = {record.sequence, record.source_file, record.source_position};
+      return;
+    }
+    auto before = Snapshot(plan.database, plan.table);
+    auto before_new = Snapshot(plan.new_database, plan.new_table);
     if (plan.operation != "CREATE" && plan.operation != "DROP")
       Require(!before.empty(), "DDL target table is missing");
     Require(before_new.empty(), "DDL destination already exists");
@@ -344,6 +374,7 @@ struct Applier::Impl
   size_t Apply(const std::vector<SpoolRecord> &records)
   {
     Require(!failed, "applier failed; reopen and reconcile any DDL intent");
+    Require(recovered, "applier recovery has not completed");
     size_t begin = 0;
     while (begin < records.size() && records[begin].sequence <= checkpoint.sequence) ++begin;
     if (begin == records.size()) return begin;
@@ -358,7 +389,11 @@ struct Applier::Impl
               "nonconsecutive spool sequence");
       Require(record.source_file.size() <= 4096 && record.source_position >= 4,
               "invalid checkpoint coordinates");
-      auto effect = DecodeEffects(record.payload, database);
+      auto effect = DecodeEffects(record.payload, database, selection.get());
+      Require(!selection || effect.transaction_end || record.payload == effect.format,
+              "incomplete filtered transaction payload");
+      Require(!selection || static_cast<unsigned char>(effect.format[effect.format.size() - 5]) == 1,
+              "table selection requires CRC32 events");
       if (!effect.ddl.query.empty())
       {
         if (end != begin) break;
@@ -373,7 +408,10 @@ struct Applier::Impl
       CheckBinlog(effect.format);
       for (const auto &statement : effect.statements) CheckBinlog(statement);
       for (const auto &table : effect.tables)
-        if (!validated.count(table)) { Validate(database, table); validated.insert(table); }
+      {
+        auto key = std::make_pair(table.database, table.table);
+        if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
+      }
       effects.push_back(std::move(effect));
       next = record.sequence;
     }
@@ -404,13 +442,29 @@ struct Applier::Impl
 
 Applier::Applier(const std::string &database, const std::string &stream,
                  const std::string &identity, const std::string &initial_file,
-                 uint64_t initial_position) : impl_(std::make_unique<Impl>())
+                 uint64_t initial_position, const TableSelection *selection) : impl_(std::make_unique<Impl>())
 {
-  impl_->Init(database, stream, identity, initial_file, initial_position);
+  impl_->Init(database, stream, identity, initial_file, initial_position, selection);
 }
 Applier::~Applier() = default;
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 ApplyTimings Applier::Timings() const { return impl_->timings; }
+void Applier::Recover()
+{
+  Require(!impl_->failed, "applier failed; reopen and reconcile any DDL intent");
+  if (impl_->recovered) return;
+  try
+  {
+    impl_->Recover();
+    impl_->recovered = true;
+  }
+  catch (...)
+  {
+    impl_->failed = true;
+    mysql_real_query(impl_->mysql, "ROLLBACK", 8);
+    throw;
+  }
+}
 size_t Applier::Apply(const std::vector<SpoolRecord> &records)
 {
   impl_->timings = {};

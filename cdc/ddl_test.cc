@@ -1,4 +1,5 @@
 #include "ddl.h"
+#include "table_filter.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -6,6 +7,8 @@
 #include <vector>
 
 using myduck::cdc::PlanDdl;
+using myduck::cdc::PlanFilteredDdl;
+using myduck::cdc::TableSelection;
 
 namespace
 {
@@ -19,6 +22,8 @@ void Good(const std::string &input, const std::string &expected, const std::stri
   const auto plan = PlanDdl(input, "app", "app");
   Check(plan.sql == expected, input + " -> " + plan.sql);
   Check(plan.operation == operation && plan.table == table && plan.new_table == next, input);
+  Check(plan.database == "app" && plan.new_database == (next.empty() ? "" : "app") &&
+        plan.selected, "legacy qualified metadata: " + input);
 }
 void Bad(const std::string &input, const std::string &context = "app", const std::string &allowed = "app")
 {
@@ -147,6 +152,84 @@ void Rejected()
   Bad("CREATE TABLE t (x INT DEFAULT " + std::string(66, '9') + ")");
   Bad("CREATE TABLE t (x VARCHAR(9999999999999999999999999999999))");
 }
+void FilteredBad(const std::string &query, const TableSelection &selection,
+                 const std::string &context = "app", const std::string &message = "")
+{
+  try { PlanFilteredDdl(query, context, selection); }
+  catch (const std::runtime_error &error)
+  {
+    Check(std::string(error.what()).find(message) != std::string::npos, query + ": " + error.what());
+    return;
+  }
+  Check(false, "filtered accepted: " + query);
+}
+void Filtered()
+{
+  const TableSelection selection("app.t,app.next,other.t,whole.*", 0);
+  const std::vector<std::string> statements = {
+      "CREATE TABLE % (id INT PRIMARY KEY, x VARCHAR(12) DEFAULT 'it''s') ENGINE=InnoDB",
+      "DROP TABLE IF EXISTS %", "TRUNCATE %", "ALTER TABLE % ADD x INT NULL",
+      "ALTER TABLE % DROP x", "RENAME TABLE % TO app.next"};
+  for (bool selected : {false, true})
+    for (const auto &statement : statements)
+    {
+      auto query = statement;
+      query.replace(query.find('%'), 1, selected ? "app.t" : "excluded.t");
+      if (!selected && query.find("RENAME") == 0)
+        query.replace(query.find("app.next"), 8, "elsewhere.next");
+      const auto plan = PlanFilteredDdl(query, "unrelated", selection);
+      Check(plan.selected == selected && plan.table == "t" &&
+            plan.database == (selected ? "app" : "excluded"), query);
+      Check(plan.sql.find(selected ? "`app`.`t`" : "`excluded`.`t`") != std::string::npos,
+            "qualified SQL: " + query);
+      if (plan.operation == "CREATE")
+        Check(plan.sql.find("ENGINE=DuckDB") != std::string::npos, "filtered engine");
+      const auto again = PlanFilteredDdl(plan.sql, "", selection);
+      Check(again.sql == plan.sql && again.operation == plan.operation &&
+            again.database == plan.database && again.table == plan.table &&
+            again.new_database == plan.new_database && again.new_table == plan.new_table &&
+            again.selected == plan.selected, "filtered canonical roundtrip: " + query);
+    }
+  Check(PlanFilteredDdl("DROP TABLE app.t", "sys", selection).selected, "irrelevant system context");
+  Check(PlanFilteredDdl("DROP TABLE app.t", "../bad", selection).selected, "irrelevant invalid context");
+  Check(PlanFilteredDdl("DROP TABLE app.t", "", selection).selected, "no qualified context");
+  Check(PlanFilteredDdl("DROP TABLE t", "app", selection).selected, "unqualified selected context");
+  Check(!PlanFilteredDdl("DROP TABLE t", "excluded", selection).selected, "unqualified excluded context");
+  Check(PlanFilteredDdl("DROP TABLE other.t", "app", selection).selected, "second database same name");
+  Check(!PlanFilteredDdl("DROP TABLE third.t", "app", selection).selected, "third database same name");
+  Check(PlanFilteredDdl("DROP TABLE whole.anything", "", selection).selected, "schema wildcard");
+  FilteredBad("DROP TABLE t", selection, "");
+  FilteredBad("DROP TABLE t", selection, "sys");
+  FilteredBad("RENAME TABLE app.t TO excluded.next", selection, "", "crosses table selection boundary");
+  FilteredBad("RENAME TABLE excluded.t TO app.next", selection, "", "crosses table selection boundary");
+  FilteredBad("RENAME TABLE app.t TO other.t", selection, "", "cross-schema");
+  FilteredBad("RENAME TABLE app.t TO APP.next", TableSelection("app.t,APP.next", 0), "", "cross-schema");
+  for (unsigned mode : {0u, 1u, 2u})
+  {
+    const TableSelection mixed("App.T,App.Next", mode);
+    Check(PlanFilteredDdl("DROP TABLE App.T", "", mixed).selected, "exact mixed case");
+    Check(PlanFilteredDdl("DROP TABLE app.t", "", mixed).selected == (mode != 0), "case classification");
+    Check(PlanFilteredDdl("DROP TABLE t", "APP", mixed).selected == (mode != 0), "case context");
+    if (mode)
+    {
+      const auto rename = PlanFilteredDdl("RENAME TABLE APP.t TO app.NEXT", "", mixed);
+      Check(rename.selected && rename.database == "APP" && rename.new_database == "app" &&
+            rename.new_table == "NEXT", "folded same schema rename");
+    }
+  }
+  const std::vector<std::string> unsupported = {
+      "UPDATE excluded.t SET x=1", "CREATE TABLE excluded.t AS SELECT 1",
+      "CREATE TABLE excluded.t (x INT) AS SELECT 1", "CREATE TABLE excluded.t LIKE app.t",
+      "CREATE TABLE excluded.t (x TIMESTAMP)", "CREATE TABLE excluded.t (x INT COMMENT 'x')",
+      "ALTER TABLE excluded.t ADD x JSON", "ALTER TABLE excluded.t EXCHANGE PARTITION p WITH TABLE app.t",
+      "ALTER TABLE excluded.t RENAME TO elsewhere.t", "CALL p()", "DROP DATABASE excluded",
+      "DROP TABLE excluded.t, app.t", "RENAME TABLE excluded.t TO elsewhere.t, app.t TO app.next",
+      "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
+  for (const auto &query : unsupported) FilteredBad(query, selection);
+  for (const auto &suffix : {";", "; DROP TABLE app.t", " -- comment", " # comment", " /* comment */",
+                              " CASCADE", " SELECT 1", ", app.t"})
+    FilteredBad(std::string("DROP TABLE excluded.t") + suffix, selection);
+}
 void Boundaries()
 {
   const std::string valid = "CREATE TABLE `t``x` (id INT PRIMARY KEY, x VARCHAR(30) DEFAULT 'a''b') ENGINE=InnoDB";
@@ -179,6 +262,7 @@ int main()
   {
     Supported();
     Rejected();
+    Filtered();
     Boundaries();
     std::cout << "CDC DDL tests passed\n";
     return 0;

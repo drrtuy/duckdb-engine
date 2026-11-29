@@ -1,7 +1,7 @@
 #include "spool.h"
+#include "crc32.h"
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <dirent.h>
@@ -33,23 +33,6 @@ struct Fd
   Fd(const Fd &) = delete;
   Fd &operator=(const Fd &) = delete;
 };
-
-uint32_t Crc(const std::string &data)
-{
-  static const auto table = [] {
-    std::array<uint32_t, 256> result{};
-    for (uint32_t i = 0; i < 256; ++i)
-    {
-      uint32_t c = i;
-      for (int bit = 0; bit < 8; ++bit) c = (c >> 1) ^ (0xedb88320U & (0U - (c & 1)));
-      result[i] = c;
-    }
-    return result;
-  }();
-  uint32_t crc = ~0U;
-  for (unsigned char c : data) crc = table[(crc ^ c) & 255] ^ (crc >> 8);
-  return ~crc;
-}
 
 void Put(std::string &out, uint64_t value, unsigned bytes = 8)
 {
@@ -151,13 +134,13 @@ struct Spool::Impl
     size = 0;
     if (available < HEADER) return {};
     std::string h = Read(fd, offset, HEADER);
-    Require(h.substr(0, 8) == "CDCS0001" && Get(h, 40, 4) == Crc(h.substr(0, 40)), "corrupt record header");
+    Require(h.substr(0, 8) == "CDCS0001" && Get(h, 40, 4) == Crc32(h.substr(0, 40)), "corrupt record header");
     uint64_t file = Get(h, 24), payload = Get(h, 32);
     Require(file <= MAX_RECORD - HEADER && payload <= MAX_RECORD - HEADER - file, "record too large");
     if (HEADER + file + payload > available) return {};
     size = HEADER + file + payload;
     std::string body = Read(fd, offset + HEADER, static_cast<size_t>(file + payload));
-    Require(Get(h, 44, 4) == Crc(body), "record checksum mismatch");
+    Require(Get(h, 44, 4) == Crc32(body), "record checksum mismatch");
     return {Get(h, 8), body.substr(0, file), Get(h, 16), body.substr(file)};
   }
 
@@ -203,7 +186,7 @@ struct Spool::Impl
     uint64_t identity_size = FileSize(lock.value);
     Require(flock(lock.value, LOCK_EX | LOCK_NB) == 0, "directory already in use");
     std::string expected = "CDCI0001" + identity;
-    Put(expected, Crc(expected), 4);
+    Put(expected, Crc32(expected), 4);
     if (created) { Write(lock.value, expected); Sync(lock.value); Sync(directory.value); }
     else Require(identity_size == expected.size() && Read(lock.value, 0, identity_size) == expected, "identity mismatch or corruption");
     names = Names(directory.value);
@@ -291,7 +274,7 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
       std::string body = record.source_file + record.payload, header = "CDCS0001";
       Put(header, sequence); Put(header, record.source_position);
       Put(header, record.source_file.size()); Put(header, record.payload.size());
-      Put(header, Crc(header), 4); Put(header, Crc(body), 4);
+      Put(header, Crc32(header), 4); Put(header, Crc32(body), 4);
       if (segments.empty() || (segments.back().bytes && segments.back().bytes + size > SEGMENT))
       {
         if (s.active.value >= 0) Sync(s.active.value);
@@ -318,20 +301,26 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
   catch (...) { s.failed = true; throw; }
 }
 
-std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes)
+std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes, bool *full)
 {
   auto &s = *impl_;
   std::lock_guard<std::mutex> guard(s.mutex);
   Require(!s.failed, "previous I/O failure requires restart");
   std::vector<SpoolRecord> result;
+  if (full) *full = false;
   uint64_t used = 0;
   for (const auto &entry : s.entries)
   {
     if (entry.sequence <= sequence) continue;
-    if (max_bytes == 0 || (!result.empty() && entry.size > max_bytes - std::min(used, max_bytes))) break;
+    if (max_bytes == 0 || (!result.empty() && entry.size > max_bytes - std::min(used, max_bytes)))
+    {
+      if (full) *full = !result.empty();
+      break;
+    }
     result.push_back(s.Load(entry));
     used += entry.size;
   }
+  if (full && !result.empty() && used >= max_bytes) *full = true;
   return result;
 }
 

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -50,8 +51,10 @@ def start(node, extra=None):
                       '--auth-root-authentication-method=normal'])
         (ROOT / (node + '-bootstrap.log')).write_text(result.stdout + result.stderr)
         check(node + ' bootstrap', result.returncode, 0)
-        binary, port = (('/usr/sbin/mariadbd', 24491) if node == 'source' else
-                        ('/git/BuildOf_mdb-w-duckdb/sql/mariadbd', 24492))
+        binary, port = ((os.environ.get('CDC_TEST_SOURCE_BINARY', '/usr/sbin/mariadbd'), 24491)
+                        if node == 'source' else
+                        (os.environ.get('CDC_TEST_TARGET_BINARY',
+                                        '/git/BuildOf_mdb-w-duckdb/sql/mariadbd'), 24492))
         COMMANDS[node] = [binary, '--no-defaults', '--user=root',
                           '--datadir=' + str(ROOT / node),
                           '--socket=' + str(ROOT / (node + '.sock')),
@@ -61,6 +64,9 @@ def start(node, extra=None):
                           '--server-id=' + str(port), '--skip-name-resolve',
                           '--innodb-buffer-pool-size=64M', '--character-set-server=utf8mb4',
                           '--binlog-format=ROW', '--binlog-row-image=FULL'] + extra
+        case_mode = os.environ.get('CDC_TEST_' + node.upper() + '_CASE_MODE')
+        if case_mode is not None:
+            COMMANDS[node].append('--lower-case-table-names=' + case_mode)
     log = (ROOT / (node + '-console.log')).open('a')
     HANDLES.append(log)
     SUMMARY['commands'].append(COMMANDS[node])
@@ -115,9 +121,26 @@ def snapshot(node, tables=('t', 'u')):
             for table in tables}
 
 
+def source_head():
+    filename, position = sql('source', 'SHOW MASTER STATUS')[0].split('\t')[:2]
+    initial = SUMMARY.get('initial_coordinates', {})
+    floor = initial['position'] if initial.get('file') == filename else 4
+    events = sql('source', "SHOW BINLOG EVENTS IN '" + filename.replace("'", "''") + "' FROM " + str(floor))
+    boundary = int(position)
+    for event in reversed(events):
+        fields = event.split('\t', 5)
+        end = int(fields[4])
+        if end > boundary:
+            continue
+        if end != boundary or fields[2].lower() not in ('format_desc', 'gtid_list', 'binlog_checkpoint'):
+            break
+        boundary = int(fields[1])
+    return [filename, str(max(floor, boundary))]
+
+
 def drain(name, tables=('t', 'u')):
     expected = snapshot('source', tables)
-    head = sql('source', 'SHOW MASTER STATUS')[0].split('\t')[:2]
+    head = source_head()
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         values = status()
@@ -131,7 +154,8 @@ def drain(name, tables=('t', 'u')):
                 check(name, actual, expected)
                 return values
         time.sleep(0.1)
-    raise TimeoutError(name + ': ' + repr(values) + '; target=' + repr(snapshot('target', tables)) +
+    raise TimeoutError(name + ': transaction head=' + repr(head) + '; status=' + repr(values) +
+                       '; target=' + repr(snapshot('target', tables)) +
                        '; source=' + repr(expected))
 
 
@@ -205,7 +229,7 @@ def main():
     check('idle pending records', values['duckdb_cdc_pending_records'], '0')
     check('idle pending payload bytes', values['duckdb_cdc_pending_bytes'], '0')
     check('idle pending age', values['duckdb_cdc_pending_age_seconds'], '0')
-    master = sql('source', 'SHOW MASTER STATUS')[0].split('\t')
+    master = source_head()
     check('applied source file metric', values['duckdb_cdc_applied_file'], master[0])
     check('applied source position metric', values['duckdb_cdc_applied_position'], master[1])
     check('apply duration measured', int(values['duckdb_cdc_last_apply_us']) > 0)

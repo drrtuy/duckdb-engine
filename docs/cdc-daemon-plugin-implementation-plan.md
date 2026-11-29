@@ -6,7 +6,7 @@
 
 ### Реализованный объём
 
-- В этой ветке фоновый daemon plugin включён в сборку по умолчанию (`DUCKDB_CDC=ON`, отключение сборки — явным OFF), но runtime enablement по-прежнему OFF; reader и один applier работают отдельными потоками внутри `mariadbd`. Штатный пакетный `duckdb.cnf` сохраняет `plugin-maturity=gamma` и загружает engine и существующие функции по именам, без автозагрузки экспериментального CDC. Для загрузки CDC оператор явно задаёт `plugin-maturity=experimental` и `plugin-load-add=DUCKDB_CDC=ha_duckdb.so`. Доставка CDC в библиотеке не означает включение репликации.
+- В этой ветке фоновый daemon plugin включён в сборку по умолчанию (`DUCKDB_CDC=ON`, отключение сборки — явным OFF), но runtime enablement по-прежнему OFF; reader и один applier работают отдельными потоками внутри `mariadbd`. Штатный пакетный `duckdb.cnf` сохраняет `plugin-maturity=gamma` и загружает engine и существующие функции по именам, без автозагрузки экспериментального CDC. Для загрузки CDC оператор явно задаёт `plugin-load-add=DUCKDB_CDC=ha_duckdb.so`. В текущем descriptor maturity уже gamma (изменение a4f837a4717), поэтому ослабление server policy до experimental не требуется; production readiness этим не установлена. Доставка CDC в библиотеке не означает включение репликации.
 - Connector/C связан приватным PIC static archive с локально скрытыми символами. `dlmopen` не используется: он оказался небезопасен при повторном создании потоков с отдельной libc.
 - Reader требует TLS с проверкой сертификата, `mysql_native_password`, ROW/FULL/CRC32. Чтение восстанавливается по file/position, а MariaDB GTID используется для распознавания исходных транзакционных границ. Автоматическое GTID-переключение источника не реализовано.
 - Сегментированный spool с CRC32, групповым fsync, exclusive lock, проверкой identity, восстановлением незавершённого хвоста и удалением целиком применённых старых сегментов. `Run`/`flush_group` в `cdc/plugin.cc` накапливают только завершённые source transactions; `Spool::AppendBatch` в `cdc/spool.cc` публикует index/sequence после sync всех затронутых сегментов. Reader reconnect cursor может опережать durable received только в пределах живого RAM-буфера, не сохраняя это опережение как checkpoint.
@@ -17,7 +17,7 @@
 ### Границы первого MVP
 
 - Bootstrap должен заранее обеспечить совпадающую схему и данные в настроенной базе вместе с исходной file/position. Независимые локальные записи и DDL запрещены эксплуатационным контрактом, но не блокируются отдельным engine-level механизмом; аналитическим пользователям нужны только права чтения.
-- Один источник, одна база и один поток. Транзакции за пределами настроенной базы не фильтруются молча, а блокируют применение.
+- Один источник и один ordered applier. Legacy-режим `database` по-прежнему ограничен одной базой и блокирует транзакции вне неё. Режим `include_tables` выбирает таблицы нескольких баз для DML и поддержанного whitelist DDL. Неизвестное/неоднозначное DDL останавливает поток даже на предположительно исключённой таблице.
 - Максимальная исходная транзакция ограничена 64 MiB. Запланированная потоковая обработка более крупных транзакций пока отсутствует. Начальный лимит spool — 1 GiB; минимальный настраиваемый — 256 MiB.
 - Старые записи `_duckdb_cdc.ddl_intents` без снимков требуют ручной сверки. Новый `_duckdb_cdc.ddl_recovery` хранит исходные/итоговые снимки и completion marker. При расхождении каталогов восстановление останавливается. Для CREATE/ALTER остаётся неоднозначное окно после выполнения SQL, но до durable marker: изменившуюся схему без marker нельзя автоматически подтвердить, пока не реализован ожидаемый post-DDL schema fingerprint. Такой случай проверен SIGKILL-тестом и остаётся fail-closed. Снимки включают MySQL SHOW CREATE и DuckDB names/types/nullability/defaults; это обнаружение изменений относительно собственных снимков, не доказательство полной междвижковой эквивалентности типов.
 - DDL-parser намеренно ограничен ASCII, не допускает выражения DEFAULT, UNIQUE, generated columns, partitioning и произвольный ALTER. DDL с TIMESTAMP отклоняется до реализации исходного временного контекста и неявных timestamp-defaults. Это ограничение DDL, не общий запрет row events для заранее созданных temporal-колонок.
@@ -26,6 +26,63 @@
 - `last_apply_us`/`apply_us`/`apply_calls` включают завершённые попытки Apply, в том числе ошибочные; `apply_stage` показывает текущую стадию. `last_injection_us` измеряет BINLOG encoding/application, `last_checkpoint_us` — checkpoint UPDATE вместе с вызываемым им engine flush, `last_commit_us` — явные COMMIT. `last_ddl_us` охватывает всю DDL-операцию и пересекается с checkpoint/commit durations. Отдельная чистая DeltaAppender flush duration пока не инструментирована. SHOW-переменные снимаются по отдельности и не образуют атомарный многоколоночный snapshot.
 - Connect/read/write timeouts не дают строгой верхней границы времени DNS resolution или завершения DuckDB commit.
 - Полный CDC performance gate на 8 × 10 млн строк ещё не выполнен; результаты native replication не являются измерением этого CDC.
+
+### Фильтрация таблиц: DML, DDL и recovery, этапы 1–3
+
+Matcher `TableSelection` и тип `TableKey` из `cdc/table_filter.h`/`cdc/table_filter.cc` подключены к production: `Run` в `cdc/plugin.cc` создаёт selection, `ReadMap` в `cdc/events.cc` вызывает matcher, а `Applier::Impl::Apply` в `cdc/applier.cc` валидирует выбранные qualified table names. Startup-параметр `duckdb-cdc-include-tables` задаёт allowlist и взаимоисключается с `duckdb-cdc-database`. Отсутствие нового параметра сохраняет legacy-режим; явный пустой/пробельный allowlist — ошибка, не разрешение копировать всё.
+
+Правила первого этапа: `database.table` и `database.*`, CSV с пробелами только вокруг элементов. Компоненты правил — некавыченные ASCII `[A-Za-z0-9_$]` длиной 1..64 байта; размер списка до 64 KiB. Пустые элементы, частичные wildcard, `%`, неоднозначные разделители и системные базы отклоняются; `_` — обычный символ, не SQL LIKE wildcard. Порядок, дубли и точные правила под `database.*` нормализуются в стабильную строку с версией формата и source `lower_case_table_names`. SHA256 канонической строки включён в версионированный filtered binding checkpoint/spool. В filtered checkpoint legacy-колонка `source_database` пуста: область задаёт binding. Старые identity однобазового режима не переинтерпретируются; автоматической миграции нет.
+
+При mode=0 сравнение побайтовое, при mode=1/2 регистр ASCII сворачивается. Полное Unicode case folding не реализовано: если оно необходимо для сравнения, matcher выдаёт ошибку вместо тихого несовпадения. Wildcard не требует сворачивания table name и может выбрать сырое имя из metadata, в том числе с Unicode/пунктуацией; поддержка такой таблицы decoder/applier проверяется отдельно. Пустые/NUL-containing metadata names отклоняются.
+
+Фильтрация выполняется после durable spool: исходные события, в том числе исключённых таблиц, остаются в spool. Это не сокращение сетевого потока и не security boundary. `DecodeSelected` в `cdc/events.cc` отслеживает table_id в границах исходного statement, сохраняет порядок выбранных событий, переносит STMT_END на последнюю выбранную строку и пересчитывает её CRC32. Общий CRC32 helper перенесён без изменения алгоритма из spool в `cdc/crc32.h`. Проверяются FDE, checksums, границы TABLE_MAP/row headers и bitmaps; полного декодирования значений исключённых строк нет. Длины row post-header проверяются для реально встреченного типа, а не неиспользуемых FDE slots: источник 13.2.2 объявляет для DELETE_ROWS v2 длину 30 при генерации обычных v1 events.
+
+Выбранная проекция смешанной транзакции применяется атомарно с checkpoint; полностью исключённая транзакция продвигает только служебный checkpoint. Незавершённые filtered payloads не допускаются к apply, кроме исходных FDE-only rotation markers. Выбранные строки требуют полных column bitmaps, включая защиту от session-level MINIMAL при global FULL. Runtime filtered apply требует CRC32. Upstream INCIDENT останавливает filtered reader вместо тихого пропуска.
+
+Case mode берётся из фактического target `lower_case_table_names` и входит в binding. Reader проверяет равенство source mode при каждом соединении до открытия dump; при filtered startup и spool apply, и восстановление pending DDL journal ждут первой успешной проверки. `Run` в `cdc/plugin.cc` вызывает отложенный `Applier::Recover` из `cdc/applier.cc` до первого Apply; `metrics_ready` остаётся 0, а `apply_stage` — RECOVERING до завершения восстановления. Поэтому для старта filtered replay требуется доступный source. Legacy recovery в Init/offline replay не менялись. Перестановка/дубли/поглощение wildcard сохраняют binding, изменение выбранного набора или case mode — ошибка. Увеличение allowlist требует согласованного bootstrap; нельзя обходить mismatch очисткой checkpoint/spool или новым stream без bootstrap.
+
+DDL-этап использует полный существующий whitelist, не prefix/regex classifier. `DecodeSelected` в `cdc/events.cc` принимает отдельный standalone DDL GTID с QUERY; mixed row/DDL, XA и statement-based DML запрещены. `PlanFilteredDdl` из `cdc/ddl.cc` вызывается в `Applier::Impl::Ddl/Recover` (`cdc/applier.cc`): сначала разбирает SQL целиком, затем разрешает database.table по явному qualifier либо QueryEvent database. Чужой default database не исключает явно выбранную таблицу. Поддержаны CREATE TABLE, DROP TABLE, TRUNCATE, одиночный RENAME и ALTER ADD/DROP COLUMN в пределах ограниченной грамматики. CREATE SELECT/LIKE, MODIFY, database-wide DDL, multi-table statements, FK/UNIQUE/generated и DEFAULT expressions кроме поддержанных литералов и неизвестный синтаксис не пропускаются даже для excluded объектов.
+
+Перед DDL применяется и checkpoint-ится предыдущий DML-префикс. Для выбранного DDL сохраняется qualified canonical SQL и catalog snapshots в существующий journal; для доказанно excluded — только checkpoint, без target DDL/catalog validation/journal. RENAME через границу selection запрещён в обе стороны. Оба имени selected допускаются только в одной схеме: cross-schema rename не поддерживает существующий engine convertor; оба excluded могут быть в разных схемах. Selected cache validation очищается после успешно завершённого DDL.
+
+DDL snapshots в `Applier::Impl::Snapshot` (`cdc/applier.cc`) адресуются явными database/table, не пустым legacy database. В case-insensitive filtered mode metadata lookup разрешает фактическое имя из MariaDB и проверяет соответствующий DuckDB catalog. Recovery повторно классифицирует canonical journal SQL с тем же filter binding и требует selected=true; смена filter по-прежнему блокируется до recovery. Существующий fail-closed для CREATE/ALTER после SQL, но без durable completion marker, не ослаблен. CREATE IF NOT EXISTS не ремонтирует ранее расходящуюся схему и не доказывает source schema equivalence; согласованный bootstrap, поддерживаемая схема с PK и отсутствие независимых target writes/DDL остаются условиями MVP. Автоматического создания выбранных баз нет.
+
+Новых selected/filtered metrics counters пока нет; существующие applied/lag означают обработанный source cursor, включая отфильтрованные транзакции и excluded DDL, а не количество записанных строк.
+
+Результаты предыдущего DML-этапа 2: matcher 99 checks pass в GCC и Clang ASan/UBSan. Добавлены `duckdb_cdc_filter_events_test` и `mysql-test/duckdb/cdc_table_filter_integration.py`. Последний создаёт изолированные source/target и проверяет mixed cross-database DML, исключённые отсутствующие targets, пустую проекцию, STMT_END, rollback при неверном типе target-колонки и replay после исправления, restart/rotation, durable backlog при смене фильтра, а также SIGKILL во время apply с заблокированным checkpoint. Отдельные fixtures проверяют case mismatch, selected/excluded DDL barriers и session-level MINIMAL. На установленном MariaDB 13.2.2 полный DML-прогон этапа 2 — 237 checks pass: основной сценарий 132 (`/tmp/cdc-plugin-v3r0m1c6/`), case mismatch 24 (`/tmp/cdc-plugin-9b8hv96x/`), согласованный mode=1 с mixed-case правилами и canonical restart 31 (`/tmp/cdc-plugin-rq_sbbfm/`), selected DDL barrier 26 (`/tmp/cdc-plugin-73x99ur7/`), session MINIMAL 24 (`/tmp/cdc-plugin-yn058sy_/`). Legacy integration 72 pass (`/tmp/cdc-plugin-f7p9du8h/`), group spool 33 pass (`/tmp/cdc-plugin-jf6e5hz1/`), DDL recovery 28 pass (`/tmp/cdc-plugin-s46n_iah/`). Filtered/legacy event unit suites прошли Clang ASan/UBSan; spool/group/metrics units проходят после выноса CRC. MTR space_reclaim с --check-testcases также pass (`/tmp/space_reclaim_mtr.XpiMYH/filter_stage2/`). Это исторический DML/recovery gate до расширения DDL; он не является полным MTR/удалённым CI или performance gate.
+
+```bash
+cmake --build build --target duckdb_cdc_table_filter_test duckdb_cdc_filter_events_test -j 3
+./build/duckdb_cdc_table_filter_test
+./build/duckdb_cdc_filter_events_test
+CDC_TEST_TARGET_BINARY=/usr/sbin/mariadbd CDC_TEST_SOURCE_BINARY=/usr/sbin/mariadbd \
+  python3 -B mysql-test/duckdb/cdc_table_filter_integration.py
+```
+
+Проверка DDL-этапа 3 на установленном MariaDB 13.2.2: `mysql-test/duckdb/cdc_table_filter_ddl_integration.py` прошёл 341 check. Основной сценарий 89 (`/tmp/cdc-plugin-last0nc1/`), rename-out 26 (`/tmp/cdc-plugin-5lc8rmiu/`), rename-in 26 (`/tmp/cdc-plugin-yht5fmhs/`), selected cross-schema 31 (`/tmp/cdc-plugin-8uvbn6a8/`), unsupported excluded MODIFY 26 (`/tmp/cdc-plugin-rnkk8vwf/`), DML-prefix barrier 27 (`/tmp/cdc-plugin-zats7bcr/`), ambiguous ALTER 47 (`/tmp/cdc-plugin-ipazb5eu/`), folded catalog/restart 35 (`/tmp/cdc-plugin-w6174iv8/`), pending journal с неподтверждённым источником 34 (`/tmp/cdc-plugin-4lwp0110/`). Последний сценарий сохраняет prepared TRUNCATE, перезапускает только owned target и подставляет свежий isolated source с иным case mode; journal/data/checkpoint остаются неизменными.
+
+После DDL-расширения DML suite снова прошёл 237 checks (`/tmp/cdc-plugin-wmtw8hfn/` и дочерние artifacts), legacy 72 (`/tmp/cdc-plugin-s0w_nxho/`), legacy DDL recovery 28 (`/tmp/cdc-plugin-4f_rwpbu/`), group spool 33 (`/tmp/cdc-plugin-1q7tof8m/`). DDL parser и filtered event units проходят GCC и Clang ASan/UBSan. MTR space_reclaim с --check-testcases pass (`/tmp/space_reclaim_mtr.XpiMYH/filter_stage3/`). Это локальный functional/recovery gate, не полный MTR/remote CI, не межверсионная runtime-матрица и не performance/release gate.
+
+В legacy regression обнаружен flaky test fence: после последнего XID source может асинхронно дописать BINLOG_CHECKPOINT, который production reader пропускает. Строки и spool были полностью применены, но сравнение с физическим EOF давало timeout. Тестовый `source_head()` в `cdc_plugin_integration.py` теперь снимает только непрерывный хвост распознанных FORMAT_DESC/GTID_LIST/BINLOG_CHECKPOINT и не отступает раньше bootstrap P0. На XID, QUERY или неизвестном типе обрезка останавливается. Exact row/checkpoint equality сохранены, production reader не изменён. Отдельный `cdc_source_head_test.py` — 8 checks pass, включая этот случай, unknown tail и bootstrap floor.
+
+```bash
+cmake --build build --target duckdb_cdc_ddl_test duckdb_cdc_filter_events_test -j 3
+./build/duckdb_cdc_ddl_test
+./build/duckdb_cdc_filter_events_test
+python3 -B mysql-test/duckdb/cdc_source_head_test.py
+CDC_TEST_TARGET_BINARY=/usr/sbin/mariadbd CDC_TEST_SOURCE_BINARY=/usr/sbin/mariadbd \
+  python3 -B mysql-test/duckdb/cdc_table_filter_ddl_integration.py
+```
+
+Пример нового режима (вместо `duckdb-cdc-database`, при уже загруженном CDC и остальных параметрах подключения/bootstrap):
+
+```ini
+[mariadbd]
+duckdb-cdc-include-tables=app.orders,app.customers,crm.*
+duckdb-cdc-enabled=OFF
+```
+
+До включения нужны согласованный snapshot выбранных таблиц, одинаковые исходные/целевые имена и совместимые схемы с PK. DDL source должен оставаться в поддержанном подмножестве; неизвестная операция блокирует stream даже для excluded таблицы. Изменять allowlist работающего stream нельзя.
 
 ### Сборка и проверка
 
@@ -229,6 +286,70 @@ Offline analysis тех же 602 load samples (без нового запуск�
 
 Повтор 64/1600 и исправление учёта ignored attempts в runner **не выполнялись**: это отдельные шаги после подтверждения. Исходный status=fail и отсутствие финальных hashes в `/tmp/cdc-group-64x1600.mgYf8P/summary.json` остаются неизменными.
 
+### Прогон 32 клиента / 2000 TPS: корректность pass, устойчивый apply ниже нагрузки
+
+Выполнен один изолированный прогон на MariaDB 13.2.2 source/target и текущем branch-built plugin: 8 × 10 000 строк, 32 sysbench clients, requested 2000 TPS, 600 s, одна batched replica, allowlist `cdc_bench.*`, group/apply 1000 ms и 4 MiB. Ограничители 1M total rows, 600 s, 64 threads, disk >=10 GiB и MemAvailable >=2 GiB сохранены; rate cap runner расширен только до запрошенных 2000. Плагин и его defaults для этого эксперимента не менялись и не пересобирались.
+
+Runner `mysql-test/duckdb/cdc_benchmark.py` получил явные source/target binary overrides, опцию `--table-filter` для всех workload tables, фиксируемый retry policy и обязательную проверку clean shutdown. Lua hook выполняет ROLLBACK перед повтором 1213/1020/1205 и сохраняет код/номер thread, не SQL/password. `parse_workload` из `cdc_benchmark_stats.py` вызывается в `main` runner: без retries сохраняет точные 4 writes/2 control queries на transaction; с retries требует matching code evidence и ограниченный успешный prefix откатившихся попыток. 15 unit tests проходят. Невалидный accounting больше не обрывает drain/hash verification. После load выполняется отдельный fence из четырёх UPDATE в одной transaction; его XID определяется по короткому SHOW BINLOG EVENTS диапазону, чтобы async BINLOG_CHECKPOINT не делал ложный timeout. Fence не входит в sysbench interval; source record count учитывает его и rotation markers.
+
+Sysbench: **1 201 986 committed events / 600.0134 s / 2003.26 TPS**; read=0, write=4 807 952, other=2 403 982. Все **5 retries — 1213 deadlock**, reconnects=0; extra writes=8, extra control=10, accounting valid. Source transaction latency avg 9.02 ms, p95 8.13 ms, max 1270.12 ms — это latency источника, не SLA свежести CDC.
+
+Во второй половине нагрузки receive = **2003.29 records/s**, apply = **1800.65 records/s**. Approx received event age 0.93 → 0.93 s, max 1.99 s; applied age **34.93 → 64.93 s**, slope **+0.10159 s/s**. На load end durable pending **127 867 records / 236 812 660 bytes**, ещё 238 records в RAM. Следовательно, steady receive справляется, но **устойчивый apply около 2000 TPS этим профилем не достигнут**. Status=pass в исходном summary означает корректность полного run/drain/hash/shutdown, не отсутствие роста lag.
+
+После load catch-up до fence занял **73.37 s**. Итог received=applied=**1 201 989**: sysbench transactions + один fence + две rotations; pending/buffered=0. Полные ordered-row SHA256 source/target совпали для всех восьми таблиц. Source и target завершились 0, forced shutdown не было. Старый 64/1600 run по-прежнему fail/incomplete; этот результат его не переопределяет.
+
+Offline analysis: 514 из 601 load samples показывают BATCH_WAIT при durable backlog; суммарное измеренное Apply — 102.65 s / 550 calls. В `Run` (`cdc/plugin.cc`) readiness сравнивает только сумму payload с byte budget, тогда как `Spool::ReadAfter` (`cdc/spool.cc`) ограничивает полные сериализованные записи (48-byte header + filename + payload). Поэтому даже полный набор при этом workload имеет payload меньше 4 MiB и ждёт timeout. Это подтверждённый путь дополнительного ожидания, не полный CPU/I/O профиль и не доказательство результата будущей правки. Плагин не исправлялся и второй load автоматически не запускался — требуется отдельное подтверждение.
+
+Артефакты: `/tmp/cdc-32x2000.iuLjIt/summary.json`, `samples.jsonl`, `workload-sysbench.out/.err`, datadirs/logs; `/tmp/cdc-32x2000.iuLjIt.runner.log`. Исходный summary не переписывался; offline вывод — `analysis.json` и воспроизводимый `analyze_load.py` в том же каталоге.
+
+```bash
+python3 -B mysql-test/duckdb/cdc_benchmark_stats_test.py
+python3 -B mysql-test/duckdb/cdc_benchmark.py "$(mktemp -d /tmp/cdc-32x2000.XXXXXX)" \
+  --source-server /usr/sbin/mariadbd --target-server /usr/sbin/mariadbd \
+  --batched-only --table-filter --batch-timeout-ms 1000 --spool-group-timeout-ms 1000 \
+  --spool-group-bytes 4194304 --tables 8 --rows 10000 --threads 32 \
+  --rate 2000 --seconds 600 --drain-seconds 180
+```
+
+### Исправление ожидания заполненного batch и reuse performance-стенда
+
+По отдельному подтверждению исправлен только readiness guard. `Spool::ReadAfter` (`cdc/spool.cc`) принимает необязательный `bool *full`: под существующим spool mutex возвращает true при достижении serialized-byte budget, при первом oversized record или когда следующая durable запись уже не помещается. Для пустого результата, нулевого бюджета и неполного хвоста возвращает false. Формат spool, fsync, checkpoint и source transaction boundaries не менялись. `Run` (`cdc/plugin.cc`) использует этот snapshot flag вместо сравнения payload-only bytes; payload metrics сохранены. Это избегает гонки отдельного чтения Last после ReadAfter и сохраняет timeout для настоящего неполного хвоста.
+
+Добавлены unit cases в `cdc/spool_test.cc` для exact/under/over budget, oversized first, variable filename framing, EOF/zero budget и reopen. На старом plugin regression `cdc_batch_ready_integration.py` воспроизвёл received=20/applied=0/BATCH_WAIT при batch budget 1024 и timeout 60 s (`/tmp/cdc-plugin-_m0f6or0/`). После исправления — 36 checks pass (`/tmp/cdc-plugin-ksimdd9l/`): первые 19 transactions применены без ожидания минуты; последний partial tail остаётся pending, затем replay с timeout 100 ms проходит ровно один раз без повторной загрузки fixture. Spool/group units и Clang ASan/UBSan проходят. DML 237 pass (`/tmp/cdc-plugin-o77ju_63/`), DDL/recovery 341 pass (`/tmp/cdc-plugin-9847cvkn/`), group spool integration 33 pass (`/tmp/cdc-plugin-j706nkp0/`).
+
+Runner получил `--reuse <previous-artifacts>` с отдельным новым пустым output. Поддержан normal batched-only fixture с совпадающим профилем, успешным старым status/clean shutdown и полными hashes. Старые datadir/spool используются in-place; accounts/prepare/schema creation/dump/load не выполняются. Перед enable/workload проверяются обе версии серверов, все source/target hashes против старых final hashes, row counts, точный checkpoint и пустой DDL journal. Initial P0 binding сохраняется; expected record count включает прежний cumulative sequence, новый workload, fence и rotations после baseline checkpoint file. Новые socket/pid/error-log/summary/samples отделены от старых результатов. Старые summary/samples/reports не переписываются, но физические datadir/spool изменяются новым прогоном, поэтому это не immutable snapshot/универсальный restore framework. Reuse-validator unit suite — 7 tests pass; workload stats — 19 tests pass после описанного ниже исправления классификации zero-affected DML.
+
+Выполнен один повтор того же 32×2000/600s профиля с group/apply 1s/4MiB и allowlist cdc_bench.*: `/tmp/cdc-32x2000-fixed.PI2BzJ/`. Reuse preflight подтвердил прежний checkpoint 1201989/source-bin.000003:447793122 и совпадение новых bootstrap hashes со старыми final hashes; prepare/dump/load отсутствуют. Данные уже прошли предыдущую нагрузку, поэтому это reused/warmed fixture, не побитово одинаковый fresh A/B dataset.
+
+Источник выполнил **1 199 410 transactions / 600.0073 s / 1998.99 TPS**. Во второй половине receive = **2001.77 records/s**, apply = **2002.59 records/s**. Approx applied age **1.57 → 1.66 s**, max **2.65 s**, slope **−0.0000911 s/s**: роста lag на этом интервале не обнаружено. Load-end durable pending уменьшился с 127 867 до **2188 records**, drain с 73.37 до **2.643 s**. Итог received=applied=**2 401 403** cumulative records, pending/buffered=0; все восемь final hashes совпали, оба server exits=0, forced kill не было. Это подтверждает обработку примерно 2000 TPS на данном малом стенде, не максимальную/80M-row/production capacity.
+
+Важная оговорка: исходный runner завершился **status=fail** только на старом query accounting, несмотря на успешные drain/hash/shutdown. Он ожидал классификацию всех четырёх DML как write. Исходники sysbench **1.0.20**, `src/drivers/mysql/drv_mysql.c::mysql_drv_execute`, показывают WRITE iff affected_rows>0, иначе OTHER; zero-change UPDATE на reused данных попадает в OTHER. Отчёт: write=4 796 193, other=2 400 297, read=0; 9 logged retries — все 1213, reconnects=0. Общее число запросов = 6×transactions+30; явный retry hook даёт 18 дополнительных BEGIN/ROLLBACK и 12 успешных DML до откатов. Остальные 1459 OTHER выводятся как zero-affected DML при известной форме workload.
+
+`main` runner теперь вызывает `parse_workload(..., mysql_counters=True)` из `cdc_benchmark_stats.py`: учитывает эту классификацию, требует сохранения общего числа запросов, полного matching retry evidence, нулевых reads/reconnects, bounded retry prefixes и максимум одного no-op non-index UPDATE на попытку. Старый strict режим сохранён для исторических отчётов. Добавлен failing test на реальные новые counters; после правки **19 parser tests** и **7 reuse tests** проходят. Это исправление семантики MySQL-счётчиков, не ослабление подбора произвольных чисел под pass. Модель привязана к этому id-preserving workload, не к произвольному Lua script; zero-affected count выводится агрегатно и не устанавливает тип/номер конкретного DML. Проверка соответствует https://raw.githubusercontent.com/akopytov/sysbench/1.0.20/src/drivers/mysql/drv_mysql.c ; внешние исходники не заменяют сохранённый отчёт.
+
+Повторного workload после parser-правки не выполнялось. Исходные `summary.json` со статусом fail и stdout/stderr оставлены неизменными; offline revalidation в `/tmp/cdc-32x2000-fixed.PI2BzJ/analysis.json` и `analyze_comparison.py` подтверждает counters, bootstrap reuse, cumulative record count, fence, hashes, нулевой backlog и clean shutdown. SHA256 старого baseline summary совпадает с записанным до reuse. Автоматический pass нового runner на повторном load этим не заявляется; функциональные/производительные выводы относятся к сохранённым измерениям и их offline проверке. Новых нагрузочных прогонов без подтверждения нет.
+
+### Failure-resilience campaign 2026-11-29
+
+По отдельному запросу проверена текущая branch-built CDC версия на установленном MariaDB 13.2.2/Linux. Кампания `/tmp/cdc-resilience.9LmxXm/` сохраняет build/unit/sanitizer logs, stdout integration scripts и `campaign-summary.json`; `collect_results.py` проверяет все assertions, cleanup, graceful server exit codes и GDB ordering в исходных per-fixture summaries. Итог — **811 integration checks pass**, standalone fault units и Clang ASan/UBSan pass. Performance fixtures не переиспользовались и не изменялись; все servers/faults — собственные процессы свежих малых datadir.
+
+- `cdc_fault_recovery_integration.py` — **83 pass**, `/tmp/cdc-plugin-q_9n_vr5/`: SIGSTOP source с истечением read/connect timeouts, target SQL доступен, rows/checkpoint неизменны; SIGCONT и автоматический reconnect без OFF/ON. Два SIGKILL source с открытой незакоммиченной mixed transaction — после InnoDB recovery increments отсутствуют и последующие commits применяются ровно один раз. Совместный SIGKILL target/source при 20 durable transactions и заблокированном checkpoint: target поднимается первым, filtered replay остаётся gated до source verification; затем source возвращается и backlog восстанавливается без потерь/дублей. В owned source зафиксированы sync_binlog=1/innodb_flush_log_at_trx_commit=1.
+- `cdc_active_shutdown_integration.py` — **22 pass**, `/tmp/cdc-plugin-m3s5bo1u/`: пять циклов SIGTERM/restart во время активного checkpoint SQL с удерживаемым lock, чистый выход и exact rows после resume.
+- `cdc_shutdown_order_gdb.py` — **23 pass**, `/tmp/cdc-plugin-vlw7ij5u/`: worker детерминированно остановлен GDB перед UPDATE checkpoint; после SIGTERM остальные threads работают, полного InnoDB teardown до освобождения worker нет; inferior exit-code=0, после restart данные/checkpoint совпадают. Проверка существования target binary теперь уважает `CDC_TEST_TARGET_BINARY`, как фактический запуск helper; это единственная правка существующего теста в кампании.
+- Filtered DML — **237 pass**, `/tmp/cdc-plugin-8nw_3v3s/` и дочерние fixtures: active target SIGKILL, atomic projection/checkpoint rollback, replay, invalid filter/case/image fail-closed.
+- Filtered DDL/recovery — **341 pass**, `/tmp/cdc-plugin-1ndkfvji/` и дочерние fixtures: prepared/done/unmarked journal crash windows, ambiguous unmarked ALTER сохраняет ERROR/journal/checkpoint, scope boundaries не обходятся.
+- Group spool integration — **33 pass**, `/tmp/cdc-plugin-x7zum5ef/`: SIGKILL до flush RAM-group, graceful flush и restart/re-fetch.
+- Legacy integration — **72 pass**, `/tmp/cdc-plugin-v6r_rx90/`: target crash, unavailable source/reconnect, TLS/source format rejection, unsupported DDL и unresolved intent.
+
+`duckdb_cdc_spool_test` проверяет tail truncation recovery, CRC/header/body corruption, missing identity, nonfinal torn segment rejection, capacity/sequence integrity и concurrent access. `duckdb_cdc_spool_group_test` через linker-only fsync wrapper проверяет EIO file/directory fsync, blocked publication, fail-closed после I/O error, rotation failures, sequence overflow и SIGKILL перед fsync с повторной синхронизацией полного хвоста при reopen. Production fault knobs не добавлялись и production-код в этом шаге не менялся. Новым является только source/combined fault script и target-binary prerequisite fix в GDB test.
+
+Ограничения результата: SIGKILL — process crash, не потеря питания/OS page cache. Fsync EIO вводился в standalone executable, не физическом накопителе. Реальные ENOSPC/short writes, сетевой partition/packet loss и отказ устройства не моделировались; SIGSTOP — зависший source, не сетевой partition. Это маленькие изолированные fixtures одного server/SDK, не 2000-TPS fault soak, не 80M-row gate, не межверсионная матрица и не HA/production certification.
+
+```bash
+CDC_TEST_SOURCE_BINARY=/usr/sbin/mariadbd CDC_TEST_TARGET_BINARY=/usr/sbin/mariadbd \
+  python3 -B mysql-test/duckdb/cdc_fault_recovery_integration.py
+```
+
 ### Отложенное разделение lifecycle DuckDB и CDC
 
 По решению пользователя текущий deinit и ранний shutdown пока оставлены без изменений. `duckdb_deinit_func` в `ha_duckdb.cc` вызывает `cdc::Shutdown()`, `quack_stop()` и `DuckdbManager::Cleanup()`; собственный `cdc::Deinit` в `cdc/plugin.cc` также останавливает worker и освобождает plugin reference на DuckDB. Ранний вызов CDC из `quack_pre_shutdown` в `ha_duckdb_quack.cc` сохраняется, чтобы не вернуть воспроизведённую shutdown race.
@@ -245,7 +366,7 @@ DuckDB и CDC планируются к раздельной поставке. �
 
 ```ini
 [mariadbd]
-plugin-maturity=experimental
+plugin-maturity=gamma
 plugin-load-add=DUCKDB_CDC=ha_duckdb.so
 duckdb-cdc-enabled=OFF
 duckdb-cdc-source-host=oltp-primary

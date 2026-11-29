@@ -13,12 +13,16 @@
 #include "events.h"
 #include "applier.h"
 #include "metrics.h"
+#include "table_filter.h"
+
+#include <openssl/sha.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -38,6 +42,7 @@ static char *source_tls_cert= nullptr;
 static char *source_tls_key= nullptr;
 static char *source_file= nullptr;
 static char *database= nullptr;
+static char *include_tables= nullptr;
 static char *stream= nullptr;
 static char *spool_directory= nullptr;
 static unsigned int source_port= 3306;
@@ -101,6 +106,18 @@ static std::string Value(const char *s)
   return s ? s : "";
 }
 
+static std::string FilterHash(const TableSelection &selection)
+{
+  const auto &canonical= selection.Canonical();
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  if (!SHA256(reinterpret_cast<const unsigned char *>(canonical.data()), canonical.size(), digest))
+    throw std::runtime_error("CDC: cannot hash table selection");
+  static const char hex[]= "0123456789abcdef";
+  std::string result;
+  for (auto byte : digest) { result+= hex[byte >> 4]; result+= hex[byte & 15]; }
+  return result;
+}
+
 static void State(const std::string &value)
 {
   std::lock_guard<std::mutex> guard(lock);
@@ -147,16 +164,21 @@ static void Run()
     statistics.state= "RECOVERING";
     statistics.apply_stage= "RECOVERING";
   }
-  if (Value(source_host).empty() || Value(source_user).empty() ||
-      Value(source_file).empty() || Value(database).empty())
-    throw std::runtime_error("CDC: source_host, source_user, source_file and database are required");
+  if (Value(source_host).empty() || Value(source_user).empty() || Value(source_file).empty())
+    throw std::runtime_error("CDC: source_host, source_user and source_file are required");
+  const bool filtered= include_tables != nullptr;
+  if (filtered == !Value(database).empty())
+    throw std::runtime_error("CDC: configure exactly one of database and include_tables");
   if (!server_id)
     throw std::runtime_error("CDC: configure a unique nonzero server_id for this reader");
+  std::unique_ptr<TableSelection> selection;
+  if (filtered) selection= std::make_unique<TableSelection>(Value(include_tables), lower_case_table_names);
   std::string name= Value(stream);
   std::string identity= Value(source_host) + ":" + std::to_string(source_port) + "/" +
                         Value(database) + "/" + Value(source_file) + ":" +
                         std::to_string(source_position);
-  Applier applier(Value(database), name, identity, Value(source_file), source_position);
+  if (filtered) identity= "CDC_FILTER_V1:" + identity + ":" + FilterHash(*selection);
+  Applier applier(Value(database), name, identity, Value(source_file), source_position, selection.get());
   auto checkpoint= applier.Current();
   std::string directory= Value(spool_directory);
   if (directory.empty())
@@ -193,10 +215,12 @@ static void Run()
   config.user= Value(source_user);
   config.password= Value(source_password);
   config.server_id= server_id;
+  if (filtered) config.expected_lower_case_table_names= lower_case_table_names;
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
   std::atomic<bool> reading{true};
+  std::atomic<bool> source_verified{!filtered};
   std::string reader_error;
   std::mutex reader_lock;
   std::mutex publication_lock;
@@ -219,8 +243,8 @@ static void Run()
     statistics.received_commit_timestamp= recovered_commit;
     statistics.applied_commit_timestamp= 0;
     PendingSnapshot(pending_metrics);
-    statistics.metrics_ready= 1;
-    statistics.apply_stage= "IDLE";
+    statistics.metrics_ready= filtered ? 0 : 1;
+    statistics.apply_stage= filtered ? "RECOVERING" : "IDLE";
     statistics.retained= retained;
     statistics.buffered_records= 0;
     statistics.buffered_bytes= 0;
@@ -318,6 +342,7 @@ static void Run()
         {
           Reader connection(config);
           connection.Open(file, position);
+          source_verified.store(true);
           {
             std::lock_guard<std::mutex> guard(lock);
             statistics.state= "RUNNING";
@@ -342,6 +367,8 @@ static void Run()
               format= event.bytes;
               continue;
             }
+            if (filtered && type == 28)
+              throw std::runtime_error("CDC: upstream incident event is unsupported with table selection");
             if (type == 28 || ((type == 5 || type == 13 || type == 14) && transaction.empty()))
               continue;
             if (type == 4 || type == 27 || type == 161 || type == 163 || type == 3)
@@ -433,6 +460,7 @@ static void Run()
   try
   {
     auto pending_since= std::chrono::steady_clock::now();
+    bool recovery_ready= !filtered;
     bool pending= false;
     while (Active())
     {
@@ -441,7 +469,30 @@ static void Run()
         if (!reader_error.empty())
           throw std::runtime_error(reader_error);
       }
-      auto records= spool.ReadAfter(checkpoint.sequence, batch_bytes);
+      if (!source_verified.load()) { Pause(20); continue; }
+      if (!recovery_ready)
+      {
+        {
+          std::lock_guard<std::mutex> guard(lock);
+          statistics.apply_stage= "RECOVERING";
+        }
+        applier.Recover();
+        checkpoint= applier.Current();
+        publish_applied();
+        spool.DiscardThrough(checkpoint.sequence);
+        {
+          std::lock_guard<std::mutex> publication(publication_lock);
+          auto bytes= spool.Bytes();
+          std::lock_guard<std::mutex> guard(lock);
+          statistics.retained= bytes;
+          statistics.metrics_ready= 1;
+          statistics.apply_stage= "IDLE";
+        }
+        recovery_ready= true;
+        wake.notify_all();
+      }
+      bool batch_full= false;
+      auto records= spool.ReadAfter(checkpoint.sequence, batch_bytes, &batch_full);
       size_t bytes= 0;
       for (const auto &record : records)
         bytes+= record.payload.size();
@@ -458,7 +509,7 @@ static void Run()
         pending_since= now;
       }
       auto elapsed= std::chrono::duration_cast<std::chrono::milliseconds>(now - pending_since).count();
-      if (bytes < batch_bytes && uint64_t(elapsed) < batch_timeout_ms && reading.load())
+      if (!batch_full && uint64_t(elapsed) < batch_timeout_ms && reading.load())
       {
         {
           std::lock_guard<std::mutex> guard(lock);
@@ -706,6 +757,7 @@ CDC_STRING(source_tls_cert, "");
 CDC_STRING(source_tls_key, "");
 CDC_STRING(source_file, "");
 CDC_STRING(database, "");
+CDC_STRING(include_tables, nullptr);
 CDC_STRING(stream, "main");
 CDC_STRING(spool_directory, "");
 static MYSQL_SYSVAR_STR(source_password, source_password,
@@ -733,7 +785,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
     MYSQL_SYSVAR(source_user), MYSQL_SYSVAR(source_password), MYSQL_SYSVAR(source_tls_ca),
     MYSQL_SYSVAR(source_tls_cert), MYSQL_SYSVAR(source_tls_key), MYSQL_SYSVAR(source_file),
-    MYSQL_SYSVAR(source_position), MYSQL_SYSVAR(database), MYSQL_SYSVAR(stream),
+    MYSQL_SYSVAR(source_position), MYSQL_SYSVAR(database), MYSQL_SYSVAR(include_tables), MYSQL_SYSVAR(stream),
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms), nullptr};

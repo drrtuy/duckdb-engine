@@ -6,10 +6,13 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
 import traceback
+
+from cdc_benchmark_stats import parse_workload
 
 
 p = argparse.ArgumentParser(description='Retained isolated actual-CDC single/dual-target smoke/perf harness, not an original-scale gate')
@@ -19,18 +22,22 @@ for name, default in [('rows', 1000), ('tables', 2), ('threads', 4), ('rate', 10
 p.add_argument('--batch-timeout-ms', type=int, default=100)
 p.add_argument('--spool-group-timeout-ms', type=int)
 p.add_argument('--spool-group-bytes', type=int)
+p.add_argument('--reuse', type=Path, help='Reuse a clean successful batched-only fixture in place; output must be new and empty, all profile settings must match')
 p.add_argument('--batched-only', action='store_true')
 p.add_argument('--capture-only', action='store_true', help='Validate received cursor with an instrumented capture-only plugin')
 p.add_argument('--capture-no-fsync', action='store_true', help='Label an instrumented non-durable capture experiment; does not change plugin behavior')
 p.add_argument('--plugin', default='/git/duckdb-engine/build/ha_duckdb.so')
+p.add_argument('--source-server', default='/usr/sbin/mariadbd')
+p.add_argument('--target-server', default='/git/BuildOf_mdb-w-duckdb/sql/mariadbd')
+p.add_argument('--table-filter', action='store_true', help='Select all workload tables via include_tables=cdc_bench.*')
 a = p.parse_args()
 root = a.output.resolve()
 if not root.is_dir() or any(root.iterdir()) or len(os.fsencode(str(root))) > 75:
     p.error('output must be an existing empty directory with path <=75 bytes')
 if os.geteuid() or min(a.rows, a.tables, a.threads, a.rate, a.seconds, a.drain_seconds, a.batch_timeout_ms) <= 0:
     p.error('run as root with positive numeric arguments')
-if a.rows * a.tables > 1000000 or a.seconds > 600 or a.threads > 64 or a.rate > 1600:
-    p.error('smoke-only guard: <=1M total rows, <=600 seconds, <=64 threads, <=1600 requested TPS; full-scale dual-target capacity preflight not implemented')
+if a.rows * a.tables > 1000000 or a.seconds > 600 or a.threads > 64 or a.rate > 2000:
+    p.error('smoke-only guard: <=1M total rows, <=600 seconds, <=64 threads, <=2000 requested TPS; full-scale dual-target capacity preflight not implemented')
 if a.spool_group_timeout_ms is not None and not 1 <= a.spool_group_timeout_ms <= 60000:
     p.error('spool group timeout must be 1..60000 ms')
 if a.spool_group_bytes is not None and not 1024 <= a.spool_group_bytes <= 64 * 1024 * 1024:
@@ -48,7 +55,8 @@ servers, children, handles = {}, [], []
 target_specs = [('batched', 24594, 24595, 4194304)] if a.batched_only else [
     ('per_tx', 24592, 24593, 1024), ('batched', 24594, 24595, 4194304)]
 targets = [spec[0] for spec in target_specs]
-summary = {'status': 'running', 'artifacts': str(root), 'arguments': {**vars(a), 'output': str(root)},
+summary = {'status': 'running', 'artifacts': str(root), 'arguments': {**vars(a), 'output': str(root),
+           'reuse': str(a.reuse.resolve()) if a.reuse else None},
            'commands': [], 'limitations': ['Smoke-only capacity guard; 80M raw rows >=16GB and source + two DuckDB + WAL/spools can approach 55GB',
            'Actual CDC only; no native replication barrier or native baseline comparison',
            'Source and selected targets share host resources; requested rate is not achieved throughput',
@@ -58,6 +66,8 @@ summary = {'status': 'running', 'artifacts': str(root), 'arguments': {**vars(a),
                         'per_tx_batch_bytes': 1024, 'batched_batch_bytes': 4194304,
                         'batch_timeout_ms': a.batch_timeout_ms, 'prepare_threads': 1,
                         'received_durability': 'buffered-no-transaction-fsync' if a.capture_no_fsync else 'fsync',
+                        'table_selection': 'cdc_bench.*' if a.table_filter else None,
+                        'retry_policy': '1213/1020/1205 only, explicit ROLLBACK and code logging',
                         'workload': '2 UPDATE / 1 DELETE / 1 INSERT, no SELECT, FULL row images'}}
 
 
@@ -138,12 +148,119 @@ def boot(node, binary, port, extra):
            '--log-error=' + str(root / (node + '.err')), '--port=' + str(port), '--bind-address=127.0.0.1',
            '--server-id=' + str(port), '--skip-name-resolve', '--innodb-buffer-pool-size=64M',
            '--character-set-server=utf8mb4', '--binlog-format=ROW', '--binlog-row-image=FULL'] + extra
+    launch(node, cmd)
+
+
+def launch(node, cmd):
     servers[node] = spawn(cmd, stdout=logfile(node + '-console.log'), stderr=subprocess.STDOUT)
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         if run(client(node) + ['-e', 'SELECT 1'], check=False)[0] == 0:
             return
     raise TimeoutError(node + ' startup')
+
+
+def reuse_fixture():
+    if not a.batched_only or a.capture_only or a.capture_no_fsync:
+        raise RuntimeError('--reuse requires normal --batched-only mode')
+    oldroot = a.reuse.resolve()
+    old = json.loads((oldroot / 'summary.json').read_text())
+    if old['status'] != 'pass' or old['clean_shutdown'] is not True:
+        raise RuntimeError('Reuse requires a successful clean shutdown')
+    for key in ('rows', 'tables', 'threads', 'rate', 'seconds', 'table_filter', 'batched_only',
+                'capture_only', 'capture_no_fsync', 'batch_timeout_ms', 'spool_group_timeout_ms', 'spool_group_bytes'):
+        if old['arguments'][key] != getattr(a, key):
+            raise RuntimeError('Reuse profile differs: ' + key)
+    if old['settings']['targets'] != targets or set(old['versions']) != {'source', *targets}:
+        raise RuntimeError('Reuse nodes differ')
+    expected = old['hashes']['final']
+    if set(expected) != {str(n) for n in range(1, a.tables + 1)} or any(
+            set(hashes) != {'source', *targets} or len(set(hashes.values())) != 1 or
+            not re.fullmatch('[0-9a-f]{64}', hashes['source']) for hashes in expected.values()):
+        raise RuntimeError('Reuse requires complete matching final hashes')
+    commands = {}
+    for node in ['source'] + targets:
+        datadir = '--datadir=' + str(oldroot / node)
+        binary = a.source_server if node == 'source' else a.target_server
+        candidates = [cmd for cmd in old['commands'] if isinstance(cmd, list) and cmd and
+                      cmd[0] == binary and datadir in cmd]
+        if len(candidates) != 1 or Path(binary).name not in ('mariadbd', 'mysqld'):
+            raise RuntimeError('Reuse requires exactly one matching saved server command: ' + node)
+        cmd = candidates[0]
+        if not all(isinstance(arg, str) for arg in cmd) or not (oldroot / node).is_dir():
+            raise RuntimeError('Missing datadir or invalid saved command: ' + node)
+        def option(name):
+            values = [arg.split('=', 1)[1] for arg in cmd if arg.startswith('--' + name + '=')]
+            if len(values) != 1:
+                raise RuntimeError('Missing or duplicate saved option: ' + name)
+            return values[0]
+        if option('datadir') != str(oldroot / node):
+            raise RuntimeError('Reuse datadir differs')
+        pidfile, sock = Path(option('pid-file')), option('socket')
+        if pidfile.exists():
+            pid = int(pidfile.read_text().strip())
+            if pid <= 0:
+                raise RuntimeError('Invalid retained PID')
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise RuntimeError('Retained PID is still running: ' + str(pid))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(sock)
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            else:
+                raise RuntimeError('Retained socket is still running: ' + sock)
+        for proc in Path('/proc').iterdir():
+            if proc.name.isdigit():
+                try:
+                    args = (proc / 'cmdline').read_bytes().split(b'\0')
+                except FileNotFoundError:
+                    continue
+                if os.fsencode(datadir) in args:
+                    raise RuntimeError('Retained datadir is in use: ' + node)
+        if node == 'source':
+            if not Path(option('log-bin')).is_absolute():
+                raise RuntimeError('Reuse requires an absolute retained binlog path')
+        else:
+            if option('plugin-dir') != str(plugin.parent) or Path(old['arguments']['plugin']).resolve() != plugin:
+                raise RuntimeError('Reuse plugin path differs')
+            if option('duckdb-cdc-spool-directory') != str(oldroot / (node + '-spool')) or not Path(option('duckdb-cdc-spool-directory')).is_dir():
+                raise RuntimeError('Reuse requires the original spool directory')
+            if [option('duckdb-cdc-source-file'), option('duckdb-cdc-source-position')] != old['snapshot_position']:
+                raise RuntimeError('Reuse initial binding differs')
+            metrics = old['final_metrics'][node]
+            for suffix in ('', '_file', '_position'):
+                if metrics['duckdb_cdc_received' + suffix] != metrics['duckdb_cdc_applied' + suffix]:
+                    raise RuntimeError('Reuse requires a fully applied checkpoint')
+            if [metrics['duckdb_cdc_applied_file'], metrics['duckdb_cdc_applied_position']] != old['final_source_head']:
+                raise RuntimeError('Reuse checkpoint differs from final source fence')
+        replacements = {'socket': str(root / (node + '.sock')), 'pid-file': str(root / (node + '.pid')),
+                        'log-error': str(root / (node + '.err'))}
+        option('log-error')
+        commands[node] = ['--' + key + '=' + replacements[key] if arg.startswith('--') and
+                          (key := arg[2:].split('=', 1)[0]) in replacements else arg for arg in cmd]
+    summary['reuse'] = {'artifacts': str(oldroot), 'summary_sha256': hashlib.sha256((oldroot / 'summary.json').read_bytes()).hexdigest(),
+                        'baseline_checkpoints': {node: {key: old['final_metrics'][node][key] for key in
+                            ('duckdb_cdc_applied', 'duckdb_cdc_applied_file', 'duckdb_cdc_applied_position')} for node in targets}}
+    return old, commands
+
+
+def reuse_checkpoint(old):
+    checkpoints = {}
+    for node in targets:
+        if sql(node, 'SELECT @@global.duckdb_cdc_enabled') != '0':
+            raise RuntimeError('Reuse preflight requires CDC disabled')
+        metrics = old['final_metrics'][node]
+        expected = '\t'.join(metrics['duckdb_cdc_applied' + suffix] for suffix in ('', '_file', '_position'))
+        checkpoints[node] = sql(node, 'SELECT sequence,file,position FROM _duckdb_cdc.checkpoints')
+        if checkpoints[node] != expected or sql(node, 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery') != '0':
+            raise RuntimeError('Reuse checkpoint mismatch or nonempty DDL journal')
+    summary['reuse']['verified_checkpoints'] = checkpoints
 
 
 def pump(proc, consume, finish=lambda: None):
@@ -170,6 +287,39 @@ def pump(proc, consume, finish=lambda: None):
 
 def head():
     return sql('source', 'SHOW MASTER STATUS').split('\t')[:2]
+
+
+def quiescent_since(position):
+    current = head()
+    if current[0] != position[0]:
+        raise RuntimeError('Source binlog rotated during quiescent bootstrap')
+    if current != position:
+        events = sql('source', "SHOW BINLOG EVENTS IN '" + current[0].replace("'", "''") + "' FROM " + position[1])
+        if not events or any(line.split('\t', 5)[2].lower() != 'binlog_checkpoint' for line in events.splitlines()):
+            raise RuntimeError('Bootstrap unexpectedly generated source binlog data')
+        summary.setdefault('metadata_only_source_advances', []).append({'from': position, 'to': current})
+    return current
+
+
+def fence():
+    before = head()
+    initial_k = int(sql('source', 'SELECT k FROM cdc_bench.sbtest1 WHERE id=1'))
+    update = 'UPDATE cdc_bench.sbtest1 SET k=k+1 WHERE id=1;'
+    sql('source', 'BEGIN;' + update * 4 + 'COMMIT')
+    final_k = int(sql('source', 'SELECT k FROM cdc_bench.sbtest1 WHERE id=1'))
+    if final_k != initial_k + 4:
+        raise RuntimeError('Post-load fence did not perform four updates')
+    physical = head()
+    start = before[1] if before[0] == physical[0] else '4'
+    events = sql('source', "SHOW BINLOG EVENTS IN '" + physical[0].replace("'", "''") + "' FROM " + start)
+    commits = [fields[4] for fields in (line.split('\t', 5) for line in events.splitlines())
+               if fields[2].lower() == 'xid' and int(fields[4]) <= int(physical[1])]
+    if len(commits) != 1:
+        raise RuntimeError('Post-load fence requires exactly one source XID')
+    end = [physical[0], commits[0]]
+    summary['fence'] = {'transactions': 1, 'writes': 4, 'outside_sysbench_interval': True,
+                        'before': before, 'end': end, 'physical_head': physical}
+    return end
 
 
 def sample(phase):
@@ -220,7 +370,7 @@ def convergence(samples, node):
     return result
 
 
-def verify(nodes, label):
+def verify(nodes, label, expected=None):
     result = summary.setdefault('hashes', {}).setdefault(label, {})
     for n in range(1, a.tables + 1):
         hashes = result[str(n)] = {}
@@ -231,7 +381,7 @@ def verify(nodes, label):
             pump(proc, digest.update)
             hashes[node] = digest.hexdigest()
         save()
-        if len(set(hashes.values())) != 1:
+        if len(set(hashes.values())) != 1 or (expected is not None and hashes != expected[str(n)]):
             raise RuntimeError('Full ordered row hash mismatch: ' + str(hashes))
 
 
@@ -239,42 +389,69 @@ def main():
     summary['initial_resources'] = resources()
     guard()
     summary['plugin'] = {'size': plugin.stat().st_size, 'mtime_ns': plugin.stat().st_mtime_ns}
-    boot('source', '/usr/sbin/mariadbd', 24591, ['--log-bin=' + str(root / 'source-bin'),
-         '--ssl-cert=' + str(tls / 'server-cert.pem'), '--ssl-key=' + str(tls / 'server-key.pem'), '--ssl-ca=' + str(tls / 'cacert.pem')])
-    sql('source', "CREATE DATABASE cdc_bench; CREATE USER 'bench'@'127.0.0.1' IDENTIFIED BY '" + password +
-        "'; GRANT ALL ON cdc_bench.* TO 'bench'@'127.0.0.1'; GRANT BINLOG ADMIN ON *.* TO 'bench'@'127.0.0.1'; "
-        "CREATE USER 'cdc'@'127.0.0.1' IDENTIFIED BY '" + password + "' REQUIRE SSL; GRANT REPLICATION SLAVE ON *.* TO 'cdc'@'127.0.0.1'")
+    old = None
+    base_sequence = 0
+    if a.reuse:
+        old, commands = reuse_fixture()
+        for node, cmd in commands.items():
+            launch(node, cmd)
+        reuse_checkpoint(old)
+    else:
+        boot('source', a.source_server, 24591, ['--log-bin=' + str(root / 'source-bin'),
+             '--ssl-cert=' + str(tls / 'server-cert.pem'), '--ssl-key=' + str(tls / 'server-key.pem'), '--ssl-ca=' + str(tls / 'cacert.pem')])
+        sql('source', "CREATE DATABASE cdc_bench; CREATE USER 'bench'@'127.0.0.1' IDENTIFIED BY '" + password +
+            "'; GRANT ALL ON cdc_bench.* TO 'bench'@'127.0.0.1'; GRANT BINLOG ADMIN ON *.* TO 'bench'@'127.0.0.1'; "
+            "CREATE USER 'cdc'@'127.0.0.1' IDENTIFIED BY '" + password + "' REQUIRE SSL; GRANT REPLICATION SLAVE ON *.* TO 'cdc'@'127.0.0.1'")
     wrapper = root / 'workload.lua'
-    wrapper.write_text("dofile('/usr/share/sysbench/oltp_read_write.lua')\nlocal original = create_table\nfunction create_table(drv, con, n)\n  con:query('SET SESSION sql_log_bin=0')\n  original(drv, con, n)\nend\n")
+    wrapper.write_text("""dofile('/usr/share/sysbench/oltp_read_write.lua')
+local original = create_table
+function create_table(drv, con, n)
+  con:query('SET SESSION sql_log_bin=0')
+  original(drv, con, n)
+end
+function sysbench.hooks.before_restart_event(errdesc)
+  local code = errdesc.sql_errno
+  if code ~= 1213 and code ~= 1020 and code ~= 1205 then
+    error('Unexpected retry code ' .. tostring(code))
+  end
+  con:query('ROLLBACK')
+  io.stderr:write(string.format('CDC_RETRY sql_errno=%d thread=%d\\n', code, sysbench.tid))
+end
+""")
     sb = ['sysbench', str(wrapper), '--db-driver=mysql', '--mysql-host=127.0.0.1', '--mysql-port=24591',
           '--mysql-user=bench', '--mysql-password=' + password, '--mysql-db=cdc_bench', '--mysql-storage-engine=innodb',
           '--auto-inc=off', '--tables=' + str(a.tables), '--table-size=' + str(a.rows), '--threads=' + str(a.threads),
           '--rate=' + str(a.rate), '--report-interval=1', '--rand-seed=42299', '--point-selects=0', '--range-selects=off',
-          '--index-updates=1', '--non-index-updates=1', '--delete-inserts=1']
+          '--index-updates=1', '--non-index-updates=1', '--delete-inserts=1',
+          '--mysql-ignore-errors=1213,1020,1205']
     before = head()
-    prepare = [arg for arg in sb if not arg.startswith('--threads=')]
-    run(prepare + ['--threads=1', 'prepare'], 'prepare-sysbench', timeout=3600)
+    if not old:
+        prepare = [arg for arg in sb if not arg.startswith('--threads=')]
+        run(prepare + ['--threads=1', 'prepare'], 'prepare-sysbench', timeout=3600)
     summary['source_row_counts'] = [int(sql('source', f'SELECT COUNT(*) FROM cdc_bench.sbtest{n}'))
                                     for n in range(1, a.tables + 1)]
     if summary['source_row_counts'] != [a.rows] * a.tables:
         raise RuntimeError('Snapshot row counts differ from requested fixture')
-    initial = head()
-    if initial != before:
-        raise RuntimeError('Preparation unexpectedly generated binlog events')
+    initial = old['snapshot_position'] if old else quiescent_since(before)
+    baseline_file = old['final_metrics']['batched']['duckdb_cdc_applied_file'] if old else initial[0]
+    if old:
+        base_sequence = int(old['final_metrics']['batched']['duckdb_cdc_applied'])
     summary['snapshot_position'] = initial
+    summary['record_count_baseline'] = {'sequence': base_sequence, 'file': baseline_file}
     group_options = []
     if a.spool_group_timeout_ms is not None:
         group_options.append('--duckdb-cdc-spool-group-timeout-ms=' + str(a.spool_group_timeout_ms))
     if a.spool_group_bytes is not None:
         group_options.append('--duckdb-cdc-spool-group-bytes=' + str(a.spool_group_bytes))
-    for node, port, reader, size in target_specs:
-        boot(node, '/git/BuildOf_mdb-w-duckdb/sql/mariadbd', port,
+    for node, port, reader, size in ([] if old else target_specs):
+        boot(node, a.target_server, port,
              ['--plugin-dir=' + str(plugin.parent), '--plugin-maturity=experimental', '--plugin-load-add=ha_duckdb.so',
               '--duckdb-memory-limit=1073741824', '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
               '--duckdb-cdc-source-port=24591', '--duckdb-cdc-source-user=cdc', '--duckdb-cdc-source-password=' + password,
               '--duckdb-cdc-source-tls-ca=' + str(tls / 'cacert.pem'), '--duckdb-cdc-server-id=' + str(reader),
               '--duckdb-cdc-source-file=' + initial[0], '--duckdb-cdc-source-position=' + initial[1],
-              '--duckdb-cdc-database=cdc_bench', '--duckdb-cdc-spool-directory=' + str(root / (node + '-spool')),
+              '--duckdb-cdc-include-tables=cdc_bench.*' if a.table_filter else '--duckdb-cdc-database=cdc_bench',
+              '--duckdb-cdc-spool-directory=' + str(root / (node + '-spool')),
               '--duckdb-cdc-batch-bytes=' + str(size),
               '--duckdb-cdc-batch-timeout-ms=' + str(a.batch_timeout_ms if node == 'batched' else 100)] + group_options)
         sql(node, 'CREATE DATABASE cdc_bench')
@@ -295,12 +472,20 @@ def main():
             time.sleep(1)
         if loader.returncode:
             raise RuntimeError(node + ' snapshot load failed')
-    if head() != initial:
-        raise RuntimeError('Source not quiescent during snapshot')
-    verify(['source'] + targets, 'bootstrap')
+    if not old:
+        quiescent_since(initial)
+    verify(['source'] + targets, 'bootstrap', old['hashes']['final'] if old else None)
     summary['versions'] = {node: sql(node, 'SELECT VERSION()') for node in servers}
+    if old:
+        if summary['versions'] != old['versions']:
+            raise RuntimeError('Reuse server versions differ')
+        reuse_checkpoint(old)
     summary['runtime_cdc_settings'] = {node: sql(node, 'SELECT @@global.duckdb_cdc_batch_timeout_ms,'
         '@@global.duckdb_cdc_batch_bytes').split('\t') for node in targets}
+    if a.table_filter:
+        summary['runtime_table_selection'] = {node: sql(node, 'SELECT @@global.duckdb_cdc_include_tables') for node in targets}
+        if any(value != 'cdc_bench.*' for value in summary['runtime_table_selection'].values()):
+            raise RuntimeError('Runtime table selection differs from requested selection')
     if summary['runtime_cdc_settings']['batched'] != [str(a.batch_timeout_ms), '4194304']:
         raise RuntimeError('Runtime batched settings differ from requested settings')
     if group_options:
@@ -318,11 +503,10 @@ def main():
     run(sb + ['--time=' + str(a.seconds), 'run'], 'workload-sysbench', timeout=a.seconds + 120,
         tick=lambda: load_samples.append(sample('load')))
     report = (root / 'workload-sysbench.out').read_text()
-    tx = re.search(r'transactions:\s+(\d+)\s+\(([\d.]+) per sec', report)
-    counts = {key: int(re.search(r'^\s*' + key + r':\s+(\d+)', report, re.M)[1]) for key in ('read', 'write', 'other')}
-    if not tx or counts != {'read': 0, 'write': 4 * int(tx[1]), 'other': 2 * int(tx[1])}:
-        raise RuntimeError('Unexpected workload: need exactly four writes, BEGIN/COMMIT and no reads per transaction')
-    summary['source_workload'] = {'transactions': int(tx[1]), 'achieved_tps': float(tx[2]), 'queries': counts}
+    workload = parse_workload(report, (root / 'workload-sysbench.err').read_text(), mysql_counters=True)
+    summary['source_workload'] = workload
+    summary['achieved_rate_fraction'] = workload['achieved_tps'] / a.rate if workload['achieved_tps'] else None
+    save()
     summary['load_samples'] = len(load_samples)
     summary['steady_second_half'] = {node: convergence(load_samples, node) for node in targets}
     load_end = sample('load_end')
@@ -331,7 +515,10 @@ def main():
     summary['catchup_after_load_seconds'] = {}
     summary['load_lag_trend'] = {node: [r['targets'][node]['applied_source_ts_age_approx_seconds'] for r in load_samples]
                                  for node in targets}
-    final_head, caught = head(), {}
+    final_head, caught = fence(), {}
+    rotations = int(final_head[0].rsplit('.', 1)[1]) - int(baseline_file.rsplit('.', 1)[1])
+    expected_records = base_sequence + (workload['transactions'] or 0) + 1 + rotations
+    summary['expected_records_including_fence_rotation'] = expected_records
     cursor = 'received' if a.capture_only else 'applied'
     summary['catchup_cursor'] = cursor
     deadline = time.monotonic() + a.drain_seconds
@@ -340,7 +527,9 @@ def main():
         for node, values in row['targets'].items():
             caught[node] = (values.get('duckdb_cdc_' + cursor + '_file') == final_head[0] and
                             values.get('duckdb_cdc_' + cursor + '_position') == final_head[1] and
-                            (a.capture_only or values.get('duckdb_cdc_pending_records') == '0'))
+                            values.get('duckdb_cdc_buffered_records') == '0' and
+                            (a.capture_only or (values.get('duckdb_cdc_pending_records') == '0' and
+                             values.get('duckdb_cdc_received') == values.get('duckdb_cdc_applied'))))
             if caught[node] and node not in summary['catchup_after_load_seconds']:
                 summary['catchup_after_load_seconds'][node] = max(0, time.time() - load_end['time'])
         if all(caught.values()) or time.monotonic() >= deadline:
@@ -351,7 +540,7 @@ def main():
     summary['final_metrics'] = row['targets']
     if 'per_tx' in targets:
         values = row['targets']['per_tx']
-        if caught['per_tx'] and (values['duckdb_cdc_batches'] != values['duckdb_cdc_applied'] or int(values['duckdb_cdc_applied']) != int(tx[1])):
+        if caught['per_tx'] and (values['duckdb_cdc_batches'] != values['duckdb_cdc_applied'] or int(values['duckdb_cdc_applied']) != expected_records):
             raise RuntimeError('Per-TX cumulative evidence invalid: need exactly one input record and one batch per source transaction')
         if int(values['duckdb_cdc_batch_records']) != 1 or int(values['duckdb_cdc_batch_bytes']) <= 1024:
             raise RuntimeError('Per-TX input evidence absent: need batch_records=1 and FULL payload >1024 bytes')
@@ -367,11 +556,16 @@ def main():
                                            for node in targets}
         if any(value != '0\t' + initial[0] + '\t' + initial[1] for value in summary['capture_checkpoints'].values()):
             raise RuntimeError('Capture-only checkpoint unexpectedly advanced')
-        if any(caught[node] and int(row['targets'][node]['duckdb_cdc_received']) != int(tx[1]) for node in targets):
+        if any(caught[node] and int(row['targets'][node]['duckdb_cdc_received']) != expected_records for node in targets):
             raise RuntimeError('Captured record count differs from source transactions')
     else:
         verify(['source'] + [node for node in caught if caught[node]], 'final')
-    summary['status'] = 'pass' if all(caught.values()) else 'not_caught_up'
+    summary['validation_errors'] = list(workload['errors'])
+    if all(caught.values()) and any(int(values['duckdb_cdc_received']) != expected_records
+                                    for values in row['targets'].values()):
+        summary['validation_errors'].append('CDC record count differs from committed sysbench transactions plus fence/rotation')
+    summary['status'] = ('fail' if summary['validation_errors'] else
+                         'pass' if all(caught.values()) else 'not_caught_up')
 
 
 def interrupted(signum, frame):
@@ -396,12 +590,17 @@ if __name__ == '__main__':
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
+                summary.setdefault('forced_shutdown_pids', []).append(proc.pid)
                 proc.kill()
                 proc.wait()
         for handle in handles:
             handle.close()
         summary['final_resources'] = resources()
         summary['server_exits'] = {node: proc.returncode for node, proc in servers.items()}
+        summary['clean_shutdown'] = all(code == 0 for code in summary['server_exits'].values()) and not summary.get('forced_shutdown_pids')
+        if not summary['clean_shutdown']:
+            summary['status'] = 'fail'
+            summary.setdefault('validation_errors', []).append('Shutdown was not clean')
         save()
         print(json.dumps({'status': summary['status'], 'summary': str(root / 'summary.json')}), flush=True)
     raise SystemExit(0 if summary['status'] == 'pass' else 1)

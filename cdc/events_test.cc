@@ -69,7 +69,8 @@ int main()
   row[6]= 1;
   auto data= Event(24, row);
   auto effects= DecodeEffects(format + table + data, "db");
-  Need(effects.statements.size() == 1 && effects.tables == std::vector<std::string>{"t"});
+  Need(effects.statements.size() == 1 && effects.tables.size() == 1 &&
+       effects.tables[0].database == "db" && effects.tables[0].table == "t");
   Reject([&] { DecodeEffects(format + table + data, "other"); });
   Reject([&] { DecodeEffects(format + data, "db"); });
   Reject([&] { DecodeEffects(format + table, "db"); });

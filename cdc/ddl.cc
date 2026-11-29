@@ -1,4 +1,5 @@
 #include "ddl.h"
+#include "table_filter.h"
 
 #include <set>
 #include <stdexcept>
@@ -101,8 +102,9 @@ class Parser
 {
   std::vector<Token> tokens;
   size_t pos = 0;
-  const std::string &database;
   const std::string &context;
+  const std::string *allowed;
+  const TableSelection *selection;
   std::set<std::string> columns, indexes;
   std::vector<std::string> references;
   bool primary = false;
@@ -133,19 +135,20 @@ class Parser
     ValidName(s);
     return s;
   }
-  std::string Table()
+  TableKey Table()
   {
     std::string first = Identifier();
     if (Take('.'))
     {
       ValidDatabase(first);
-      if (first != database) Reject();
-      return Identifier();
+      if (allowed && first != *allowed) Reject();
+      return {std::move(first), Identifier()};
     }
-    if (context != database) Reject();
-    return first;
+    ValidDatabase(context);
+    if (allowed && context != *allowed) Reject();
+    return {context, std::move(first)};
   }
-  std::string Target(const std::string &table) const { return Quote(database) + "." + Quote(table); }
+  std::string Target(const TableKey &table) const { return Quote(table.database) + "." + Quote(table.table); }
   unsigned Number(unsigned max)
   {
     if (tokens[pos].kind != 'n' || tokens[pos].text.size() > 6) Reject();
@@ -335,21 +338,23 @@ class Parser
     return out;
   }
 public:
-  Parser(const std::string &query, const std::string &def, const std::string &allowed)
-      : tokens(Lex(query)), database(allowed), context(def) {}
+  Parser(const std::string &query, const std::string &def, const std::string *allowed,
+         const TableSelection *selection)
+      : tokens(Lex(query)), context(def), allowed(allowed), selection(selection) {}
   DdlPlan Run()
   {
-    ValidDatabase(database);
+    if (allowed) ValidDatabase(*allowed);
     DdlPlan plan;
-    std::string prefix;
+    TableKey table, next;
+    std::string prefix, suffix;
     if (Take("CREATE"))
     {
       plan.operation = "CREATE";
       Need("TABLE");
       prefix = "CREATE TABLE ";
       if (Take("IF")) { Need("NOT"); Need("EXISTS"); prefix += "IF NOT EXISTS "; }
-      plan.table = Table();
-      plan.sql = prefix + Target(plan.table) + Create();
+      table = Table();
+      suffix = Create();
     }
     else if (Take("DROP"))
     {
@@ -357,43 +362,61 @@ public:
       Need("TABLE");
       prefix = "DROP TABLE ";
       if (Take("IF")) { Need("EXISTS"); prefix += "IF EXISTS "; }
-      plan.table = Table();
-      plan.sql = prefix + Target(plan.table);
+      table = Table();
     }
     else if (Take("RENAME"))
     {
       plan.operation = "RENAME";
       Need("TABLE");
-      plan.table = Table();
+      table = Table();
       Need("TO");
-      plan.new_table = Table();
-      plan.sql = "RENAME TABLE " + Target(plan.table) + " TO " + Target(plan.new_table);
+      next = Table();
+      prefix = "RENAME TABLE ";
     }
     else if (Take("TRUNCATE"))
     {
       plan.operation = "TRUNCATE";
       Take("TABLE");
-      plan.table = Table();
-      plan.sql = "TRUNCATE TABLE " + Target(plan.table);
+      table = Table();
+      prefix = "TRUNCATE TABLE ";
     }
     else if (Take("ALTER"))
     {
       plan.operation = "ALTER";
       Need("TABLE");
-      plan.table = Table();
-      plan.sql = "ALTER TABLE " + Target(plan.table);
-      if (Take("ADD")) { Take("COLUMN"); plan.sql += " ADD COLUMN " + Column(true); }
+      table = Table();
+      prefix = "ALTER TABLE ";
+      if (Take("ADD")) { Take("COLUMN"); suffix = " ADD COLUMN " + Column(true); }
       else if (Take("DROP"))
       {
         Take("COLUMN");
         if (Is("PRIMARY") || Is("KEY") || Is("INDEX") || Is("FOREIGN") || Is("CONSTRAINT") ||
             Is("CHECK") || Is("PARTITION")) Reject();
-        plan.sql += " DROP COLUMN " + Quote(Identifier());
+        suffix = " DROP COLUMN " + Quote(Identifier());
       }
       else Reject();
     }
     else Reject();
     if (tokens[pos].kind != 'e') Reject();
+    plan.database = table.database;
+    plan.table = table.table;
+    plan.new_database = next.database;
+    plan.new_table = next.table;
+    if (selection)
+    {
+      plan.selected = selection->Matches(table);
+      if (plan.operation == "RENAME")
+      {
+        if (plan.selected != selection->Matches(next))
+          throw std::runtime_error("CDC RENAME crosses table selection boundary");
+        const bool same_schema = selection->CaseMode() ? Upper(table.database) == Upper(next.database) :
+                                                        table.database == next.database;
+        if (plan.selected && !same_schema)
+          throw std::runtime_error("unsupported CDC cross-schema RENAME");
+      }
+    }
+    plan.sql = prefix + Target(table) + suffix;
+    if (plan.operation == "RENAME") plan.sql += " TO " + Target(next);
     return plan;
   }
 };
@@ -402,6 +425,12 @@ public:
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
                 const std::string &allowed_database)
 {
-  return Parser(query, default_database, allowed_database).Run();
+  return Parser(query, default_database, &allowed_database, nullptr).Run();
+}
+
+DdlPlan PlanFilteredDdl(const std::string &query, const std::string &default_database,
+                        const TableSelection &selection)
+{
+  return Parser(query, default_database, nullptr, &selection).Run();
 }
 }

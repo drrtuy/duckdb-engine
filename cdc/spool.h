@@ -26,7 +26,7 @@ public:
   ~Spool();
   uint64_t Append(const std::string &file, uint64_t pos, const std::string &payload);
   uint64_t AppendBatch(const std::vector<SpoolRecord> &records);
-  std::vector<SpoolRecord> ReadAfter(uint64_t sequence, uint64_t max_bytes);
+  std::vector<SpoolRecord> ReadAfter(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr);
   void DiscardThrough(uint64_t sequence);
   uint64_t Bytes() const;
   uint64_t LastSequence() const;

@@ -23,6 +23,7 @@ struct ReaderConfig {
   std::string password;
   unsigned port = 3306;
   unsigned server_id = 0x4455434b;
+  int expected_lower_case_table_names = -1;
   std::string tls_ca;
   std::string tls_capath;
   std::string tls_cert;

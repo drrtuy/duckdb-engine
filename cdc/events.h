@@ -1,5 +1,7 @@
 #pragma once
 
+#include "table_filter.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -24,13 +26,14 @@ struct Effects
 {
   std::string format;
   std::vector<std::string> statements;
-  std::vector<std::string> tables;
+  std::vector<TableKey> tables;
   QueryEvent ddl;
   bool rollback= false;
   bool transaction_end= false;
 };
 
-Effects DecodeEffects(const std::string &payload, const std::string &database);
+Effects DecodeEffects(const std::string &payload, const std::string &legacy_database,
+                      const TableSelection *selection= nullptr);
 
 }
 }

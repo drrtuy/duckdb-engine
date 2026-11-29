@@ -167,6 +167,7 @@ struct Reader::Impl {
 Reader::Reader(const ReaderConfig &config) : impl_(new Impl(config)) {
   if (config.host.empty() || config.user.empty() || !config.port ||
       config.port > 65535 || !config.server_id ||
+      config.expected_lower_case_table_names < -1 || config.expected_lower_case_table_names > 2 ||
       config.host.find('\0') != std::string::npos ||
       config.user.find('\0') != std::string::npos ||
       config.password.find('\0') != std::string::npos ||
@@ -230,16 +231,20 @@ void Reader::Open(const std::string &file, uint64_t pos) {
     if (!api.ssl_cipher(state.mysql)) {
       throw std::runtime_error("CDC reader: upstream connection requires TLS");
     }
-    if (api.query(state.mysql, "SELECT @@global.binlog_format,@@global.binlog_row_image,@@global.binlog_checksum")) {
+    if (api.query(state.mysql, "SELECT @@global.binlog_format,@@global.binlog_row_image,@@global.binlog_checksum,@@global.lower_case_table_names")) {
       Fail("source settings check failed", api.error_number(state.mysql));
     }
     {
       std::unique_ptr<MYSQL_RES, decltype(api.free_result)> settings(
           api.store_result(state.mysql), api.free_result);
-      auto row = settings && api.num_fields(settings.get()) == 3 ? api.fetch_row(settings.get()) : nullptr;
+      auto row = settings && api.num_fields(settings.get()) == 4 ? api.fetch_row(settings.get()) : nullptr;
       if (!row || !row[0] || !row[1] || !row[2] || std::string(row[0]) != "ROW" ||
           std::string(row[1]) != "FULL" || std::string(row[2]) != "CRC32") {
         throw std::runtime_error("CDC reader: source requires ROW, FULL and CRC32");
+      }
+      if (config.expected_lower_case_table_names >= 0 &&
+          (!row[3] || std::string(row[3]) != std::to_string(config.expected_lower_case_table_names))) {
+        throw std::runtime_error("CDC reader: source lower_case_table_names does not match target");
       }
     }
     if (api.query(state.mysql, "SET @mariadb_slave_capability=4")) {
