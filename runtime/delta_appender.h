@@ -23,6 +23,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include "duckdb_manager.h"
@@ -63,7 +64,11 @@ public:
 
   DeltaAppender()= default;
 
-  ~DeltaAppender() { cleanup(); }
+  ~DeltaAppender()
+  {
+    bg_join();
+    cleanup();
+  }
 
   bool flush(bool idempotent_flag, uint64_t &missing_rows);
 
@@ -130,9 +135,42 @@ private:
   bool delete_key_chunks(const std::vector<std::string> &keys,
                          const std::string &cond, int64_t *count);
 
+  int delete_keys_by_index(const std::vector<std::string> &keys,
+                           int64_t *count);
+
   bool flush_direct(bool idempotent_flag, uint64_t &missing_rows);
 
   bool flush_in_place(uint64_t &missing_rows);
+  bool bg_handoff();
+
+  bool bg_join();
+
+  enum class AppendKind : unsigned char
+  {
+    GENERIC,
+    I8,
+    I16,
+    I24,
+    I32,
+    I64,
+    U8,
+    U16,
+    U24,
+    U32,
+    U64,
+    F32,
+    F64,
+    VARCHAR_TEXT,
+    CHAR_TEXT
+  };
+
+  void build_append_plan(TABLE *table);
+
+  bool append_fast(const Field *field, AppendKind kind,
+                   const MY_BITMAP *blob_type_map, duckdb::Vector &vec,
+                   duckdb::idx_t row);
+
+  std::vector<AppendKind> m_append_plan;
 
   bool m_use_tmp_table;
   bool m_in_place;
@@ -154,6 +192,7 @@ private:
   std::vector<std::string> m_delete_keys;
   std::vector<std::string> m_lit_keys;
   int m_lit_pk_field{-1};
+  std::string m_lit_pk_name;
   bool m_direct{false};
   bool m_simple{true};
   int64_t m_expected_deletes{0};
@@ -172,6 +211,12 @@ private:
   std::shared_ptr<duckdb::Connection> m_con;
 
   std::unique_ptr<duckdb::Appender> m_appender;
+
+  static const uint64_t bg_flush_rows= 102400;
+  std::unique_ptr<duckdb::Appender> m_spare;
+  std::thread m_bg;
+  std::string m_bg_error;
+  bool m_bg_failed{false};
 };
 
 class DeltaAppenders

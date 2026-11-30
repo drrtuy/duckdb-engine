@@ -29,6 +29,20 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/transaction/local_storage.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
+#include "duckdb/storage/table/delete_state.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/storage/table/table_index_list.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/duck_transaction_manager.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/common/enums/database_modification_type.hpp"
+#include <unordered_set>
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb_query.h"
 #include "duckdb_config.h"
@@ -250,6 +264,7 @@ uint64_t DeltaAppender::appender_buffered() const
 
 void DeltaAppender::txn_mark()
 {
+  bg_join();
   m_mark.row_count= m_row_count;
   m_mark.buffered= m_buffered;
   m_mark.expected_deletes= m_expected_deletes;
@@ -271,6 +286,8 @@ bool DeltaAppender::txn_touched() const
 
 bool DeltaAppender::txn_rollback()
 {
+  if (bg_join())
+    return true;
   if (!txn_touched())
     return false;
   if (m_appender)
@@ -413,9 +430,31 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
   {
     m_appender->BeginRow();
 
+    duckdb::DataChunk &chunk= AppenderAccess::get_chunk(*m_appender);
+    duckdb::idx_t &column= AppenderAccess::get_column(*m_appender);
+    const duckdb::idx_t row= chunk.size();
+    const bool planned= m_append_plan.size() == table->s->fields;
     for (uint i= 0; i < table->s->fields; i++)
     {
-      int ret= append_mysql_field(table->field[i], blob_type_map);
+      Field *field= table->field[i];
+      AppendKind kind= planned ? m_append_plan[i] : AppendKind::GENERIC;
+      if (kind != AppendKind::GENERIC)
+      {
+        duckdb::Vector &vec= chunk.data[i];
+        if (field->is_real_null())
+        {
+          duckdb::FlatVector::SetNull(vec, row, true);
+          column= i + 1;
+          continue;
+        }
+        if (append_fast(field, kind, blob_type_map, vec, row))
+        {
+          column= i + 1;
+          continue;
+        }
+      }
+      column= i;
+      int ret= append_mysql_field(field, blob_type_map);
       if (ret)
         return HA_DUCKDB_APPEND_ERROR;
     }
@@ -429,6 +468,13 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
 
     m_appender->EndRow();
     ++m_pushed;
+
+    if (!m_use_tmp_table && bg_handoff())
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
+               m_bg_error.c_str(), "DuckDB Appender");
+      return HA_DUCKDB_APPEND_ERROR;
+    }
   }
   catch (std::exception &ex)
   {
@@ -438,6 +484,47 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
   }
 
   return 0;
+}
+
+bool DeltaAppender::bg_handoff()
+{
+  auto *coll= AppenderAccess::get_collection(*m_appender);
+  if (!coll || coll->Count() < bg_flush_rows)
+    return false;
+  if (bg_join())
+    return true;
+  if (!m_spare)
+    m_spare= std::make_unique<duckdb::Appender>(
+        *m_con, duckdb::Identifier(m_schema_name),
+        duckdb::Identifier(m_table_name));
+  m_appender.swap(m_spare);
+  duckdb::Appender *full= m_spare.get();
+  m_bg= std::thread([this, full]() {
+    try
+    {
+      full->Flush();
+    }
+    catch (std::exception &ex)
+    {
+      m_bg_error= ex.what();
+      m_bg_failed= true;
+    }
+  });
+  return false;
+}
+
+bool DeltaAppender::bg_join()
+{
+  if (m_bg.joinable())
+  {
+    m_bg.join();
+    if (m_bg_failed)
+      sql_print_error("DuckDB: Appender error: %s", m_bg_error.c_str());
+  }
+  if (!m_bg_failed)
+    return false;
+  m_last_error= m_bg_error;
+  return true;
 }
 
 int DeltaAppender::append_row_update(TABLE *table, ulonglong trx_no,
@@ -583,6 +670,8 @@ bool DeltaAppender::Initialize(TABLE *table)
       case MYSQL_TYPE_LONG:
       case MYSQL_TYPE_LONGLONG:
         m_lit_pk_field= key_info->key_part->field->field_index;
+        m_lit_pk_name.assign(key_info->key_part->field->field_name.str,
+                             key_info->key_part->field->field_name.length);
         m_direct= insertion_order_kept();
         break;
       default:
@@ -669,6 +758,154 @@ bool DeltaAppender::Initialize(TABLE *table)
     }
   }
 
+  build_append_plan(table);
+  return false;
+}
+
+void DeltaAppender::build_append_plan(TABLE *table)
+{
+  using duckdb::LogicalTypeId;
+  const auto &types= m_appender->GetActiveTypes();
+  m_append_plan.assign(table->s->fields, AppendKind::GENERIC);
+  if (types.size() < table->s->fields)
+    return;
+  for (uint i= 0; i < table->s->fields; i++)
+  {
+    Field *field= table->field[i];
+    const Type_handler *th= field->type_handler();
+    LogicalTypeId id= types[i].id();
+    AppendKind kind= AppendKind::GENERIC;
+    if (th == &type_handler_stiny && id == LogicalTypeId::TINYINT)
+      kind= AppendKind::I8;
+    else if (th == &type_handler_utiny && id == LogicalTypeId::UTINYINT)
+      kind= AppendKind::U8;
+    else if (th == &type_handler_sshort && id == LogicalTypeId::SMALLINT)
+      kind= AppendKind::I16;
+    else if (th == &type_handler_ushort && id == LogicalTypeId::USMALLINT)
+      kind= AppendKind::U16;
+    else if (th == &type_handler_sint24 && id == LogicalTypeId::INTEGER)
+      kind= AppendKind::I24;
+    else if (th == &type_handler_uint24 && id == LogicalTypeId::UINTEGER)
+      kind= AppendKind::U24;
+    else if (th == &type_handler_slong && id == LogicalTypeId::INTEGER)
+      kind= AppendKind::I32;
+    else if (th == &type_handler_ulong && id == LogicalTypeId::UINTEGER)
+      kind= AppendKind::U32;
+    else if (th == &type_handler_slonglong && id == LogicalTypeId::BIGINT)
+      kind= AppendKind::I64;
+    else if (th == &type_handler_ulonglong && id == LogicalTypeId::UBIGINT)
+      kind= AppendKind::U64;
+    else if (th == &type_handler_float && id == LogicalTypeId::FLOAT)
+      kind= AppendKind::F32;
+    else if (th == &type_handler_double && id == LogicalTypeId::DOUBLE)
+      kind= AppendKind::F64;
+    else if ((th == &type_handler_varchar || th == &type_handler_string) &&
+             id == LogicalTypeId::VARCHAR && !is_uuid_field(field) &&
+             !field->compression_method() &&
+             FieldConvertor::convert_type(field) != "BLOB")
+    {
+      if (th == &type_handler_varchar)
+        kind= AppendKind::VARCHAR_TEXT;
+      else if (field->charset()->cset->lengthsp == my_lengthsp_8bit)
+        kind= AppendKind::CHAR_TEXT;
+    }
+    m_append_plan[i]= kind;
+  }
+}
+
+static size_t trailing_space_len(const uchar *ptr, size_t len)
+{
+  static const uint64_t spaces= 0x2020202020202020ULL;
+  while (len >= 8)
+  {
+    uint64_t w;
+    memcpy(&w, ptr + len - 8, 8);
+    if (w != spaces)
+      break;
+    len-= 8;
+  }
+  while (len && ptr[len - 1] == 0x20)
+    len--;
+  return len;
+}
+
+bool DeltaAppender::append_fast(const Field *field, AppendKind kind,
+                                const MY_BITMAP *blob_type_map,
+                                duckdb::Vector &vec, duckdb::idx_t row)
+{
+  const uchar *ptr= field->ptr;
+  switch (kind)
+  {
+  case AppendKind::I8:
+    duckdb::FlatVector::GetDataMutable<int8_t>(vec)[row]= (int8_t) ptr[0];
+    return true;
+  case AppendKind::U8:
+    duckdb::FlatVector::GetDataMutable<uint8_t>(vec)[row]= ptr[0];
+    return true;
+  case AppendKind::I16:
+    duckdb::FlatVector::GetDataMutable<int16_t>(vec)[row]= sint2korr(ptr);
+    return true;
+  case AppendKind::U16:
+    duckdb::FlatVector::GetDataMutable<uint16_t>(vec)[row]= uint2korr(ptr);
+    return true;
+  case AppendKind::I24:
+    duckdb::FlatVector::GetDataMutable<int32_t>(vec)[row]= sint3korr(ptr);
+    return true;
+  case AppendKind::U24:
+    duckdb::FlatVector::GetDataMutable<uint32_t>(vec)[row]= uint3korr(ptr);
+    return true;
+  case AppendKind::I32:
+    duckdb::FlatVector::GetDataMutable<int32_t>(vec)[row]= sint4korr(ptr);
+    return true;
+  case AppendKind::U32:
+    duckdb::FlatVector::GetDataMutable<uint32_t>(vec)[row]= uint4korr(ptr);
+    return true;
+  case AppendKind::I64:
+    duckdb::FlatVector::GetDataMutable<int64_t>(vec)[row]= sint8korr(ptr);
+    return true;
+  case AppendKind::U64:
+    duckdb::FlatVector::GetDataMutable<uint64_t>(vec)[row]= uint8korr(ptr);
+    return true;
+  case AppendKind::F32: {
+    float v;
+    float4get(v, ptr);
+    duckdb::FlatVector::GetDataMutable<float>(vec)[row]= v;
+    return true;
+  }
+  case AppendKind::F64: {
+    double v;
+    float8get(v, ptr);
+    duckdb::FlatVector::GetDataMutable<double>(vec)[row]= v;
+    return true;
+  }
+  case AppendKind::VARCHAR_TEXT:
+  case AppendKind::CHAR_TEXT: {
+    if (blob_type_map && bitmap_is_set(blob_type_map, field->field_index))
+      return false;
+    const char *data;
+    size_t len;
+    if (kind == AppendKind::VARCHAR_TEXT)
+    {
+      const Field_varstring *vf= static_cast<const Field_varstring *>(field);
+      data= (const char *) vf->get_data();
+      len= vf->get_length();
+    }
+    else
+    {
+      if (field->get_thd()->variables.sql_mode &
+          MODE_PAD_CHAR_TO_FULL_LENGTH)
+        return false;
+      data= (const char *) ptr;
+      len= trailing_space_len(ptr, field->field_length);
+    }
+    duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
+        duckdb::StringVector::AddStringOrBlob(
+            vec, duckdb::string_t(data, (uint32_t) len));
+    return true;
+  }
+  case AppendKind::GENERIC:
+    break;
+  }
   return false;
 }
 
@@ -909,9 +1146,254 @@ void DeltaAppender::generateQuery(std::stringstream &ss, bool delete_flag)
   }
 }
 
+int DeltaAppender::delete_keys_by_index(const std::vector<std::string> &keys,
+                                        int64_t *count)
+{
+  if (m_lit_pk_field < 0 || keys.empty() || has_local_rows())
+    return -1;
+  auto &context= *m_con->context;
+  int rc= -1;
+  int64_t deleted= 0;
+  try
+  {
+    context.RunFunctionInTransaction([&]() {
+      auto entry= myduck::find_table_entry(context, m_schema_name, m_table_name);
+      if (!entry || entry->type != duckdb::CatalogType::TABLE_ENTRY)
+        return;
+      auto *table= dynamic_cast<duckdb::DuckTableEntry *>(entry.get());
+      if (!table || !table->ColumnExists(duckdb::Identifier(m_lit_pk_name)))
+        return;
+      for (auto &constraint : table->GetConstraints())
+        if (constraint->type == duckdb::ConstraintType::UNIQUE ||
+            constraint->type == duckdb::ConstraintType::FOREIGN_KEY)
+          return;
+      auto &col= table->GetColumn(duckdb::Identifier(m_lit_pk_name));
+      if (col.Generated())
+        return;
+      duckdb::column_t pk= col.StorageOid();
+      auto &storage= table->GetStorage();
+      auto &info= *storage.GetDataTableInfo();
+
+      duckdb::vector<duckdb::unique_ptr<duckdb::BoundConstraint>> none;
+      auto del= storage.InitializeDelete(*table, context, none);
+      duckdb::unique_ptr<duckdb::StorageLockKey> vacuum_lock;
+      if (storage.GetAttached().GetVacuumRebuildIndexThreshold() > 0)
+        vacuum_lock= duckdb::DuckTransactionManager::Get(storage.GetAttached())
+                         .SharedVacuumLock();
+      info.BindIndexes(context, duckdb::ART::TYPE_NAME);
+
+      const duckdb::LogicalType &key_type= col.Type();
+      bool is_unsigned;
+      switch (key_type.id())
+      {
+      case duckdb::LogicalTypeId::TINYINT:
+      case duckdb::LogicalTypeId::SMALLINT:
+      case duckdb::LogicalTypeId::INTEGER:
+      case duckdb::LogicalTypeId::BIGINT:
+        is_unsigned= false;
+        break;
+      case duckdb::LogicalTypeId::UTINYINT:
+      case duckdb::LogicalTypeId::USMALLINT:
+      case duckdb::LogicalTypeId::UINTEGER:
+      case duckdb::LogicalTypeId::UBIGINT:
+        is_unsigned= true;
+        break;
+      default:
+        return;
+      }
+      std::vector<duckdb::Value> values;
+      std::unordered_set<int64_t> wanted;
+      values.reserve(keys.size());
+      for (auto &k : keys)
+      {
+        char *end= nullptr;
+        errno= 0;
+        int64_t bits= is_unsigned
+                          ? (int64_t) strtoull(k.c_str(), &end, 10)
+                          : (int64_t) strtoll(k.c_str(), &end, 10);
+        if (errno || end == k.c_str() || *end || (is_unsigned && k[0] == '-'))
+          return;
+        uint64_t ubits= (uint64_t) bits;
+        switch (key_type.id())
+        {
+        case duckdb::LogicalTypeId::TINYINT:
+          if (bits < INT8_MIN || bits > INT8_MAX)
+            return;
+          values.push_back(duckdb::Value::TINYINT((int8_t) bits));
+          break;
+        case duckdb::LogicalTypeId::SMALLINT:
+          if (bits < INT16_MIN || bits > INT16_MAX)
+            return;
+          values.push_back(duckdb::Value::SMALLINT((int16_t) bits));
+          break;
+        case duckdb::LogicalTypeId::INTEGER:
+          if (bits < INT32_MIN || bits > INT32_MAX)
+            return;
+          values.push_back(duckdb::Value::INTEGER((int32_t) bits));
+          break;
+        case duckdb::LogicalTypeId::BIGINT:
+          values.push_back(duckdb::Value::BIGINT(bits));
+          break;
+        case duckdb::LogicalTypeId::UTINYINT:
+          if (ubits > UINT8_MAX)
+            return;
+          values.push_back(duckdb::Value::UTINYINT((uint8_t) ubits));
+          break;
+        case duckdb::LogicalTypeId::USMALLINT:
+          if (ubits > UINT16_MAX)
+            return;
+          values.push_back(duckdb::Value::USMALLINT((uint16_t) ubits));
+          break;
+        case duckdb::LogicalTypeId::UINTEGER:
+          if (ubits > UINT32_MAX)
+            return;
+          values.push_back(duckdb::Value::UINTEGER((uint32_t) ubits));
+          break;
+        default:
+          values.push_back(duckdb::Value::UBIGINT(ubits));
+          break;
+        }
+        wanted.insert(bits);
+      }
+
+      duckdb::set<duckdb::row_t> row_ids;
+      bool scanned= false;
+      for (auto ie : info.GetIndexes().IndexEntries())
+      {
+        if (ie->GetBindState() != duckdb::IndexBindState::BOUND)
+          continue;
+        auto handle= ie->GetReadHandle<duckdb::BoundIndex>();
+        const duckdb::BoundIndex &index= *handle.operator->();
+        if (index.GetIndexType() != duckdb::ART::TYPE_NAME)
+          continue;
+        auto &art= index.Cast<duckdb::ART>();
+        if (art.unbound_expressions.size() != 1 ||
+            art.GetColumnIds().size() != 1 || art.GetColumnIds()[0] != pk)
+          continue;
+        std::vector<const duckdb::ART *> arts{&art};
+        for (auto type : {duckdb::IndexDeltaType::DELETED_ROWS_IN_USE,
+                          duckdb::IndexDeltaType::ADDED_DATA_DURING_CHECKPOINT})
+        {
+          auto delta= handle.FindDelta(type);
+          if (delta)
+            arts.push_back(&delta->Cast<duckdb::ART>());
+        }
+        auto &expr= *art.unbound_expressions[0];
+        auto cmp= duckdb::BoundComparisonExpression::Create(
+            duckdb::ExpressionType::COMPARE_EQUAL, expr.Copy(),
+            duckdb::make_uniq<duckdb::BoundConstantExpression>(values[0]));
+        auto &constant= duckdb::BoundComparisonExpression::RightMutable(
+                            cmp->Cast<duckdb::BoundFunctionExpression>())
+                            ->Cast<duckdb::BoundConstantExpression>();
+        for (auto &v : values)
+        {
+          constant.SetValue(v);
+          for (auto *a : arts)
+          {
+            auto st= a->TryInitializeScan(expr, *cmp);
+            if (!st ||
+                !a->Scan(*st, duckdb::NumericLimits<duckdb::idx_t>::Maximum(),
+                         row_ids))
+              return;
+          }
+        }
+        scanned= true;
+        break;
+      }
+      if (!scanned)
+        return;
+
+      duckdb::MetaTransaction::Get(context).ModifyDatabase(
+          storage.GetAttached(), duckdb::DatabaseModificationType::DELETE_DATA);
+      auto &transaction=
+          duckdb::DuckTransaction::Get(context, storage.GetAttached());
+      std::vector<duckdb::row_t> ids(row_ids.begin(), row_ids.end());
+      duckdb::vector<duckdb::StorageIndex> cols;
+      cols.emplace_back(pk);
+      cols.emplace_back(duckdb::COLUMN_IDENTIFIER_ROW_ID);
+      duckdb::DataChunk chunk;
+      chunk.Initialize(duckdb::Allocator::Get(context),
+                       duckdb::vector<duckdb::LogicalType>{
+                           col.Type(), duckdb::LogicalType::ROW_TYPE});
+      duckdb::Vector del_ids(duckdb::LogicalType::ROW_TYPE);
+      auto *del_data=
+          duckdb::FlatVector::GetDataMutable<duckdb::row_t>(del_ids);
+      for (size_t off= 0; off < ids.size(); off+= STANDARD_VECTOR_SIZE)
+      {
+        duckdb::idx_t n= std::min<size_t>(STANDARD_VECTOR_SIZE,
+                                          ids.size() - off);
+        duckdb::Vector rv(duckdb::LogicalType::ROW_TYPE);
+        std::copy(ids.begin() + off, ids.begin() + off + n,
+                  duckdb::FlatVector::GetDataMutable<duckdb::row_t>(rv));
+        duckdb::ColumnFetchState fs;
+        chunk.Reset();
+        storage.Fetch(transaction, chunk, cols, rv, n, fs);
+        duckdb::idx_t m= 0;
+        chunk.data[0].Flatten(chunk.size());
+        auto &kv= chunk.data[0];
+        auto *fetched= duckdb::FlatVector::GetData<duckdb::row_t>(
+            chunk.data[1]);
+        for (duckdb::idx_t i= 0; i < chunk.size(); i++)
+        {
+          int64_t bits;
+          switch (key_type.id())
+          {
+          case duckdb::LogicalTypeId::TINYINT:
+            bits= duckdb::FlatVector::GetData<int8_t>(kv)[i];
+            break;
+          case duckdb::LogicalTypeId::SMALLINT:
+            bits= duckdb::FlatVector::GetData<int16_t>(kv)[i];
+            break;
+          case duckdb::LogicalTypeId::INTEGER:
+            bits= duckdb::FlatVector::GetData<int32_t>(kv)[i];
+            break;
+          case duckdb::LogicalTypeId::BIGINT:
+            bits= duckdb::FlatVector::GetData<int64_t>(kv)[i];
+            break;
+          case duckdb::LogicalTypeId::UTINYINT:
+            bits= duckdb::FlatVector::GetData<uint8_t>(kv)[i];
+            break;
+          case duckdb::LogicalTypeId::USMALLINT:
+            bits= duckdb::FlatVector::GetData<uint16_t>(kv)[i];
+            break;
+          case duckdb::LogicalTypeId::UINTEGER:
+            bits= duckdb::FlatVector::GetData<uint32_t>(kv)[i];
+            break;
+          default:
+            bits= (int64_t) duckdb::FlatVector::GetData<uint64_t>(kv)[i];
+            break;
+          }
+          if (duckdb::FlatVector::Validity(kv).RowIsValid(i) &&
+              wanted.count(bits))
+            del_data[m++]= fetched[i];
+        }
+        deleted+= storage.Delete(*del, context, *table, del_ids, m);
+      }
+      rc= 0;
+    });
+  }
+  catch (std::exception &ex)
+  {
+    m_last_error= duckdb::ErrorData(ex).Message();
+    sql_print_error("DuckDB: DeltaAppender key delete failed on %s.%s: %s",
+                    m_schema_name.c_str(), m_table_name.c_str(),
+                    m_last_error.c_str());
+    return 1;
+  }
+  if (rc == 0 && count)
+    *count+= deleted;
+  return rc;
+}
+
 bool DeltaAppender::delete_key_chunks(const std::vector<std::string> &keys,
                                       const std::string &cond, int64_t *count)
 {
+  if (cond.empty())
+  {
+    int rc= delete_keys_by_index(keys, count);
+    if (rc >= 0)
+      return rc != 0;
+  }
   const size_t chunk= 10000;
   for (size_t i= 0; i < keys.size(); i+= chunk)
   {
@@ -1091,6 +1573,8 @@ bool DeltaAppender::flush_in_place(uint64_t &missing_rows)
 bool DeltaAppender::flush(bool idempotent_flag, uint64_t &missing_rows)
 {
   missing_rows= 0;
+  if (bg_join())
+    return true;
   if (!m_row_count)
     return false;
 
@@ -1144,6 +1628,11 @@ bool DeltaAppender::flush(bool idempotent_flag, uint64_t &missing_rows)
 
 void DeltaAppender::discard()
 {
+  bg_join();
+  m_bg_failed= false;
+  m_bg_error.clear();
+  if (m_spare)
+    m_spare->Clear();
   if (m_appender)
     m_appender->Clear();
   reset_cycle();
