@@ -21,7 +21,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <atomic>
 #include <mutex>
+#include <set>
+#include <thread>
 #include <unordered_map>
 
 #include <my_global.h>
@@ -69,6 +74,11 @@ static my_bool copy_ddl_in_batch= TRUE;
 static my_bool dml_in_batch= TRUE;
 static my_bool update_modified_column_only= TRUE;
 static ulonglong autoinc_cache_size= 1000;
+static ulonglong apply_group_size= 1;
+static ulonglong apply_group_ms= 200;
+static my_bool apply_track_position= FALSE;
+static const char *const apply_group_needs_position=
+    "duckdb_apply_group_size > 1 needs duckdb_apply_track_position=ON";
 
 static handler *duckdb_create_handler(handlerton *hton, TABLE_SHARE *table,
                                       MEM_ROOT *mem_root);
@@ -95,6 +105,9 @@ extern "C" int thd_rpl_deadlock_check(MYSQL_THD thd, MYSQL_THD other_thd);
 
 static std::mutex apply_holders_mutex;
 static std::unordered_map<std::string, THD *> apply_holders;
+static std::condition_variable apply_holders_cv;
+static my_bool apply_key_locks= FALSE;
+static my_bool two_phase_commit= TRUE;
 
 static void apply_holders_release(THD *thd, myduck::DuckdbThdContext *ctx)
 {
@@ -108,6 +121,41 @@ static void apply_holders_release(THD *thd, myduck::DuckdbThdContext *ctx)
       apply_holders.erase(it);
   }
   ctx->held_keys.clear();
+  apply_holders_cv.notify_all();
+}
+
+static int apply_lock_key(THD *thd, myduck::DuckdbThdContext *ctx,
+                          const std::string *key)
+{
+  if (!key || !apply_key_locks || opt_slave_parallel_threads == 0 ||
+      !myduck::thd_is_replication_applier(thd))
+    return 0;
+  std::unique_lock<std::mutex> lk(apply_holders_mutex);
+  THD *reported= nullptr;
+  for (;;)
+  {
+    auto it= apply_holders.find(*key);
+    if (it == apply_holders.end())
+    {
+      apply_holders.emplace(*key, thd);
+      ctx->held_keys.push_back(*key);
+      return 0;
+    }
+    if (it->second == thd)
+      return 0;
+    THD *other= it->second;
+    if (other != reported)
+    {
+      reported= other;
+      lk.unlock();
+      thd_rpl_deadlock_check(thd, other);
+      lk.lock();
+      continue;
+    }
+    apply_holders_cv.wait_for(lk, std::chrono::milliseconds(5));
+    if (thd_killed(thd))
+      return HA_ERR_LOCK_DEADLOCK;
+  }
 }
 
 static bool is_duckdb_conflict(const std::string &msg)
@@ -116,15 +164,22 @@ static bool is_duckdb_conflict(const std::string &msg)
          msg.find("TransactionContext Error") != std::string::npos;
 }
 
+static bool applier_idempotent()
+{
+  return slave_exec_mode_options == SLAVE_EXEC_MODE_IDEMPOTENT;
+}
+
 static int duckdb_applier_flush(THD *thd, myduck::DuckdbThdContext *ctx,
                                 std::string &error_msg,
-                                uint64_t *missing_rows)
+                                uint64_t *missing_rows,
+                                uint64_t *dup_rows= nullptr)
 {
   if (!myduck::thd_is_replication_applier(thd))
     return ctx->flush_appenders(error_msg, missing_rows);
   std::vector<std::string> keys;
   ctx->collect_delete_keys(keys);
-  if (!ctx->flush_appenders(error_msg, missing_rows))
+  if (!ctx->flush_appenders(error_msg, missing_rows, applier_idempotent(),
+                            !applier_idempotent(), dup_rows))
   {
     if (!keys.empty())
     {
@@ -148,6 +203,103 @@ static int duckdb_applier_flush(THD *thd, myduck::DuckdbThdContext *ctx,
   return 1;
 }
 
+static bool apply_grouping(THD *thd)
+{
+  return apply_group_size > 1 && myduck::thd_is_replication_applier(thd) &&
+         opt_slave_parallel_threads == 0;
+}
+
+static std::atomic<bool> apply_group_lost{false};
+
+static void group_lost(uint64_t txns, const char *why)
+{
+  if (!txns)
+    return;
+  apply_group_lost.store(true);
+  sql_print_error("DuckDB: %llu grouped applied transaction(s) were discarded "
+                  "(%s). gtid_slave_pos is ahead of the DuckDB data, so the "
+                  "replication applier is blocked from writing DuckDB tables "
+                  "until the server restarts. With mysql.gtid_slave_pos_duckdb "
+                  "the restart reloads the committed position; otherwise set "
+                  "gtid_slave_pos from main.mdb_apply_pos before START SLAVE.",
+                  (unsigned long long) txns, why);
+}
+
+static std::mutex group_reg_mutex;
+static std::set<myduck::DuckdbThdContext *> group_ctxs;
+static std::thread group_idle_thread;
+static std::atomic<bool> group_idle_stop{false};
+static std::once_flag group_idle_once;
+
+static void group_idle_loop()
+{
+  while (!group_idle_stop.load())
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ulonglong now= my_hrtime().val;
+    std::lock_guard<std::mutex> reg(group_reg_mutex);
+    for (auto *ctx : group_ctxs)
+    {
+      if (!ctx->group_pending || ctx->in_txn || ctx->group_failed ||
+          ctx->group_missing || ctx->group_dup ||
+          now - ctx->last_commit_us < apply_group_ms * 1000)
+        continue;
+      std::unique_lock<std::mutex> lk(ctx->group_mtx, std::try_to_lock);
+      if (!lk.owns_lock() || ctx->in_txn || !ctx->group_pending)
+        continue;
+      std::string error_msg;
+      uint64_t missing_rows= 0;
+      uint64_t dup_rows= 0;
+      if (ctx->flush_appenders(error_msg, &missing_rows, applier_idempotent(),
+                               !applier_idempotent(), &dup_rows))
+      {
+        sql_print_error("DuckDB: idle flush of %llu grouped applied "
+                        "transaction(s) failed: %s",
+                        (unsigned long long) ctx->group_pending,
+                        error_msg.c_str());
+        ctx->group_failed= true;
+        continue;
+      }
+      if (dup_rows)
+      {
+        ctx->group_dup= dup_rows;
+        continue;
+      }
+      if (missing_rows && slave_exec_mode_options == SLAVE_EXEC_MODE_STRICT)
+      {
+        ctx->group_missing= missing_rows;
+        continue;
+      }
+      if (ctx->write_apply_pos(error_msg) ||
+          ctx->duckdb_trans_commit(error_msg))
+      {
+        sql_print_error("DuckDB: idle commit of %llu grouped applied "
+                        "transaction(s) failed: %s",
+                        (unsigned long long) ctx->group_pending,
+                        error_msg.c_str());
+        ctx->group_failed= true;
+        continue;
+      }
+      ctx->group_pending= 0;
+    }
+  }
+}
+
+static void group_register(myduck::DuckdbThdContext *ctx)
+{
+  std::call_once(group_idle_once, [] {
+    group_idle_thread= std::thread(group_idle_loop);
+  });
+  std::lock_guard<std::mutex> reg(group_reg_mutex);
+  group_ctxs.insert(ctx);
+}
+
+static void group_unregister(myduck::DuckdbThdContext *ctx)
+{
+  std::lock_guard<std::mutex> reg(group_reg_mutex);
+  group_ctxs.erase(ctx);
+}
+
 static void duckdb_report_trx_error(int code, const std::string &msg)
 {
   if (msg.find("Conflict on") != std::string::npos ||
@@ -168,22 +320,38 @@ static bool duckdb_strict_apply_missing(THD *thd, uint64_t missing_rows)
   return true;
 }
 
+static bool duckdb_strict_apply_dup(THD *thd, uint64_t dup_rows)
+{
+  if (!dup_rows || !myduck::thd_is_replication_applier(thd))
+    return false;
+  my_printf_error(ER_DUP_ENTRY,
+                  "Duplicate entry for key 'PRIMARY': %llu replicated "
+                  "insert(s) found an existing row in a DuckDB table",
+                  MYF(0), (unsigned long long) dup_rows);
+  return true;
+}
+
 #if MYSQL_VERSION_ID >= 110800
 static int duckdb_prepare(THD *thd, bool all)
 #else
 static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
 #endif
 {
+  if (apply_grouping(thd))
+    return 0;
   if (all || !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
   {
     std::string error_msg;
     uint64_t missing_rows= 0;
+    uint64_t dup_rows= 0;
     auto *ctx= get_duckdb_context(thd);
-    if (duckdb_applier_flush(thd, ctx, error_msg, &missing_rows))
+    if (duckdb_applier_flush(thd, ctx, error_msg, &missing_rows, &dup_rows))
     {
       duckdb_report_trx_error(HA_DUCKDB_APPEND_ERROR, error_msg);
       return 1;
     }
+    if (duckdb_strict_apply_dup(thd, dup_rows))
+      return 1;
     if (duckdb_strict_apply_missing(thd, missing_rows))
       return 1;
   }
@@ -216,29 +384,122 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
 
+    if (apply_track_position && myduck::thd_is_replication_applier(thd) &&
+        opt_slave_parallel_threads == 0)
+    {
+      myduck::thd_applier_gtid(thd, &ctx->pos_domain, &ctx->pos_server,
+                               &ctx->pos_seq);
+      ctx->pos_valid= true;
+    }
+
+    if (apply_grouping(thd))
+    {
+      ulonglong now= my_hrtime().val;
+      if (!ctx->group_pending)
+        ctx->group_start_us= now;
+      ctx->group_pending++;
+      if (ctx->group_failed)
+      {
+        group_lost(ctx->group_pending - 1, "an idle group flush failed");
+        ctx->group_failed= false;
+        ctx->group_missing= 0;
+        ctx->group_dup= 0;
+        ctx->group_pending= 0;
+        ctx->txn_force_commit= false;
+        my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+                 "idle group flush failed, see error log", "DuckDB");
+        ctx->duckdb_trans_rollback(error_msg);
+        return 1;
+      }
+      if (ctx->group_pending < apply_group_size &&
+          now - ctx->group_start_us < apply_group_ms * 1000 &&
+          !ctx->group_missing && !ctx->group_dup &&
+          !ctx->txn_force_commit && !ctx->gtid_pos_needs_commit())
+      {
+        std::lock_guard<std::mutex> g(ctx->group_mtx);
+        ctx->txn_mark();
+        ctx->last_commit_us= now;
+        ctx->in_txn= false;
+        return 0;
+      }
+    }
+    uint64_t group_txns= ctx->group_pending ? ctx->group_pending : 1;
+    ctx->group_pending= 0;
+    ctx->group_dup= 0;
+    ctx->txn_force_commit= false;
+
+    std::vector<std::string> gtid_tables;
+    if (myduck::thd_is_replication_applier(thd) &&
+        opt_slave_parallel_threads == 0)
+      ctx->collect_gtid_pos_tables(gtid_tables);
+
     /* Safety net: flush if prepare() was not called (no 2PC).
        This is a no-op when appenders were already flushed. */
     uint64_t missing_rows= 0;
-    if (duckdb_applier_flush(thd, ctx, error_msg, &missing_rows))
+    uint64_t dup_rows= 0;
+    if (duckdb_applier_flush(thd, ctx, error_msg, &missing_rows, &dup_rows))
     {
+      group_lost(group_txns - 1, "the group flush failed");
       duckdb_report_trx_error(HA_DUCKDB_APPEND_ERROR, error_msg);
+      ctx->duckdb_trans_rollback(error_msg);
+      return 1;
+    }
+    missing_rows+= ctx->group_missing;
+    ctx->group_missing= 0;
+    if (duckdb_strict_apply_dup(thd, dup_rows))
+    {
+      group_lost(group_txns - 1, "a replicated insert hit an existing key");
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
     }
     if (duckdb_strict_apply_missing(thd, missing_rows))
     {
+      group_lost(group_txns - 1, "rows to update or delete were missing");
+      ctx->duckdb_trans_rollback(error_msg);
+      return 1;
+    }
+
+    if (!gtid_tables.empty())
+    {
+      ctx->gtid_rows_since_prune+= group_txns;
+      if (ctx->gtid_rows_since_prune >= 1000)
+      {
+        ctx->gtid_rows_since_prune= 0;
+        if (ctx->prune_gtid_pos_tables(gtid_tables, error_msg))
+        {
+          group_lost(group_txns - 1, "pruning the position table failed");
+          duckdb_report_trx_error(HA_ERR_GENERIC, error_msg);
+          ctx->duckdb_trans_rollback(error_msg);
+          return 1;
+        }
+      }
+    }
+
+    if (ctx->write_apply_pos(error_msg))
+    {
+      group_lost(group_txns - 1, "writing the apply position failed");
+      duckdb_report_trx_error(HA_ERR_GENERIC, error_msg);
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
     }
 
     if (ctx->duckdb_trans_commit(error_msg))
     {
+      group_lost(group_txns - 1, "the DuckDB commit failed");
       duckdb_report_trx_error(HA_ERR_GENERIC, error_msg);
       ctx->duckdb_trans_rollback(error_msg);
       apply_holders_release(thd, ctx);
       return 1;
     }
+    if (!gtid_tables.empty())
+      ctx->gtid_pos_durable= true;
+    ctx->txn_direct= false;
     apply_holders_release(thd, ctx);
+    if (ctx->in_txn)
+    {
+      std::lock_guard<std::mutex> g(ctx->group_mtx);
+      ctx->in_txn= false;
+    }
   }
   return 0;
 }
@@ -256,6 +517,36 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
 
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
+    ctx->txn_force_commit= false;
+    if (ctx->group_pending && apply_grouping(thd) && !ctx->group_failed &&
+        !ctx->txn_rollback_to_mark())
+    {
+      sql_print_information("DuckDB: rolled back the current applied "
+                            "transaction only; %llu grouped transaction(s) "
+                            "stay pending",
+                            (unsigned long long) ctx->group_pending);
+      std::lock_guard<std::mutex> g(ctx->group_mtx);
+      ctx->in_txn= false;
+      return 0;
+    }
+    if (ctx->group_pending)
+    {
+      sql_print_warning("DuckDB: rollback discards %llu grouped applied "
+                        "transaction(s); the replica may diverge",
+                        (unsigned long long) ctx->group_pending);
+      group_lost(ctx->group_pending, "the current transaction could not be "
+                                     "rolled back on its own");
+      ctx->group_pending= 0;
+    }
+    ctx->txn_direct= false;
+    ctx->group_failed= false;
+    ctx->group_missing= 0;
+    ctx->group_dup= 0;
+    if (ctx->in_txn)
+    {
+      std::lock_guard<std::mutex> g(ctx->group_mtx);
+      ctx->in_txn= false;
+    }
     if (ctx->duckdb_trans_rollback(error_msg))
     {
       apply_holders_release(thd, ctx);
@@ -319,6 +610,44 @@ static int duckdb_close_connection(handlerton *hton, THD *thd)
   {
     /* Unpublish first: duckdb_kill_query() reads it under LOCK_thd_data. */
     thd_set_ha_data(thd, duckdb_hton, nullptr);
+    group_unregister(ctx);
+    {
+      std::lock_guard<std::mutex> g(ctx->group_mtx);
+      if (ctx->group_pending)
+      {
+        std::string error_msg;
+        uint64_t missing_rows= ctx->group_missing;
+        uint64_t dup_rows= ctx->group_dup;
+        bool failed= ctx->group_failed ||
+                     ctx->flush_appenders(error_msg, &missing_rows,
+                                          applier_idempotent(),
+                                          !applier_idempotent(), &dup_rows);
+        if (!failed && dup_rows)
+        {
+          failed= true;
+          error_msg= "a replicated insert found an existing primary key";
+        }
+        if (!failed && missing_rows &&
+            slave_exec_mode_options == SLAVE_EXEC_MODE_STRICT)
+        {
+          failed= true;
+          error_msg= "rows to delete or update are missing";
+        }
+        if (failed || ctx->write_apply_pos(error_msg) ||
+            ctx->duckdb_trans_commit(error_msg))
+        {
+          sql_print_error("DuckDB: flush of %llu grouped applied transaction(s) "
+                          "at disconnect failed, group discarded: %s",
+                          (unsigned long long) ctx->group_pending,
+                          error_msg.c_str());
+          group_lost(ctx->group_pending, "the disconnect flush failed");
+          ctx->duckdb_trans_rollback(error_msg);
+        }
+        ctx->group_pending= 0;
+        ctx->group_failed= false;
+        ctx->group_missing= 0;
+      }
+    }
     apply_holders_release(thd, ctx);
     delete ctx;
   }
@@ -335,7 +664,22 @@ static void duckdb_kill_query(handlerton *, THD *thd, enum thd_kill_levels)
 
 static int duckdb_register_trx(THD *thd)
 {
+  if (apply_group_lost.load() && myduck::thd_is_replication_applier(thd))
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+             "grouped applied transactions were discarded earlier; restart "
+             "the server, see the error log",
+             "DuckDB");
+    return HA_ERR_GENERIC;
+  }
   auto *ctx= get_duckdb_context(thd);
+  ctx->force_mixed= apply_grouping(thd);
+  if (ctx->force_mixed && !ctx->in_txn)
+  {
+    group_register(ctx);
+    std::lock_guard<std::mutex> g(ctx->group_mtx);
+    ctx->in_txn= true;
+  }
   std::string error_msg;
   if (ctx->duckdb_trans_begin(error_msg))
   {
@@ -352,6 +696,64 @@ static int duckdb_register_trx(THD *thd)
   return 0;
 }
 
+static int duckdb_group_barrier(THD *thd, bool ddl)
+{
+  if (!apply_grouping(thd))
+    return 0;
+  auto *ctx= get_duckdb_context(thd);
+  if (ddl)
+    ctx->txn_force_commit= true;
+  std::string error_msg;
+  if (ctx->group_pending && !ctx->txn_touched() && !ctx->txn_direct &&
+      !ctx->group_failed && !ctx->group_missing && !ctx->group_dup)
+  {
+    uint64_t missing_rows= 0;
+    uint64_t dup_rows= 0;
+    bool failed= false;
+    if (duckdb_applier_flush(thd, ctx, error_msg, &missing_rows, &dup_rows))
+    {
+      duckdb_report_trx_error(HA_ERR_GENERIC, error_msg);
+      failed= true;
+    }
+    else if (duckdb_strict_apply_dup(thd, dup_rows) ||
+             duckdb_strict_apply_missing(thd, missing_rows))
+      failed= true;
+    else if (ctx->write_apply_pos(error_msg) ||
+             ctx->duckdb_trans_commit(error_msg))
+    {
+      duckdb_report_trx_error(HA_ERR_GENERIC, error_msg);
+      failed= true;
+    }
+    if (failed)
+    {
+      group_lost(ctx->group_pending, "the flush before a direct write failed");
+      ctx->group_pending= 0;
+      ctx->duckdb_trans_rollback(error_msg);
+      return HA_ERR_GENERIC;
+    }
+    ctx->group_pending= 0;
+    apply_holders_release(thd, ctx);
+    if (ctx->duckdb_trans_begin(error_msg))
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(),
+               "DuckDB");
+      return HA_ERR_GENERIC;
+    }
+  }
+  else if (ctx->txn_touched() || ctx->group_pending)
+  {
+    if (ctx->flush_appenders(error_msg, nullptr, applier_idempotent(), false,
+                             nullptr))
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(),
+               "DuckDB");
+      return HA_ERR_GENERIC;
+    }
+  }
+  ctx->txn_direct= true;
+  return 0;
+}
+
 static void duckdb_drop_database(handlerton *hton, char *path)
 {
   THD *thd= current_thd;
@@ -361,7 +763,7 @@ static void duckdb_drop_database(handlerton *hton, char *path)
 
   std::string query= "DROP SCHEMA IF EXISTS " + quote_duckdb_identifier(db.name);
 
-  if (duckdb_register_trx(thd))
+  if (duckdb_register_trx(thd) || duckdb_group_barrier(thd, true))
     DBUG_VOID_RETURN;
   auto *ctx= get_duckdb_context(thd);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
@@ -374,11 +776,20 @@ static int duckdb_init_func(void *p)
 {
   DBUG_ENTER("duckdb_init_func");
 
+  if (apply_group_size > 1 && !apply_track_position)
+  {
+    sql_print_error("DuckDB: %s; duckdb_apply_group_size is set to 1",
+                    apply_group_needs_position);
+    apply_group_size= 1;
+  }
   duckdb_hton= (handlerton *) p;
   duckdb_hton->db_type= DB_TYPE_AUTOASSIGN;
   duckdb_hton->create= duckdb_create_handler;
   duckdb_hton->flags= HTON_TEMPORARY_NOT_SUPPORTED | HTON_NO_PARTITION;
-  duckdb_hton->prepare= duckdb_prepare;
+  if (two_phase_commit)
+    duckdb_hton->prepare= duckdb_prepare;
+  else
+    duckdb_hton->prepare= nullptr;
   duckdb_hton->commit= duckdb_commit;
   duckdb_hton->rollback= duckdb_rollback;
   duckdb_hton->recover= duckdb_recover;
@@ -407,6 +818,9 @@ static int duckdb_deinit_func(void *p)
 {
   DBUG_ENTER("duckdb_deinit_func");
   quack_stop();
+  group_idle_stop.store(true);
+  if (group_idle_thread.joinable())
+    group_idle_thread.join();
   myduck::DuckdbManager::Cleanup();
   DBUG_RETURN(0);
 }
@@ -480,6 +894,8 @@ static int execute_dml(THD *thd, DMLConvertor *convertor)
   if (convertor->check())
     return HA_DUCKDB_DML_ERROR;
 
+  if (duckdb_group_barrier(thd, false))
+    return HA_DUCKDB_DML_ERROR;
   auto query= convertor->translate();
   auto *ctx= get_duckdb_context(thd);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
@@ -585,6 +1001,7 @@ static int get_batch_state(THD *thd, bool insert_only,
   if (*batch_state == myduck::BatchState::IN_INSERT_ONLY_BATCH &&
       !insert_only)
   {
+    ctx->txn_direct= true;
     std::string error_msg;
     if (ctx->flush_appenders(error_msg))
     {
@@ -599,7 +1016,7 @@ static int get_batch_state(THD *thd, bool insert_only,
   {
     if (!dml_in_batch)
       *batch_state= myduck::BatchState::NOT_IN_BATCH;
-    else if (insert_only)
+    else if (insert_only && !ctx->force_mixed)
       *batch_state= myduck::BatchState::IN_INSERT_ONLY_BATCH;
     else
       *batch_state= myduck::BatchState::IN_MIX_BATCH;
@@ -882,6 +1299,10 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     auto *ctx= get_duckdb_context(thd);
     ret= ctx->append_row_update(table, old_row);
     if (ret == 0)
+      ret= apply_lock_key(thd, ctx, ctx->last_delete_key(table));
+    if (ret == HA_ERR_LOCK_DEADLOCK)
+      DBUG_RETURN(ret);
+    if (ret == 0)
       srv_duckdb_status.duckdb_rows_update_in_batch++;
     else
     {
@@ -922,6 +1343,10 @@ int ha_duckdb::delete_row(const uchar *)
   {
     auto *ctx= get_duckdb_context(thd);
     ret= ctx->append_row_delete(table);
+    if (ret == 0)
+      ret= apply_lock_key(thd, ctx, ctx->last_delete_key(table));
+    if (ret == HA_ERR_LOCK_DEADLOCK)
+      DBUG_RETURN(ret);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_delete_in_batch++;
     else
@@ -1167,6 +1592,8 @@ int ha_duckdb::delete_all_rows()
   THD *thd= ha_thd();
 
   ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, false);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1218,6 +1645,8 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   }
 
   ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, false);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1276,6 +1705,8 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   }
 
   ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, false);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1362,6 +1793,8 @@ int ha_duckdb::create(const char *name, TABLE *form,
   THD *thd= ha_thd();
 
   int ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, true);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1392,6 +1825,8 @@ int ha_duckdb::delete_table(const char *name)
   THD *thd= ha_thd();
 
   int ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, true);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1431,6 +1866,8 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   THD *thd= ha_thd();
 
   int ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, true);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1465,6 +1902,8 @@ int ha_duckdb::truncate()
   THD *thd= ha_thd();
 
   int ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, true);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1532,6 +1971,8 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
 
   THD *thd= ha_thd();
   int ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= duckdb_group_barrier(thd, true);
   if (ret)
     DBUG_RETURN(true);
 
@@ -1813,6 +2254,95 @@ static MYSQL_SYSVAR_ULONGLONG(async_threads, myduck::global_async_threads,
                               "synchronously on the query threads)",
                               NULL, myduck::update_async_threads_cb, 0, 0,
                               1048576, 0);
+static int check_apply_group_size(THD *, struct st_mysql_sys_var *, void *save,
+                                  struct st_mysql_value *value)
+{
+  long long size;
+  if (value->val_int(value, &size))
+    return 1;
+  if (size < 1 || size > 1000000)
+  {
+    my_printf_error(ER_UNKNOWN_ERROR,
+                    "duckdb_apply_group_size must be between 1 and 1000000",
+                    MYF(0));
+    return 1;
+  }
+  if (size > 1 && !apply_track_position)
+  {
+    my_printf_error(ER_UNKNOWN_ERROR, "%s", MYF(0), apply_group_needs_position);
+    return 1;
+  }
+  *static_cast<ulonglong *>(save)= (ulonglong) size;
+  return 0;
+}
+
+static int check_apply_track_position(THD *, struct st_mysql_sys_var *,
+                                      void *save,
+                                      struct st_mysql_value *value)
+{
+  long long on;
+  if (value->value_type(value) == MYSQL_VALUE_TYPE_STRING)
+  {
+    char buf[8];
+    int len= sizeof(buf);
+    const char *str= value->val_str(value, buf, &len);
+    if (!str)
+      return 1;
+    if (!strcasecmp(str, "ON") || !strcasecmp(str, "TRUE") || !strcmp(str, "1"))
+      on= 1;
+    else if (!strcasecmp(str, "OFF") || !strcasecmp(str, "FALSE") ||
+             !strcmp(str, "0"))
+      on= 0;
+    else
+      return 1;
+  }
+  else if (value->val_int(value, &on) || (on != 0 && on != 1))
+    return 1;
+  if (!on && apply_group_size > 1)
+  {
+    my_printf_error(ER_UNKNOWN_ERROR, "%s", MYF(0), apply_group_needs_position);
+    return 1;
+  }
+  *static_cast<my_bool *>(save)= (my_bool) on;
+  return 0;
+}
+
+static MYSQL_SYSVAR_ULONGLONG(apply_group_size, apply_group_size,
+                              PLUGIN_VAR_RQCMDARG,
+                              "Serial replica: commit up to this many applied "
+                              "transactions in one DuckDB transaction (1 = off). "
+                              "Values above 1 need duckdb_apply_track_position",
+                              check_apply_group_size, NULL, 1, 1, 1000000, 0);
+
+static MYSQL_SYSVAR_ULONGLONG(apply_group_ms, apply_group_ms,
+                              PLUGIN_VAR_RQCMDARG,
+                              "Serial replica: maximum age of a group of "
+                              "applied transactions in milliseconds",
+                              NULL, NULL, 200, 0, 600000, 0);
+
+static MYSQL_SYSVAR_BOOL(apply_track_position, apply_track_position,
+                         PLUGIN_VAR_RQCMDARG,
+                         "Serial replica: store the last applied GTID in "
+                         "DuckDB table main.mdb_apply_pos in the same DuckDB "
+                         "transaction as the applied rows. Cannot be turned "
+                         "off while duckdb_apply_group_size is above 1",
+                         check_apply_track_position, NULL, FALSE);
+
+static MYSQL_SYSVAR_BOOL(apply_key_locks, apply_key_locks,
+                         PLUGIN_VAR_RQCMDARG,
+                         "Parallel replica: lock primary keys of deleted and "
+                         "updated rows at append time and report waits to the "
+                         "parallel applier",
+                         NULL, NULL, FALSE);
+
+static MYSQL_SYSVAR_BOOL(two_phase_commit, two_phase_commit,
+                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                         "Register a prepare hook so DuckDB takes part in "
+                         "two-phase commit (OFF: one-phase commit, no "
+                         "transaction coordinator log sync). Read-only: "
+                         "the server calls the hook of a transaction that "
+                         "registered with it",
+                         NULL, NULL, TRUE);
 
 static MYSQL_SYSVAR_BOOL(use_direct_io, myduck::global_use_dio,
                          PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
@@ -1823,7 +2353,7 @@ static MYSQL_SYSVAR_BOOL(scheduler_process_partial,
                          myduck::global_scheduler_process_partial,
                          PLUGIN_VAR_RQCMDARG,
                          "Partially process tasks before rescheduling", NULL,
-                         myduck::update_scheduler_process_partial_cb, TRUE);
+                         myduck::update_scheduler_process_partial_cb, FALSE);
 
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_threshold,
                               myduck::checkpoint_threshold,
@@ -1928,6 +2458,9 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(memory_limit), MYSQL_SYSVAR(temp_directory),
     MYSQL_SYSVAR(max_temp_directory_size), MYSQL_SYSVAR(max_threads),
     MYSQL_SYSVAR(async_threads),
+    MYSQL_SYSVAR(apply_group_size), MYSQL_SYSVAR(apply_group_ms),
+    MYSQL_SYSVAR(apply_track_position), MYSQL_SYSVAR(apply_key_locks),
+    MYSQL_SYSVAR(two_phase_commit),
     MYSQL_SYSVAR(use_direct_io), MYSQL_SYSVAR(scheduler_process_partial),
     MYSQL_SYSVAR(checkpoint_threshold), MYSQL_SYSVAR(use_double_for_decimal),
     MYSQL_SYSVAR(require_primary_key),

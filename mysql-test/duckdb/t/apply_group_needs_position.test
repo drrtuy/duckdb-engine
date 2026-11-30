@@ -1,0 +1,29 @@
+--source ../include/have_duckdb.inc
+
+#
+# duckdb_apply_group_size > 1 lets COMMIT return before the rows are durable
+# in DuckDB, so it is only accepted together with duckdb_apply_track_position.
+#
+
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;
+
+--error ER_UNKNOWN_ERROR
+SET GLOBAL duckdb_apply_group_size= 2;
+SELECT @@global.duckdb_apply_group_size;
+
+--error ER_UNKNOWN_ERROR
+SET GLOBAL duckdb_apply_group_size= 0;
+
+SET GLOBAL duckdb_apply_track_position= ON;
+SET GLOBAL duckdb_apply_group_size= 2;
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;
+
+--error ER_UNKNOWN_ERROR
+SET GLOBAL duckdb_apply_track_position= OFF;
+--error ER_UNKNOWN_ERROR
+SET GLOBAL duckdb_apply_track_position= 0;
+SELECT @@global.duckdb_apply_track_position;
+
+SET GLOBAL duckdb_apply_group_size= 1;
+SET GLOBAL duckdb_apply_track_position= OFF;
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;

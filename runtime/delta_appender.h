@@ -20,7 +20,9 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "duckdb_manager.h"
 #include "field.h"
@@ -57,7 +59,14 @@ public:
 
   ~DeltaAppender() { cleanup(); }
 
-  bool flush(bool idempotent_flag, uint64_t &missing_rows);
+  bool flush(bool idempotent_flag, uint64_t &missing_rows,
+             bool strict_dup= false, uint64_t *dup_rows= nullptr);
+
+  void txn_mark();
+
+  bool txn_rollback();
+
+  bool txn_touched() const;
 
   void discard();
 
@@ -67,8 +76,50 @@ public:
 
   const std::vector<std::string> &delete_keys() const { return m_delete_keys; }
 
+  bool reusable(TABLE *table, bool use_tmp_table) const;
+
+  bool insertion_order_kept() const;
+
+  bool idle() const { return m_row_count == 0; }
+
 private:
+  struct KeyState
+  {
+    bool last_del;
+    uint32_t n_ops;
+    uint32_t n_ins;
+    bool first_del;
+  };
+
+  struct TxnMark
+  {
+    uint64_t row_count{0};
+    uint64_t buffered{0};
+    int64_t expected_deletes{0};
+    bool simple{true};
+    bool has_insert{false};
+    bool has_update{false};
+    bool has_delete{false};
+    size_t lit_keys{0};
+    size_t delete_keys{0};
+  };
+
+  bool count_existing_inserts(uint64_t &dup_rows);
+
   void generateQuery(std::stringstream &ss, bool delete_flag);
+
+  void note_key(std::string key, bool del);
+
+  void reset_cycle();
+
+  bool compute_boundary();
+
+  bool run_query(const std::string &sql, int64_t *count= nullptr);
+
+  bool delete_key_chunks(const std::vector<std::string> &keys,
+                         const std::string &cond, int64_t *count);
+
+  bool flush_direct(bool idempotent_flag, uint64_t &missing_rows);
 
   bool m_use_tmp_table;
 
@@ -83,9 +134,21 @@ private:
   uint64_t m_row_count{0};
   std::string m_last_error;
   std::vector<std::string> m_delete_keys;
+  std::vector<std::string> m_lit_keys;
+  int m_lit_pk_field{-1};
+  bool m_direct{false};
+  bool m_simple{true};
+  int64_t m_expected_deletes{0};
+  int64_t m_boundary{0};
+  uint64_t m_buffered{0};
+  static const uint64_t direct_boundary_rows= 100000;
+  std::string m_def_version;
+  std::unordered_map<std::string, KeyState> m_key_state;
   bool m_has_insert{false};
   bool m_has_update{false};
   bool m_has_delete{false};
+  TxnMark m_mark;
+  std::vector<std::pair<std::string, std::optional<KeyState>>> m_undo;
 
   std::shared_ptr<duckdb::Connection> m_con;
 
@@ -105,7 +168,14 @@ public:
   void delete_appender(std::string &db, std::string &tb);
 
   bool flush_all(bool idempotent_flag, std::string &error_msg,
-                 uint64_t *missing_rows= nullptr);
+                 uint64_t *missing_rows= nullptr, bool strict_dup= false,
+                 uint64_t *dup_rows= nullptr);
+
+  void txn_mark_all();
+
+  bool txn_rollback_all();
+
+  bool txn_touched() const;
 
   void discard_all();
 
@@ -113,10 +183,14 @@ public:
 
   void collect_delete_keys(std::vector<std::string> &keys);
 
+  void collect_gtid_pos_tables(std::vector<std::string> &tables);
+
   DeltaAppender *get_appender(std::string &db, std::string &tb,
                               bool insert_only, TABLE *table);
 
 private:
+  static const size_t max_kept_appenders= 64;
+
   std::shared_ptr<duckdb::Connection> m_con;
 
   std::map<std::pair<std::string, std::string>, std::unique_ptr<DeltaAppender>>

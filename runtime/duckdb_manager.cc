@@ -164,6 +164,10 @@ bool DuckdbManager::Initialize()
 
   config.options.checkpoint_wal_size= checkpoint_threshold;
 
+  config.SetOptionByName(
+      "scheduler_process_partial",
+      duckdb::Value::BOOLEAN(global_scheduler_process_partial ? true : false));
+
   /* Temp directory: user-specified or default (data directory) */
   {
     char tmp_path[FN_REFLEN];

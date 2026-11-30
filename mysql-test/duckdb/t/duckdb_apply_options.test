@@ -1,0 +1,11 @@
+--source ../include/have_duckdb.inc
+
+#
+# Defaults of the options added for grouped apply of replicated
+# transactions, and of the scheduler option whose default changed.
+#
+
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_group_ms,
+       @@global.duckdb_apply_track_position, @@global.duckdb_apply_key_locks,
+       @@global.duckdb_two_phase_commit,
+       @@global.duckdb_scheduler_process_partial;

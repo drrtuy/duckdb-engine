@@ -1,0 +1,6 @@
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_group_ms,
+@@global.duckdb_apply_track_position, @@global.duckdb_apply_key_locks,
+@@global.duckdb_two_phase_commit,
+@@global.duckdb_scheduler_process_partial;
+@@global.duckdb_apply_group_size	@@global.duckdb_apply_group_ms	@@global.duckdb_apply_track_position	@@global.duckdb_apply_key_locks	@@global.duckdb_two_phase_commit	@@global.duckdb_scheduler_process_partial
+1	200	0	0	1	0

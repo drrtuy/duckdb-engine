@@ -1,0 +1,27 @@
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;
+@@global.duckdb_apply_group_size	@@global.duckdb_apply_track_position
+1	0
+SET GLOBAL duckdb_apply_group_size= 2;
+ERROR HY000: duckdb_apply_group_size > 1 needs duckdb_apply_track_position=ON
+SELECT @@global.duckdb_apply_group_size;
+@@global.duckdb_apply_group_size
+1
+SET GLOBAL duckdb_apply_group_size= 0;
+ERROR HY000: duckdb_apply_group_size must be between 1 and 1000000
+SET GLOBAL duckdb_apply_track_position= ON;
+SET GLOBAL duckdb_apply_group_size= 2;
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;
+@@global.duckdb_apply_group_size	@@global.duckdb_apply_track_position
+2	1
+SET GLOBAL duckdb_apply_track_position= OFF;
+ERROR HY000: duckdb_apply_group_size > 1 needs duckdb_apply_track_position=ON
+SET GLOBAL duckdb_apply_track_position= 0;
+ERROR HY000: duckdb_apply_group_size > 1 needs duckdb_apply_track_position=ON
+SELECT @@global.duckdb_apply_track_position;
+@@global.duckdb_apply_track_position
+1
+SET GLOBAL duckdb_apply_group_size= 1;
+SET GLOBAL duckdb_apply_track_position= OFF;
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;
+@@global.duckdb_apply_group_size	@@global.duckdb_apply_track_position
+1	0

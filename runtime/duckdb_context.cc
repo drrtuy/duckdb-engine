@@ -303,7 +303,8 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
   std::string tb= dt.table_name;
 
   return m_appenders->get_appender(
-      db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH, table);
+      db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH && !force_mixed,
+      table);
 }
 
 int DuckdbThdContext::append_row_insert(TABLE *table,
@@ -327,9 +328,37 @@ int DuckdbThdContext::append_row_delete(TABLE *table)
   return delta ? delta->append_row_delete(table, 0) : HA_DUCKDB_APPEND_ERROR;
 }
 
+bool DuckdbThdContext::prune_gtid_pos_tables(
+    const std::vector<std::string> &tables, std::string &error_msg)
+{
+  for (const auto &tb : tables)
+  {
+    std::string t= quote_duckdb_identifier(std::string("mysql")) + "." +
+                   quote_duckdb_identifier(tb);
+    auto r= duckdb_query(*m_con, "DELETE FROM " + t +
+                                     " WHERE sub_id < (SELECT max(m.sub_id) "
+                                     "FROM " + t + " m WHERE m.domain_id = " +
+                                     t + ".domain_id)");
+    if (r->HasError())
+    {
+      error_msg= r->GetError();
+      return true;
+    }
+  }
+  return false;
+}
+
 bool thd_is_replication_applier(THD *thd)
 {
   return thd->rgi_slave != nullptr;
+}
+
+void thd_applier_gtid(THD *thd, uint32 *domain, ulonglong *server,
+                      ulonglong *seq)
+{
+  *domain= thd->variables.gtid_domain_id;
+  *server= thd->variables.server_id;
+  *seq= thd->variables.gtid_seq_no;
 }
 
 bool thd_is_row_injection(THD *thd)

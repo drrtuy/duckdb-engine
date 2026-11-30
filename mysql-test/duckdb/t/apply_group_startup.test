@@ -1,0 +1,9 @@
+--source ../include/have_duckdb.inc
+
+#
+# duckdb_apply_group_size > 1 on the command line without
+# duckdb_apply_track_position is reset to 1 at startup.
+#
+
+call mtr.add_suppression("duckdb_apply_group_size > 1 needs duckdb_apply_track_position=ON");
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;

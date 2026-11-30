@@ -25,6 +25,7 @@
 
 #include <my_global.h>
 #include <my_bitmap.h>
+#include <mutex>
 
 #include <mutex>
 
@@ -140,16 +141,44 @@ public:
   }
 
   bool flush_appenders(std::string &error_msg,
-                       uint64_t *missing_rows= nullptr)
+                       uint64_t *missing_rows= nullptr,
+                       bool idempotent= false, bool strict_dup= false,
+                       uint64_t *dup_rows= nullptr)
   {
     if (m_appenders && !m_appenders->is_empty())
     {
-      if (m_appenders->flush_all(false, error_msg, missing_rows))
+      if (m_appenders->flush_all(idempotent, error_msg, missing_rows,
+                                 strict_dup, dup_rows))
         return true;
     }
     set_batch_state(BatchState::UNDEFINED);
     return false;
   }
+
+  void txn_mark()
+  {
+    if (m_appenders)
+      m_appenders->txn_mark_all();
+    txn_direct= false;
+  }
+
+  bool txn_touched() const
+  {
+    return m_appenders && m_appenders->txn_touched();
+  }
+
+  bool txn_rollback_to_mark()
+  {
+    if (txn_direct)
+      return true;
+    if (m_appenders && m_appenders->txn_rollback_all())
+      return true;
+    set_batch_state(BatchState::UNDEFINED);
+    return false;
+  }
+
+  bool txn_direct= false;
+  bool txn_force_commit= false;
 
   DeltaAppender *get_appender(TABLE *table);
 
@@ -159,7 +188,86 @@ public:
       m_appenders->collect_delete_keys(keys);
   }
 
+  void collect_gtid_pos_tables(std::vector<std::string> &tables)
+  {
+    if (m_appenders)
+      m_appenders->collect_gtid_pos_tables(tables);
+  }
+
+  bool gtid_pos_durable= false;
+  bool gtid_pos_needs_commit()
+  {
+    if (gtid_pos_durable)
+      return false;
+    std::vector<std::string> tables;
+    collect_gtid_pos_tables(tables);
+    return !tables.empty();
+  }
+
+  uint64_t gtid_rows_since_prune= 0;
+  bool prune_gtid_pos_tables(const std::vector<std::string> &tables,
+                             std::string &error_msg);
+
   std::vector<std::string> held_keys;
+  const std::string *last_delete_key(TABLE *table)
+  {
+    DeltaAppender *d= get_appender(table);
+    if (!d || d->delete_keys().empty())
+      return nullptr;
+    return &d->delete_keys().back();
+  }
+  uint64_t group_pending= 0;
+  ulonglong group_start_us= 0;
+  bool force_mixed= false;
+  std::mutex group_mtx;
+  bool in_txn= false;
+  ulonglong last_commit_us= 0;
+  bool group_failed= false;
+  uint64_t group_missing= 0;
+  uint64_t group_dup= 0;
+  bool pos_valid= false;
+  bool pos_table_ready= false;
+  uint32 pos_domain= 0;
+  ulonglong pos_server= 0;
+  ulonglong pos_seq= 0;
+  bool write_apply_pos(std::string &error_msg)
+  {
+    if (!pos_valid)
+      return false;
+    if (!pos_table_ready)
+    {
+      auto r= duckdb_query(*m_con,
+                           "CREATE TABLE IF NOT EXISTS main.mdb_apply_pos "
+                           "(domain_id UBIGINT PRIMARY KEY, server_id UBIGINT, "
+                           "seq_no UBIGINT)");
+      if (r->HasError())
+      {
+        error_msg= r->GetError();
+        return true;
+      }
+      pos_table_ready= true;
+    }
+    auto d= duckdb_query(*m_con,
+                         "DELETE FROM main.mdb_apply_pos WHERE domain_id = " +
+                             std::to_string(pos_domain));
+    if (d->HasError())
+    {
+      error_msg= d->GetError();
+      return true;
+    }
+    auto r= duckdb_query(*m_con,
+                         "INSERT INTO main.mdb_apply_pos VALUES (" +
+                             std::to_string(pos_domain) + ", " +
+                             std::to_string(pos_server) + ", " +
+                             std::to_string(pos_seq) + ")");
+    if (r->HasError())
+    {
+      error_msg= r->GetError();
+      return true;
+    }
+    pos_valid= false;
+    return false;
+  }
 
   int append_row_insert(TABLE *table, const MY_BITMAP *blob_map);
 
@@ -221,6 +329,9 @@ bool reject_xa_if_active(THD *thd);
 
 /** Return true when THD is a replication applier thread. */
 bool thd_is_replication_applier(THD *thd);
+
+void thd_applier_gtid(THD *thd, uint32 *domain, ulonglong *server,
+                      ulonglong *seq);
 
 /** Return true when THD applies row events (replication or BINLOG). */
 bool thd_is_row_injection(THD *thd);
