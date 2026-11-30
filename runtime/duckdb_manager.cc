@@ -26,6 +26,7 @@
 #include "sys_vars_shared.h"
 #include "log.h"
 #include "duckdb_config.h"
+#include "wal_group_sync.h"
 
 #undef UNKNOWN
 
@@ -107,6 +108,7 @@ bool DuckdbManager::Initialize()
   if (global_use_dio)
     config.options.main_database_options["io_mode"]=
         duckdb::Value("DIRECT_IO");
+  config.file_system= make_wal_group_sync_file_system();
 
   /*
     Use the DuckDB v2.0.0 on-disk storage format for newly created databases.

@@ -25,6 +25,7 @@
 #undef UNKNOWN
 
 #include "duckdb_context.h"
+#include "wal_group_sync.h"
 #include "duckdb_charset_collation.h"
 #include "duckdb_config.h"
 #include "duckdb_types.h"
@@ -339,6 +340,7 @@ void DuckdbThdContext::drop_cached_statement(const std::string &query)
 bool DuckdbThdContext::commit_direct(std::string &error_msg)
 {
   auto &context= *m_con->context;
+  WalGroupCommit group_commit;
   if (stream_open || context.transaction.IsAutoCommit() ||
       duckdb::ValidChecker::IsInvalidated(context.ActiveTransaction()))
   {

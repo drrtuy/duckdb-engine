@@ -55,6 +55,7 @@
 #include "ha_duckdb_pushdown.h"
 #include "ha_duckdb_quack.h"
 #include "duckdb_log.h"
+#include "wal_group_sync.h"
 
 
 /* Global status counters */
@@ -5778,6 +5779,25 @@ static int show_duckdb_version(MYSQL_THD, struct st_mysql_show_var *var,
   return 0;
 }
 
+static int show_wal_group_syncs(MYSQL_THD, struct st_mysql_show_var *var,
+                                void *buff, system_status_var *, enum_var_type)
+{
+  *static_cast<longlong *>(buff)= (longlong) myduck::wal_group_syncs();
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buff);
+  return 0;
+}
+
+static int show_wal_group_commits(MYSQL_THD, struct st_mysql_show_var *var,
+                                  void *buff, system_status_var *,
+                                  enum_var_type)
+{
+  *static_cast<longlong *>(buff)= (longlong) myduck::wal_group_commits();
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buff);
+  return 0;
+}
+
 static struct st_mysql_show_var duckdb_status_variables[]= {
     {"Duckdb_version", (char *) show_duckdb_version, SHOW_SIMPLE_FUNC},
     {"Duckdb_quack", (char *) quack_status_variables, SHOW_ARRAY},
@@ -5801,6 +5821,10 @@ static struct st_mysql_show_var duckdb_status_variables[]= {
      (char *) &srv_duckdb_status.duckdb_index_lookups, SHOW_LONGLONG},
     {"Duckdb_select_pushdowns",
      (char *) &srv_duckdb_status.duckdb_select_pushdowns, SHOW_LONGLONG},
+    {"Duckdb_wal_group_commits", (char *) show_wal_group_commits,
+     SHOW_SIMPLE_FUNC},
+    {"Duckdb_wal_group_syncs", (char *) show_wal_group_syncs,
+     SHOW_SIMPLE_FUNC},
     {NullS, NullS, SHOW_LONG}};
 
 static struct st_mysql_storage_engine duckdb_storage_engine= {
