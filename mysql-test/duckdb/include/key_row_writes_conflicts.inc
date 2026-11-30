@@ -37,7 +37,9 @@ eval UPDATE p SET a = 1003 WHERE id = $rw_base + 3;
 --connection c2
 --error 1296
 eval UPDATE p SET a = 1004 WHERE id = $rw_base + 3;
+--disable_abort_on_error
 COMMIT;
+--enable_abort_on_error
 eval SELECT id, a FROM p WHERE id = $rw_base + 3;
 
 --echo # update against an uncommitted delete
@@ -75,7 +77,9 @@ eval UPDATE p SET a = 1008 WHERE id = $rw_base + 7;
 eval UPDATE p SET a = 1008 WHERE id = $rw_base + 6;
 --error 1296
 eval UPDATE p SET a = 1009 WHERE id = $rw_base + 8;
+--disable_abort_on_error
 COMMIT;
+--enable_abort_on_error
 --connection c1
 COMMIT;
 eval SELECT id, a FROM p WHERE id BETWEEN $rw_base + 6 AND $rw_base + 8 ORDER BY id;

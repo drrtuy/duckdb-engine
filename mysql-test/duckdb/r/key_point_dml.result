@@ -327,6 +327,7 @@ connection c2;
 UPDATE p SET a = 1004 WHERE id = 100 + 3;
 ERROR HY000: Got error 168 'TransactionContext Error: Conflict on update!' from DuckDB
 COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
 SELECT id, a FROM p WHERE id = 100 + 3;
 id	a
 103	1003
@@ -366,6 +367,7 @@ ERROR HY000: Got error 168 'TransactionContext Error: Conflict on update!' from 
 UPDATE p SET a = 1009 WHERE id = 100 + 8;
 ERROR HY000: Got error 122 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
 COMMIT;
+ERROR HY000: Got error 168 'the DuckDB transaction was aborted by an earlier error and is rolled back: Failed to commit' from DuckDB
 connection c1;
 COMMIT;
 SELECT id, a FROM p WHERE id BETWEEN 100 + 6 AND 100 + 8 ORDER BY id;

@@ -340,6 +340,17 @@ void DuckdbThdContext::drop_cached_statement(const std::string &query)
 bool DuckdbThdContext::commit_direct(std::string &error_msg)
 {
   auto &context= *m_con->context;
+  if (!context.transaction.IsAutoCommit() &&
+      duckdb::ValidChecker::IsInvalidated(context.ActiveTransaction()))
+  {
+    error_msg= "the DuckDB transaction was aborted by an earlier error and "
+               "is rolled back: " +
+               duckdb::ValidChecker::InvalidatedMessage(
+                   context.ActiveTransaction());
+    stream_open= false;
+    duckdb_query(*m_con, "ROLLBACK");
+    return true;
+  }
   WalGroupCommit group_commit;
   if (stream_open || context.transaction.IsAutoCommit() ||
       duckdb::ValidChecker::IsInvalidated(context.ActiveTransaction()))

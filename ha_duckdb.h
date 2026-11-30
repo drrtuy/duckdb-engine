@@ -22,6 +22,7 @@
 
 #include <sys/types.h>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -63,6 +64,29 @@ namespace myduck
 {
 bool key_has_index(const TABLE *table, uint keyno);
 void count_select_pushdown();
+
+struct Key_row_change
+{
+  std::string schema;
+  std::string table;
+  std::string index;
+  std::vector<std::string> column_names;
+  std::vector<uint> key_columns;
+  std::vector<duckdb::Value> key;
+  bool update= false;
+  std::vector<uint> set_columns;
+  std::function<bool(uint, const duckdb::LogicalType &, duckdb::Value &)>
+      old_value;
+  std::function<bool(uint, const duckdb::LogicalType &, duckdb::Value &)>
+      new_value;
+};
+
+int key_row_change(duckdb::ClientContext &context, const Key_row_change &c,
+                   std::string &error);
+
+bool key_rows_ready(duckdb::ClientContext &context, const std::string &schema,
+                    const std::string &table, const std::string &index,
+                    const std::vector<uint> &key_columns);
 }
 
 /** @brief
@@ -376,6 +400,9 @@ private:
   int art_start(myduck::Index_scan &scan);
   int art_serve_next(uchar *buf);
   bool key_point_dml(bool update);
+  int key_write(const uchar *old_row, const uchar *new_row);
+  std::vector<bool> m_set_cols;
+  unsigned long long m_set_query= 0;
   std::unique_ptr<duckdb::DataChunk> m_art_chunk;
   DuckdbChunkReader m_art_reader;
   size_t m_art_row= 0;

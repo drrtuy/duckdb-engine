@@ -1095,6 +1095,134 @@ int DeltaAppender::append_mysql_field(const Field *field_arg,
   return 0;
 }
 
+bool DeltaAppender::field_value(Field *field, const duckdb::LogicalType &type,
+                                duckdb::Value &out)
+{
+  if (field->is_real_null())
+  {
+    out= duckdb::Value(type);
+    return true;
+  }
+  switch (field->real_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_YEAR:
+    out= duckdb::Value::BIGINT(field->val_int());
+    break;
+  case MYSQL_TYPE_LONGLONG:
+    if (field->is_unsigned())
+      out= duckdb::Value::UBIGINT((uint64_t) field->val_int());
+    else
+      out= duckdb::Value::BIGINT(field->val_int());
+    break;
+  case MYSQL_TYPE_FLOAT:
+    out= duckdb::Value::FLOAT(static_cast<float>(field->val_real()));
+    break;
+  case MYSQL_TYPE_DOUBLE:
+    out= duckdb::Value::DOUBLE(field->val_real());
+    break;
+  case MYSQL_TYPE_NEWDECIMAL: {
+    my_decimal value;
+    Field_new_decimal *df= static_cast<Field_new_decimal *>(field);
+    uint precision= df->precision;
+    uint8 dec= df->dec;
+    if (precision <= 38)
+    {
+      df->val_decimal(&value);
+      if (value.intg + value.frac > (int) precision || value.frac > (int) dec)
+        return false;
+      if (precision <= duckdb::Decimal::MAX_WIDTH_INT16)
+        out= duckdb::Value::DECIMAL(get_duckdb_decimal<int16_t>(value, dec),
+                                    precision, dec);
+      else if (precision <= duckdb::Decimal::MAX_WIDTH_INT32)
+        out= duckdb::Value::DECIMAL(get_duckdb_decimal<int32_t>(value, dec),
+                                    precision, dec);
+      else if (precision <= duckdb::Decimal::MAX_WIDTH_INT64)
+        out= duckdb::Value::DECIMAL(get_duckdb_decimal<int64_t>(value, dec),
+                                    precision, dec);
+      else
+        out= duckdb::Value::DECIMAL(
+            get_duckdb_decimal<duckdb::hugeint_t>(value, dec), precision, dec);
+    }
+    else if (myduck::use_double_for_decimal)
+      out= duckdb::Value::DOUBLE(df->val_real());
+    else
+    {
+      df->val_decimal(&value);
+      if (my_decimal_actual_intg(&value) + (int) dec > 38)
+        return false;
+      out= duckdb::Value::DECIMAL(
+          get_duckdb_decimal<duckdb::hugeint_t>(value, dec), 38, dec);
+    }
+    break;
+  }
+  case MYSQL_TYPE_DATE:
+  case MYSQL_TYPE_NEWDATE: {
+    MYSQL_TIME tm;
+    field->get_date(&tm, date_mode_t(0));
+    out= duckdb::Value::DATE(static_cast<duckdb::date_t>(
+        calc_daynr(tm.year, tm.month, tm.day) - myduck::days_at_timestart));
+    break;
+  }
+  case MYSQL_TYPE_DATETIME:
+  case MYSQL_TYPE_DATETIME2: {
+    MYSQL_TIME tm;
+    field->get_date(&tm, date_mode_t(0));
+    long days= calc_daynr(tm.year, tm.month, tm.day) - calc_daynr(1970, 1, 1);
+    longlong secs=
+        days * 86400LL + tm.hour * 3600LL + tm.minute * 60LL + tm.second;
+    out= duckdb::Value::TIMESTAMP(
+        static_cast<duckdb::timestamp_t>(secs * 1000000LL + tm.second_part));
+    break;
+  }
+  case MYSQL_TYPE_TIMESTAMP:
+  case MYSQL_TYPE_TIMESTAMP2:
+    out= duckdb::Value::TIMESTAMPTZ(
+        duckdb::timestamp_tz_t(myduck::get_timestamp_epoch_us(field)));
+    break;
+  case MYSQL_TYPE_TIME:
+  case MYSQL_TYPE_TIME2: {
+    MYSQL_TIME tm;
+    field->get_date(&tm, date_mode_t(0));
+    int64_t micros=
+        (tm.hour * 3600LL + tm.minute * 60LL + tm.second) * 1000000LL +
+        tm.second_part;
+    out= duckdb::Value::TIME(duckdb::dtime_t(tm.neg ? -micros : micros));
+    break;
+  }
+  case MYSQL_TYPE_SET:
+  case MYSQL_TYPE_ENUM:
+  case MYSQL_TYPE_BIT:
+  case MYSQL_TYPE_GEOMETRY:
+  case MYSQL_TYPE_VARCHAR:
+  case MYSQL_TYPE_STRING:
+  case MYSQL_TYPE_TINY_BLOB:
+  case MYSQL_TYPE_BLOB:
+  case MYSQL_TYPE_MEDIUM_BLOB:
+  case MYSQL_TYPE_LONG_BLOB: {
+    char buf[128];
+    String tmp(buf, sizeof(buf), &my_charset_bin);
+    field->val_str(&tmp);
+    if (is_uuid_field(field))
+      out= duckdb::Value::UUID(std::string(tmp.ptr(), tmp.length()));
+    else if (FieldConvertor::convert_type(field) == "BLOB")
+      out= duckdb::Value::BLOB((duckdb::const_data_ptr_t) tmp.ptr(),
+                               tmp.length());
+    else
+      out= duckdb::Value(std::string(tmp.ptr(), tmp.length()));
+    break;
+  }
+  default:
+    return false;
+  }
+  if (out.type() != type)
+    out= out.DefaultCastAs(type);
+  return true;
+}
+
 static void appendLatestRowsQuery(std::stringstream &ss,
                                   const std::string &select_list,
                                   const std::string &pk_list,

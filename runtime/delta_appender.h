@@ -45,6 +45,9 @@ public:
   int append_row_delete(TABLE *table, ulonglong trx_no,
                         const uchar *old_row= nullptr);
 
+  static bool field_value(Field *field, const duckdb::LogicalType &type,
+                          duckdb::Value &out);
+
   static std::string buf_table_name(std::string db, std::string tb)
   {
     return db + "_rds_buf_" + tb;
@@ -245,6 +248,14 @@ public:
   void discard_all();
 
   bool is_empty() { return m_append_infos.empty(); }
+
+  bool all_idle() const
+  {
+    for (auto &pair : m_append_infos)
+      if (!pair.second->idle())
+        return false;
+    return true;
+  }
 
   bool pending(const std::string &db, const std::string &tb) const
   {

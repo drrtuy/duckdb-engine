@@ -220,6 +220,8 @@ public:
     return m_appenders && m_appenders->txn_touched();
   }
 
+  bool appenders_idle() const { return !m_appenders || m_appenders->all_idle(); }
+
   bool table_pending(const std::string &schema, const std::string &table) const
   {
     return m_appenders && m_appenders->pending(schema, table);

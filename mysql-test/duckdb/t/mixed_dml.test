@@ -11,6 +11,8 @@ CREATE DATABASE mixed_dml CHARACTER SET utf8mb4;
 USE mixed_dml;
 --let $delete_before = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_delete_in_batch', Value, 1)
 --let $update_before = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_update_in_batch', Value, 1)
+--let $delete_key_before = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_delete_by_key', Value, 1)
+--let $update_key_before = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_update_by_key', Value, 1)
 --enable_warnings
 --enable_query_log
 
@@ -104,9 +106,13 @@ SELECT * FROM t4_audit ORDER BY value;
 
 --let $delete_after = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_delete_in_batch', Value, 1)
 --let $update_after = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_update_in_batch', Value, 1)
+--let $delete_key_after = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_delete_by_key', Value, 1)
+--let $update_key_after = query_get_value(SHOW STATUS LIKE 'Duckdb_rows_update_by_key', Value, 1)
 --disable_query_log
 --eval SELECT $delete_after - $delete_before AS delete_in_batch
 --eval SELECT $update_after - $update_before AS update_in_batch
+--eval SELECT $delete_key_after - $delete_key_before AS delete_by_key
+--eval SELECT $update_key_after - $update_key_before AS update_by_key
 DROP DATABASE mixed_dml;
 USE test;
 SET GLOBAL duckdb_dml_in_batch = @saved_duckdb_dml_in_batch;

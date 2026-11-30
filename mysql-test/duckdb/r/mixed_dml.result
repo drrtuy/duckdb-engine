@@ -108,6 +108,10 @@ SELECT * FROM t4_audit ORDER BY value;
 value
 delete-me
 delete_in_batch
-5
+2
 update_in_batch
-9
+6
+delete_by_key
+3
+update_by_key
+3

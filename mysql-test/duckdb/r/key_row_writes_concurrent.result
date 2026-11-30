@@ -1,0 +1,38 @@
+call mtr.add_suppression("DuckDB: config_duckdb_(env|session) failed: TransactionContext Error: Current transaction is aborted");
+#
+# Concurrent increments of shared rows from sessions that change the
+# row by key through the DuckDB index (ROW binlog and a point WHERE)
+# and from sessions whose statement runs in DuckDB (range WHERE). A
+# transaction that hits a write conflict is rolled back; the totals
+# must equal the sum of the committed increments.
+#
+CREATE DATABASE kcw CHARACTER SET utf8mb4;
+USE kcw;
+CREATE TABLE w (w_id INT NOT NULL PRIMARY KEY, w_ytd DECIMAL(12,2),
+w_name VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO w SELECT seq, 300000, CONCAT('w', seq) FROM seq_1_to_2;
+CREATE TABLE d (d_w_id INT NOT NULL, d_id INT NOT NULL, d_ytd DECIMAL(12,2),
+d_next_o_id INT, PRIMARY KEY (d_w_id, d_id)) ENGINE=DuckDB;
+INSERT INTO d SELECT a.seq, b.seq, 30000, 3001 FROM seq_1_to_2 a, seq_1_to_2 b;
+connect  s1, localhost, root,, kcw;
+SET SESSION binlog_format= ROW;
+connect  s2, localhost, root,, kcw;
+SET SESSION binlog_format= STATEMENT;
+connect  s3, localhost, root,, kcw;
+SET SESSION binlog_format= STATEMENT;
+connect  s4, localhost, root,, kcw;
+SET SESSION binlog_format= ROW;
+connection default;
+committed and rolled back transactions seen, all accounted: 1
+rows changed by key: 1
+w_id	w_ytd_matches
+1	1
+2	1
+d_ytd_matches
+1
+disconnect s1;
+disconnect s2;
+disconnect s3;
+disconnect s4;
+USE test;
+DROP DATABASE kcw;
