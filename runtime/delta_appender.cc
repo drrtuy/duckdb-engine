@@ -25,6 +25,11 @@
 #undef UNKNOWN
 
 #include "delta_appender.h"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/transaction/local_storage.hpp"
+#include "duckdb/storage/data_table.hpp"
 #include "duckdb_query.h"
 #include "duckdb_config.h"
 #include "ddl_convertor.h"
@@ -35,6 +40,7 @@
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/hugeint.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/main/settings.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -123,11 +129,40 @@ bool DeltaAppender::run_query(const std::string &sql, int64_t *count)
   return false;
 }
 
+static bool local_rows_exist(duckdb::Connection &con,
+                             const std::string &schema,
+                             const std::string &table_name)
+{
+  bool found= true;
+  try
+  {
+    auto &context= *con.context;
+    context.RunFunctionInTransaction([&]() {
+      auto entry= myduck::find_table_entry(context, schema, table_name);
+      if (!entry)
+        return;
+      auto &table= entry->Cast<duckdb::TableCatalogEntry>();
+      found= duckdb::LocalStorage::Get(context, table.ParentCatalog())
+                 .Find(table.GetStorage());
+    });
+  }
+  catch (std::exception &)
+  {
+    found= true;
+  }
+  return found;
+}
+
 bool duckdb_local_row_boundary(duckdb::Connection &con,
                                const std::string &schema,
                                const std::string &table, int64_t &boundary,
                                std::string &error)
 {
+  if (!local_rows_exist(con, schema, table))
+  {
+    boundary= duckdb::MAX_ROW_ID;
+    return false;
+  }
   std::string sql= "SELECT max(rowid) FROM " +
                    quote_duckdb_identifier(schema) + "." +
                    quote_duckdb_identifier(table) +
@@ -141,6 +176,11 @@ bool duckdb_local_row_boundary(duckdb::Connection &con,
   duckdb::Value v= ret->Collection().GetValue(0, 0);
   boundary= v.IsNull() ? duckdb::MAX_ROW_ID : v.GetValue<int64_t>() + 1;
   return false;
+}
+
+bool DeltaAppender::has_local_rows()
+{
+  return local_rows_exist(*m_con, m_schema_name, m_table_name);
 }
 
 bool DeltaAppender::compute_boundary()
@@ -181,6 +221,33 @@ int DeltaAppender::key_state(TABLE *table, const uchar *rec) const
   return it->second.last_del ? 0 : 1;
 }
 
+namespace
+{
+struct AppenderAccess : duckdb::BaseAppender
+{
+  static duckdb::DataChunk &get_chunk(duckdb::BaseAppender &a)
+  {
+    return a.*(&AppenderAccess::chunk);
+  }
+  static duckdb::idx_t &get_column(duckdb::BaseAppender &a)
+  {
+    return a.*(&AppenderAccess::column);
+  }
+  static duckdb::ColumnDataCollection *get_collection(duckdb::BaseAppender &a)
+  {
+    return (a.*(&AppenderAccess::collection)).get();
+  }
+};
+} // namespace
+
+uint64_t DeltaAppender::appender_buffered() const
+{
+  if (!m_appender)
+    return 0;
+  auto *coll= AppenderAccess::get_collection(*m_appender);
+  return (coll ? coll->Count() : 0) + AppenderAccess::get_chunk(*m_appender).size();
+}
+
 void DeltaAppender::txn_mark()
 {
   m_mark.row_count= m_row_count;
@@ -192,6 +259,8 @@ void DeltaAppender::txn_mark()
   m_mark.has_delete= m_has_delete;
   m_mark.lit_keys= m_lit_keys.size();
   m_mark.delete_keys= m_delete_keys.size();
+  m_mark.appender_rows= appender_buffered();
+  m_mark.pushed= m_pushed;
   m_undo.clear();
 }
 
@@ -204,8 +273,34 @@ bool DeltaAppender::txn_rollback()
 {
   if (!txn_touched())
     return false;
-  if (m_appender && m_row_count != m_mark.row_count)
-    return true;
+  if (m_appender)
+  {
+    duckdb::DataChunk &chunk= AppenderAccess::get_chunk(*m_appender);
+    uint64_t now= appender_buffered();
+    if (now < m_mark.appender_rows)
+      return true;
+    uint64_t drop= now - m_mark.appender_rows;
+    if (drop != m_pushed - m_mark.pushed)
+      return true;
+    duckdb::idx_t &column= AppenderAccess::get_column(*m_appender);
+    if (drop > chunk.size())
+      return true;
+    for (auto &vec : chunk.data)
+      if (vec.GetType().IsNested())
+        return true;
+    duckdb::idx_t keep= chunk.size() - drop;
+    duckdb::idx_t upto= chunk.size() + (column ? 1 : 0);
+    if (upto > chunk.GetCapacity())
+      upto= chunk.GetCapacity();
+    for (auto &vec : chunk.data)
+    {
+      auto &validity= duckdb::FlatVector::ValidityMutable(vec);
+      for (duckdb::idx_t r= keep; r < upto; r++)
+        validity.SetValid(r);
+    }
+    chunk.SetCardinality(keep);
+    column= 0;
+  }
   for (auto it= m_undo.rbegin(); it != m_undo.rend(); ++it)
   {
     if (it->second)
@@ -216,6 +311,7 @@ bool DeltaAppender::txn_rollback()
   m_undo.clear();
   m_row_count= m_mark.row_count;
   m_buffered= m_mark.buffered;
+  m_pushed= m_mark.pushed;
   m_expected_deletes= m_mark.expected_deletes;
   m_simple= m_mark.simple;
   m_has_insert= m_mark.has_insert;
@@ -259,6 +355,7 @@ void DeltaAppender::reset_cycle()
   m_expected_deletes= 0;
   m_boundary= 0;
   m_buffered= 0;
+  m_pushed= 0;
   m_lit_keys.clear();
   m_delete_keys.clear();
   m_key_state.clear();
@@ -270,11 +367,8 @@ void DeltaAppender::reset_cycle()
 
 bool DeltaAppender::insertion_order_kept() const
 {
-  duckdb::Value v;
-  if (!m_con->context->TryGetCurrentSetting("preserve_insertion_order", v) ||
-      v.IsNull())
-    return false;
-  return v.GetValue<bool>();
+  return duckdb::Settings::Get<duckdb::PreserveInsertionOrderSetting>(
+      *m_con->context);
 }
 
 bool DeltaAppender::reusable(TABLE *table, bool use_tmp_table,
@@ -334,6 +428,7 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
     }
 
     m_appender->EndRow();
+    ++m_pushed;
   }
   catch (std::exception &ex)
   {
@@ -441,6 +536,7 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
       m_appender->Append<int64_t>(m_row_count);
       m_appender->Append<int64_t>(trx_no);
       m_appender->EndRow();
+      ++m_pushed;
     }
     note_key(std::move(vals), true);
     m_delete_keys.push_back(std::move(key));

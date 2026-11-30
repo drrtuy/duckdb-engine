@@ -1234,6 +1234,21 @@ void ha_duckdb::raise_pk_bound(const uchar *rec)
   }
 }
 
+duckdb::Connection *
+ha_duckdb::catalog_connection(std::shared_ptr<duckdb::Connection> &fresh)
+{
+  fresh= myduck::DuckdbManager::CreateConnection();
+  if (m_private < 0)
+  {
+    auto r= myduck::duckdb_query(*fresh, "SELECT 1 FROM " + qualified_name() +
+                                             " LIMIT 0");
+    m_private= r->HasError() ? 1 : 0;
+  }
+  if (!m_private)
+    return fresh.get();
+  return &get_duckdb_context(ha_thd())->get_connection();
+}
+
 bool ha_duckdb::pk_above_bound(const uchar *rec)
 {
   if (!pk_bound_usable())
@@ -1242,14 +1257,19 @@ bool ha_duckdb::pk_above_bound(const uchar *rec)
   Pk_bound *bound= pk_bound();
   if (bound->epoch.load() != epoch)
   {
+    if (m_pk_bound_failed)
+      return false;
     Field *f= table->key_info[table->s->primary_key].key_part[0].field;
     std::string col=
         quote_duckdb_identifier(f->field_name.str, f->field_name.length);
     std::string query= "SELECT max(" + col + ") FROM " + qualified_name();
-    auto conn= myduck::DuckdbManager::CreateConnection();
-    auto result= myduck::duckdb_query(*conn, query);
+    std::shared_ptr<duckdb::Connection> fresh;
+    auto result= myduck::duckdb_query(*catalog_connection(fresh), query);
     if (result->HasError() || !result->RowCount())
+    {
+      m_pk_bound_failed= true;
       return false;
+    }
     duckdb::Value m= result->Collection().GetValue(0, 0);
     if (!m.IsNull())
     {
@@ -1580,7 +1600,8 @@ bool ha_duckdb::scan_key_filter(uint keynr, Key_filter *kf)
     kf->collecting= true;
   }
   const KEY *key= table->key_info + keynr;
-  auto conn= myduck::DuckdbManager::CreateConnection();
+  std::shared_ptr<duckdb::Connection> fresh;
+  duckdb::Connection *conn= catalog_connection(fresh);
   std::string t= qualified_name();
   auto count= myduck::duckdb_query(*conn, "SELECT count(*) FROM " + t);
   if (count->HasError() || !count->RowCount())
@@ -1607,7 +1628,10 @@ bool ha_duckdb::scan_key_filter(uint keynr, Key_filter *kf)
   std::unique_ptr<duckdb::QueryResult> result;
   try
   {
-    result= conn->Submit("SELECT " + cols + " FROM " + t);
+    if (m_private)
+      result= conn->Query("SELECT " + cols + " FROM " + t);
+    else
+      result= conn->Submit("SELECT " + cols + " FROM " + t);
   }
   catch (std::exception &)
   {
@@ -2096,6 +2120,8 @@ int ha_duckdb::reset()
   m_bulk_need_check= false;
   m_pending_keys.clear();
   m_checks_needed= -1;
+  m_private= -1;
+  m_pk_bound_failed= false;
   return 0;
 }
 

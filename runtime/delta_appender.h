@@ -109,8 +109,11 @@ private:
     bool has_delete{false};
     size_t lit_keys{0};
     size_t delete_keys{0};
+    uint64_t appender_rows{0};
+    uint64_t pushed{0};
   };
 
+  uint64_t appender_buffered() const;
 
   void generateQuery(std::stringstream &ss, bool delete_flag);
 
@@ -119,6 +122,8 @@ private:
   void reset_cycle();
 
   bool compute_boundary();
+
+  bool has_local_rows();
 
   bool run_query(const std::string &sql, int64_t *count= nullptr);
 
@@ -154,6 +159,7 @@ private:
   int64_t m_expected_deletes{0};
   int64_t m_boundary{0};
   uint64_t m_buffered{0};
+  uint64_t m_pushed{0};
   static const uint64_t direct_boundary_rows= 100000;
   std::string m_def_version;
   std::unordered_map<std::string, KeyState> m_key_state;

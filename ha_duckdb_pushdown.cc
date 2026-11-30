@@ -561,6 +561,7 @@ void ha_duckdb_select_handler::end_interruptible()
 {
   if (interruptible_ctx)
   {
+    interruptible_ctx->stream_open= false;
     interruptible_ctx->end_interruptible();
     interruptible_ctx= nullptr;
   }
@@ -719,6 +720,9 @@ int ha_duckdb_select_handler::next_row()
         report_duckdb_error(thd, query_stream->GetError());
         DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
       }
+      if (auto *ctx= static_cast<myduck::DuckdbThdContext *>(
+              thd_get_ha_data(thd, duckdb_hton)))
+        ctx->stream_open= false;
       DBUG_RETURN(HA_ERR_END_OF_FILE);
     }
 

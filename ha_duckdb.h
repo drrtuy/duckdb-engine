@@ -397,6 +397,8 @@ private:
   void raise_pk_bound(const uchar *rec);
   bool pk_above_bound(const uchar *rec);
   Pk_bound *pk_bound();
+  duckdb::Connection *catalog_connection(
+      std::shared_ptr<duckdb::Connection> &fresh);
   int find_key_row(const std::string &query, bool load_row, bool *found);
   int key_exists(uint keynr, const uchar *rec, bool *exists);
   int check_unique_write(const uchar *rec);
@@ -415,6 +417,8 @@ private:
   signed char m_pk_usable= -1;
   std::vector<Key_filter_txn *> m_key_txns;
   uint64_t m_key_txn_gen= 0;
+  signed char m_private= -1;
+  bool m_pk_bound_failed= false;
   bool m_pk_cached= false;
   longlong m_pk_cached_value= 0;
   uint m_dup_key= MAX_KEY;

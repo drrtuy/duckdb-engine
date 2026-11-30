@@ -298,6 +298,7 @@ duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &err
   auto *ctx= get_thd_context(thd);
   /* Opened after the session setup so a kill cannot fail it. */
   ctx->begin_interruptible();
+  ctx->stream_open= true;
   auto stream= duckdb_stream_mariadb_query(connection, query, error);
   ctx->interrupt_if_killed(thd);
   return stream;
@@ -339,6 +340,7 @@ duckdb_stream_mariadb_query_cached(THD *thd, const std::string &query,
   auto &connection= prepare_thd_connection(thd, true);
   auto *ctx= get_thd_context(thd);
   ctx->begin_interruptible();
+  ctx->stream_open= true;
   auto *statement= ctx->cached_statement(query);
   if (!statement)
   {

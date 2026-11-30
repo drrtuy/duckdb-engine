@@ -109,10 +109,13 @@ public:
     if (m_con->HasActiveTransaction())
       return false;
 
-    auto result= duckdb_query(*m_con, "BEGIN");
-    if (result->HasError())
+    try
     {
-      error_msg= result->GetError();
+      m_con->SetAutoCommit(false);
+    }
+    catch (std::exception &ex)
+    {
+      error_msg= duckdb::ErrorData(ex).Message();
       return true;
     }
     return false;
@@ -127,12 +130,8 @@ public:
     {
       for (auto &h : m_key_hooks)
         h.second->before_commit();
-      auto result= duckdb_query(*m_con, "COMMIT");
-      if (result->HasError())
-      {
-        error_msg= result->GetError().c_str();
+      if (commit_direct(error_msg))
         return true;
-      }
     }
     set_batch_state(BatchState::UNDEFINED);
     end_key_hooks(true);
@@ -145,6 +144,8 @@ public:
   duckdb::PreparedStatement *cached_statement(const std::string &query);
   void drop_cached_statement(const std::string &query);
 
+  bool stream_open= false;
+
   bool duckdb_trans_rollback(std::string &error_msg)
   {
     if (m_appenders)
@@ -156,6 +157,7 @@ public:
     if (!m_con)
       return true;
 
+    stream_open= false;
     stmt_end();
     if (m_con->HasActiveTransaction())
     {
@@ -395,6 +397,7 @@ private:
   }
   std::vector<std::pair<const void *, std::unique_ptr<KeyHook>>> m_key_hooks;
   uint64_t m_key_hook_gen= next_key_hook_generation();
+  bool commit_direct(std::string &error_msg);
   std::shared_ptr<duckdb::Connection> m_con;
   std::mutex m_interrupt_mutex;
   /** The connection a kill interrupts; null outside the window */

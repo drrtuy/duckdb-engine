@@ -31,6 +31,8 @@
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
 #include "mariadb_dialect.h"
+#include "duckdb/main/valid_checker.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #include <vector>
 
@@ -332,6 +334,33 @@ DuckdbThdContext::cached_statement(const std::string &query)
 void DuckdbThdContext::drop_cached_statement(const std::string &query)
 {
   m_stmt_cache.erase(query);
+}
+
+bool DuckdbThdContext::commit_direct(std::string &error_msg)
+{
+  auto &context= *m_con->context;
+  if (stream_open || context.transaction.IsAutoCommit() ||
+      duckdb::ValidChecker::IsInvalidated(context.ActiveTransaction()))
+  {
+    stream_open= false;
+    auto result= duckdb_query(*m_con, "COMMIT");
+    if (result->HasError())
+    {
+      error_msg= result->GetError();
+      return true;
+    }
+    return false;
+  }
+  try
+  {
+    context.transaction.Commit();
+  }
+  catch (std::exception &ex)
+  {
+    error_msg= duckdb::ErrorData(ex).Message();
+    return true;
+  }
+  return false;
 }
 
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
