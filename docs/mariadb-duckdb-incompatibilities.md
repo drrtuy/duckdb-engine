@@ -129,6 +129,24 @@ MariaDB `TIMESTAMP` is an instant and maps to DuckDB `TIMESTAMPTZ`; `DATETIME` i
 
 The session `time_zone` reaches DuckDB in `DuckdbThdContext::config_duckdb_timezone()`: offsets become ICU ids such as `GMT+05:30`, `SYSTEM` becomes the zone the server process uses (`TZ` or `/etc/localtime`) so DST rules hold, and a named zone ICU does not know falls back to its current offset with a warning. Around DST changes a local time can be skipped or occur twice. MariaDB takes the start of a skipped hour and the earlier instant of a repeated one (the later one under `time_zone=SYSTEM`), and compares a TIMESTAMP with a DATETIME, DATE or string as DATETIME, i.e. on the TIMESTAMP's local time. DuckDB's ICU casts resolve local times the other way and compare on instants. For MariaDB sessions, `runtime/duckdb_mariadb_tz.cc` registers an optimizer extension (before DuckDB's own optimizers) that replaces casts to TIMESTAMPTZ with `mariadb_to_timestamptz()` and rewrites such comparisons, `BETWEEN`, `IN` lists and join conditions; against a constant it emits the exact condition on instants, so filters on the TIMESTAMP column are still pushed into the scan. `CONVERT_TZ()` is `mariadb_convert_tz()` with MariaDB zone names. The rules are switched on per session by the `mariadb_tz_rules` DuckDB variable, which `DuckdbThdContext::config_duckdb_timezone()` sets; Quack and other DuckDB sessions keep DuckDB's behaviour.
 
+#### SYSTEM time zone resolution and fallback
+
+For `time_zone=SYSTEM`, `resolve_system_zone()` in `common/duckdb_timezone.cc` attempts to recover an IANA zone name for DuckDB. If `TZ` is set, it resolves that value as a zoneinfo path or a name under `TZDIR` (default `/usr/share/zoneinfo`); an empty `TZ` selects UTC. Otherwise it examines `/etc/localtime`, then `/etc/timezone`. It does not derive the zone from `@@system_time_zone` or identify a copied zoneinfo file by its contents.
+
+When the recovered name is accepted by DuckDB, conversions use that zone's rules for the date being converted, including DST transitions. For example, `Europe/Paris` supplies different offsets for January and July; the current server offset is not used for both dates.
+
+Name resolution can fail, for example, when `/etc/localtime` is a regular copy with no usable `/etc/timezone`, when a required zoneinfo file is missing, or when `TZ` contains a POSIX rule string rather than a resolvable zoneinfo name. These conditions can occur in containers but are not container-specific.
+
+If no name is recovered, `get_system_timezone()` uses the current offset obtained from MariaDB's `my_tz_SYSTEM` and logs the following server Warning:
+
+```text
+DuckDB: cannot resolve the system time zone to a zone name; time_zone=SYSTEM uses the current UTC offset, without daylight saving changes
+```
+
+The resolution result, including failure to recover a name, is cached for the lifetime of the loaded plugin. The fallback offset is calculated when requested, but does not encode historical or future offset changes. A date whose actual offset differs from the selected offset can therefore produce a different result from native MariaDB. An unresolved name does not necessarily mean UTC; the fallback offset can be nonzero.
+
+MariaDB's `SYSTEM` conversions can still work correctly through libc even when the plugin cannot recover an IANA name, for example with a copied `/etc/localtime`. To retain date-dependent rules in DuckDB, provide a resolvable zone name through the server process's `TZ`, or configure `/etc/localtime` and `/etc/timezone` consistently with the actual system zone before starting the server. Changing the log level or suppressing this message in MTR does not change conversion semantics.
+
 Limits: the rewrite does not run when DuckDB's optimizer or its `extension` optimizer is disabled (`duckdb_disabled_optimizers`); DuckDB folds a cast of a pure constant such as `TIMESTAMP '...'::TIMESTAMPTZ` before the rewrite (MariaDB SQL cannot express that cast); casts inside lambda bodies and the column conversion of `ALTER TABLE ... MODIFY` from DATETIME to TIMESTAMP keep DuckDB's rules; zone data comes from DuckDB's ICU copy, which can differ from the server's time zone tables.
 
 Rows written by the batch appender before this change hold wall-clock time instead of the instant, and read back shifted by the writer's offset.
