@@ -1141,19 +1141,19 @@ SELECT @v:=1, COUNT(*), SUM(u), SUM(a) FROM sk;
 # DuckDB access paths
 EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ka) WHERE a = 5;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	sk	ref	ka	ka	5	const	10	
+1	SIMPLE	sk	ref	ka	ka	5	const	78	
 EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ks) WHERE s = 'ABC3';
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	sk	ref	ks	ks	83	const	10	Using where
+1	SIMPLE	sk	ref	ks	ks	83	const	75	Using where
 EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (kd) WHERE d BETWEEN '2021-03-02' AND '2021-03-04';
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	sk	range	kd	kd	4	NULL	10	Using where
+1	SIMPLE	sk	range	kd	kd	4	NULL	1000	Using where
 EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ka) WHERE a = 5 OR a IS NULL;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	sk	ref_or_null	ka	ka	5	const	10	Using where
+1	SIMPLE	sk	ref_or_null	ka	ka	5	const	156	Using where
 EXPLAIN UPDATE sk SET u = u + 1 WHERE a = 7;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	sk	range	ka,kas	ka	5	NULL	10	Using where
+1	SIMPLE	sk	range	ka,kas	ka	5	NULL	78	Using where
 # A table without a primary key offers no index reads
 CREATE TABLE nopk (a INT, KEY ka (a)) ENGINE=DuckDB;
 INSERT INTO nopk VALUES (1), (2), (2), (NULL);

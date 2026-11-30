@@ -1,0 +1,112 @@
+SET @saved_dml_in_batch = @@GLOBAL.duckdb_dml_in_batch;
+SET SESSION max_recursive_iterations = 10000;
+SET @saved_require_pk = @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key = OFF;
+SET GLOBAL duckdb_dml_in_batch = ON;
+# engine InnoDB
+CREATE TABLE src (id INT NOT NULL, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO src WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 3000) SELECT n, n * 3, n % 7, CONCAT('c', n) FROM s;
+CREATE TABLE a (PRIMARY KEY (id), UNIQUE KEY uu (u)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+CREATE TABLE b (id INT NOT NULL PRIMARY KEY, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO b SELECT * FROM src;
+ALTER TABLE b ENGINE=InnoDB;
+ALTER TABLE b ADD UNIQUE KEY uk (k), ALGORITHM=COPY;
+ERROR 23000: Duplicate entry '4' for key 'uk'
+ALTER TABLE b ADD UNIQUE KEY uc (c), ADD KEY kk (k), ALGORITHM=COPY;
+INSERT INTO src VALUES (3001, 3, 1, 'c3001');
+CREATE TABLE d (PRIMARY KEY (id), UNIQUE KEY uu (u)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+ERROR 23000: Duplicate entry '3' for key 'uu'
+INSERT INTO src VALUES (3000, 9003, 1, 'c3002');
+CREATE TABLE d (PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+ERROR 23000: Duplicate entry '3000' for key 'PRIMARY'
+CREATE TABLE e (id INT NOT NULL, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO e SELECT * FROM src;
+ALTER TABLE e ENGINE=InnoDB;
+ALTER TABLE e ADD PRIMARY KEY (id), ALGORITHM=COPY;
+ERROR 23000: Duplicate entry '3000' for key 'PRIMARY'
+ALTER TABLE e ADD PRIMARY KEY (id, u), ALGORITHM=COPY;
+INSERT INTO a VALUES (5, 1, 1, 'x');
+ERROR 23000: Duplicate entry '5' for key 'PRIMARY'
+INSERT INTO b VALUES (5000, 1, 1, 'c17');
+ERROR 23000: Duplicate entry 'c17' for key 'uc'
+INSERT INTO b VALUES (5000, 1, 1, 'c5000');
+SELECT count(*), sum(id), sum(u) FROM a;
+count(*)	sum(id)	sum(u)
+3000	4501500	13504500
+SELECT count(*), sum(id), sum(u) FROM b;
+count(*)	sum(id)	sum(u)
+3001	4506500	13504501
+SELECT count(*), sum(id), sum(u) FROM e;
+count(*)	sum(id)	sum(u)
+3002	4507501	13513506
+SHOW CREATE TABLE b;
+Table	Create Table
+b	CREATE TABLE `b` (
+  `id` int(11) NOT NULL,
+  `u` int(11) NOT NULL,
+  `k` int(11) NOT NULL,
+  `c` varchar(10) NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uc` (`c`),
+  KEY `kk` (`k`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE src, a, b, e;
+# engine DuckDB
+CREATE TABLE src (id INT NOT NULL, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO src WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 3000) SELECT n, n * 3, n % 7, CONCAT('c', n) FROM s;
+CREATE TABLE a (PRIMARY KEY (id), UNIQUE KEY uu (u)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+CREATE TABLE b (id INT NOT NULL PRIMARY KEY, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO b SELECT * FROM src;
+ALTER TABLE b ENGINE=DuckDB;
+ALTER TABLE b ADD UNIQUE KEY uk (k), ALGORITHM=COPY;
+ERROR 23000: Duplicate entry '1' for key 'uk'
+ALTER TABLE b ADD UNIQUE KEY uc (c), ADD KEY kk (k), ALGORITHM=COPY;
+INSERT INTO src VALUES (3001, 3, 1, 'c3001');
+CREATE TABLE d (PRIMARY KEY (id), UNIQUE KEY uu (u)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+ERROR 23000: Duplicate entry '3' for key 'uu'
+INSERT INTO src VALUES (3000, 9003, 1, 'c3002');
+CREATE TABLE d (PRIMARY KEY (id)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+ERROR 23000: Duplicate entry '3000' for key 'PRIMARY'
+CREATE TABLE e (id INT NOT NULL, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO e SELECT * FROM src;
+ALTER TABLE e ENGINE=DuckDB;
+ALTER TABLE e ADD PRIMARY KEY (id), ALGORITHM=COPY;
+ERROR 23000: Duplicate entry '3000' for key 'PRIMARY'
+ALTER TABLE e ADD PRIMARY KEY (id, u), ALGORITHM=COPY;
+INSERT INTO a VALUES (5, 1, 1, 'x');
+ERROR 23000: Duplicate entry '5' for key 'PRIMARY'
+INSERT INTO b VALUES (5000, 1, 1, 'c17');
+ERROR 23000: Duplicate entry 'c17' for key 'uc'
+INSERT INTO b VALUES (5000, 1, 1, 'c5000');
+SELECT count(*), sum(id), sum(u) FROM a;
+count(*)	sum(id)	sum(u)
+3000	4501500	13504500
+SELECT count(*), sum(id), sum(u) FROM b;
+count(*)	sum(id)	sum(u)
+3001	4506500	13504501
+SELECT count(*), sum(id), sum(u) FROM e;
+count(*)	sum(id)	sum(u)
+3002	4507501	13513506
+SHOW CREATE TABLE b;
+Table	Create Table
+b	CREATE TABLE `b` (
+  `id` int(11) NOT NULL,
+  `u` int(11) NOT NULL,
+  `k` int(11) NOT NULL,
+  `c` varchar(10) NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uc` (`c`),
+  KEY `kk` (`k`)
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE src, a, b, e;
+SET GLOBAL duckdb_dml_in_batch = @saved_dml_in_batch;
+SET GLOBAL duckdb_require_primary_key = @saved_require_pk;
+# failed copy ALTERs leave no DuckDB tmp table behind
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '#sql%'");
+run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '#sql%'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+

@@ -233,18 +233,18 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	customer	const	PRIMARY,idx_customer_name	PRIMARY	12	const,const,const	1	
 EXPLAIN SELECT @v:=1, c_id FROM customer WHERE c_w_id = 1 AND c_d_id = 3 AND c_last = 'barbarable';
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	customer	ref	PRIMARY,idx_customer_name	PRIMARY	8	const,const	10	Using where
+1	SIMPLE	customer	ref	PRIMARY,idx_customer_name	PRIMARY	8	const,const	27	Using where
 EXPLAIN SELECT @v:=1, ol_i_id FROM order_line WHERE ol_o_id = 13 AND ol_d_id = 4 AND ol_w_id = 1;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	order_line	ref	PRIMARY	PRIMARY	12	const,const,const	10	
+1	SIMPLE	order_line	ref	PRIMARY	PRIMARY	12	const,const,const	7	
 EXPLAIN UPDATE stock SET s_quantity = s_quantity - 5 WHERE s_i_id = 77 AND s_w_id = 2;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	stock	range	PRIMARY	PRIMARY	8	NULL	1	Using where
 SET join_cache_level = 6;
 EXPLAIN SELECT @v:=1, COUNT(DISTINCT (s_i_id)) FROM order_line STRAIGHT_JOIN stock FORCE INDEX (PRIMARY) ON s_w_id = ol_w_id AND s_i_id = ol_i_id WHERE ol_w_id = 2 AND ol_d_id = 7 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_quantity < 50;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	order_line	range	PRIMARY	PRIMARY	12	NULL	10	Using where
-1	SIMPLE	stock	eq_ref	PRIMARY	PRIMARY	8	const,key_d.order_line.ol_i_id	1	Using where; Using join buffer (flat, BKA join)
+1	SIMPLE	order_line	range	PRIMARY	PRIMARY	12	NULL	68	Using where
+1	SIMPLE	stock	eq_ref	PRIMARY	PRIMARY	8	const,key_d.order_line.ol_i_id	1	Using where
 SET join_cache_level = DEFAULT;
 USE test;
 DROP DATABASE key_i;

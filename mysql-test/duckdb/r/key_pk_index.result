@@ -1,0 +1,579 @@
+#
+# DuckDB tables keep a DuckDB index on a primary key of integer, DATE
+# or DECIMAL columns, named <table>__mdb_pk, and on NOT NULL secondary
+# keys of these types, named <table>__mdb_k_<key>. The indexes follow
+# renames and ALTER TABLE, and are dropped when a key no longer
+# qualifies. Data and key lookups are compared with InnoDB.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+# ===== InnoDB =====
+USE key_i;
+CREATE TABLE t (id INT PRIMARY KEY, v INT, w VARCHAR(10)) ENGINE=InnoDB;
+INSERT INTO t SELECT seq, seq * 10, CONCAT('w', seq) FROM seq_1_to_50;
+ALTER TABLE t ADD COLUMN x INT;
+ALTER TABLE t DROP COLUMN w;
+ALTER TABLE t CHANGE v v2 INT;
+ALTER TABLE t CHANGE id id2 INT NOT NULL;
+ALTER TABLE t MODIFY id2 BIGINT NOT NULL;
+SELECT @v:=1, id2, v2, x FROM t WHERE id2 = 7;
+@v:=1	id2	v2	x
+1	7	70	NULL
+RENAME TABLE t TO t2;
+ALTER TABLE t2 RENAME TO t3, ADD COLUMN y INT;
+ALTER TABLE t3 MODIFY v2 INT NOT NULL FIRST;
+SELECT @v:=1, id2, v2, x, y FROM t3 WHERE id2 = 8;
+@v:=1	id2	v2	x	y
+1	8	80	NULL	NULL
+UPDATE t3 SET id2 = id2 + 100 WHERE id2 <= 5;
+DELETE FROM t3 WHERE id2 = 9;
+SELECT @v:=1, id2, v2 FROM t3 WHERE id2 = 103;
+@v:=1	id2	v2
+1	103	30
+SELECT @v:=1, id2, v2 FROM t3 WHERE id2 = 3;
+@v:=1	id2	v2
+SELECT @v:=1, id2, v2 FROM t3 WHERE id2 = 9;
+@v:=1	id2	v2
+SELECT COUNT(*), SUM(id2), SUM(v2) FROM t3;
+COUNT(*)	SUM(id2)	SUM(v2)
+49	1766	12660
+TRUNCATE TABLE t3;
+INSERT INTO t3 (id2, v2, x) VALUES (5, 50, 500), (6, 60, 600);
+SELECT @v:=1, id2, v2, x FROM t3 WHERE id2 = 6;
+@v:=1	id2	v2	x
+1	6	60	600
+CREATE TABLE u (id BIGINT UNSIGNED PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO u VALUES (0, 1), (9223372036854775807, 2), (9223372036854775808, 3), (18446744073709551615, 4);
+CREATE TABLE ti (id TINYINT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO ti VALUES (-128, 1), (0, 2), (127, 3);
+CREATE TABLE c (a INT, b INT, v INT, PRIMARY KEY (a, b)) ENGINE=InnoDB;
+CREATE TABLE s (s VARCHAR(10) PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE l LIKE u;
+INSERT INTO l SELECT * FROM u;
+CREATE TABLE sel (PRIMARY KEY (id)) ENGINE=InnoDB SELECT * FROM u;
+SELECT @v:=1, id, v FROM u WHERE id = 18446744073709551615;
+@v:=1	id	v
+1	18446744073709551615	4
+SELECT @v:=1, id, v FROM u WHERE id = 9223372036854775808;
+@v:=1	id	v
+1	9223372036854775808	3
+SELECT @v:=1, id, v FROM l WHERE id = 9223372036854775807;
+@v:=1	id	v
+1	9223372036854775807	2
+SELECT @v:=1, id, v FROM sel WHERE id = 0;
+@v:=1	id	v
+1	0	1
+SELECT @v:=1, id, v FROM ti WHERE id = -128;
+@v:=1	id	v
+1	-128	1
+SELECT @v:=1, id, v FROM ti WHERE id = 127;
+@v:=1	id	v
+1	127	3
+CREATE TABLE off1 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO off1 VALUES (1, 1), (2, 2);
+ALTER TABLE off1 ADD COLUMN q INT;
+ALTER TABLE off1 ADD COLUMN q2 INT;
+SELECT @v:=1, id, v, q, q2 FROM off1 WHERE id = 2;
+@v:=1	id	v	q	q2
+1	2	2	NULL	NULL
+CREATE TABLE sk (id INT PRIMARY KEY, a INT NOT NULL, b DATE NOT NULL, c INT, s VARCHAR(10) NOT NULL, KEY ka (a, b), KEY kc (c), UNIQUE KEY us (s), UNIQUE KEY ub (b, id)) ENGINE=InnoDB;
+INSERT INTO sk SELECT seq, seq % 7, '2020-01-01' + INTERVAL seq DAY, seq, CONCAT('s', seq) FROM seq_1_to_40;
+ALTER TABLE sk ADD KEY kid (id, a);
+ALTER TABLE sk DROP KEY ka;
+ALTER TABLE sk RENAME KEY ub TO ub2;
+ALTER TABLE sk MODIFY c INT NOT NULL;
+ALTER TABLE sk MODIFY a INT NULL;
+RENAME TABLE sk TO sk2;
+ALTER TABLE sk2 ADD COLUMN z INT;
+CREATE TABLE sk3 (id INT PRIMARY KEY, a INT NOT NULL, KEY ka (a)) ENGINE=InnoDB;
+INSERT INTO sk3 VALUES (1, 5), (2, 5), (3, 6);
+ALTER TABLE sk3 FORCE;
+SELECT @v:=1, id, c FROM sk2 FORCE INDEX (kc) WHERE c = 17;
+@v:=1	id	c
+1	17	17
+SELECT @v:=1, id, b FROM sk2 FORCE INDEX (ub2) WHERE b = '2020-01-20';
+@v:=1	id	b
+1	19	2020-01-20
+SELECT @v:=1, id FROM sk3 FORCE INDEX (ka) WHERE a = 5 ORDER BY id;
+@v:=1	id
+1	1
+1	2
+UPDATE sk2 SET c = 1017 WHERE id = 17;
+SELECT @v:=1, id, c FROM sk2 FORCE INDEX (kc) WHERE c = 1017;
+@v:=1	id	c
+1	17	1017
+SELECT @v:=1, id, c FROM sk2 FORCE INDEX (kc) WHERE c = 17;
+@v:=1	id	c
+DROP TABLE sk2, sk3;
+SET GLOBAL duckdb_require_primary_key = OFF;
+UPDATE t3 SET x = id2 * 3;
+ALTER TABLE t3 DROP PRIMARY KEY;
+ALTER TABLE t3 ADD PRIMARY KEY (x);
+SELECT @v:=1, id2, v2, x FROM t3 WHERE x = 18;
+@v:=1	id2	v2	x
+1	6	60	18
+ALTER TABLE t3 DROP PRIMARY KEY, ADD PRIMARY KEY (v2, x);
+ALTER TABLE t3 DROP PRIMARY KEY, ADD PRIMARY KEY (id2);
+ALTER TABLE t3 MODIFY id2 VARCHAR(20) NOT NULL;
+ALTER TABLE t3 MODIFY id2 INT NOT NULL;
+SELECT @v:=1, id2, v2, x FROM t3 WHERE id2 = 5;
+@v:=1	id2	v2	x
+1	5	50	15
+CREATE TABLE dc (a INT, id INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO dc VALUES (1, 10, 100), (2, 20, 200);
+ALTER TABLE dc DROP COLUMN id;
+ALTER TABLE dc ADD COLUMN id2 INT NOT NULL DEFAULT 0, ADD PRIMARY KEY (a);
+SELECT @v:=1, dc.* FROM dc WHERE a = 2;
+@v:=1	a	b	id2
+1	2	200	0
+SELECT * FROM dc ORDER BY a;
+a	b	id2
+1	100	0
+2	200	0
+DROP TABLE dc;
+SET GLOBAL duckdb_require_primary_key = ON;
+SELECT * FROM t3 ORDER BY id2;
+v2	id2	x	y
+50	5	15	NULL
+60	6	18	NULL
+DROP TABLE t3, u, ti, c, s, l, sel, off1;
+# ===== DuckDB =====
+USE key_d;
+CREATE TABLE t (id INT PRIMARY KEY, v INT, w VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO t SELECT seq, seq * 10, CONCAT('w', seq) FROM seq_1_to_50;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 1]
+t	t__mdb_pk	[id]
+
+
+ALTER TABLE t ADD COLUMN x INT;
+ALTER TABLE t DROP COLUMN w;
+ALTER TABLE t CHANGE v v2 INT;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 1]
+t	t__mdb_pk	[id]
+
+
+ALTER TABLE t CHANGE id id2 INT NOT NULL;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 1]
+t	t__mdb_pk	[id2]
+
+
+ALTER TABLE t MODIFY id2 BIGINT NOT NULL;
+SELECT @v:=1, id2, v2, x FROM t WHERE id2 = 7;
+@v:=1	id2	v2	x
+1	7	70	NULL
+RENAME TABLE t TO t2;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 1]
+t2	t2__mdb_pk	[id2]
+
+
+ALTER TABLE t2 RENAME TO t3, ADD COLUMN y INT;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 1]
+t3	t3__mdb_pk	[id2]
+
+
+ALTER TABLE t3 MODIFY v2 INT NOT NULL FIRST;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 1]
+t3	t3__mdb_pk	[id2]
+
+
+SELECT @v:=1, id2, v2, x, y FROM t3 WHERE id2 = 8;
+@v:=1	id2	v2	x	y
+1	8	80	NULL	NULL
+UPDATE t3 SET id2 = id2 + 100 WHERE id2 <= 5;
+DELETE FROM t3 WHERE id2 = 9;
+SELECT @v:=1, id2, v2 FROM t3 WHERE id2 = 103;
+@v:=1	id2	v2
+1	103	30
+SELECT @v:=1, id2, v2 FROM t3 WHERE id2 = 3;
+@v:=1	id2	v2
+SELECT @v:=1, id2, v2 FROM t3 WHERE id2 = 9;
+@v:=1	id2	v2
+SELECT COUNT(*), SUM(id2), SUM(v2) FROM t3;
+COUNT(*)	SUM(id2)	SUM(v2)
+49	1766	12660
+TRUNCATE TABLE t3;
+INSERT INTO t3 (id2, v2, x) VALUES (5, 50, 500), (6, 60, 600);
+SELECT @v:=1, id2, v2, x FROM t3 WHERE id2 = 6;
+@v:=1	id2	v2	x
+1	6	60	600
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 1]
+t3	t3__mdb_pk	[id2]
+
+
+CREATE TABLE u (id BIGINT UNSIGNED PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO u VALUES (0, 1), (9223372036854775807, 2), (9223372036854775808, 3), (18446744073709551615, 4);
+CREATE TABLE ti (id TINYINT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO ti VALUES (-128, 1), (0, 2), (127, 3);
+CREATE TABLE c (a INT, b INT, v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+CREATE TABLE s (s VARCHAR(10) PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE l LIKE u;
+INSERT INTO l SELECT * FROM u;
+CREATE TABLE sel (PRIMARY KEY (id)) ENGINE=DuckDB SELECT * FROM u;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 6]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+SELECT @v:=1, id, v FROM u WHERE id = 18446744073709551615;
+@v:=1	id	v
+1	18446744073709551615	4
+SELECT @v:=1, id, v FROM u WHERE id = 9223372036854775808;
+@v:=1	id	v
+1	9223372036854775808	3
+SELECT @v:=1, id, v FROM l WHERE id = 9223372036854775807;
+@v:=1	id	v
+1	9223372036854775807	2
+SELECT @v:=1, id, v FROM sel WHERE id = 0;
+@v:=1	id	v
+1	0	1
+SELECT @v:=1, id, v FROM ti WHERE id = -128;
+@v:=1	id	v
+1	-128	1
+SELECT @v:=1, id, v FROM ti WHERE id = 127;
+@v:=1	id	v
+1	127	3
+CREATE TABLE off1 (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO off1 VALUES (1, 1), (2, 2);
+ALTER TABLE off1 ADD COLUMN q INT;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 7]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE off1 ADD COLUMN q2 INT;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 7]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+SELECT @v:=1, id, v, q, q2 FROM off1 WHERE id = 2;
+@v:=1	id	v	q	q2
+1	2	2	NULL	NULL
+CREATE TABLE sk (id INT PRIMARY KEY, a INT NOT NULL, b DATE NOT NULL, c INT, s VARCHAR(10) NOT NULL, KEY ka (a, b), KEY kc (c), UNIQUE KEY us (s), UNIQUE KEY ub (b, id)) ENGINE=DuckDB;
+INSERT INTO sk SELECT seq, seq % 7, '2020-01-01' + INTERVAL seq DAY, seq, CONCAT('s', seq) FROM seq_1_to_40;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 10]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+sk	sk__mdb_k_ka	[a, b]
+sk	sk__mdb_k_ub	[b, id]
+sk	sk__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE sk ADD KEY kid (id, a);
+ALTER TABLE sk DROP KEY ka;
+ALTER TABLE sk RENAME KEY ub TO ub2;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 10]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+sk	sk__mdb_k_kid	[id, a]
+sk	sk__mdb_k_ub2	[b, id]
+sk	sk__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE sk MODIFY c INT NOT NULL;
+ALTER TABLE sk MODIFY a INT NULL;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 10]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+sk	sk__mdb_k_kc	[c]
+sk	sk__mdb_k_ub2	[b, id]
+sk	sk__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+RENAME TABLE sk TO sk2;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 10]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+sk2	sk2__mdb_k_kc	[c]
+sk2	sk2__mdb_k_ub2	[b, id]
+sk2	sk2__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE sk2 ADD COLUMN z INT;
+CREATE TABLE sk3 (id INT PRIMARY KEY, a INT NOT NULL, KEY ka (a)) ENGINE=DuckDB;
+INSERT INTO sk3 VALUES (1, 5), (2, 5), (3, 6);
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 12]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+sk2	sk2__mdb_k_kc	[c]
+sk2	sk2__mdb_k_ub2	[b, id]
+sk2	sk2__mdb_pk	[id]
+sk3	sk3__mdb_k_ka	[a]
+sk3	sk3__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE sk3 FORCE;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 12]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+sk2	sk2__mdb_k_kc	[c]
+sk2	sk2__mdb_k_ub2	[b, id]
+sk2	sk2__mdb_pk	[id]
+sk3	sk3__mdb_k_ka	[a]
+sk3	sk3__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+SELECT @v:=1, id, c FROM sk2 FORCE INDEX (kc) WHERE c = 17;
+@v:=1	id	c
+1	17	17
+SELECT @v:=1, id, b FROM sk2 FORCE INDEX (ub2) WHERE b = '2020-01-20';
+@v:=1	id	b
+1	19	2020-01-20
+SELECT @v:=1, id FROM sk3 FORCE INDEX (ka) WHERE a = 5 ORDER BY id;
+@v:=1	id
+1	1
+1	2
+UPDATE sk2 SET c = 1017 WHERE id = 17;
+SELECT @v:=1, id, c FROM sk2 FORCE INDEX (kc) WHERE c = 1017;
+@v:=1	id	c
+1	17	1017
+SELECT @v:=1, id, c FROM sk2 FORCE INDEX (kc) WHERE c = 17;
+@v:=1	id	c
+DROP TABLE sk2, sk3;
+SET GLOBAL duckdb_require_primary_key = OFF;
+UPDATE t3 SET x = id2 * 3;
+ALTER TABLE t3 DROP PRIMARY KEY;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 6]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE t3 ADD PRIMARY KEY (x);
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 7]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[x]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+SELECT @v:=1, id2, v2, x FROM t3 WHERE x = 18;
+@v:=1	id2	v2	x
+1	6	60	18
+ALTER TABLE t3 DROP PRIMARY KEY, ADD PRIMARY KEY (v2, x);
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 7]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[v2, x]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE t3 DROP PRIMARY KEY, ADD PRIMARY KEY (id2);
+ALTER TABLE t3 MODIFY id2 VARCHAR(20) NOT NULL;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 6]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE t3 MODIFY id2 INT NOT NULL;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 7]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+SELECT @v:=1, id2, v2, x FROM t3 WHERE id2 = 5;
+@v:=1	id2	v2	x
+1	5	50	15
+CREATE TABLE dc (a INT, id INT PRIMARY KEY, b INT) ENGINE=DuckDB;
+INSERT INTO dc VALUES (1, 10, 100), (2, 20, 200);
+ALTER TABLE dc DROP COLUMN id;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 7]
+c	c__mdb_pk	[a, b]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+ALTER TABLE dc ADD COLUMN id2 INT NOT NULL DEFAULT 0, ADD PRIMARY KEY (a);
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 8]
+c	c__mdb_pk	[a, b]
+dc	dc__mdb_pk	[a]
+l	l__mdb_pk	[id]
+off1	off1__mdb_pk	[id]
+sel	sel__mdb_pk	[id]
+t3	t3__mdb_pk	[id2]
+ti	ti__mdb_pk	[id]
+u	u__mdb_pk	[id]
+
+
+SELECT @v:=1, dc.* FROM dc WHERE a = 2;
+@v:=1	a	b	id2
+1	2	200	0
+SELECT * FROM dc ORDER BY a;
+a	b	id2
+1	100	0
+2	200	0
+DROP TABLE dc;
+SET GLOBAL duckdb_require_primary_key = ON;
+SELECT * FROM t3 ORDER BY id2;
+v2	id2	x	y
+50	5	15	NULL
+60	6	18	NULL
+DROP TABLE t3, u, ti, c, s, l, sel, off1;
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 0]
+
+
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

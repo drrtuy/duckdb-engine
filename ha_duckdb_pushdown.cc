@@ -34,6 +34,8 @@
 #include "cross_engine_scan.h"
 #include "duckdb_config.h"
 #include "duckdb_log.h"
+#include "ha_duckdb.h"
+#include <algorithm>
 
 extern handlerton *duckdb_hton;
 
@@ -342,6 +344,88 @@ static bool has_unsupported_insert_select_clauses(THD *thd)
          (thd->lex->duplicates == DUP_UPDATE || thd->lex->has_returning());
 }
 
+static Field *eq_const_field(Item *cond, TABLE *table)
+{
+  if (cond->type() != Item::FUNC_ITEM ||
+      static_cast<Item_func *>(cond)->functype() != Item_func::EQ_FUNC)
+    return nullptr;
+  Item **args= static_cast<Item_func *>(cond)->arguments();
+  for (int i= 0; i < 2; i++)
+  {
+    Item *f= args[i]->real_item();
+    Item *v= args[1 - i];
+    if (f->type() != Item::FIELD_ITEM || !v->const_item() ||
+        v->with_subquery())
+      continue;
+    Field *field= static_cast<Item_field *>(f)->field;
+    Item_result ft= field->cmp_type(), vt= v->cmp_type();
+    if (field->table == table &&
+        (ft == vt || (ft == DECIMAL_RESULT && vt == INT_RESULT) ||
+         (ft == TIME_RESULT && vt == STRING_RESULT)))
+      return field;
+  }
+  return nullptr;
+}
+
+static bool is_index_lookup_select(THD *thd, SELECT_LEX *sel_lex,
+                                   SELECT_LEX_UNIT *sel_unit)
+{
+  if (thd->lex->sql_command != SQLCOM_SELECT || sel_unit ||
+      sel_lex->master_unit()->outer_select() ||
+      sel_lex->master_unit()->first_select() != sel_lex ||
+      sel_lex->next_select() || sel_lex->first_inner_unit() ||
+      sel_lex->have_window_funcs() || sel_lex->group_list.elements ||
+      sel_lex->having || (sel_lex->options & SELECT_DISTINCT) ||
+      sel_lex->select_lock != SELECT_LEX::NONE || !sel_lex->where)
+    return false;
+  TABLE_LIST *tl= thd->lex->query_tables;
+  if (!tl || tl->next_global || tl->derived || !tl->table ||
+      tl->table->file->ht != duckdb_hton)
+    return false;
+  TABLE *table= tl->table;
+  std::vector<Field *> eq;
+  Item *where= sel_lex->where;
+  if (Field *f= eq_const_field(where, table))
+    eq.push_back(f);
+  else if (where->type() == Item::COND_ITEM &&
+           static_cast<Item_cond *>(where)->functype() ==
+               Item_func::COND_AND_FUNC)
+  {
+    List_iterator<Item> it(*static_cast<Item_cond *>(where)->argument_list());
+    while (Item *c= it++)
+      if (Field *f= eq_const_field(c, table))
+        eq.push_back(f);
+  }
+  if (eq.empty())
+    return false;
+  bool stats_read= false;
+  for (uint k= 0; k < table->s->keys; k++)
+  {
+    if (!myduck::key_has_index(table, k))
+      continue;
+    KEY *key= table->key_info + k;
+    uint n= 0;
+    while (n < key->user_defined_key_parts &&
+           std::find(eq.begin(), eq.end(), key->key_part[n].field) != eq.end())
+      n++;
+    if (!n)
+      continue;
+    if (n == key->user_defined_key_parts)
+      return true;
+    if (!key->rec_per_key)
+      continue;
+    if (!key->rec_per_key[n - 1] && !stats_read)
+    {
+      table->file->info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK);
+      stats_read= true;
+    }
+    ulong rpk= key->rec_per_key[n - 1];
+    if (rpk && rpk <= STANDARD_VECTOR_SIZE)
+      return true;
+  }
+  return false;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -378,6 +462,10 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
   if (sel_lex->uncacheable & UNCACHEABLE_SIDEEFFECT)
     return nullptr;
 
+  if (is_index_lookup_select(thd, sel_lex, sel_unit))
+    return nullptr;
+
+  myduck::count_select_pushdown();
   auto *handler=
       new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
   if (!external_tables.empty())

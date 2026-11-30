@@ -1,0 +1,31 @@
+--source ../include/have_duckdb.inc
+
+#
+# The pushed-down query text turns a JOIN without ON or USING into
+# CROSS JOIN. The search for ON stopped at GROUP BY inside a derived table,
+# so JOIN (SELECT ... GROUP BY ...) d ON ... became CROSS JOIN ... ON and
+# DuckDB failed with a syntax error. Results must match InnoDB.
+#
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine $engine
+  eval CREATE TABLE w (w_id INT NOT NULL PRIMARY KEY, w_ytd DECIMAL(12,2) NOT NULL, w_name VARCHAR(20) NOT NULL) ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  eval CREATE TABLE d (d_w_id INT NOT NULL, d_id INT NOT NULL, d_ytd DECIMAL(12,2) NOT NULL, PRIMARY KEY (d_w_id, d_id)) ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  INSERT INTO w VALUES (1, 30.00, 'a ON b'), (2, 25.00, 'c'), (3, 5.00, 'd');
+  INSERT INTO d VALUES (1, 1, 10), (1, 2, 20), (2, 1, 20), (3, 1, 5);
+  SELECT COUNT(*) FROM w JOIN (SELECT d_w_id, SUM(d_ytd) s FROM d GROUP BY d_w_id) x ON x.d_w_id = w.w_id WHERE w.w_ytd <> x.s;
+  SELECT w.w_id, x.s FROM w JOIN (SELECT d_w_id, SUM(d_ytd) s FROM d GROUP BY d_w_id HAVING SUM(d_ytd) > 6) x ON (x.d_w_id = w.w_id) ORDER BY w.w_id;
+  SELECT w.w_id, x.n FROM w JOIN (SELECT d_w_id AS w_id, COUNT(*) n FROM d GROUP BY d_w_id) x USING (w_id) ORDER BY w.w_id;
+  SELECT COUNT(*) FROM w JOIN (SELECT d_w_id, MAX(d_id) m FROM d GROUP BY d_w_id ORDER BY d_w_id) x WHERE x.d_w_id <= 2;
+  SELECT w.w_id FROM w JOIN d region WHERE w.w_name = 'a ON b' AND region.d_id = 2;
+  SELECT w.w_id, y.c FROM w JOIN (SELECT d1.d_w_id, COUNT(*) c FROM d d1 JOIN d d2 WHERE d1.d_w_id = d2.d_w_id GROUP BY d1.d_w_id) y ON y.d_w_id = w.w_id ORDER BY w.w_id;
+  DROP TABLE w, d;
+  --inc $run
+}

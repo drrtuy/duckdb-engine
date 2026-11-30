@@ -1,0 +1,447 @@
+#
+# Handler key reads on multi-column keys go through the DuckDB index:
+# exact keys, equal prefixes and a range on the next key part, on
+# integer, DATE and DECIMAL parts, primary and NOT NULL secondary
+# keys. Own changes and the snapshot of an open transaction must match
+# a SELECT. Compared with InnoDB.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE ol (w INT NOT NULL, d TINYINT NOT NULL, o INT NOT NULL, n SMALLINT NOT NULL, i INT NOT NULL, amt DECIMAL(6,2), PRIMARY KEY (w, d, o, n)) ENGINE=InnoDB;
+INSERT INTO ol SELECT 1 + s.seq % 3, 1 + (s.seq div 3) % 4, s.seq div 12, n.seq, (s.seq * 37 + n.seq) % 5000 + 1, (s.seq * n.seq) % 1000 / 10 FROM seq_0_to_5999 s, seq_1_to_4 n WHERE n.seq <= 1 + s.seq % 4;
+CREATE TABLE st (w INT NOT NULL, i INT UNSIGNED NOT NULL, q INT, PRIMARY KEY (w, i)) ENGINE=InnoDB;
+INSERT INTO st SELECT w.seq, i.seq, (w.seq * 7 + i.seq * 13) % 100 FROM seq_1_to_3 w, seq_1_to_5000 i;
+INSERT INTO st VALUES (-5, 0, 1), (-5, 4294967295, 2), (2147483647, 7, 3);
+CREATE TABLE ord (w INT NOT NULL, d INT NOT NULL, id INT NOT NULL, c INT NOT NULL, q2 INT, dt DATE NOT NULL, PRIMARY KEY (w, d, id), KEY kc (w, d, c, id), KEY kq (q2)) ENGINE=InnoDB;
+INSERT INTO ord SELECT 1 + seq % 2, 1 + (seq div 2) % 5, seq, (seq * 11) % 300, IF(seq % 3 = 0, NULL, seq % 50), '2021-01-01' + INTERVAL seq % 400 DAY FROM seq_1_to_4000;
+CREATE TABLE dk (d DATE NOT NULL, x DECIMAL(10,2) NOT NULL, v INT, PRIMARY KEY (d, x)) ENGINE=InnoDB;
+INSERT INTO dk SELECT '2020-01-01' + INTERVAL seq % 60 DAY, (seq % 7) - 3.25, seq FROM seq_1_to_420;
+USE key_d;
+CREATE TABLE ol (w INT NOT NULL, d TINYINT NOT NULL, o INT NOT NULL, n SMALLINT NOT NULL, i INT NOT NULL, amt DECIMAL(6,2), PRIMARY KEY (w, d, o, n)) ENGINE=DuckDB;
+INSERT INTO ol SELECT 1 + s.seq % 3, 1 + (s.seq div 3) % 4, s.seq div 12, n.seq, (s.seq * 37 + n.seq) % 5000 + 1, (s.seq * n.seq) % 1000 / 10 FROM seq_0_to_5999 s, seq_1_to_4 n WHERE n.seq <= 1 + s.seq % 4;
+CREATE TABLE st (w INT NOT NULL, i INT UNSIGNED NOT NULL, q INT, PRIMARY KEY (w, i)) ENGINE=DuckDB;
+INSERT INTO st SELECT w.seq, i.seq, (w.seq * 7 + i.seq * 13) % 100 FROM seq_1_to_3 w, seq_1_to_5000 i;
+INSERT INTO st VALUES (-5, 0, 1), (-5, 4294967295, 2), (2147483647, 7, 3);
+CREATE TABLE ord (w INT NOT NULL, d INT NOT NULL, id INT NOT NULL, c INT NOT NULL, q2 INT, dt DATE NOT NULL, PRIMARY KEY (w, d, id), KEY kc (w, d, c, id), KEY kq (q2)) ENGINE=DuckDB;
+INSERT INTO ord SELECT 1 + seq % 2, 1 + (seq div 2) % 5, seq, (seq * 11) % 300, IF(seq % 3 = 0, NULL, seq % 50), '2021-01-01' + INTERVAL seq % 400 DAY FROM seq_1_to_4000;
+CREATE TABLE dk (d DATE NOT NULL, x DECIMAL(10,2) NOT NULL, v INT, PRIMARY KEY (d, x)) ENGINE=DuckDB;
+INSERT INTO dk SELECT '2020-01-01' + INTERVAL seq % 60 DAY, (seq % 7) - 3.25, seq FROM seq_1_to_420;
+# ===== InnoDB =====
+USE key_i;
+SELECT @v:=1, w, d, o, n, i, amt FROM ol WHERE w = 2 AND d = 3 AND o = 100 AND n = 2;
+@v:=1	w	d	o	n	i	amt
+1	2	3	100	2	4662	41.40
+SELECT @v:=1, w, d, o, n, i, amt FROM ol WHERE w = 2 AND d = 3 AND o = 100 ORDER BY n;
+@v:=1	w	d	o	n	i	amt
+1	2	3	100	1	4661	20.70
+1	2	3	100	2	4662	41.40
+1	2	3	100	3	4663	62.10
+1	2	3	100	4	4664	82.80
+SELECT @v:=1, COUNT(*), SUM(amt), SUM(i) FROM ol WHERE w = 1 AND d = 2;
+@v:=1	COUNT(*)	SUM(amt)	SUM(i)
+1	2000	100100.00	4985000
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o BETWEEN 100 AND 120;
+@v:=1	COUNT(*)	SUM(i)
+1	84	197042
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o > 100 AND o < 120;
+@v:=1	COUNT(*)	SUM(i)
+1	76	163038
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o >= 495;
+@v:=1	COUNT(*)	SUM(i)
+1	20	21570
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o < 3;
+@v:=1	COUNT(*)	SUM(i)
+1	12	10254
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 3 AND d = 4 AND o = 100 AND n > 1;
+@v:=1	COUNT(*)
+1	3
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 9 AND d = 1;
+@v:=1	COUNT(*)
+1	0
+SELECT @v:=1, w, i, q FROM st WHERE w = 2 AND i = 4000;
+@v:=1	w	i	q
+1	2	4000	14
+SELECT @v:=1, w, i, q FROM st WHERE w = -5 AND i = 4294967295;
+@v:=1	w	i	q
+1	-5	4294967295	2
+SELECT @v:=1, w, i, q FROM st WHERE w = -5 AND i = 0;
+@v:=1	w	i	q
+1	-5	0	1
+SELECT @v:=1, w, i, q FROM st WHERE w = 2147483647 AND i = 7;
+@v:=1	w	i	q
+1	2147483647	7	3
+SELECT @v:=1, w, i, q FROM st WHERE w = -5 ORDER BY i;
+@v:=1	w	i	q
+1	-5	0	1
+1	-5	4294967295	2
+SELECT @v:=1, COUNT(*), SUM(q) FROM st WHERE w = 1 AND i BETWEEN 10 AND 900;
+@v:=1	COUNT(*)	SUM(q)
+1	891	44102
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 5001;
+@v:=1	w	i	q
+SELECT @v:=1, w, d, id, c FROM ord FORCE INDEX (kc) WHERE w = 1 AND d = 2 AND c = 77 ORDER BY id;
+@v:=1	w	d	id	c
+SELECT @v:=1, w, d, id, c, dt FROM ord FORCE INDEX (kc) WHERE w = 2 AND d = 5 AND c = 120 AND id > 1000 ORDER BY id;
+@v:=1	w	d	id	c	dt
+SELECT @v:=1, COUNT(*) FROM ord FORCE INDEX (kc) WHERE w = 2 AND d = 5 AND c BETWEEN 10 AND 20;
+@v:=1	COUNT(*)
+1	14
+SELECT @v:=1, COUNT(*), SUM(id) FROM ord FORCE INDEX (kq) WHERE q2 = 7;
+@v:=1	COUNT(*)	SUM(id)
+1	53	104371
+SELECT @v:=1, COUNT(*) FROM ord FORCE INDEX (kq) WHERE q2 IS NULL;
+@v:=1	COUNT(*)
+1	1333
+SELECT @v:=1, d, x, v FROM dk WHERE d = '2020-01-05' AND x = -1.25;
+@v:=1	d	x	v
+1	2020-01-05	-1.25	184
+SELECT @v:=1, d, x, v FROM dk WHERE d = '2020-01-05' ORDER BY x;
+@v:=1	d	x	v
+1	2020-01-05	-3.25	364
+1	2020-01-05	-2.25	64
+1	2020-01-05	-1.25	184
+1	2020-01-05	-0.25	304
+1	2020-01-05	0.75	4
+1	2020-01-05	1.75	124
+1	2020-01-05	2.75	244
+SELECT @v:=1, COUNT(*), SUM(v) FROM dk WHERE d = '2020-02-01' AND x BETWEEN -2 AND 1;
+@v:=1	COUNT(*)	SUM(v)
+1	3	513
+SELECT @v:=1, COUNT(*), SUM(v) FROM dk WHERE d BETWEEN '2020-01-10' AND '2020-01-12';
+@v:=1	COUNT(*)	SUM(v)
+1	21	3990
+SELECT @v:=1, COUNT(DISTINCT st.i), SUM(st.q) FROM ol STRAIGHT_JOIN st FORCE INDEX (PRIMARY) ON st.w = ol.w AND st.i = ol.i WHERE ol.w = 2 AND ol.d = 1 AND ol.o >= 200 AND ol.o < 220 AND st.q < 50;
+@v:=1	COUNT(DISTINCT st.i)	SUM(st.q)
+1	20	462
+SELECT @v:=1, COUNT(*), SUM(o.c) FROM ol STRAIGHT_JOIN ord o FORCE INDEX (PRIMARY) ON o.w = ol.w AND o.d = ol.d AND o.id = ol.o WHERE ol.w = 1 AND ol.d = 1 AND ol.o < 200;
+@v:=1	COUNT(*)	SUM(o.c)
+1	19	2900
+SELECT i, amt FROM ol WHERE w = 2 AND d = 3 AND o = 100 AND n = 2;
+i	amt
+4662	41.40
+SELECT SUM(amt) FROM ol WHERE w = 2 AND d = 3 AND o = 100;
+SUM(amt)
+207.00
+SELECT id FROM ord WHERE w = 1 AND d = 3 AND c = 33 ORDER BY id DESC LIMIT 1;
+id
+SELECT q FROM st WHERE i = 4000 AND w = 2;
+q
+14
+SELECT MIN(o) FROM ol WHERE w = 1 AND d = 4;
+MIN(o)
+0
+# own changes in a transaction
+BEGIN;
+UPDATE st SET q = 999 WHERE w = 1 AND i = 10;
+DELETE FROM st WHERE w = 1 AND i = 11;
+UPDATE st SET i = 9012 WHERE w = 1 AND i = 12;
+UPDATE ol SET amt = 5.55 WHERE w = 1 AND d = 1 AND o = 5;
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 10;
+@v:=1	w	i	q
+1	1	10	999
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 11;
+@v:=1	w	i	q
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 12;
+@v:=1	w	i	q
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 9012;
+@v:=1	w	i	q
+1	1	9012	63
+SELECT @v:=1, COUNT(*), SUM(amt) FROM ol WHERE w = 1 AND d = 1 AND o = 5;
+@v:=1	COUNT(*)	SUM(amt)
+1	1	5.55
+ROLLBACK;
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 10;
+@v:=1	w	i	q
+1	1	10	37
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 11;
+@v:=1	w	i	q
+1	1	11	50
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 12;
+@v:=1	w	i	q
+1	1	12	63
+SELECT @v:=1, COUNT(*), SUM(amt) FROM ol WHERE w = 1 AND d = 1 AND o = 5;
+@v:=1	COUNT(*)	SUM(amt)
+1	1	6.00
+# snapshot of an open transaction against committed changes of another
+connect  c1, localhost, root,, $db;
+connect  c2, localhost, root,, $db;
+connection c1;
+BEGIN;
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 20;
+@v:=1	w	i	q
+1	3	20	81
+connection c2;
+UPDATE st SET q = -1 WHERE w = 3 AND i = 20;
+DELETE FROM st WHERE w = 3 AND i = 21;
+UPDATE st SET w = 4 WHERE w = 3 AND i = 22;
+DELETE FROM ol WHERE w = 3 AND d = 2 AND o = 7;
+UPDATE ord SET c = 299 WHERE w = 1 AND d = 1 AND id = 10;
+connection c1;
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 20;
+@v:=1	w	i	q
+1	3	20	81
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 21;
+@v:=1	w	i	q
+1	3	21	94
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 22;
+@v:=1	w	i	q
+1	3	22	7
+SELECT @v:=1, w, i, q FROM st WHERE w = 4 AND i = 22;
+@v:=1	w	i	q
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 3 AND d = 2 AND o = 7;
+@v:=1	COUNT(*)
+1	2
+SELECT @v:=1, id, c FROM ord FORCE INDEX (kc) WHERE w = 1 AND d = 1 AND c = 299 ORDER BY id;
+@v:=1	id	c
+COMMIT;
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 20;
+@v:=1	w	i	q
+1	3	20	-1
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 21;
+@v:=1	w	i	q
+SELECT @v:=1, w, i, q FROM st WHERE w = 4 AND i = 22;
+@v:=1	w	i	q
+1	4	22	7
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 3 AND d = 2 AND o = 7;
+@v:=1	COUNT(*)
+1	0
+SELECT @v:=1, id, c FROM ord FORCE INDEX (kc) WHERE w = 1 AND d = 1 AND c = 299 ORDER BY id;
+@v:=1	id	c
+1	10	299
+disconnect c1;
+disconnect c2;
+connection default;
+SELECT COUNT(*), SUM(q), SUM(i) FROM st;
+COUNT(*)	SUM(q)	SUM(i)
+15002	742330	4332474781
+SELECT COUNT(*), SUM(c) FROM ord;
+COUNT(*)	SUM(c)
+4000	597389
+# ===== DuckDB =====
+USE key_d;
+SELECT @v:=1, w, d, o, n, i, amt FROM ol WHERE w = 2 AND d = 3 AND o = 100 AND n = 2;
+@v:=1	w	d	o	n	i	amt
+1	2	3	100	2	4662	41.40
+SELECT @v:=1, w, d, o, n, i, amt FROM ol WHERE w = 2 AND d = 3 AND o = 100 ORDER BY n;
+@v:=1	w	d	o	n	i	amt
+1	2	3	100	1	4661	20.70
+1	2	3	100	2	4662	41.40
+1	2	3	100	3	4663	62.10
+1	2	3	100	4	4664	82.80
+SELECT @v:=1, COUNT(*), SUM(amt), SUM(i) FROM ol WHERE w = 1 AND d = 2;
+@v:=1	COUNT(*)	SUM(amt)	SUM(i)
+1	2000	100100.00	4985000
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o BETWEEN 100 AND 120;
+@v:=1	COUNT(*)	SUM(i)
+1	84	197042
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o > 100 AND o < 120;
+@v:=1	COUNT(*)	SUM(i)
+1	76	163038
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o >= 495;
+@v:=1	COUNT(*)	SUM(i)
+1	20	21570
+SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o < 3;
+@v:=1	COUNT(*)	SUM(i)
+1	12	10254
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 3 AND d = 4 AND o = 100 AND n > 1;
+@v:=1	COUNT(*)
+1	3
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 9 AND d = 1;
+@v:=1	COUNT(*)
+1	0
+SELECT @v:=1, w, i, q FROM st WHERE w = 2 AND i = 4000;
+@v:=1	w	i	q
+1	2	4000	14
+SELECT @v:=1, w, i, q FROM st WHERE w = -5 AND i = 4294967295;
+@v:=1	w	i	q
+1	-5	4294967295	2
+SELECT @v:=1, w, i, q FROM st WHERE w = -5 AND i = 0;
+@v:=1	w	i	q
+1	-5	0	1
+SELECT @v:=1, w, i, q FROM st WHERE w = 2147483647 AND i = 7;
+@v:=1	w	i	q
+1	2147483647	7	3
+SELECT @v:=1, w, i, q FROM st WHERE w = -5 ORDER BY i;
+@v:=1	w	i	q
+1	-5	0	1
+1	-5	4294967295	2
+SELECT @v:=1, COUNT(*), SUM(q) FROM st WHERE w = 1 AND i BETWEEN 10 AND 900;
+@v:=1	COUNT(*)	SUM(q)
+1	891	44102
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 5001;
+@v:=1	w	i	q
+SELECT @v:=1, w, d, id, c FROM ord FORCE INDEX (kc) WHERE w = 1 AND d = 2 AND c = 77 ORDER BY id;
+@v:=1	w	d	id	c
+SELECT @v:=1, w, d, id, c, dt FROM ord FORCE INDEX (kc) WHERE w = 2 AND d = 5 AND c = 120 AND id > 1000 ORDER BY id;
+@v:=1	w	d	id	c	dt
+SELECT @v:=1, COUNT(*) FROM ord FORCE INDEX (kc) WHERE w = 2 AND d = 5 AND c BETWEEN 10 AND 20;
+@v:=1	COUNT(*)
+1	14
+SELECT @v:=1, COUNT(*), SUM(id) FROM ord FORCE INDEX (kq) WHERE q2 = 7;
+@v:=1	COUNT(*)	SUM(id)
+1	53	104371
+SELECT @v:=1, COUNT(*) FROM ord FORCE INDEX (kq) WHERE q2 IS NULL;
+@v:=1	COUNT(*)
+1	1333
+SELECT @v:=1, d, x, v FROM dk WHERE d = '2020-01-05' AND x = -1.25;
+@v:=1	d	x	v
+1	2020-01-05	-1.25	184
+SELECT @v:=1, d, x, v FROM dk WHERE d = '2020-01-05' ORDER BY x;
+@v:=1	d	x	v
+1	2020-01-05	-3.25	364
+1	2020-01-05	-2.25	64
+1	2020-01-05	-1.25	184
+1	2020-01-05	-0.25	304
+1	2020-01-05	0.75	4
+1	2020-01-05	1.75	124
+1	2020-01-05	2.75	244
+SELECT @v:=1, COUNT(*), SUM(v) FROM dk WHERE d = '2020-02-01' AND x BETWEEN -2 AND 1;
+@v:=1	COUNT(*)	SUM(v)
+1	3	513
+SELECT @v:=1, COUNT(*), SUM(v) FROM dk WHERE d BETWEEN '2020-01-10' AND '2020-01-12';
+@v:=1	COUNT(*)	SUM(v)
+1	21	3990
+SELECT @v:=1, COUNT(DISTINCT st.i), SUM(st.q) FROM ol STRAIGHT_JOIN st FORCE INDEX (PRIMARY) ON st.w = ol.w AND st.i = ol.i WHERE ol.w = 2 AND ol.d = 1 AND ol.o >= 200 AND ol.o < 220 AND st.q < 50;
+@v:=1	COUNT(DISTINCT st.i)	SUM(st.q)
+1	20	462
+SELECT @v:=1, COUNT(*), SUM(o.c) FROM ol STRAIGHT_JOIN ord o FORCE INDEX (PRIMARY) ON o.w = ol.w AND o.d = ol.d AND o.id = ol.o WHERE ol.w = 1 AND ol.d = 1 AND ol.o < 200;
+@v:=1	COUNT(*)	SUM(o.c)
+1	19	2900
+SELECT i, amt FROM ol WHERE w = 2 AND d = 3 AND o = 100 AND n = 2;
+i	amt
+4662	41.40
+SELECT SUM(amt) FROM ol WHERE w = 2 AND d = 3 AND o = 100;
+SUM(amt)
+207.00
+SELECT id FROM ord WHERE w = 1 AND d = 3 AND c = 33 ORDER BY id DESC LIMIT 1;
+id
+SELECT q FROM st WHERE i = 4000 AND w = 2;
+q
+14
+SELECT MIN(o) FROM ol WHERE w = 1 AND d = 4;
+MIN(o)
+0
+# own changes in a transaction
+BEGIN;
+UPDATE st SET q = 999 WHERE w = 1 AND i = 10;
+DELETE FROM st WHERE w = 1 AND i = 11;
+UPDATE st SET i = 9012 WHERE w = 1 AND i = 12;
+UPDATE ol SET amt = 5.55 WHERE w = 1 AND d = 1 AND o = 5;
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 10;
+@v:=1	w	i	q
+1	1	10	999
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 11;
+@v:=1	w	i	q
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 12;
+@v:=1	w	i	q
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 9012;
+@v:=1	w	i	q
+1	1	9012	63
+SELECT @v:=1, COUNT(*), SUM(amt) FROM ol WHERE w = 1 AND d = 1 AND o = 5;
+@v:=1	COUNT(*)	SUM(amt)
+1	1	5.55
+ROLLBACK;
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 10;
+@v:=1	w	i	q
+1	1	10	37
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 11;
+@v:=1	w	i	q
+1	1	11	50
+SELECT @v:=1, w, i, q FROM st WHERE w = 1 AND i = 12;
+@v:=1	w	i	q
+1	1	12	63
+SELECT @v:=1, COUNT(*), SUM(amt) FROM ol WHERE w = 1 AND d = 1 AND o = 5;
+@v:=1	COUNT(*)	SUM(amt)
+1	1	6.00
+# snapshot of an open transaction against committed changes of another
+connect  c1, localhost, root,, $db;
+connect  c2, localhost, root,, $db;
+connection c1;
+BEGIN;
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 20;
+@v:=1	w	i	q
+1	3	20	81
+connection c2;
+UPDATE st SET q = -1 WHERE w = 3 AND i = 20;
+DELETE FROM st WHERE w = 3 AND i = 21;
+UPDATE st SET w = 4 WHERE w = 3 AND i = 22;
+DELETE FROM ol WHERE w = 3 AND d = 2 AND o = 7;
+UPDATE ord SET c = 299 WHERE w = 1 AND d = 1 AND id = 10;
+connection c1;
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 20;
+@v:=1	w	i	q
+1	3	20	81
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 21;
+@v:=1	w	i	q
+1	3	21	94
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 22;
+@v:=1	w	i	q
+1	3	22	7
+SELECT @v:=1, w, i, q FROM st WHERE w = 4 AND i = 22;
+@v:=1	w	i	q
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 3 AND d = 2 AND o = 7;
+@v:=1	COUNT(*)
+1	2
+SELECT @v:=1, id, c FROM ord FORCE INDEX (kc) WHERE w = 1 AND d = 1 AND c = 299 ORDER BY id;
+@v:=1	id	c
+COMMIT;
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 20;
+@v:=1	w	i	q
+1	3	20	-1
+SELECT @v:=1, w, i, q FROM st WHERE w = 3 AND i = 21;
+@v:=1	w	i	q
+SELECT @v:=1, w, i, q FROM st WHERE w = 4 AND i = 22;
+@v:=1	w	i	q
+1	4	22	7
+SELECT @v:=1, COUNT(*) FROM ol WHERE w = 3 AND d = 2 AND o = 7;
+@v:=1	COUNT(*)
+1	0
+SELECT @v:=1, id, c FROM ord FORCE INDEX (kc) WHERE w = 1 AND d = 1 AND c = 299 ORDER BY id;
+@v:=1	id	c
+1	10	299
+disconnect c1;
+disconnect c2;
+connection default;
+SELECT COUNT(*), SUM(q), SUM(i) FROM st;
+COUNT(*)	SUM(q)	SUM(i)
+15002	742330	4332474781
+SELECT COUNT(*), SUM(c) FROM ord;
+COUNT(*)	SUM(c)
+4000	597389
+# DuckDB access paths
+SELECT run_in_duckdb("SELECT table_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_d' ORDER BY ALL") AS duckdb_indexes;
+duckdb_indexes
+table_name	index_name	expressions	
+VARCHAR	VARCHAR	VARCHAR	
+[ Rows: 5]
+dk	dk__mdb_pk	[d, x]
+ol	ol__mdb_pk	[w, d, o, n]
+ord	ord__mdb_k_kc	[w, d, c, id]
+ord	ord__mdb_pk	[w, d, id]
+st	st__mdb_pk	[w, i]
+
+
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(i) FROM ol WHERE w = 3 AND d = 4 AND o BETWEEN 100 AND 120;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	ol	range	PRIMARY	PRIMARY	9	NULL	416	Using where
+EXPLAIN SELECT @v:=1, COUNT(DISTINCT st.i), SUM(st.q) FROM ol STRAIGHT_JOIN st FORCE INDEX (PRIMARY) ON st.w = ol.w AND st.i = ol.i WHERE ol.w = 2 AND ol.d = 1 AND ol.o >= 200 AND ol.o < 220 AND st.q < 50;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	ol	range	PRIMARY	PRIMARY	9	NULL	416	Using where
+1	SIMPLE	st	eq_ref	PRIMARY	PRIMARY	8	const,key_d.ol.i	1	Using where
+# key lookups run in the handler, wide prefixes and joins are pushed down
+FLUSH TABLES;
+SELECT i, amt FROM ol WHERE w = 2 AND d = 3 AND o = 100 AND n = 2: handler, index lookup
+SELECT SUM(amt) FROM ol WHERE w = 2 AND d = 3 AND o = 100: handler, index lookup
+SELECT MIN(o) FROM ol WHERE w = 1 AND d = 4: handler, index lookup
+SELECT id FROM ord WHERE w = 1 AND d = 3 AND c = 22 ORDER BY id DESC LIMIT 1: handler, index lookup
+SELECT q FROM st WHERE i = 4000 AND w = 2: handler, index lookup
+SELECT q FROM st WHERE w = 2 AND i = '4000': pushed down
+SELECT v FROM dk WHERE d = '2020-01-05' AND x = -1.25: handler, index lookup
+SELECT COUNT(*) FROM st WHERE w = 1: pushed down
+SELECT COUNT(*) FROM ord WHERE q2 = 7: pushed down
+SELECT q FROM st WHERE w = 2 AND i = 4000 GROUP BY q: pushed down
+SELECT st.q FROM st JOIN ol ON ol.i = st.i WHERE st.w = 2 AND st.i = 4000 AND ol.w = 1 AND ol.d = 1 AND ol.o = 1 AND ol.n = 1: pushed down
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

@@ -1,0 +1,311 @@
+#
+# Exact primary key lookups in the handler go through the DuckDB
+# index on a single-column integer key instead of a SQL query. The
+# rows must match a SELECT: own uncommitted changes, deleted rows and
+# the snapshot of an open transaction. Compared with InnoDB.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, v VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO p SELECT seq, seq % 100, CONCAT('v', seq) FROM seq_1_to_5000;
+CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO b VALUES (-9223372036854775808, 1), (-1, 2), (0, 3), (9223372036854775807, 4);
+CREATE TABLE m (id MEDIUMINT UNSIGNED NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO m VALUES (0, 1), (16777215, 2);
+CREATE TABLE s (id SMALLINT NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO s VALUES (-32768, 1), (32767, 2);
+CREATE TABLE o (id INT NOT NULL PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO o SELECT seq, (seq * 37) % 6000 + 1 FROM seq_1_to_300;
+USE key_d;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, v VARCHAR(20)) ENGINE=DuckDB;
+INSERT INTO p SELECT seq, seq % 100, CONCAT('v', seq) FROM seq_1_to_5000;
+CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO b VALUES (-9223372036854775808, 1), (-1, 2), (0, 3), (9223372036854775807, 4);
+CREATE TABLE m (id MEDIUMINT UNSIGNED NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO m VALUES (0, 1), (16777215, 2);
+CREATE TABLE s (id SMALLINT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO s VALUES (-32768, 1), (32767, 2);
+CREATE TABLE o (id INT NOT NULL PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO o SELECT seq, (seq * 37) % 6000 + 1 FROM seq_1_to_300;
+# ===== InnoDB =====
+USE key_i;
+SELECT @v:=1, id, k, v FROM p WHERE id = 1;
+@v:=1	id	k	v
+1	1	1	v1
+SELECT @v:=1, id, k, v FROM p WHERE id = 5000;
+@v:=1	id	k	v
+1	5000	0	v5000
+SELECT @v:=1, id, k, v FROM p WHERE id = 0;
+@v:=1	id	k	v
+SELECT @v:=1, id, k, v FROM p WHERE id = 5001;
+@v:=1	id	k	v
+SELECT @v:=1, v FROM p WHERE id = 2500;
+@v:=1	v
+1	v2500
+SELECT @v:=1, p.* FROM p WHERE id = 77;
+@v:=1	id	k	v
+1	77	77	v77
+SELECT @v:=1, id, v FROM b WHERE id = -9223372036854775808;
+@v:=1	id	v
+1	-9223372036854775808	1
+SELECT @v:=1, id, v FROM b WHERE id = 9223372036854775807;
+@v:=1	id	v
+1	9223372036854775807	4
+SELECT @v:=1, id, v FROM b WHERE id = -1;
+@v:=1	id	v
+1	-1	2
+SELECT @v:=1, id, v FROM m WHERE id = 16777215;
+@v:=1	id	v
+1	16777215	2
+SELECT @v:=1, id, v FROM s WHERE id = -32768;
+@v:=1	id	v
+1	-32768	1
+SELECT @v:=1, COUNT(*), SUM(p.k), SUM(LENGTH(p.v)) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+@v:=1	COUNT(*)	SUM(p.k)	SUM(LENGTH(p.v))
+1	270	13380	1293
+SELECT @v:=1, o.id, p.v FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a WHERE o.id <= 5 ORDER BY o.id;
+@v:=1	id	v
+1	1	v38
+1	2	v75
+1	3	v112
+1	4	v149
+1	5	v186
+# own changes in a transaction
+BEGIN;
+UPDATE p SET v = 'own5' WHERE id = 5;
+DELETE FROM p WHERE id = 6;
+UPDATE p SET id = 7007 WHERE id = 7;
+INSERT INTO p VALUES (8008, 8, 'new8008');
+SELECT @v:=1, id, v FROM p WHERE id = 5;
+@v:=1	id	v
+1	5	own5
+SELECT @v:=1, id, v FROM p WHERE id = 6;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 7;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 7007;
+@v:=1	id	v
+1	7007	v7
+SELECT @v:=1, id, v FROM p WHERE id = 8008;
+@v:=1	id	v
+1	8008	new8008
+SELECT @v:=1, COUNT(*), SUM(LENGTH(p.v)) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+@v:=1	COUNT(*)	SUM(LENGTH(p.v))
+1	270	1293
+ROLLBACK;
+SELECT @v:=1, id, v FROM p WHERE id = 5;
+@v:=1	id	v
+1	5	v5
+SELECT @v:=1, id, v FROM p WHERE id = 6;
+@v:=1	id	v
+1	6	v6
+SELECT @v:=1, id, v FROM p WHERE id = 7;
+@v:=1	id	v
+1	7	v7
+SELECT @v:=1, id, v FROM p WHERE id = 7007;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 8008;
+@v:=1	id	v
+BEGIN;
+UPDATE p SET v = 'kept5' WHERE id = 5;
+DELETE FROM p WHERE id = 6;
+COMMIT;
+SELECT @v:=1, id, v FROM p WHERE id = 5;
+@v:=1	id	v
+1	5	kept5
+SELECT @v:=1, id, v FROM p WHERE id = 6;
+@v:=1	id	v
+# snapshot of an open transaction against committed changes of another
+connect  c1, localhost, root,, $db;
+connect  c2, localhost, root,, $db;
+connection c1;
+BEGIN;
+SELECT @v:=1, id, v FROM p WHERE id = 10;
+@v:=1	id	v
+1	10	v10
+connection c2;
+UPDATE p SET v = 'c2_10' WHERE id = 10;
+DELETE FROM p WHERE id = 11;
+UPDATE p SET id = 9012 WHERE id = 12;
+INSERT INTO p VALUES (9013, 13, 'c2_9013');
+connection c1;
+SELECT @v:=1, id, v FROM p WHERE id = 10;
+@v:=1	id	v
+1	10	v10
+SELECT @v:=1, id, v FROM p WHERE id = 11;
+@v:=1	id	v
+1	11	v11
+SELECT @v:=1, id, v FROM p WHERE id = 12;
+@v:=1	id	v
+1	12	v12
+SELECT @v:=1, id, v FROM p WHERE id = 9012;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 9013;
+@v:=1	id	v
+COMMIT;
+SELECT @v:=1, id, v FROM p WHERE id = 10;
+@v:=1	id	v
+1	10	c2_10
+SELECT @v:=1, id, v FROM p WHERE id = 11;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 12;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 9012;
+@v:=1	id	v
+1	9012	v12
+SELECT @v:=1, id, v FROM p WHERE id = 9013;
+@v:=1	id	v
+1	9013	c2_9013
+disconnect c1;
+disconnect c2;
+connection default;
+SELECT COUNT(*), SUM(id), SUM(LENGTH(v)) FROM p;
+COUNT(*)	SUM(id)	SUM(LENGTH(v))
+4999	12520496	23900
+# ===== DuckDB =====
+USE key_d;
+SELECT @v:=1, id, k, v FROM p WHERE id = 1;
+@v:=1	id	k	v
+1	1	1	v1
+SELECT @v:=1, id, k, v FROM p WHERE id = 5000;
+@v:=1	id	k	v
+1	5000	0	v5000
+SELECT @v:=1, id, k, v FROM p WHERE id = 0;
+@v:=1	id	k	v
+SELECT @v:=1, id, k, v FROM p WHERE id = 5001;
+@v:=1	id	k	v
+SELECT @v:=1, v FROM p WHERE id = 2500;
+@v:=1	v
+1	v2500
+SELECT @v:=1, p.* FROM p WHERE id = 77;
+@v:=1	id	k	v
+1	77	77	v77
+SELECT @v:=1, id, v FROM b WHERE id = -9223372036854775808;
+@v:=1	id	v
+1	-9223372036854775808	1
+SELECT @v:=1, id, v FROM b WHERE id = 9223372036854775807;
+@v:=1	id	v
+1	9223372036854775807	4
+SELECT @v:=1, id, v FROM b WHERE id = -1;
+@v:=1	id	v
+1	-1	2
+SELECT @v:=1, id, v FROM m WHERE id = 16777215;
+@v:=1	id	v
+1	16777215	2
+SELECT @v:=1, id, v FROM s WHERE id = -32768;
+@v:=1	id	v
+1	-32768	1
+SELECT @v:=1, COUNT(*), SUM(p.k), SUM(LENGTH(p.v)) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+@v:=1	COUNT(*)	SUM(p.k)	SUM(LENGTH(p.v))
+1	270	13380	1293
+SELECT @v:=1, o.id, p.v FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a WHERE o.id <= 5 ORDER BY o.id;
+@v:=1	id	v
+1	1	v38
+1	2	v75
+1	3	v112
+1	4	v149
+1	5	v186
+# own changes in a transaction
+BEGIN;
+UPDATE p SET v = 'own5' WHERE id = 5;
+DELETE FROM p WHERE id = 6;
+UPDATE p SET id = 7007 WHERE id = 7;
+INSERT INTO p VALUES (8008, 8, 'new8008');
+SELECT @v:=1, id, v FROM p WHERE id = 5;
+@v:=1	id	v
+1	5	own5
+SELECT @v:=1, id, v FROM p WHERE id = 6;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 7;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 7007;
+@v:=1	id	v
+1	7007	v7
+SELECT @v:=1, id, v FROM p WHERE id = 8008;
+@v:=1	id	v
+1	8008	new8008
+SELECT @v:=1, COUNT(*), SUM(LENGTH(p.v)) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+@v:=1	COUNT(*)	SUM(LENGTH(p.v))
+1	270	1293
+ROLLBACK;
+SELECT @v:=1, id, v FROM p WHERE id = 5;
+@v:=1	id	v
+1	5	v5
+SELECT @v:=1, id, v FROM p WHERE id = 6;
+@v:=1	id	v
+1	6	v6
+SELECT @v:=1, id, v FROM p WHERE id = 7;
+@v:=1	id	v
+1	7	v7
+SELECT @v:=1, id, v FROM p WHERE id = 7007;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 8008;
+@v:=1	id	v
+BEGIN;
+UPDATE p SET v = 'kept5' WHERE id = 5;
+DELETE FROM p WHERE id = 6;
+COMMIT;
+SELECT @v:=1, id, v FROM p WHERE id = 5;
+@v:=1	id	v
+1	5	kept5
+SELECT @v:=1, id, v FROM p WHERE id = 6;
+@v:=1	id	v
+# snapshot of an open transaction against committed changes of another
+connect  c1, localhost, root,, $db;
+connect  c2, localhost, root,, $db;
+connection c1;
+BEGIN;
+SELECT @v:=1, id, v FROM p WHERE id = 10;
+@v:=1	id	v
+1	10	v10
+connection c2;
+UPDATE p SET v = 'c2_10' WHERE id = 10;
+DELETE FROM p WHERE id = 11;
+UPDATE p SET id = 9012 WHERE id = 12;
+INSERT INTO p VALUES (9013, 13, 'c2_9013');
+connection c1;
+SELECT @v:=1, id, v FROM p WHERE id = 10;
+@v:=1	id	v
+1	10	v10
+SELECT @v:=1, id, v FROM p WHERE id = 11;
+@v:=1	id	v
+1	11	v11
+SELECT @v:=1, id, v FROM p WHERE id = 12;
+@v:=1	id	v
+1	12	v12
+SELECT @v:=1, id, v FROM p WHERE id = 9012;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 9013;
+@v:=1	id	v
+COMMIT;
+SELECT @v:=1, id, v FROM p WHERE id = 10;
+@v:=1	id	v
+1	10	c2_10
+SELECT @v:=1, id, v FROM p WHERE id = 11;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 12;
+@v:=1	id	v
+SELECT @v:=1, id, v FROM p WHERE id = 9012;
+@v:=1	id	v
+1	9012	v12
+SELECT @v:=1, id, v FROM p WHERE id = 9013;
+@v:=1	id	v
+1	9013	c2_9013
+disconnect c1;
+disconnect c2;
+connection default;
+SELECT COUNT(*), SUM(id), SUM(LENGTH(v)) FROM p;
+COUNT(*)	SUM(id)	SUM(LENGTH(v))
+4999	12520496	23900
+# DuckDB access paths
+EXPLAIN SELECT @v:=1, id, v FROM p WHERE id = 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	p	const	PRIMARY	PRIMARY	4	const	1	
+EXPLAIN SELECT @v:=1, COUNT(*) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	o	ALL	NULL	NULL	NULL	NULL	300	Using where
+1	SIMPLE	p	eq_ref	PRIMARY	PRIMARY	4	key_d.o.a	1	
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

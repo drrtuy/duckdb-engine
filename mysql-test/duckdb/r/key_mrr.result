@@ -277,21 +277,21 @@ SET join_cache_level = DEFAULT;
 SET join_cache_level = 6;
 EXPLAIN SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	sk	range	PRIMARY,ka,kas	PRIMARY	4	NULL	10	Using where
-1	SIMPLE	ii	eq_ref	PRIMARY	PRIMARY	12	key_d.sk.a,key_d.sk.id	1	Using where; Using join buffer (flat, BKA join)
+1	SIMPLE	sk	range	PRIMARY,ka,kas	PRIMARY	4	NULL	1000	Using where
+1	SIMPLE	ii	eq_ref	PRIMARY	PRIMARY	12	key_d.sk.a,key_d.sk.id	1	Using where
 EXPLAIN SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	s1	range	PRIMARY,ka,ks,kas	PRIMARY	4	NULL	10	Using where
+1	SIMPLE	s1	range	PRIMARY,ka,ks,kas	PRIMARY	4	NULL	1000	Using where
 1	SIMPLE	s2	ref	kas	kas	88	key_d.s1.a,key_d.s1.s	1	Using join buffer (flat, BKA join)
 SET join_cache_level = 8;
 EXPLAIN SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	s1	range	PRIMARY,ks	PRIMARY	4	NULL	10	Using where
-1	SIMPLE	s2	ref	ks	ks	83	key_d.s1.s	1	Using join buffer (flat, BKAH join)
+1	SIMPLE	s1	range	PRIMARY,ks	PRIMARY	4	NULL	1000	Using where
+1	SIMPLE	s2	ref	ks	ks	83	key_d.s1.s	75	Using join buffer (flat, BKAH join)
 SET join_cache_level = DEFAULT;
 EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ka) WHERE a IN (1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46,49,52,55,58);
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	sk	range	ka	ka	5	NULL	10	Using where
+1	SIMPLE	sk	range	ka	ka	5	NULL	1560	Using where
 USE test;
 DROP DATABASE key_i;
 DROP DATABASE key_d;

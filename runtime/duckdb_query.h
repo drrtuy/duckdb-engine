@@ -27,6 +27,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 
 class THD;
@@ -99,5 +100,9 @@ duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query_interruptible(THD *thd, const std::string &sql);
 
 bool forwarded_query(THD *thd, std::string &out);
+
+duckdb::optional_ptr<duckdb::CatalogEntry>
+find_table_entry(duckdb::ClientContext &context, const std::string &schema,
+                 const std::string &table);
 
 } // namespace myduck

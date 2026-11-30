@@ -29,6 +29,7 @@
 #include "duckdb_context.h"
 #include "duckdb_manager.h"
 #include "duckdb_log.h"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
 
@@ -451,6 +452,29 @@ duckdb_query(const std::string &query)
   auto res= duckdb_query(*connection, query);
   stmt_cache_epoch++;
   return res;
+}
+
+static const duckdb::Identifier &default_catalog_name()
+{
+  static const duckdb::Identifier name(
+      std::string(DUCKDB_FILE_NAME, sizeof(DUCKDB_FILE_NAME) - 4));
+  return name;
+}
+
+duckdb::optional_ptr<duckdb::CatalogEntry>
+find_table_entry(duckdb::ClientContext &context, const std::string &schema,
+                 const std::string &table)
+{
+  auto &catalog= duckdb::Catalog::GetCatalog(context, default_catalog_name());
+  duckdb::CatalogEntryRetriever retriever(context);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  return catalog.GetEntry(
+      retriever, duckdb::Identifier(schema),
+      duckdb::EntryLookupInfo(duckdb::CatalogType::TABLE_ENTRY,
+                              duckdb::Identifier(table)),
+      duckdb::OnEntryNotFound::RETURN_NULL);
+#pragma GCC diagnostic pop
 }
 
 } // namespace myduck

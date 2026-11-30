@@ -1,0 +1,25 @@
+--source ../include/have_duckdb.inc
+
+--echo #
+--echo # An in-place ALTER TABLE drops and creates the key indexes of the
+--echo # table again in one DuckDB transaction. After a restart the indexes
+--echo # are loaded from the database file; ALTER TABLE must still work.
+--echo #
+
+CREATE DATABASE key_r;
+USE key_r;
+CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT, k INT NOT NULL, PRIMARY KEY (a, b), KEY kk (k)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 2, 3, 4), (2, 3, 4, 5), (3, 4, 5, 6);
+SELECT run_in_duckdb("CHECKPOINT") IS NOT NULL AS checkpointed;
+--source include/restart_mysqld.inc
+USE key_r;
+ALTER TABLE t ADD COLUMN w INT;
+--source include/restart_mysqld.inc
+USE key_r;
+ALTER TABLE t MODIFY k BIGINT NOT NULL, ADD COLUMN x INT;
+SELECT run_in_duckdb("SELECT index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'key_r' ORDER BY ALL") AS duckdb_indexes;
+SELECT @v:=1, a, b, v, k FROM t WHERE a = 2 AND b = 3;
+SELECT @v:=1, a, b FROM t FORCE INDEX (kk) WHERE k = 6;
+SELECT * FROM t ORDER BY a;
+USE test;
+DROP DATABASE key_r;

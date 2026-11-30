@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +42,7 @@
 
 #include "duckdb_handler_errors.h"
 #include "duckdb_select.h"
+#include "duckdb_index_lookup.h"
 
 extern handlerton *duckdb_hton;
 
@@ -56,6 +58,12 @@ void report_duckdb_error(THD *thd, const std::string &error);
 struct Key_filter;
 struct Pk_bound;
 struct Key_filter_txn;
+
+namespace myduck
+{
+bool key_has_index(const TABLE *table, uint keyno);
+void count_select_pushdown();
+}
 
 /** @brief
   Duckdb_share is a class that will be shared among all open handlers.
@@ -84,6 +92,8 @@ public:
   mysql_mutex_t autoinc_refill_mutex;
   std::atomic<ulonglong> est_rows{0};
   std::atomic<ulonglong> est_time_us{0};
+  std::mutex ndv_mutex;
+  std::vector<ulonglong> ndv;
   Duckdb_share();
   ~Duckdb_share()
   {
@@ -147,6 +157,10 @@ public:
   {
     if (!(index_flags(index, 0, true) & HA_READ_NEXT))
       return {DBL_MAX, DBL_MAX};
+    if (rows <= (ha_rows) ranges * STANDARD_VECTOR_SIZE &&
+        myduck::key_has_index(table, index))
+      return {0, (double) ranges * DUCKDB_INDEX_LOOKUP_COST +
+                     (double) rows * DUCKDB_ROW_COST};
     double lookup= DUCKDB_QUERY_COST;
     if (index != table_share->primary_key)
       lookup+= (double) (share ? share->est_rows.load() : 0) *
@@ -161,8 +175,10 @@ public:
 
   static constexpr double DUCKDB_QUERY_COST= 0.3;
   static constexpr double DUCKDB_ROW_COST= 0.0005;
+  static constexpr double DUCKDB_INDEX_LOOKUP_COST= 0.03;
   static constexpr double DUCKDB_FILTER_ROW_COST= 0.0000002;
   static constexpr uint MRR_UNION_MAX= 16;
+  static constexpr uint ART_MRR_MAX= 32;
   static constexpr ulonglong KC_WINDOW_START= 64;
   static constexpr ulonglong KC_WINDOW_MAX= 65536;
   static constexpr ulonglong KC_MAX_ROWS= 4000000;
@@ -266,6 +282,8 @@ private:
   void build_before_image_where();
   int prepare_read();
   void refresh_row_estimate();
+  void refresh_key_estimate();
+  void set_rec_per_key();
   int fetch_row(uchar *buf);
   void store_chunk_row(uchar *buf, duckdb::DataChunk &chunk,
                        DuckdbChunkReader &reader, size_t row, bool rowid);
@@ -304,6 +322,7 @@ private:
   int mrr_start_query();
   bool mrr_row_in_range(const Mrr_range &r);
   void mrr_match_row();
+  int mrr_next(range_id_t *range_info);
   int mrr_next_per_range(range_id_t *range_info);
   std::vector<Mrr_range> m_mrr_ranges;
   std::unordered_multimap<ulong, uint> m_mrr_hash;
@@ -352,6 +371,15 @@ private:
   bool m_kc_serving= false;
   bool m_kc_have_last= false;
   bool m_kc_off= false;
+  int art_lookup(uchar *buf, const uchar *key, key_part_map keypart_map);
+  int art_range(const key_range *start_key, const key_range *end_key);
+  int art_start(myduck::Index_scan &scan);
+  int art_serve_next(uchar *buf);
+  std::unique_ptr<duckdb::DataChunk> m_art_chunk;
+  DuckdbChunkReader m_art_reader;
+  size_t m_art_row= 0;
+  bool m_art_serving= false;
+  bool m_art_off= false;
   std::vector<uchar> m_lo_key;
   uint m_lo_len= 0;
   enum ha_rkey_function m_lo_flag= HA_READ_KEY_EXACT;

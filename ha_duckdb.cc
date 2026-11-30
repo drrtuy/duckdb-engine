@@ -56,6 +56,7 @@
 #include "ha_duckdb_quack.h"
 #include "duckdb_log.h"
 
+
 /* Global status counters */
 struct duckdb_status_t
 {
@@ -67,6 +68,8 @@ struct duckdb_status_t
   ulonglong duckdb_rows_delete_in_batch;
   ulonglong duckdb_commit;
   ulonglong duckdb_rollback;
+  ulonglong duckdb_index_lookups;
+  ulonglong duckdb_select_pushdowns;
 };
 
 static duckdb_status_t srv_duckdb_status;
@@ -2662,6 +2665,9 @@ int ha_duckdb::index_init(uint idx, bool)
   m_idx_reading= false;
   kc_reset();
   m_kc_off= !table_read_only_in_stmt();
+  m_art_off= m_kc_off;
+  m_art_serving= false;
+  m_art_chunk.reset();
   DBUG_RETURN(prepare_read());
 }
 
@@ -2680,6 +2686,8 @@ int ha_duckdb::index_end()
   m_mrr_hash.clear();
   m_mrr_branches.clear();
   kc_reset();
+  m_art_serving= false;
+  m_art_chunk.reset();
   DBUG_RETURN(0);
 }
 
@@ -2858,6 +2866,7 @@ int ha_duckdb::key_lookup(const uchar *key, key_part_map keypart_map,
   KEY *key_info= table->key_info + active_index;
   m_idx_reading= false;
   m_kc_serving= false;
+  m_art_serving= false;
   m_lo_len= 0;
   m_lo_flag= find_flag;
   if (key)
@@ -2906,6 +2915,8 @@ int ha_duckdb::next_in_key_range(uchar *buf)
 {
   if (m_kc_serving)
     return kc_serve_next(buf);
+  if (m_art_serving)
+    return art_serve_next(buf);
   if (!m_idx_reading || !query_result)
     return HA_ERR_END_OF_FILE;
   my_ptrdiff_t diff= buf - table->record[0];
@@ -3170,6 +3181,238 @@ int ha_duckdb::kc_lookup(uchar *buf, const uchar *key,
   return kc_serve_next(buf);
 }
 
+static bool art_part_type(const KEY_PART_INFO *kp)
+{
+  Field *f= kp->field;
+  if (!f || (kp->key_part_flag & (HA_BLOB_PART | HA_VAR_LENGTH_PART)) ||
+      kp->length != f->key_length())
+    return false;
+  switch (f->real_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+  case MYSQL_TYPE_NEWDATE:
+    return true;
+  case MYSQL_TYPE_NEWDECIMAL:
+    return static_cast<Field_new_decimal *>(f)->precision <= 38;
+  default:
+    return false;
+  }
+}
+
+static bool art_key_eligible(const KEY *key, bool primary)
+{
+  if (key->algorithm == HA_KEY_ALG_FULLTEXT ||
+      key->algorithm == HA_KEY_ALG_RTREE || !key->user_defined_key_parts)
+    return false;
+  for (uint j= 0; j < key->user_defined_key_parts; j++)
+  {
+    const KEY_PART_INFO *kp= key->key_part + j;
+    if (!art_part_type(kp) || (!primary && kp->field->real_maybe_null()))
+      return false;
+  }
+  return true;
+}
+
+static std::string art_index_name(const std::string &table, const KEY *key,
+                                  bool primary)
+{
+  return table + "__mdb_" +
+         (primary ? std::string("pk")
+                  : "k_" + std::string(key->name.str, key->name.length));
+}
+
+static bool art_part_value(const KEY_PART_INFO *kp, const uchar *v,
+                           duckdb::Value &out)
+{
+  Field *f= kp->field;
+  switch (f->real_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG: {
+    longlong iv= f->val_int(v);
+    out= (f->flags & UNSIGNED_FLAG) ? duckdb::Value::UBIGINT((uint64_t) iv)
+                                    : duckdb::Value::BIGINT((int64_t) iv);
+    return true;
+  }
+  case MYSQL_TYPE_NEWDATE:
+  case MYSQL_TYPE_NEWDECIMAL: {
+    char buf[DECIMAL_MAX_STR_LENGTH + 1];
+    String str(buf, sizeof(buf), &my_charset_latin1);
+    f->val_str(&str, v);
+    if (f->real_type() == MYSQL_TYPE_NEWDATE && zero_date_part(str))
+      return false;
+    out= duckdb::Value(std::string(str.ptr(), str.length()));
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+namespace myduck
+{
+void count_select_pushdown() { srv_duckdb_status.duckdb_select_pushdowns++; }
+
+bool key_has_index(const TABLE *table, uint keyno)
+{
+  bool primary= keyno == table->s->primary_key;
+  return keyno < table->s->keys &&
+         art_key_eligible(table->key_info + keyno, primary);
+}
+
+}
+
+int ha_duckdb::art_start(myduck::Index_scan &scan)
+{
+  KEY *ki= table->key_info + active_index;
+  bool primary= active_index == table->s->primary_key;
+  if (table->s->virtual_fields || !art_key_eligible(ki, primary))
+  {
+    m_art_off= true;
+    return -1;
+  }
+  scan.schema.assign(table->s->db.str, table->s->db.length);
+  scan.table.assign(table->s->table_name.str, table->s->table_name.length);
+  scan.index= art_index_name(scan.table, ki, primary);
+  for (uint j= 0; j < ki->user_defined_key_parts; j++)
+    scan.key_columns.push_back(ki->key_part[j].fieldnr - 1);
+  key_select_list();
+  std::vector<uint> columns;
+  std::vector<std::string> names;
+  for (uint i= 0; i < table->s->fields; i++)
+  {
+    if (!m_proj_active)
+      columns.push_back(i);
+    Field *f= table->field[i];
+    names.emplace_back(f->field_name.str, f->field_name.length);
+  }
+  if (m_proj_active)
+    columns= m_proj;
+  auto *ctx= get_duckdb_context(ha_thd());
+  auto chunk= std::make_unique<duckdb::DataChunk>();
+  int r= myduck::index_scan(*ctx->get_connection().context, scan, columns,
+                            names, *chunk);
+  if (r == -2)
+    m_art_off= true;
+  if (r)
+    return -1;
+  m_idx_reading= false;
+  query_result.reset();
+  current_chunk.reset();
+  m_art_chunk= std::move(chunk);
+  m_art_reader.reset(*m_art_chunk);
+  m_art_row= 0;
+  m_art_serving= true;
+  srv_duckdb_status.duckdb_index_lookups++;
+  return 0;
+}
+
+int ha_duckdb::art_lookup(uchar *buf, const uchar *key,
+                          key_part_map keypart_map)
+{
+  if (m_art_off)
+    return -1;
+  KEY *ki= table->key_info + active_index;
+  uint parts= my_count_bits(keypart_map);
+  if (!parts || parts > ki->user_defined_key_parts ||
+      keypart_map != (((key_part_map) 1 << parts) - 1))
+    return -1;
+  myduck::Index_scan scan;
+  uint off= 0;
+  for (uint j= 0; j < parts; j++)
+  {
+    const KEY_PART_INFO *kp= ki->key_part + j;
+    if (kp->null_bit && key[off])
+      return -1;
+    duckdb::Value v;
+    if (!art_part_type(kp) ||
+        !art_part_value(kp, key + off + (kp->null_bit ? 1 : 0), v))
+      return -1;
+    scan.eq.push_back(std::move(v));
+    off+= kp->store_length;
+  }
+  if (art_start(scan))
+    return -1;
+  m_lo_flag= HA_READ_KEY_EXACT;
+  m_lo_len= off;
+  m_lo_key.assign(key, key + off);
+  return art_serve_next(buf);
+}
+
+int ha_duckdb::art_range(const key_range *start_key, const key_range *end_key)
+{
+  if (m_art_off)
+    return -1;
+  KEY *ki= table->key_info + active_index;
+  if (!end_key && start_key &&
+      (start_key->flag == HA_READ_KEY_EXACT ||
+       start_key->flag == HA_READ_PREFIX))
+    end_key= start_key;
+  uint lo_len= start_key ? start_key->length : 0;
+  uint hi_len= end_key ? end_key->length : 0;
+  myduck::Index_scan scan;
+  uint off= 0;
+  for (uint j= 0; j < ki->user_defined_key_parts; j++)
+  {
+    const KEY_PART_INFO *kp= ki->key_part + j;
+    bool has_lo= off + kp->store_length <= lo_len;
+    bool has_hi= off + kp->store_length <= hi_len;
+    if (!has_lo && !has_hi)
+      break;
+    if (!art_part_type(kp))
+      return -1;
+    uint skip= kp->null_bit ? 1 : 0;
+    if ((has_lo && skip && start_key->key[off]) ||
+        (has_hi && skip && end_key->key[off]))
+      return -1;
+    duckdb::Value lo, hi;
+    if ((has_lo && !art_part_value(kp, start_key->key + off + skip, lo)) ||
+        (has_hi && !art_part_value(kp, end_key->key + off + skip, hi)))
+      return -1;
+    if (has_lo && has_hi &&
+        !memcmp(start_key->key + off, end_key->key + off, kp->store_length))
+    {
+      scan.eq.push_back(std::move(lo));
+      off+= kp->store_length;
+      continue;
+    }
+    if (has_lo)
+      scan.lo= std::move(lo);
+    if (has_hi)
+      scan.hi= std::move(hi);
+    break;
+  }
+  if (art_start(scan))
+    return -1;
+  m_lo_len= 0;
+  m_lo_flag= start_key ? start_key->flag : HA_READ_KEY_OR_NEXT;
+  if (start_key)
+  {
+    m_lo_len= start_key->length;
+    m_lo_key.assign(start_key->key, start_key->key + m_lo_len);
+  }
+  return 0;
+}
+
+int ha_duckdb::art_serve_next(uchar *buf)
+{
+  while (m_art_chunk && m_art_row < m_art_chunk->size())
+  {
+    store_chunk_row(buf, *m_art_chunk, m_art_reader, m_art_row++, false);
+    if (key_row_in_range())
+      return 0;
+  }
+  m_art_serving= false;
+  return HA_ERR_END_OF_FILE;
+}
+
 int ha_duckdb::index_read_map(uchar *buf, const uchar *key,
                               key_part_map keypart_map,
                               enum ha_rkey_function find_flag)
@@ -3177,9 +3420,12 @@ int ha_duckdb::index_read_map(uchar *buf, const uchar *key,
   DBUG_ENTER("ha_duckdb::index_read_map");
   end_range= nullptr;
   m_kc_serving= false;
+  m_art_serving= false;
   if (key && find_flag == HA_READ_KEY_EXACT)
   {
     int kc= kc_lookup(buf, key, keypart_map);
+    if (kc < 0 && !m_kc_off)
+      kc= art_lookup(buf, key, keypart_map);
     if (kc >= 0)
       DBUG_RETURN(kc == HA_ERR_END_OF_FILE ? HA_ERR_KEY_NOT_FOUND : kc);
   }
@@ -3208,19 +3454,32 @@ int ha_duckdb::read_range_first(const key_range *start_key,
   eq_range= eq_range_arg;
   set_end_range(end_key);
   range_key_part= table->key_info[active_index].key_part;
-  int err= start_key ? key_lookup(start_key->key, start_key->keypart_map,
-                                  start_key->flag, end_range, sorted)
-                     : key_lookup(nullptr, 0, HA_READ_KEY_OR_NEXT, end_range,
-                                  sorted);
+  m_kc_serving= false;
+  m_art_serving= false;
+  int err= (start_key && start_key->flag != HA_READ_KEY_EXACT &&
+            start_key->flag != HA_READ_PREFIX &&
+            start_key->flag != HA_READ_KEY_OR_NEXT &&
+            start_key->flag != HA_READ_AFTER_KEY) ||
+                   sorted
+               ? -1
+               : art_range(start_key, end_range);
   if (err)
-    DBUG_RETURN(err);
-  DBUG_RETURN(next_in_key_range(table->record[0]));
+    err= start_key ? key_lookup(start_key->key, start_key->keypart_map,
+                                start_key->flag, end_range, sorted)
+                   : key_lookup(nullptr, 0, HA_READ_KEY_OR_NEXT, end_range,
+                                sorted);
+  if (!err)
+    err= next_in_key_range(table->record[0]);
+  table->status= err ? STATUS_NOT_FOUND : 0;
+  DBUG_RETURN(err);
 }
 
 int ha_duckdb::read_range_next()
 {
   DBUG_ENTER("ha_duckdb::read_range_next");
-  DBUG_RETURN(next_in_key_range(table->record[0]));
+  int err= next_in_key_range(table->record[0]);
+  table->status= err ? STATUS_NOT_FOUND : 0;
+  DBUG_RETURN(err);
 }
 
 bool ha_duckdb::mrr_batchable(uint keyno) const
@@ -3246,7 +3505,8 @@ ha_rows ha_duckdb::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
       if (!(range.range_flag & EQ_RANGE) || (range.range_flag & GEOM_FLAG))
         wide++;
     }
-    own= !wide || count <= MRR_UNION_MAX;
+    own= (!wide || count <= MRR_UNION_MAX) &&
+         !(count <= ART_MRR_MAX && myduck::key_has_index(table, keyno));
   }
   ha_rows rows= handler::multi_range_read_info_const(
       keyno, seq, seq_init_param, n_ranges, bufsz, flags, limit, cost);
@@ -3262,7 +3522,8 @@ ha_rows ha_duckdb::multi_range_read_info(uint keyno, uint n_ranges, uint keys,
                                          uint key_parts, uint *bufsz,
                                          uint *flags, Cost_estimate *cost)
 {
-  bool own= !(*flags & HA_MRR_USE_DEFAULT_IMPL) && mrr_batchable(keyno);
+  bool own= !(*flags & HA_MRR_USE_DEFAULT_IMPL) && mrr_batchable(keyno) &&
+             !(n_ranges <= ART_MRR_MAX && myduck::key_has_index(table, keyno));
   ha_rows rows= handler::multi_range_read_info(keyno, n_ranges, keys,
                                                key_parts, bufsz, flags, cost);
   if (rows == HA_POS_ERROR || !own)
@@ -3278,6 +3539,7 @@ int ha_duckdb::multi_range_read_init(RANGE_SEQ_IF *seq, void *seq_init_param,
 {
   DBUG_ENTER("ha_duckdb::multi_range_read_init");
   m_kc_serving= false;
+  m_art_serving= false;
   m_mrr_ranges.clear();
   m_mrr_hash.clear();
   m_mrr_branches.clear();
@@ -3535,7 +3797,14 @@ int ha_duckdb::mrr_next_per_range(range_id_t *range_info)
 
 int ha_duckdb::multi_range_read_next(range_id_t *range_info)
 {
-  DBUG_ENTER("ha_duckdb::multi_range_read_next");
+  int err= mrr_next(range_info);
+  table->status= err ? STATUS_NOT_FOUND : 0;
+  return err;
+}
+
+int ha_duckdb::mrr_next(range_id_t *range_info)
+{
+  DBUG_ENTER("ha_duckdb::mrr_next");
   if (!m_mrr_own)
     DBUG_RETURN(handler::multi_range_read_next(range_info));
   if (m_mrr_per_range)
@@ -3914,6 +4183,11 @@ int ha_duckdb::rnd_pos(uchar *buf, uchar *pos)
   bool saved_paged= m_paged;
   bool saved_proj_active= m_proj_active;
   bool saved_kc_serving= m_kc_serving;
+  bool saved_art_serving= m_art_serving;
+  bool saved_art_off= m_art_off;
+  auto saved_art_chunk= std::move(m_art_chunk);
+  DuckdbChunkReader saved_art_reader= std::move(m_art_reader);
+  size_t saved_art_row= m_art_row;
   auto saved_kc_it= m_kc_it;
   auto saved_kc_end= m_kc_end;
   auto saved_proj= m_proj;
@@ -3924,9 +4198,20 @@ int ha_duckdb::rnd_pos(uchar *buf, uchar *pos)
   key_range *saved_end= end_range;
   active_index= pk;
   end_range= nullptr;
-  int err= key_lookup(pos, HA_WHOLE_KEY, HA_READ_KEY_EXACT, nullptr, false);
-  if (!err)
-    err= next_in_key_range(buf);
+  int err= -1;
+  if (table_read_only_in_stmt() && myduck::key_has_index(table, pk))
+  {
+    m_art_off= false;
+    err= art_lookup(
+        buf, pos,
+        ((key_part_map) 1 << table->key_info[pk].user_defined_key_parts) - 1);
+  }
+  if (err == -1)
+  {
+    err= key_lookup(pos, HA_WHOLE_KEY, HA_READ_KEY_EXACT, nullptr, false);
+    if (!err)
+      err= next_in_key_range(buf);
+  }
   if (err == HA_ERR_END_OF_FILE)
     err= HA_ERR_KEY_NOT_FOUND;
   query_result= std::move(saved_result);
@@ -3938,6 +4223,11 @@ int ha_duckdb::rnd_pos(uchar *buf, uchar *pos)
   m_paged= saved_paged;
   m_proj_active= saved_proj_active;
   m_kc_serving= saved_kc_serving;
+  m_art_serving= saved_art_serving;
+  m_art_off= saved_art_off;
+  m_art_chunk= std::move(saved_art_chunk);
+  m_art_reader= std::move(saved_art_reader);
+  m_art_row= saved_art_row;
   m_kc_it= saved_kc_it;
   m_kc_end= saved_kc_end;
   m_proj= std::move(saved_proj);
@@ -3998,6 +4288,50 @@ void ha_duckdb::refresh_row_estimate()
   auto v= result->Collection().GetValue(0, 0);
   if (!v.IsNull())
     share->est_rows.store((ulonglong) v.GetValue<int64_t>());
+  refresh_key_estimate();
+}
+
+void ha_duckdb::refresh_key_estimate()
+{
+  uint nfields= table->s->fields;
+  std::vector<bool> want(nfields);
+  for (uint k= 0; k < table->s->keys; k++)
+    for (uint j= 0; j < table->key_info[k].user_defined_key_parts; j++)
+      want[table->key_info[k].key_part[j].fieldnr - 1]= true;
+  std::vector<ulonglong> ndv(nfields, 0);
+  std::string schema(table->s->db.str, table->s->db.length);
+  std::string tname(table->s->table_name.str, table->s->table_name.length);
+  auto *ctx= get_duckdb_context(ha_thd());
+  myduck::column_distinct_counts(*ctx->get_connection().context, schema, tname,
+                                 want, ndv);
+  std::lock_guard<std::mutex> guard(share->ndv_mutex);
+  share->ndv= std::move(ndv);
+}
+
+void ha_duckdb::set_rec_per_key()
+{
+  ulonglong rows= share->est_rows.load();
+  if (!rows)
+    return;
+  std::lock_guard<std::mutex> guard(share->ndv_mutex);
+  if (share->ndv.size() != table->s->fields)
+    return;
+  for (uint k= 0; k < table->s->keys; k++)
+  {
+    KEY *key= table->key_info + k;
+    double groups= 1;
+    for (uint j= 0; j < key->user_defined_key_parts; j++)
+    {
+      ulonglong d= share->ndv[key->key_part[j].fieldnr - 1];
+      if (!d)
+        break;
+      groups= MY_MIN(groups * (double) d, (double) rows);
+      ulong rpk= (ulong) MY_MAX(1.0, (double) rows / groups);
+      if ((key->flags & HA_NOSAME) && j + 1 == key->user_defined_key_parts)
+        rpk= 1;
+      key->rec_per_key[j]= rpk;
+    }
+  }
 }
 
 int ha_duckdb::info(uint flag)
@@ -4011,6 +4345,11 @@ int ha_duckdb::info(uint flag)
   {
     /* Retrieve variable info, such as row counts and file lengths */
     stats.records= records();
+    if (share && table)
+    {
+      stats.records= MY_MAX(stats.records, (ha_rows) share->est_rows.load());
+      set_rec_per_key();
+    }
     stats.deleted= 0;
     // stats.data_file_length =
     // stats.index_file_length =
@@ -4313,14 +4652,209 @@ THR_LOCK_DATA **ha_duckdb::store_lock(THD *, THR_LOCK_DATA **to,
   return to;
 }
 
-ha_rows ha_duckdb::records_in_range(uint, const key_range *, const key_range *,
-                                    page_range *)
+ha_rows ha_duckdb::records_in_range(uint inx, const key_range *min_key,
+                                    const key_range *max_key, page_range *)
 {
   DBUG_ENTER("ha_duckdb::records_in_range");
-  DBUG_RETURN(10);
+  ulonglong rows= share ? share->est_rows.load() : 0;
+  KEY *key= table->key_info + inx;
+  if (!rows || !key->rec_per_key)
+    DBUG_RETURN(10);
+  uint eq= 0;
+  uint off= 0;
+  bool bounded= false;
+  for (uint j= 0; j < key->user_defined_key_parts; j++)
+  {
+    uint len= key->key_part[j].store_length;
+    bool lo= min_key && off + len <= min_key->length;
+    bool hi= max_key && off + len <= max_key->length;
+    if (lo && hi && !memcmp(min_key->key + off, max_key->key + off, len))
+    {
+      eq++;
+      off+= len;
+      continue;
+    }
+    bounded= lo || hi;
+    break;
+  }
+  if (eq && !key->rec_per_key[eq - 1])
+    DBUG_RETURN(10);
+  double est= eq ? (double) key->rec_per_key[eq - 1] : (double) rows;
+  if (eq == key->user_defined_key_parts && (key->flags & HA_NOSAME))
+    est= 1;
+  if (bounded)
+    est/= 3;
+  DBUG_RETURN((ha_rows) MY_MAX(1.0, est));
 }
 
 /* ----- DDL operations ----- */
+
+
+struct Mdb_index
+{
+  std::string name;
+  std::vector<std::string> cols;
+  bool primary;
+};
+
+static std::vector<Mdb_index> mdb_indexes(TABLE *t, const std::string &table)
+{
+  std::vector<Mdb_index> out;
+  if (!t || t->s->primary_key == MAX_KEY)
+    return out;
+  for (uint k= 0; k < t->s->keys; k++)
+  {
+    bool primary= k == t->s->primary_key;
+    if (!art_key_eligible(t->key_info + k, primary))
+      continue;
+    Mdb_index idx;
+    idx.primary= primary;
+    idx.name= art_index_name(table, t->key_info + k, primary);
+    KEY *key= t->key_info + k;
+    for (uint j= 0; j < key->user_defined_key_parts; j++)
+    {
+      Field *f= key->key_part[j].field;
+      idx.cols.emplace_back(f->field_name.str, f->field_name.length);
+    }
+    out.push_back(std::move(idx));
+  }
+  return out;
+}
+
+static bool mdb_index_same(const Mdb_index &a, const Mdb_index &b)
+{
+  if (!duckdb::StringUtil::CIEquals(a.name, b.name) ||
+      a.cols.size() != b.cols.size())
+    return false;
+  for (size_t i= 0; i < a.cols.size(); i++)
+    if (!duckdb::StringUtil::CIEquals(a.cols[i], b.cols[i]))
+      return false;
+  return true;
+}
+
+static bool mdb_index_in(const Mdb_index &a, const std::vector<Mdb_index> &v)
+{
+  for (auto &b : v)
+    if (mdb_index_same(a, b))
+      return true;
+  return false;
+}
+
+static std::string mdb_index_drop_sql(const std::string &schema,
+                                      const std::string &name)
+{
+  return "DROP INDEX IF EXISTS " + quote_duckdb_identifier(schema) + "." +
+         quote_duckdb_identifier(name);
+}
+
+static std::string mdb_index_create_sql(const std::string &schema,
+                                        const std::string &table,
+                                        const Mdb_index &idx)
+{
+  std::string cols;
+  for (auto &c : idx.cols)
+    cols+= (cols.empty() ? "" : ", ") + quote_duckdb_identifier(c);
+  return "CREATE INDEX " + quote_duckdb_identifier(idx.name) + " ON " +
+         quote_duckdb_identifier(schema) + "." +
+         quote_duckdb_identifier(table) + " (" + cols + ")";
+}
+
+static bool mdb_unquote(std::string &s, char q)
+{
+  if (s.size() < 2 || s.front() != q || s.back() != q)
+    return true;
+  std::string out;
+  for (size_t i= 1; i + 1 < s.size(); i++)
+  {
+    out+= s[i];
+    if (s[i] == q)
+    {
+      if (i + 2 >= s.size() || s[i + 1] != q)
+        return false;
+      i++;
+    }
+  }
+  s= out;
+  return true;
+}
+
+static bool mdb_index_columns(const std::string &list,
+                              std::vector<std::string> &cols)
+{
+  if (list.size() < 3 || list.front() != '[' || list.back() != ']')
+    return false;
+  std::vector<std::string> items(1);
+  char quote= 0;
+  for (size_t i= 1; i + 1 < list.size(); i++)
+  {
+    char c= list[i];
+    if (quote)
+    {
+      if (c == quote && i + 2 < list.size() && list[i + 1] == quote)
+      {
+        items.back()+= c;
+        i++;
+      }
+      else if (c == quote)
+        quote= 0;
+      items.back()+= c;
+    }
+    else if (c == '\'' || c == '"')
+    {
+      quote= c;
+      items.back()+= c;
+    }
+    else if (c == ',' && i + 2 < list.size() && list[i + 1] == ' ')
+    {
+      items.emplace_back();
+      i++;
+    }
+    else
+      items.back()+= c;
+  }
+  if (quote)
+    return false;
+  for (auto &item : items)
+  {
+    if (!mdb_unquote(item, '\'') || !mdb_unquote(item, '"') || item.empty())
+      return false;
+    cols.push_back(item);
+  }
+  return true;
+}
+
+static int mdb_existing_indexes(duckdb::Connection &con,
+                                const std::string &schema,
+                                const std::string &table,
+                                std::vector<Mdb_index> &out)
+{
+  std::string prefix= table + "__mdb_";
+  auto r= myduck::duckdb_query(
+      con, "SELECT index_name, expressions FROM duckdb_indexes() WHERE "
+           "schema_name = " +
+               duckdb::KeywordHelper::WriteQuoted(schema, '\'') +
+               " AND table_name = " +
+               duckdb::KeywordHelper::WriteQuoted(table, '\''));
+  if (r->HasError())
+    return -1;
+  auto &res= r->Collection();
+  for (duckdb::idx_t i= 0; i < res.Count(); i++)
+  {
+    std::string name= res.GetValue(0, i).ToString();
+    if (name.size() <= prefix.size() ||
+        !duckdb::StringUtil::CIEquals(name.substr(0, prefix.size()), prefix))
+      continue;
+    Mdb_index idx;
+    idx.name= name;
+    idx.primary=
+        duckdb::StringUtil::CIEquals(name.substr(prefix.size()), "pk");
+    auto v= res.GetValue(1, i);
+    if (v.IsNull() || !mdb_index_columns(v.ToString(), idx.cols))
+      idx.cols.clear();
+    out.push_back(std::move(idx));
+  }
+  return 0;
+}
 
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
@@ -4352,6 +4886,18 @@ int ha_duckdb::create(const char *name, TABLE *form,
     DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
   }
 
+  for (auto &idx : mdb_indexes(form, dt.table_name))
+  {
+    query_result= myduck::duckdb_query(
+        ctx->get_connection(),
+        mdb_index_create_sql(dt.db_name, dt.table_name, idx));
+    if (query_result->HasError())
+    {
+      push_duckdb_query_error(query_result->GetError());
+      DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+    }
+  }
+
   DBUG_RETURN(0);
 }
 
@@ -4373,7 +4919,16 @@ int ha_duckdb::delete_table(const char *name)
                      quote_duckdb_identifier(dt.table_name);
 
   auto *ctx= get_duckdb_context(thd);
+  bool tmp_table= dt.table_name.compare(0, 4, "#sql") == 0;
+  if (tmp_table)
+    ctx->delete_appender(dt.db_name, dt.table_name);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
+  if (tmp_table && query_result->HasError() && ctx->has_transaction())
+  {
+    std::string error_msg;
+    ctx->duckdb_trans_rollback(error_msg);
+    query_result= myduck::duckdb_query(ctx->get_connection(), query);
+  }
 
   if (query_result == nullptr || query_result->HasError())
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
@@ -4392,6 +4947,16 @@ int ha_duckdb::delete_table(const char *name)
 
   if (seq_result == nullptr || seq_result->HasError())
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+
+  if (tmp_table && ctx->has_transaction())
+  {
+    std::string error_msg;
+    if (ctx->duckdb_trans_commit(error_msg))
+    {
+      ctx->duckdb_trans_rollback(error_msg);
+      DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+    }
+  }
 
   key_filters_forget(name, false);
   DBUG_RETURN(0);
@@ -4425,6 +4990,18 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   if (ret)
     DBUG_RETURN(ret);
 
+  std::vector<Mdb_index> indexes;
+  if (mdb_existing_indexes(ctx->get_connection(), old_t.db_name,
+                           old_t.table_name, indexes))
+    DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+  for (auto &idx : indexes)
+  {
+    auto drop_result= myduck::duckdb_query(
+        ctx->get_connection(), mdb_index_drop_sql(old_t.db_name, idx.name));
+    if (drop_result->HasError())
+      DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+  }
+
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
   if (query_result->HasError())
@@ -4432,6 +5009,17 @@ int ha_duckdb::rename_table(const char *from, const char *to)
 
   key_filters_forget(from, false);
   key_filters_forget(to, false);
+  for (auto &idx : indexes)
+  {
+    if (idx.cols.empty())
+      continue;
+    idx.name= new_t.table_name + idx.name.substr(old_t.table_name.size());
+    query_result= myduck::duckdb_query(
+        ctx->get_connection(),
+        mdb_index_create_sql(new_t.db_name, new_t.table_name, idx));
+    if (query_result->HasError())
+      DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+  }
   DBUG_RETURN(0);
 }
 
@@ -4475,6 +5063,34 @@ static inline bool database_changed(const char *old_schema,
   return strcasecmp(old_schema, new_schema) != 0;
 }
 
+static bool unique_key_column_changed(TABLE *old_table, TABLE *new_table)
+{
+  for (uint k= 0; k < new_table->s->keys; k++)
+  {
+    const KEY *key= new_table->key_info + k;
+    if (!(key->flags & HA_NOSAME))
+      continue;
+    for (uint i= 0; i < key->user_defined_key_parts; i++)
+    {
+      Field *nf= key->key_part[i].field;
+      Field *of= nullptr;
+      for (Field **f= old_table->field; *f; f++)
+        if (!strcasecmp((*f)->field_name.str,
+                           nf->field_name.str))
+        {
+          of= *f;
+          break;
+        }
+      if (!of || of->real_type() != nf->real_type() ||
+          of->field_length != nf->field_length ||
+          of->charset() != nf->charset() ||
+          of->is_unsigned() != nf->is_unsigned())
+        return true;
+    }
+  }
+  return false;
+}
+
 enum_alter_inplace_result
 ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
                                             Alter_inplace_info *ha_alter_info)
@@ -4488,6 +5104,19 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
   if (ha_alter_info->error_if_not_empty)
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
+  if (ha_alter_info->handler_flags &
+      (ALTER_ADD_UNIQUE_INDEX | ALTER_ADD_PK_INDEX))
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
+  if ((ha_alter_info->handler_flags & ALTER_STORED_COLUMN_TYPE) &&
+      unique_key_column_changed(table, altered_table))
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
+  if ((ha_alter_info->alter_info->flags & ALTER_RENAME) &&
+      (!mdb_indexes(table, "").empty() ||
+       !mdb_indexes(altered_table, "").empty()))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
   /* Reject ALTER on tables without PK when require_primary_key is ON */
@@ -4568,9 +5197,6 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     convertors.push_back(std::move(convertor));
   }
 
-  if (convertors.empty())
-    DBUG_RETURN(false);
-
   std::vector<std::string> statements;
   for (auto &conv : convertors)
   {
@@ -4582,40 +5208,122 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       statements.push_back(std::move(sql));
   }
 
-  if (statements.empty())
-    DBUG_RETURN(false);
-
   /* A single MariaDB ALTER TABLE can produce multiple DuckDB statements.
      Execute the generated operations atomically on a dedicated connection. */
   auto con= myduck::DuckdbManager::CreateConnection();
-  auto query_result= myduck::duckdb_query(*con, "BEGIN");
-  if (query_result->HasError())
+  std::vector<Mdb_index> old_indexes;
+  if (mdb_existing_indexes(*con, schema_name, table_name, old_indexes))
   {
     my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
-             query_result->GetError().c_str(), "DuckDB");
+             "cannot read the DuckDB indexes of the table", "DuckDB");
+    DBUG_RETURN(true);
+  }
+  std::vector<Mdb_index> new_indexes=
+      mdb_indexes(altered_table, table_name);
+  std::vector<Mdb_index> drop_indexes, create_indexes;
+  if (statements.empty())
+  {
+    for (auto &idx : old_indexes)
+      if (!mdb_index_in(idx, new_indexes))
+        drop_indexes.push_back(idx);
+    for (auto &idx : new_indexes)
+      if (!mdb_index_in(idx, old_indexes))
+        create_indexes.push_back(idx);
+    if (drop_indexes.empty() && create_indexes.empty())
+      DBUG_RETURN(false);
+  }
+  else
+  {
+    drop_indexes= old_indexes;
+    create_indexes= new_indexes;
+  }
+
+  auto run_in_transaction= [&](bool with_index, std::string &error) {
+    std::vector<std::string> steps;
+    if (with_index && !drop_indexes.empty())
+      steps.push_back("DELETE FROM " + quote_duckdb_identifier(schema_name) +
+                      "." + quote_duckdb_identifier(table_name) +
+                      " WHERE false");
+    if (with_index)
+      for (auto &idx : drop_indexes)
+        steps.push_back(mdb_index_drop_sql(schema_name, idx.name));
+    steps.insert(steps.end(), statements.begin(), statements.end());
+    if (with_index)
+      for (auto &idx : create_indexes)
+        steps.push_back(mdb_index_create_sql(schema_name, table_name, idx));
+    if (steps.empty())
+      return true;
+    auto r= myduck::duckdb_query(*con, "BEGIN");
+    if (r->HasError())
+    {
+      error= r->GetError();
+      return false;
+    }
+    for (const auto &sql : steps)
+    {
+      r= myduck::duckdb_query(*con, sql);
+      if (r->HasError())
+      {
+        error= r->GetError();
+        myduck::duckdb_query(*con, "ROLLBACK");
+        return false;
+      }
+    }
+    r= myduck::duckdb_query(*con, "COMMIT");
+    if (r->HasError())
+    {
+      error= r->GetError();
+      if (con->HasActiveTransaction())
+        myduck::duckdb_query(*con, "ROLLBACK");
+      return false;
+    }
+    return true;
+  };
+
+  std::string error;
+  if (run_in_transaction(true, error))
+    DBUG_RETURN(false);
+  if (drop_indexes.empty() ||
+      error.find("index depends on") == std::string::npos)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
     DBUG_RETURN(true);
   }
 
-  for (const auto &sql : statements)
+  auto index_warn= [](const std::string &msg) {
+    sql_print_warning("DuckDB: key index: %s", msg.c_str());
+  };
+  for (auto &idx : drop_indexes)
   {
-    query_result= myduck::duckdb_query(*con, sql);
-    if (query_result->HasError())
+    auto r= myduck::duckdb_query(*con, mdb_index_drop_sql(schema_name, idx.name));
+    if (r->HasError())
     {
-      std::string error= query_result->GetError();
-      myduck::duckdb_query(*con, "ROLLBACK");
-      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, r->GetError().c_str(),
+               "DuckDB");
       DBUG_RETURN(true);
     }
   }
-
-  query_result= myduck::duckdb_query(*con, "COMMIT");
-  if (query_result->HasError())
+  error.clear();
+  if (!run_in_transaction(false, error))
   {
-    std::string error= query_result->GetError();
-    if (con->HasActiveTransaction())
-      myduck::duckdb_query(*con, "ROLLBACK");
+    for (auto &idx : drop_indexes)
+    {
+      if (idx.cols.empty())
+        continue;
+      auto r= myduck::duckdb_query(
+          *con, mdb_index_create_sql(schema_name, table_name, idx));
+      if (r->HasError())
+        index_warn(r->GetError());
+    }
     my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
     DBUG_RETURN(true);
+  }
+  for (auto &idx : create_indexes)
+  {
+    auto r= myduck::duckdb_query(
+        *con, mdb_index_create_sql(schema_name, table_name, idx));
+    if (r->HasError())
+      index_warn(r->GetError());
   }
 
   DBUG_RETURN(false);
@@ -5046,6 +5754,10 @@ static struct st_mysql_show_var duckdb_status_variables[]= {
      SHOW_LONGLONG},
     {"Duckdb_rollback", (char *) &srv_duckdb_status.duckdb_rollback,
      SHOW_LONGLONG},
+    {"Duckdb_index_lookups",
+     (char *) &srv_duckdb_status.duckdb_index_lookups, SHOW_LONGLONG},
+    {"Duckdb_select_pushdowns",
+     (char *) &srv_duckdb_status.duckdb_select_pushdowns, SHOW_LONGLONG},
     {NullS, NullS, SHOW_LONG}};
 
 static struct st_mysql_storage_engine duckdb_storage_engine= {

@@ -1,0 +1,56 @@
+--source ../include/have_duckdb.inc
+
+SET @saved_dml_in_batch = @@GLOBAL.duckdb_dml_in_batch;
+SET SESSION max_recursive_iterations = 10000;
+SET @saved_require_pk = @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key = OFF;
+SET GLOBAL duckdb_dml_in_batch = ON;
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine $engine
+  CREATE TABLE src (id INT NOT NULL, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  INSERT INTO src WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 3000) SELECT n, n * 3, n % 7, CONCAT('c', n) FROM s;
+  eval CREATE TABLE a (PRIMARY KEY (id), UNIQUE KEY uu (u)) ENGINE=$engine DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+  eval CREATE TABLE b (id INT NOT NULL PRIMARY KEY, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  INSERT INTO b SELECT * FROM src;
+  eval ALTER TABLE b ENGINE=$engine;
+  --error ER_DUP_ENTRY
+  ALTER TABLE b ADD UNIQUE KEY uk (k), ALGORITHM=COPY;
+  ALTER TABLE b ADD UNIQUE KEY uc (c), ADD KEY kk (k), ALGORITHM=COPY;
+  INSERT INTO src VALUES (3001, 3, 1, 'c3001');
+  --error ER_DUP_ENTRY
+  eval CREATE TABLE d (PRIMARY KEY (id), UNIQUE KEY uu (u)) ENGINE=$engine DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+  INSERT INTO src VALUES (3000, 9003, 1, 'c3002');
+  --error ER_DUP_ENTRY
+  eval CREATE TABLE d (PRIMARY KEY (id)) ENGINE=$engine DEFAULT CHARSET=utf8mb4 SELECT * FROM src;
+  CREATE TABLE e (id INT NOT NULL, u INT NOT NULL, k INT NOT NULL, c VARCHAR(10) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  INSERT INTO e SELECT * FROM src;
+  eval ALTER TABLE e ENGINE=$engine;
+  --error ER_DUP_ENTRY
+  ALTER TABLE e ADD PRIMARY KEY (id), ALGORITHM=COPY;
+  ALTER TABLE e ADD PRIMARY KEY (id, u), ALGORITHM=COPY;
+  --error ER_DUP_ENTRY
+  INSERT INTO a VALUES (5, 1, 1, 'x');
+  --error ER_DUP_ENTRY
+  INSERT INTO b VALUES (5000, 1, 1, 'c17');
+  INSERT INTO b VALUES (5000, 1, 1, 'c5000');
+  SELECT count(*), sum(id), sum(u) FROM a;
+  SELECT count(*), sum(id), sum(u) FROM b;
+  SELECT count(*), sum(id), sum(u) FROM e;
+  SHOW CREATE TABLE b;
+  DROP TABLE src, a, b, e;
+  --inc $run
+}
+
+SET GLOBAL duckdb_dml_in_batch = @saved_dml_in_batch;
+SET GLOBAL duckdb_require_primary_key = @saved_require_pk;
+
+--echo # failed copy ALTERs leave no DuckDB tmp table behind
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '#sql%'");
