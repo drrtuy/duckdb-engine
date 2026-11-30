@@ -1290,6 +1290,8 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     bitmap_clear_all(&table->tmp_set);
 
     UpdateConvertor update_convertor(table, old_row);
+    if (m_have_rowid)
+      update_convertor.set_rowid(m_cur_rowid);
     ret= execute_dml(thd, &update_convertor);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_update++;
@@ -1308,6 +1310,8 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       UpdateConvertor update_convertor(table, old_row);
+      if (m_have_rowid)
+        update_convertor.set_rowid(m_cur_rowid);
       ret= execute_dml(thd, &update_convertor);
       if (ret == 0)
         srv_duckdb_status.duckdb_rows_update++;
@@ -1335,6 +1339,8 @@ int ha_duckdb::delete_row(const uchar *)
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
     DeleteConvertor convertor(table);
+    if (m_have_rowid)
+      convertor.set_rowid(m_cur_rowid);
     ret= execute_dml(thd, &convertor);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_delete++;
@@ -1353,6 +1359,8 @@ int ha_duckdb::delete_row(const uchar *)
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       DeleteConvertor convertor(table);
+      if (m_have_rowid)
+        convertor.set_rowid(m_cur_rowid);
       ret= execute_dml(thd, &convertor);
       if (ret == 0)
         srv_duckdb_status.duckdb_rows_delete++;
@@ -1405,6 +1413,15 @@ int ha_duckdb::rnd_init(bool)
   if (!table || !table->s)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
 
+  if (table->s->primary_key == MAX_KEY && myduck::thd_is_row_injection(thd))
+  {
+    int ret= duckdb_register_trx(thd);
+    if (ret)
+      DBUG_RETURN(ret);
+    if (duckdb_group_barrier(thd, false))
+      DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
+
   auto *ctx= get_duckdb_context(thd);
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
@@ -1418,6 +1435,23 @@ int ha_duckdb::rnd_init(bool)
   current_chunk.reset();
   current_row_index= 0;
   m_scan_pending= true;
+  m_scan_where.clear();
+  m_have_rowid= false;
+  m_scan_rowid= table->s->primary_key == MAX_KEY;
+  if (table->s->primary_key == MAX_KEY && myduck::thd_is_row_injection(thd))
+    build_before_image_where();
+
+  m_null_fill.assign(table->s->null_bytes, 0xFF);
+  for (Field **f= table->field; *f; f++)
+  {
+    if ((*f)->real_type() == MYSQL_TYPE_BIT)
+    {
+      m_null_fill.clear();
+      break;
+    }
+    if ((*f)->null_ptr)
+      m_null_fill[(*f)->null_ptr - table->record[0]]&= ~(*f)->null_bit;
+  }
 
   for (auto *field= table->field; *field; ++field)
     bitmap_set_bit(table->write_set, (*field)->field_index);
@@ -1425,16 +1459,53 @@ int ha_duckdb::rnd_init(bool)
   DBUG_RETURN(0);
 }
 
+void ha_duckdb::build_before_image_where()
+{
+  for (uint i= 0; i < table->s->fields; i++)
+  {
+    Field *field= table->field[i];
+    std::string cond= quote_duckdb_identifier(
+        std::string(field->field_name.str, field->field_name.length));
+    if (field->is_null())
+      cond+= " IS NULL";
+    else
+    {
+      switch (field->real_type())
+      {
+      case MYSQL_TYPE_TINY:
+      case MYSQL_TYPE_SHORT:
+      case MYSQL_TYPE_INT24:
+      case MYSQL_TYPE_LONG:
+      case MYSQL_TYPE_LONGLONG: {
+        String buf;
+        field->val_str(&buf);
+        cond+= " = ";
+        cond.append(buf.ptr(), buf.length());
+        break;
+      }
+      default:
+        continue;
+      }
+    }
+    if (!m_scan_where.empty())
+      m_scan_where+= " AND ";
+    m_scan_where+= cond;
+  }
+}
+
 int ha_duckdb::start_scan()
 {
   m_scan_pending= false;
-  std::string query= "SELECT * FROM " +
+  std::string query= std::string(m_scan_rowid ? "SELECT *, rowid FROM "
+                                              : "SELECT * FROM ") +
                      quote_duckdb_identifier(std::string(
                          table->s->db.str, table->s->db.length)) +
                      "." +
                      quote_duckdb_identifier(std::string(
                          table->s->table_name.str,
                          table->s->table_name.length));
+  if (!m_scan_where.empty())
+    query+= " WHERE " + m_scan_where;
   auto *ctx= get_duckdb_context(ha_thd());
   query_result= myduck::duckdb_query(ctx->get_connection(), query);
   if (query_result->HasError())
@@ -1450,6 +1521,7 @@ int ha_duckdb::start_scan()
 int ha_duckdb::rnd_end()
 {
   DBUG_ENTER("ha_duckdb::rnd_end");
+  m_have_rowid= false;
   query_result.reset();
   current_chunk.reset();
   m_scan_pending= false;
@@ -1493,8 +1565,17 @@ int ha_duckdb::rnd_next(uchar *buf)
     m_reader.reset(*current_chunk);
   }
 
+  size_t ncols= current_chunk->ColumnCount();
+  if (m_scan_rowid)
+  {
+    ncols--;
+    m_cur_rowid= current_chunk->GetValue(ncols, current_row_index)
+                     .GetValue<int64_t>();
+    m_have_rowid= true;
+  }
+
   /* store the fields of a tuple */
-  for (size_t col_idx= 0; col_idx < current_chunk->ColumnCount(); ++col_idx)
+  for (size_t col_idx= 0; col_idx < ncols; ++col_idx)
     m_reader.store(table->field[col_idx], col_idx, current_row_index, thd);
 
   /* update NULL field tag */
@@ -1504,6 +1585,9 @@ int ha_duckdb::rnd_next(uchar *buf)
       memcpy(buf, table->null_flags, table->s->null_bytes);
     else
       memset(buf, 0, table->s->null_bytes);
+    for (size_t i= 0; i < m_null_fill.size(); i++)
+      buf[i]= (uchar) ((buf[i] & ~m_null_fill[i]) |
+                       (table->s->default_values[i] & m_null_fill[i]));
   }
 
   current_row_index++;

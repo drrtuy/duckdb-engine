@@ -200,7 +200,13 @@ private:
   size_t current_row_index= 0;
   DuckdbChunkReader m_reader;
   bool m_scan_pending= false;
+  std::string m_scan_where;
+  std::vector<uchar> m_null_fill;
+  bool m_scan_rowid= false;
+  bool m_have_rowid= false;
+  long long m_cur_rowid= 0;
   int start_scan();
+  void build_before_image_where();
   MY_BITMAP m_blob_map;
   bool m_first_write{true};
 };

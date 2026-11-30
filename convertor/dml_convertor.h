@@ -28,6 +28,12 @@ class DMLConvertor : public BaseConvertor
 public:
   DMLConvertor(TABLE *table) : m_table(table) {}
 
+  void set_rowid(long long rowid)
+  {
+    m_rowid= rowid;
+    m_use_rowid= true;
+  }
+
   bool check() override { return false; }
 
   std::string translate() override;
@@ -41,7 +47,11 @@ protected:
 
   virtual void append_where_value(String &query, Field *field) {}
 
+  virtual bool where_value_is_null(Field *field) { return field->is_null(); }
+
   TABLE *m_table;
+  long long m_rowid= 0;
+  bool m_use_rowid= false;
 
 private:
   void fill_index_fields_for_where(std::vector<Field *> &fields);
@@ -81,11 +91,15 @@ protected:
 
   void append_where_value(String &query, Field *field) override
   {
-    uchar *saved_ptr= field->ptr;
-    field->ptr=
-        const_cast<uchar *>(m_old_row + field->offset(m_table->record[0]));
+    my_ptrdiff_t diff= m_old_row - m_table->record[0];
+    field->move_field_offset(diff);
     append_field_value_to_sql(query, field);
-    field->ptr= saved_ptr;
+    field->move_field_offset(-diff);
+  }
+
+  bool where_value_is_null(Field *field) override
+  {
+    return field->is_null(m_old_row - m_table->record[0]);
   }
 
 private:
@@ -111,12 +125,18 @@ protected:
     }
     else
     {
-      uchar *saved_ptr= field->ptr;
-      field->ptr=
-          const_cast<uchar *>(m_old_row + field->offset(m_table->record[0]));
+      my_ptrdiff_t diff= m_old_row - m_table->record[0];
+      field->move_field_offset(diff);
       append_field_value_to_sql(query, field);
-      field->ptr= saved_ptr;
+      field->move_field_offset(-diff);
     }
+  }
+
+  bool where_value_is_null(Field *field) override
+  {
+    if (!m_old_row)
+      return field->is_null();
+    return field->is_null(m_old_row - m_table->record[0]);
   }
 
 private:
