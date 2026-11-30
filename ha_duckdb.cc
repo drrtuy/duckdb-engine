@@ -6125,6 +6125,21 @@ static MYSQL_SYSVAR_BOOL(two_phase_commit, two_phase_commit,
                          "registered with it",
                          NULL, NULL, TRUE);
 
+static MYSQL_SYSVAR_BOOL(disable_dict_fsst, myduck::global_disable_dict_fsst,
+                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                         "Do not use the DICT_FSST string compression for "
+                         "newly written row groups: a row fetched by key "
+                         "decodes one dictionary per string column",
+                         NULL, NULL, FALSE);
+
+static MYSQL_SYSVAR_STR(storage_compatibility,
+                        myduck::global_storage_compatibility,
+                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+                        "DuckDB version whose on-disk format new databases "
+                        "use (default v2.0.0; v1.0.0 writes strings as plain "
+                        "FSST segments instead of DICT_FSST)",
+                        NULL, NULL, NULL);
+
 static MYSQL_SYSVAR_BOOL(use_direct_io, myduck::global_use_dio,
                          PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
                          "Use Direct I/O for DuckDB data files", NULL, NULL,
@@ -6243,6 +6258,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(scan_page_rows),
     MYSQL_SYSVAR(apply_track_position), MYSQL_SYSVAR(apply_key_locks),
     MYSQL_SYSVAR(two_phase_commit),
+    MYSQL_SYSVAR(disable_dict_fsst), MYSQL_SYSVAR(storage_compatibility),
     MYSQL_SYSVAR(use_direct_io), MYSQL_SYSVAR(scheduler_process_partial),
     MYSQL_SYSVAR(checkpoint_threshold), MYSQL_SYSVAR(use_double_for_decimal),
     MYSQL_SYSVAR(require_primary_key),

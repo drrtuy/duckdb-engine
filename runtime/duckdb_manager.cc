@@ -119,11 +119,12 @@ bool DuckdbManager::Initialize()
     an existing database file keeps the version it was created with.
     Files written in this format cannot be opened by DuckDB v1.x.
   */
-  config.options.storage_compatibility=
-      duckdb::StorageCompatibility::FromString("v2.0.0");
+  config.options.storage_compatibility= duckdb::StorageCompatibility::FromString(
+      global_storage_compatibility ? global_storage_compatibility : "v2.0.0");
 
   if (global_max_threads != 0)
     config.options.maximum_threads= global_max_threads;
+
 
   /*
     DuckDB v2 starts a separate pool of async I/O threads, by default
@@ -328,6 +329,10 @@ bool DuckdbManager::Initialize()
                "'allocator_flush_threshold', 'checkpoint_threshold', "
                "'TimeZone', 'default_collation', 'merge_join_threshold', "
                "'disabled_optimizers', 'explain_output']");
+    if (global_disable_dict_fsst)
+      duckdb::DBConfig::GetConfig(*m_database->instance)
+          .SetDisabledCompressionMethods(
+              {duckdb::CompressionType::COMPRESSION_DICT_FSST});
     init_query("SET lock_configuration=true");
 
     sql_print_information("DuckDB: DuckdbManager::Initialize succeed, path=%s",

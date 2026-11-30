@@ -1,0 +1,16 @@
+CREATE TABLE t_dict (id INT PRIMARY KEY, c VARCHAR(100), d CHAR(40)) ENGINE=DuckDB CHARSET=utf8mb4;
+SET SESSION max_recursive_iterations= 1000000;
+INSERT INTO t_dict WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20000) SELECT n, CONCAT('value-', n % 50), REPEAT('x', 20) FROM s;
+SELECT run_in_duckdb('CHECKPOINT') IS NOT NULL AS checkpointed;
+checkpointed
+1
+SELECT LOCATE('DICT_FSST', run_in_duckdb('SELECT value FROM duckdb_settings() WHERE name=''disabled_compression_methods''')) > 0 AS dict_fsst_in_disabled_list;
+dict_fsst_in_disabled_list
+1
+SELECT LOCATE('DICT_FSST', run_in_duckdb('SELECT string_agg(DISTINCT compression, '','') FROM pragma_storage_info(''test.t_dict'') WHERE segment_type=''VARCHAR''')) = 0 AS dict_fsst_segments;
+dict_fsst_segments
+1
+SELECT COUNT(*), MIN(c), MAX(c) FROM t_dict WHERE id BETWEEN 100 AND 199;
+COUNT(*)	MIN(c)	MAX(c)
+100	value-0	value-9
+DROP TABLE t_dict;
