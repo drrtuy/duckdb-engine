@@ -955,6 +955,7 @@ void DeltaAppenders::delete_appender(std::string &db, std::string &tb)
     return;
   it->second->discard();
   m_append_infos.erase(it);
+  m_epoch= next_epoch();
 }
 
 void DeltaAppenders::collect_delete_keys(std::vector<std::string> &keys)
@@ -983,6 +984,7 @@ void DeltaAppenders::discard_all()
   for (auto &pair : m_append_infos)
     pair.second->discard();
   m_append_infos.clear();
+  m_epoch= next_epoch();
 }
 
 void DeltaAppenders::txn_mark_all()
@@ -1055,7 +1057,10 @@ bool DeltaAppenders::flush_all(bool idempotent_flag, std::string &error_msg,
     return true;
   }
   if (m_append_infos.size() > max_kept_appenders)
+  {
     m_append_infos.clear();
+    m_epoch= next_epoch();
+  }
   return false;
 }
 
@@ -1070,6 +1075,7 @@ DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
       return it->second.get();
     it->second->discard();
     m_append_infos.erase(it);
+    m_epoch= next_epoch();
   }
 
   auto appender= std::make_unique<DeltaAppender>(m_con, db, tb, !insert_only);

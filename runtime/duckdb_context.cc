@@ -295,6 +295,11 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
 
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 {
+  if (m_appenders && table == m_cached_table &&
+      table->s == m_cached_share && m_appenders->epoch() == m_cached_epoch &&
+      !m_cached_appender->idle())
+    return m_cached_appender;
+
   if (!m_appenders)
     m_appenders= std::make_unique<DeltaAppenders>(m_con);
 
@@ -302,9 +307,14 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
   std::string db= dt.db_name;
   std::string tb= dt.table_name;
 
-  return m_appenders->get_appender(
+  DeltaAppender *appender= m_appenders->get_appender(
       db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH && !force_mixed,
       table);
+  m_cached_table= appender ? table : nullptr;
+  m_cached_share= table->s;
+  m_cached_appender= appender;
+  m_cached_epoch= m_appenders->epoch();
+  return appender;
 }
 
 int DuckdbThdContext::append_row_insert(TABLE *table,

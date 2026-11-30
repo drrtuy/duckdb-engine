@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <optional>
 #include <string>
@@ -159,9 +160,11 @@ class DeltaAppenders
 {
 public:
   DeltaAppenders(std::shared_ptr<duckdb::Connection> con)
-      : m_con(con), m_append_infos()
+      : m_con(con), m_append_infos(), m_epoch(next_epoch())
   {
   }
+
+  uint64_t epoch() const { return m_epoch; }
 
   ~DeltaAppenders()= default;
 
@@ -189,10 +192,16 @@ public:
                               bool insert_only, TABLE *table);
 
 private:
+  static uint64_t next_epoch()
+  {
+    static std::atomic<uint64_t> counter{0};
+    return ++counter;
+  }
   static const size_t max_kept_appenders= 64;
 
   std::shared_ptr<duckdb::Connection> m_con;
 
   std::map<std::pair<std::string, std::string>, std::unique_ptr<DeltaAppender>>
       m_append_infos;
+  uint64_t m_epoch;
 };

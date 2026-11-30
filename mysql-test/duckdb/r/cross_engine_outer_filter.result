@@ -1,0 +1,54 @@
+# engine of the left table: InnoDB
+CREATE TABLE l (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=InnoDB;
+CREATE TABLE r (id INT NOT NULL PRIMARY KEY, c INT, d INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO l VALUES (1, 1), (2, 1), (3, 2), (4, 2);
+INSERT INTO r VALUES (1, 10, 5), (2, NULL, 6), (3, 30, 7), (9, 90, 8);
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE r.c IS NULL ORDER BY l.id;
+id	c
+2	NULL
+4	NULL
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id AND r.d > 5 ORDER BY l.id;
+id	c
+1	NULL
+2	NULL
+3	30
+4	NULL
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE l.g = 2 ORDER BY l.id;
+id	c
+3	30
+4	NULL
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE r.d > 5 ORDER BY l.id;
+id	c
+2	NULL
+3	30
+SELECT l.id, r.c FROM r RIGHT JOIN l ON l.id = r.id WHERE r.id IS NULL ORDER BY l.id;
+id	c
+4	NULL
+DROP TABLE l, r;
+# engine of the left table: DuckDB
+CREATE TABLE l (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=DuckDB;
+CREATE TABLE r (id INT NOT NULL PRIMARY KEY, c INT, d INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO l VALUES (1, 1), (2, 1), (3, 2), (4, 2);
+INSERT INTO r VALUES (1, 10, 5), (2, NULL, 6), (3, 30, 7), (9, 90, 8);
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE r.c IS NULL ORDER BY l.id;
+id	c
+2	NULL
+4	NULL
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id AND r.d > 5 ORDER BY l.id;
+id	c
+1	NULL
+2	NULL
+3	30
+4	NULL
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE l.g = 2 ORDER BY l.id;
+id	c
+3	30
+4	NULL
+SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE r.d > 5 ORDER BY l.id;
+id	c
+2	NULL
+3	30
+SELECT l.id, r.c FROM r RIGHT JOIN l ON l.id = r.id WHERE r.id IS NULL ORDER BY l.id;
+id	c
+4	NULL
+DROP TABLE l, r;

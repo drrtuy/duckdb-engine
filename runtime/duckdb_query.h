@@ -87,4 +87,6 @@ duckdb_query(const std::string &query);
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query_interruptible(THD *thd, const std::string &sql);
 
+bool forwarded_query(THD *thd, std::string &out);
+
 } // namespace myduck

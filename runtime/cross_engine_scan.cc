@@ -41,6 +41,13 @@
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/planner/table_filter.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -294,6 +301,9 @@ struct MdbScanGlobalState : duckdb::GlobalTableFunctionState
   /* Fiber-based scan for predicate pushdown */
   std::unique_ptr<FiberScanState> fiber;
 
+  duckdb::unique_ptr<duckdb::Expression> residual_filter;
+  duckdb::unique_ptr<duckdb::ExpressionExecutor> residual_executor;
+
   idx_t MaxThreads() const override { return 1; }
 
   /*
@@ -378,6 +388,227 @@ mdb_scan_bind(duckdb::ClientContext &context,
   return duckdb::unique_ptr<duckdb::FunctionData>(std::move(data));
 }
 
+static bool is_exact_int_field(const Field *field)
+{
+  switch (field->real_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool int_constant_to_sql(const duckdb::Value &v, std::string &out)
+{
+  if (v.IsNull() || !v.type().IsIntegral())
+    return false;
+  out= v.ToString();
+  return true;
+}
+
+static const char *comparison_sql_operator(duckdb::ExpressionType type)
+{
+  switch (type)
+  {
+  case duckdb::ExpressionType::COMPARE_EQUAL: return " = ";
+  case duckdb::ExpressionType::COMPARE_NOTEQUAL: return " <> ";
+  case duckdb::ExpressionType::COMPARE_LESSTHAN: return " < ";
+  case duckdb::ExpressionType::COMPARE_GREATERTHAN: return " > ";
+  case duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO: return " <= ";
+  case duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO: return " >= ";
+  default: return nullptr;
+  }
+}
+
+static bool filter_expression_to_sql(const duckdb::Expression &expr,
+                                     const std::string &col, std::string &out)
+{
+  switch (expr.GetExpressionClass())
+  {
+  case duckdb::ExpressionClass::BOUND_FUNCTION: {
+    if (duckdb::ExpressionFilter::IsRootOptionalExpression(expr))
+    {
+      auto child= duckdb::ExpressionFilter::GetOptionalFilterChild(expr);
+      return child && filter_expression_to_sql(*child, col, out);
+    }
+    if (!comparison_sql_operator(expr.GetExpressionType()))
+      return false;
+    duckdb::ExpressionType type;
+    auto constant= duckdb::ExpressionFilter::TryGetColumnConstantComparison(
+        expr.Cast<duckdb::BoundFunctionExpression>(), type);
+    const char *op= comparison_sql_operator(type);
+    std::string c;
+    if (!constant || !op || !int_constant_to_sql(constant->GetValue(), c))
+      return false;
+    out= col + op + c;
+    return true;
+  }
+  case duckdb::ExpressionClass::BOUND_OPERATOR: {
+    auto &children= expr.Cast<duckdb::BoundOperatorExpression>().GetChildren();
+    if (children.empty() ||
+        !duckdb::ExpressionFilter::IsSimpleFilterColumnRef(*children[0]))
+      return false;
+    switch (expr.GetExpressionType())
+    {
+    case duckdb::ExpressionType::OPERATOR_IS_NULL:
+      out= col + " IS NULL";
+      return true;
+    case duckdb::ExpressionType::OPERATOR_IS_NOT_NULL:
+      out= col + " IS NOT NULL";
+      return true;
+    case duckdb::ExpressionType::COMPARE_IN: {
+      if (children.size() < 2)
+        return false;
+      std::string list;
+      for (size_t i= 1; i < children.size(); i++)
+      {
+        std::string c;
+        if (children[i]->GetExpressionClass() !=
+                duckdb::ExpressionClass::BOUND_CONSTANT ||
+            !int_constant_to_sql(
+                children[i]->Cast<duckdb::BoundConstantExpression>().GetValue(),
+                c))
+          return false;
+        if (!list.empty())
+          list+= ", ";
+        list+= c;
+      }
+      out= col + " IN (" + list + ")";
+      return true;
+    }
+    default:
+      return false;
+    }
+  }
+  case duckdb::ExpressionClass::BOUND_CONJUNCTION: {
+    bool is_and=
+        expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND;
+    std::string acc;
+    for (auto &child :
+         expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren())
+    {
+      std::string part;
+      if (!filter_expression_to_sql(*child, col, part))
+      {
+        if (is_and &&
+            duckdb::ExpressionFilter::IsRootOptionalExpression(*child))
+          continue;
+        return false;
+      }
+      if (!acc.empty())
+        acc+= is_and ? " AND " : " OR ";
+      acc+= "(" + part + ")";
+    }
+    if (acc.empty())
+      return false;
+    out= acc;
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+static bool table_filter_to_sql(const duckdb::TableFilter &filter,
+                                const std::string &col, std::string &out)
+{
+  if (filter.filter_type != duckdb::TableFilterType::EXPRESSION_FILTER)
+    return false;
+  return filter_expression_to_sql(
+      *filter.Cast<duckdb::ExpressionFilter>().expr, col, out);
+}
+
+static std::string quote_ident(const char *name)
+{
+  std::string out= "`";
+  for (const char *p= name; *p; p++)
+  {
+    if (*p == '`')
+      out+= '`';
+    out+= *p;
+  }
+  out+= '`';
+  return out;
+}
+
+static void push_table_filters(duckdb::ClientContext &context,
+                               MdbScanGlobalState &state,
+                               duckdb::TableFilterSet &filters)
+{
+  TABLE *tbl= state.table;
+  uint nfields= tbl->s->fields;
+  std::string pushed;
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> residual;
+
+  for (auto &entry : filters)
+  {
+    duckdb::idx_t proj_idx= entry.GetIndex();
+    if (proj_idx >= state.column_ids.size())
+      continue;
+    duckdb::idx_t col_idx= state.column_ids[proj_idx];
+    Field *field= col_idx < nfields ? tbl->field[col_idx] : nullptr;
+
+    std::string sql;
+    if (field && is_exact_int_field(field) &&
+        table_filter_to_sql(entry.Filter(), quote_ident(field->field_name.str),
+                            sql))
+    {
+      if (!pushed.empty())
+        pushed+= " AND ";
+      pushed+= "(" + sql + ")";
+      continue;
+    }
+
+    duckdb::LogicalType type= field ? field_to_logical_type(field)
+                                    : duckdb::LogicalType::BIGINT;
+    duckdb::BoundReferenceExpression ref(type, proj_idx);
+    residual.push_back(entry.Filter().ToExpression(ref));
+  }
+
+  for (auto &multi : filters.GetMultiColumnFilters())
+  {
+    if (multi->filter_type != duckdb::TableFilterType::EXPRESSION_FILTER)
+      continue;
+    auto &ef= multi->Cast<duckdb::ExpressionFilter>();
+    auto expr= ef.expr->Copy();
+    duckdb::ExpressionIterator::EnumerateExpression(
+        expr, [&](duckdb::Expression &child) {
+          if (child.GetExpressionClass() ==
+              duckdb::ExpressionClass::BOUND_REF)
+          {
+            auto &ref= child.Cast<duckdb::BoundReferenceExpression>();
+            if (ref.Index() < ef.column_indexes.size())
+              ref.IndexMutable()= ef.column_indexes[ref.Index()];
+          }
+        });
+    residual.push_back(std::move(expr));
+  }
+
+  if (!pushed.empty())
+  {
+    if (state.where_sql.empty())
+      state.where_sql= pushed;
+    else
+      state.where_sql= "(" + state.where_sql + ") AND " + pushed;
+  }
+
+  if (residual.empty())
+    return;
+  duckdb::unique_ptr<duckdb::Expression> expr= std::move(residual[0]);
+  for (size_t i= 1; i < residual.size(); i++)
+    expr= duckdb::make_uniq<duckdb::BoundConjunctionExpression>(
+        duckdb::ExpressionType::CONJUNCTION_AND, std::move(expr),
+        std::move(residual[i]));
+  state.residual_filter= std::move(expr);
+  state.residual_executor= duckdb::make_uniq<duckdb::ExpressionExecutor>(
+      context, *state.residual_filter);
+}
+
 static duckdb::unique_ptr<duckdb::GlobalTableFunctionState>
 mdb_scan_init_global(duckdb::ClientContext &context,
                      duckdb::TableFunctionInitInput &input)
@@ -421,6 +652,9 @@ mdb_scan_init_global(duckdb::ClientContext &context,
           (ulonglong) proj_idx, col_name.c_str(), desc.c_str());
     }
   }
+
+  if (input.filters && !state->direct && state->table)
+    push_table_filters(context, *state, *input.filters);
 
   return duckdb::unique_ptr<duckdb::GlobalTableFunctionState>(
       std::move(state));
@@ -479,57 +713,69 @@ static void mdb_scan_function(duckdb::ClientContext &context,
   /* ---- Fiber-based scan path ---- */
   if (state.fiber)
   {
-    /*
-      Save caller TLS and install fiber THD context.
-      Fibers share the OS thread, so we must swap current_thd and
-      my_thread_var manually around spawn/continue.
-    */
-    THD *prev_thd= _current_thd();
-    struct st_my_thread_var *prev_mysys= my_thread_var;
-    THD *fiber_thd= state.fiber->fiber_thd;
-
-    set_current_thd(fiber_thd);
-    if (fiber_thd && fiber_thd->mysys_var)
-      set_mysys_var(fiber_thd->mysys_var);
-
-    if (!state.fiber->fiber_started)
+    for (;;)
     {
-      fiber_context_spawn(&state.fiber->ctx, fiber_scan_func,
-                          state.fiber.get());
-      state.fiber->fiber_started= true;
-    }
-    else
-    {
-      state.fiber->buffer.Reset();
-      fiber_context_continue(&state.fiber->ctx);
-    }
+      /*
+        Save caller TLS and install fiber THD context.
+        Fibers share the OS thread, so we must swap current_thd and
+        my_thread_var manually around spawn/continue.
+      */
+      THD *prev_thd= _current_thd();
+      struct st_my_thread_var *prev_mysys= my_thread_var;
+      THD *fiber_thd= state.fiber->fiber_thd;
 
-    /* Restore caller TLS */
-    set_current_thd(prev_thd);
-    set_mysys_var(prev_mysys);
+      set_current_thd(fiber_thd);
+      if (fiber_thd && fiber_thd->mysys_var)
+        set_mysys_var(fiber_thd->mysys_var);
 
-    if (state.fiber->error)
-    {
-      state.finished= true;
-      throw duckdb::InvalidInputException(
-          "_mdb_scan of `%s`.`%s` failed: %s", state.fiber->db_name,
-          state.fiber->table_name,
-          state.fiber->error_msg.empty() ? std::string("unknown error")
-                                         : state.fiber->error_msg);
-    }
+      if (!state.fiber->fiber_started)
+      {
+        fiber_context_spawn(&state.fiber->ctx, fiber_scan_func,
+                            state.fiber.get());
+        state.fiber->fiber_started= true;
+      }
+      else
+      {
+        state.fiber->buffer.Reset();
+        fiber_context_continue(&state.fiber->ctx);
+      }
 
-    if (state.fiber->buffer.size() > 0)
-    {
-      output.Reference(state.fiber->buffer);
-      if (state.fiber->finished)
+      /* Restore caller TLS */
+      set_current_thd(prev_thd);
+      set_mysys_var(prev_mysys);
+
+      if (state.fiber->error)
+      {
         state.finished= true;
+        throw duckdb::InvalidInputException(
+            "_mdb_scan of `%s`.`%s` failed: %s", state.fiber->db_name,
+            state.fiber->table_name,
+            state.fiber->error_msg.empty() ? std::string("unknown error")
+                                           : state.fiber->error_msg);
+      }
+
+      if (state.fiber->buffer.size() > 0)
+      {
+        output.Reference(state.fiber->buffer);
+        if (state.fiber->finished)
+          state.finished= true;
+      }
+      else
+      {
+        output.SetChildCardinality(0);
+        state.finished= true;
+      }
+
+      if (!state.residual_executor || output.size() == 0)
+        return;
+      duckdb::SelectionVector sel(STANDARD_VECTOR_SIZE);
+      duckdb::idx_t n=
+          state.residual_executor->SelectExpression(output, sel);
+      if (n < output.size())
+        output.Slice(sel, n);
+      if (n > 0 || state.finished)
+        return;
     }
-    else
-    {
-      output.SetChildCardinality(0);
-      state.finished= true;
-    }
-    return;
   }
 
   /* ---- Fallback: direct ha_rnd_next (no fiber) ---- */

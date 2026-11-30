@@ -306,6 +306,10 @@ private:
   bool in_copy_ddl= false;
   BatchState batch_state;
   std::unique_ptr<DeltaAppenders> m_appenders;
+  const TABLE *m_cached_table= nullptr;
+  const void *m_cached_share= nullptr;
+  DeltaAppender *m_cached_appender= nullptr;
+  uint64_t m_cached_epoch= 0;
 
   /* Cached session variable values — propagated to DuckDB on change */
   ulonglong m_merge_join_threshold= 4611686018427387904ULL;

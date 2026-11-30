@@ -1,0 +1,48 @@
+# engine of the left table: InnoDB
+CREATE TABLE l (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=InnoDB;
+CREATE TABLE r (id INT NOT NULL PRIMARY KEY, c INT) ENGINE=InnoDB;
+INSERT INTO l SELECT seq, 1 FROM seq_1_to_20;
+INSERT INTO r SELECT seq, IF(seq % 5 = 0, NULL, seq) FROM seq_1_to_20;
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND r.c % 2 = 0 AND r.c < 11;
+group_concat(l.id ORDER BY l.id)
+6,8
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE (r.c > 5 AND r.c % 2 = 0 AND r.c < 11) OR r.c = 1;
+group_concat(l.id ORDER BY l.id)
+1,6,8
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 0 AND r.c IN (1, 2, NULL);
+group_concat(l.id ORDER BY l.id)
+1,2
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c BETWEEN 5 AND 13 AND r.c <> 7 AND r.c <> 8.5;
+group_concat(l.id ORDER BY l.id)
+6,8,9,11,12,13
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND r.c < 13 AND r.c NOT IN (7, 8, NULL);
+group_concat(l.id ORDER BY l.id)
+NULL
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND (r.c <> 7 OR r.c IS NULL);
+group_concat(l.id ORDER BY l.id)
+6,8,9,11,12,13,14,16,17,18,19
+DROP TABLE l, r;
+# engine of the left table: DuckDB
+CREATE TABLE l (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=DuckDB;
+CREATE TABLE r (id INT NOT NULL PRIMARY KEY, c INT) ENGINE=InnoDB;
+INSERT INTO l SELECT seq, 1 FROM seq_1_to_20;
+INSERT INTO r SELECT seq, IF(seq % 5 = 0, NULL, seq) FROM seq_1_to_20;
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND r.c % 2 = 0 AND r.c < 11;
+group_concat(l.id ORDER BY l.id)
+6,8
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE (r.c > 5 AND r.c % 2 = 0 AND r.c < 11) OR r.c = 1;
+group_concat(l.id ORDER BY l.id)
+1,6,8
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 0 AND r.c IN (1, 2, NULL);
+group_concat(l.id ORDER BY l.id)
+1,2
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c BETWEEN 5 AND 13 AND r.c <> 7 AND r.c <> 8.5;
+group_concat(l.id ORDER BY l.id)
+6,8,9,11,12,13
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND r.c < 13 AND r.c NOT IN (7, 8, NULL);
+group_concat(l.id ORDER BY l.id)
+NULL
+SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND (r.c <> 7 OR r.c IS NULL);
+group_concat(l.id ORDER BY l.id)
+6,8,9,11,12,13,14,16,17,18,19
+DROP TABLE l, r;

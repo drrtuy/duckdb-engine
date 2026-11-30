@@ -30,7 +30,21 @@
 
 #include "duckdb.hpp"
 
+#include <vector>
+
 extern handlerton *duckdb_hton;
 
 void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
                                         THD *thd);
+
+class DuckdbChunkReader
+{
+public:
+  void reset(duckdb::DataChunk &chunk);
+  void store(Field *field, size_t col, size_t row, THD *thd);
+
+private:
+  duckdb::DataChunk *m_chunk= nullptr;
+  std::vector<duckdb::UnifiedVectorFormat> m_formats;
+};
+

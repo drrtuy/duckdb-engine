@@ -32,6 +32,12 @@
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <vector>
+
+extern handlerton *duckdb_hton;
+
 namespace myduck
 {
 
@@ -323,6 +329,80 @@ duckdb_query_interruptible(THD *thd, const std::string &sql)
   if (res->HasError())
     log_error(res->GetError());
   return res;
+}
+
+static bool append_param_literal(THD *thd, Item_param *param,
+                                 std::string &out)
+{
+  if (param->const_is_null())
+  {
+    out+= "NULL";
+    return false;
+  }
+  if (param->has_no_value())
+    return true;
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> buf;
+  if (param->type_handler()->cmp_type() != STRING_RESULT)
+  {
+    const String *val= param->query_val_str(thd, &buf);
+    if (!val)
+      return true;
+    out.append(val->ptr(), val->length());
+    return false;
+  }
+  String *val= param->val_str(&buf);
+  if (!val)
+    return true;
+  out+= '\'';
+  for (const char *c= val->ptr(), *end= c + val->length(); c < end; c++)
+  {
+    if (*c == '\'')
+      out+= "''";
+    else if (*c == '\\' || *c == '\0')
+    {
+      out+= "' || chr(";
+      out+= std::to_string((int) (unsigned char) *c);
+      out+= ") || '";
+    }
+    else
+      out+= *c;
+  }
+  out+= '\'';
+  return false;
+}
+
+bool forwarded_query(THD *thd, std::string &out)
+{
+  out.assign(thd->query(), thd->query_length());
+  if (!thd->lex->param_list.elements || !thd->stmt_arena ||
+      !thd->stmt_arena->is_stmt_execute() || thd->stmt_arena == thd)
+    return false;
+  Statement *stmt= static_cast<Statement *>(thd->stmt_arena);
+  if (stmt->query() != thd->query())
+    return false;
+  std::vector<Item_param *> params;
+  List_iterator_fast<Item_param> it(thd->lex->param_list);
+  for (Item_param *p; (p= it++);)
+    params.push_back(p);
+  std::sort(params.begin(), params.end(), [](Item_param *a, Item_param *b) {
+    return a->pos_in_query < b->pos_in_query;
+  });
+  std::string expanded;
+  size_t from= 0;
+  for (Item_param *p : params)
+  {
+    size_t pos= (size_t) p->pos_in_query;
+    if (pos < from || pos + p->len_in_query > out.size() ||
+        p->len_in_query != 1 || out[pos] != '?')
+      return true;
+    expanded.append(out, from, pos - from);
+    if (append_param_literal(thd, p, expanded))
+      return true;
+    from= pos + p->len_in_query;
+  }
+  expanded.append(out, from, std::string::npos);
+  out.swap(expanded);
+  return false;
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>

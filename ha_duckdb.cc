@@ -1401,15 +1401,8 @@ int ha_duckdb::rnd_init(bool)
 {
   DBUG_ENTER("ha_duckdb::rnd_init");
   THD *thd= ha_thd();
-  std::string schema_name;
-  std::string table_name;
 
-  if (table && table->s)
-  {
-    schema_name.assign(table->s->db.str, table->s->db.length);
-    table_name.assign(table->s->table_name.str, table->s->table_name.length);
-  }
-  else
+  if (!table || !table->s)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
 
   auto *ctx= get_duckdb_context(thd);
@@ -1421,17 +1414,10 @@ int ha_duckdb::rnd_init(bool)
     DBUG_RETURN(HA_DUCKDB_APPEND_ERROR);
   }
 
-  std::string query= "SELECT * FROM " + quote_duckdb_identifier(schema_name) +
-                     "." + quote_duckdb_identifier(table_name);
-  query_result= myduck::duckdb_query(ctx->get_connection(), query);
-  if (query_result->HasError())
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR, query_result->GetError().c_str(), "DuckDB");
-    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
-  }
-
+  query_result.reset();
   current_chunk.reset();
   current_row_index= 0;
+  m_scan_pending= true;
 
   for (auto *field= table->field; *field; ++field)
     bitmap_set_bit(table->write_set, (*field)->field_index);
@@ -1439,11 +1425,34 @@ int ha_duckdb::rnd_init(bool)
   DBUG_RETURN(0);
 }
 
+int ha_duckdb::start_scan()
+{
+  m_scan_pending= false;
+  std::string query= "SELECT * FROM " +
+                     quote_duckdb_identifier(std::string(
+                         table->s->db.str, table->s->db.length)) +
+                     "." +
+                     quote_duckdb_identifier(std::string(
+                         table->s->table_name.str,
+                         table->s->table_name.length));
+  auto *ctx= get_duckdb_context(ha_thd());
+  query_result= myduck::duckdb_query(ctx->get_connection(), query);
+  if (query_result->HasError())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR,
+             query_result->GetError().c_str(), "DuckDB");
+    query_result.reset();
+    return HA_ERR_INTERNAL_ERROR;
+  }
+  return 0;
+}
+
 int ha_duckdb::rnd_end()
 {
   DBUG_ENTER("ha_duckdb::rnd_end");
   query_result.reset();
   current_chunk.reset();
+  m_scan_pending= false;
   DBUG_RETURN(0);
 }
 
@@ -1451,6 +1460,13 @@ int ha_duckdb::rnd_next(uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::rnd_next");
   THD *thd= ha_thd();
+
+  if (m_scan_pending)
+  {
+    int err= start_scan();
+    if (err)
+      DBUG_RETURN(err);
+  }
 
   if (!query_result)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
@@ -1474,15 +1490,12 @@ int ha_duckdb::rnd_next(uchar *buf)
       DBUG_RETURN(HA_ERR_END_OF_FILE);
     }
     current_row_index= 0;
+    m_reader.reset(*current_chunk);
   }
 
   /* store the fields of a tuple */
   for (size_t col_idx= 0; col_idx < current_chunk->ColumnCount(); ++col_idx)
-  {
-    duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
-    Field *field= table->field[col_idx];
-    store_duckdb_field_in_mysql_format(field, value, thd);
-  }
+    m_reader.store(table->field[col_idx], col_idx, current_row_index, thd);
 
   /* update NULL field tag */
   if (table->s->null_bytes > 0)
@@ -1661,8 +1674,13 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   }
 
   /* Execute the original DELETE statement in DuckDB */
-  LEX_STRING *qs= thd_query_string(thd);
-  std::string query(qs->str, qs->length);
+  std::string query;
+  if (myduck::forwarded_query(thd, query))
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+             "Unsupported prepared statement parameter", "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
   auto result= myduck::duckdb_query(thd, query, true);
   if (result->HasError())
   {
@@ -1721,8 +1739,13 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   }
 
   /* Execute the original UPDATE statement in DuckDB */
-  LEX_STRING *qs= thd_query_string(thd);
-  std::string query(qs->str, qs->length);
+  std::string query;
+  if (myduck::forwarded_query(thd, query))
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+             "Unsupported prepared statement parameter", "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
   auto result= myduck::duckdb_query(thd, query, true);
   if (result->HasError())
   {

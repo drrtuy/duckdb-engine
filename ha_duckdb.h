@@ -38,6 +38,7 @@
 #include "duckdb/common/types.hpp"
 
 #include "duckdb_handler_errors.h"
+#include "duckdb_select.h"
 
 extern handlerton *duckdb_hton;
 
@@ -197,6 +198,9 @@ private:
   std::unique_ptr<duckdb::QueryResult> query_result;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;
+  DuckdbChunkReader m_reader;
+  bool m_scan_pending= false;
+  int start_scan();
   MY_BITMAP m_blob_map;
   bool m_first_write{true};
 };

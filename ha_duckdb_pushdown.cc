@@ -241,10 +241,11 @@ static bool is_query_token(const std::string &sql, size_t start, size_t length)
 
 static bool extract_source_query(THD *thd, std::string &source)
 {
-  if (myduck::mariadb_query_has_lexical_mismatch(
-          thd, thd->query(), thd->query_length()))
+  std::string sql;
+  if (myduck::forwarded_query(thd, sql))
     return false;
-  const std::string sql(thd->query(), thd->query_length());
+  if (myduck::mariadb_query_has_lexical_mismatch(thd, sql.data(), sql.size()))
+    return false;
   const bool strip_prefix= thd->lex->sql_command == SQLCOM_INSERT_SELECT;
   const bool backslash_escapes= thd->backslash_escapes();
   size_t i= 0;
@@ -515,7 +516,11 @@ int ha_duckdb_select_handler::init_scan()
         {
           myduck::register_external_table(tbl->table_name.str, tbl->table);
 
-          if (sl->where)
+          bool outer_inner= false;
+          for (TABLE_LIST *t= tbl; t && !outer_inner; t= t->embedding)
+            outer_inner= t->outer_join != 0;
+
+          if (sl->where && !outer_inner)
           {
             COND *table_cond=
                 make_cond_for_table(thd, sl->where, tbl->table->map,
@@ -611,6 +616,7 @@ int ha_duckdb_select_handler::next_row()
     }
 
     current_row_index= 0;
+    m_reader.reset(*current_chunk);
   }
 
   /*
@@ -633,11 +639,7 @@ int ha_duckdb_select_handler::next_row()
   }
 
   for (size_t col_idx= 0; col_idx < col_count; col_idx++)
-  {
-    duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
-    Field *field= table->field[col_idx];
-    store_duckdb_field_in_mysql_format(field, value, thd);
-  }
+    m_reader.store(table->field[col_idx], col_idx, current_row_index, thd);
 
   current_row_index++;
   DBUG_RETURN(0);
