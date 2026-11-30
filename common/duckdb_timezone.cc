@@ -180,9 +180,9 @@ std::string get_system_timezone(THD *thd)
   static const std::string system_zone= [] {
     std::string name= resolve_system_zone();
     if (name.empty())
-      sql_print_warning("DuckDB: cannot resolve the system time zone to "
-                        "a zone name; time_zone=SYSTEM uses the current "
-                        "UTC offset, without daylight saving changes");
+      sql_print_information("DuckDB: cannot resolve the system time zone to "
+                            "a zone name; time_zone=SYSTEM uses the current "
+                            "UTC offset, without daylight saving changes");
     return name;
   }();
   if (!system_zone.empty())
