@@ -195,10 +195,21 @@ public:
     m_appenders->delete_appender(db, tb);
   }
 
+  int (*pre_flush)(THD *, DuckdbThdContext *)= nullptr;
+  THD *pre_flush_thd= nullptr;
+
   bool flush_appenders(std::string &error_msg,
                        uint64_t *missing_rows= nullptr,
                        bool idempotent= false)
   {
+    if (m_appenders && m_appenders->any_pending())
+      stmt_flushed= true;
+    if (pre_flush && !txn_direct && m_appenders && m_appenders->any_pending() &&
+        pre_flush(pre_flush_thd, this))
+    {
+      error_msg= "waiting for prior transactions failed";
+      return true;
+    }
     if (m_appenders && !m_appenders->is_empty())
     {
       if (m_appenders->flush_all(idempotent, error_msg, missing_rows))
@@ -206,13 +217,6 @@ public:
     }
     set_batch_state(BatchState::UNDEFINED);
     return false;
-  }
-
-  void txn_mark()
-  {
-    if (m_appenders)
-      m_appenders->txn_mark_all();
-    txn_direct= false;
   }
 
   bool txn_touched() const
@@ -238,7 +242,6 @@ public:
   }
 
   bool txn_direct= false;
-  bool txn_force_commit= false;
 
   uint64_t stmt_appended= 0;
   uint64_t stmt_sql_rows= 0;
@@ -276,6 +279,38 @@ public:
 
   int appender_key_state(TABLE *table, const uchar *rec);
 
+  void set_log_ops(bool on)
+  {
+    if (!on && !m_appenders)
+      return;
+    if (!m_appenders)
+      m_appenders= std::make_unique<DeltaAppenders>(m_con);
+    m_appenders->set_log_ops(on);
+  }
+
+  bool all_logged() const { return !m_appenders || m_appenders->all_logged(); }
+
+  bool any_pending() const { return m_appenders && m_appenders->any_pending(); }
+
+  bool ops_over(size_t n) const
+  {
+    return m_appenders && m_appenders->ops_over(n);
+  }
+
+  bool take_txn(std::vector<ApplyPart> &parts)
+  {
+    return m_appenders && m_appenders->take_txn(parts);
+  }
+
+  DeltaAppender *get_appender_like(const ApplyCfg &cfg)
+  {
+    if (!m_appenders)
+      m_appenders= std::make_unique<DeltaAppenders>(m_con);
+    return m_appenders->get_appender_like(cfg);
+  }
+
+  bool restart_txn(std::string &error_msg);
+
   void collect_delete_keys(std::vector<std::string> &keys)
   {
     if (m_appenders)
@@ -286,16 +321,6 @@ public:
   {
     if (m_appenders)
       m_appenders->collect_gtid_pos_tables(tables);
-  }
-
-  bool gtid_pos_durable= false;
-  bool gtid_pos_needs_commit()
-  {
-    if (gtid_pos_durable)
-      return false;
-    std::vector<std::string> tables;
-    collect_gtid_pos_tables(tables);
-    return !tables.empty();
   }
 
   uint64_t gtid_rows_since_prune= 0;
@@ -310,14 +335,7 @@ public:
       return nullptr;
     return &d->delete_keys().back();
   }
-  uint64_t group_pending= 0;
-  ulonglong group_start_us= 0;
   bool force_mixed= false;
-  std::mutex group_mtx;
-  bool in_txn= false;
-  ulonglong last_commit_us= 0;
-  bool group_failed= false;
-  uint64_t group_missing= 0;
   bool pos_valid= false;
   bool pos_table_ready= false;
   uint32 pos_domain= 0;
@@ -442,6 +460,10 @@ bool thd_is_replication_applier(THD *thd);
 
 void thd_applier_gtid(THD *thd, uint32 *domain, ulonglong *server,
                       ulonglong *seq);
+
+int thd_wait_prior_commit(THD *thd);
+
+bool thd_other_rw_engine(THD *thd, const handlerton *self);
 
 /** Return true when THD applies row events (replication or BINLOG). */
 bool thd_is_row_injection(THD *thd);

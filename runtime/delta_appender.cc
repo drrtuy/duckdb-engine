@@ -31,6 +31,7 @@
 #include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/art/art_key.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -45,6 +46,10 @@
 #include <unordered_set>
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb_query.h"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb_config.h"
 #include "ddl_convertor.h"
 #include "duckdb_timezone.h"
@@ -251,7 +256,72 @@ struct AppenderAccess : duckdb::BaseAppender
   {
     return (a.*(&AppenderAccess::collection)).get();
   }
+  static void flush_chunk(duckdb::BaseAppender &a)
+  {
+    (a.*(&AppenderAccess::FlushChunk))();
+  }
+  static duckdb::unique_ptr<duckdb::ColumnDataCollection> &
+  collection_ref(duckdb::BaseAppender &a)
+  {
+    return a.*(&AppenderAccess::collection);
+  }
 };
+
+struct ArtAccess : duckdb::ART
+{
+  static duckdb::annotated_mutex &index_lock(const duckdb::ART &a)
+  {
+    return const_cast<duckdb::ART &>(a).*(&ArtAccess::lock);
+  }
+};
+
+using ArtSearchEqual= bool (duckdb::ART::*)(const duckdb::ARTKey &,
+                                            duckdb::idx_t,
+                                            duckdb::set<duckdb::row_t> &) const;
+
+ArtSearchEqual art_search_equal();
+
+template <ArtSearchEqual F> struct ArtSearchEqualAccess
+{
+  friend ArtSearchEqual art_search_equal() { return F; }
+};
+
+template struct ArtSearchEqualAccess<&duckdb::ART::SearchEqual>;
+
+bool read_int_key(duckdb::Vector &v, duckdb::idx_t row, int64_t &out)
+{
+  if (!duckdb::FlatVector::Validity(v).RowIsValid(row))
+    return false;
+  switch (v.GetType().id())
+  {
+  case duckdb::LogicalTypeId::TINYINT:
+    out= duckdb::FlatVector::GetData<int8_t>(v)[row];
+    return true;
+  case duckdb::LogicalTypeId::SMALLINT:
+    out= duckdb::FlatVector::GetData<int16_t>(v)[row];
+    return true;
+  case duckdb::LogicalTypeId::INTEGER:
+    out= duckdb::FlatVector::GetData<int32_t>(v)[row];
+    return true;
+  case duckdb::LogicalTypeId::BIGINT:
+    out= duckdb::FlatVector::GetData<int64_t>(v)[row];
+    return true;
+  case duckdb::LogicalTypeId::UTINYINT:
+    out= duckdb::FlatVector::GetData<uint8_t>(v)[row];
+    return true;
+  case duckdb::LogicalTypeId::USMALLINT:
+    out= duckdb::FlatVector::GetData<uint16_t>(v)[row];
+    return true;
+  case duckdb::LogicalTypeId::UINTEGER:
+    out= duckdb::FlatVector::GetData<uint32_t>(v)[row];
+    return true;
+  case duckdb::LogicalTypeId::UBIGINT:
+    out= (int64_t) duckdb::FlatVector::GetData<uint64_t>(v)[row];
+    return true;
+  default:
+    return false;
+  }
+}
 } // namespace
 
 uint64_t DeltaAppender::appender_buffered() const
@@ -380,6 +450,17 @@ void DeltaAppender::reset_cycle()
   m_mark= TxnMark();
   m_set_all= false;
   m_changed.assign(m_changed.size(), false);
+  m_ops.clear();
+  m_ops_rows= 0;
+  m_ops_ins= 0;
+}
+
+bool DeltaAppender::logged() const
+{
+  if (!m_log_ops || !m_use_tmp_table || m_ops_rows != m_row_count)
+    return false;
+  uint64_t rows= m_direct ? m_ops_ins : m_ops.size();
+  return appender_buffered() == rows;
 }
 
 bool DeltaAppender::insertion_order_kept() const
@@ -422,6 +503,12 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
       vals.append(kstr.ptr(), kstr.length());
       if ((int) i == m_lit_pk_field)
         m_lit_keys.emplace_back(kstr.ptr(), kstr.length());
+    }
+    if (m_log_ops)
+    {
+      m_ops.push_back(ApplyOp{false, false, vals});
+      m_ops_rows++;
+      m_ops_ins++;
     }
     note_key(std::move(vals), false);
   }
@@ -502,7 +589,7 @@ bool DeltaAppender::bg_handoff()
   m_bg= std::thread([this, full]() {
     try
     {
-      full->Flush();
+      flush_appender(*full);
     }
     catch (std::exception &ex)
     {
@@ -511,6 +598,50 @@ bool DeltaAppender::bg_handoff()
     }
   });
   return false;
+}
+
+void DeltaAppender::flush_appender(duckdb::Appender &app)
+{
+  AppenderAccess::flush_chunk(app);
+  auto *coll= AppenderAccess::get_collection(app);
+  if (!coll || coll->Count() == 0)
+    return;
+  auto &context= *m_con->context;
+  bool done= false;
+  try
+  {
+    context.RunFunctionInTransaction([&]() {
+      auto entry= myduck::find_table_entry(context, m_schema_name, m_table_name);
+      if (!entry || entry->type != duckdb::CatalogType::TABLE_ENTRY)
+        return;
+      auto *table= dynamic_cast<duckdb::DuckTableEntry *>(entry.get());
+      if (!table)
+        return;
+      auto &columns= table->GetColumns();
+      if (columns.LogicalColumnCount() != columns.PhysicalColumnCount() ||
+          table->GetTypes() != coll->Types())
+        return;
+      auto &attached= table->GetStorage().GetAttached();
+      if (attached.IsReadOnly())
+        return;
+      duckdb::MetaTransaction::Get(context).ModifyDatabase(
+          attached, duckdb::DatabaseModificationType::INSERT_DATA);
+      auto binder= duckdb::Binder::CreateBinder(context);
+      auto constraints= binder->BindConstraints(*table);
+      table->GetStorage().LocalAppend(*table, context, *coll, constraints,
+                                      nullptr);
+      done= true;
+    });
+  }
+  catch (std::exception &ex)
+  {
+    duckdb::ErrorData err(ex);
+    err.Throw("Failed to append: ");
+  }
+  if (done)
+    coll->Reset();
+  else
+    app.Flush();
 }
 
 bool DeltaAppender::bg_join()
@@ -554,7 +685,11 @@ int DeltaAppender::append_row_update(TABLE *table, ulonglong trx_no,
   bool failed= append_row_delete(table, trx_no, old_row) ||
                append_row_insert(table, trx_no, nullptr);
   m_in_update= false;
-  return failed ? HA_DUCKDB_APPEND_ERROR : 0;
+  if (failed)
+    return HA_DUCKDB_APPEND_ERROR;
+  if (m_log_ops && !m_ops.empty())
+    m_ops.back().upd= true;
+  return 0;
 }
 
 int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
@@ -624,6 +759,11 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
       m_appender->Append<int64_t>(trx_no);
       m_appender->EndRow();
       ++m_pushed;
+    }
+    if (m_log_ops)
+    {
+      m_ops.push_back(ApplyOp{true, false, vals});
+      m_ops_rows++;
     }
     note_key(std::move(vals), true);
     m_delete_keys.push_back(std::move(key));
@@ -1406,24 +1546,24 @@ int DeltaAppender::delete_keys_by_index(const std::vector<std::string> &keys,
           if (delta)
             arts.push_back(&delta->Cast<duckdb::ART>());
         }
-        auto &expr= *art.unbound_expressions[0];
-        auto cmp= duckdb::BoundComparisonExpression::Create(
-            duckdb::ExpressionType::COMPARE_EQUAL, expr.Copy(),
-            duckdb::make_uniq<duckdb::BoundConstantExpression>(values[0]));
-        auto &constant= duckdb::BoundComparisonExpression::RightMutable(
-                            cmp->Cast<duckdb::BoundFunctionExpression>())
-                            ->Cast<duckdb::BoundConstantExpression>();
+        for (auto *a : arts)
+          if (a->types.size() != 1 ||
+              a->types[0] != values[0].type().InternalType())
+            return;
+        ArtSearchEqual search= art_search_equal();
+        duckdb::ArenaAllocator arena(duckdb::Allocator::Get(art.db));
         for (auto &v : values)
         {
-          constant.SetValue(v);
           for (auto *a : arts)
           {
-            auto st= a->TryInitializeScan(expr, *cmp);
-            if (!st ||
-                !a->Scan(*st, duckdb::NumericLimits<duckdb::idx_t>::Maximum(),
-                         row_ids))
+            auto key= duckdb::ARTKey::CreateKey(arena, v, a->storage_version);
+            duckdb::annotated_lock_guard<duckdb::annotated_mutex> l(
+                ArtAccess::index_lock(*a));
+            if (!(a->*search)(key, duckdb::NumericLimits<duckdb::idx_t>::Maximum(),
+                              row_ids))
               return;
           }
+          arena.Reset();
         }
         scanned= true;
         break;
@@ -1545,6 +1685,100 @@ bool DeltaAppender::delete_key_chunks(const std::vector<std::string> &keys,
   return false;
 }
 
+bool DeltaAppender::filter_buffered(const std::vector<std::string> &drop,
+                                    const std::vector<std::string> &keep)
+{
+  if (m_lit_pk_field < 0 || !m_appender || appender_buffered() != m_buffered)
+    return false;
+  if (AppenderAccess::get_column(*m_appender) != 0)
+    return false;
+  auto &types= m_appender->GetActiveTypes();
+  if ((size_t) m_lit_pk_field >= types.size())
+    return false;
+  bool is_unsigned= types[m_lit_pk_field].id() == duckdb::LogicalTypeId::UBIGINT;
+  auto parse= [&](const std::string &k, int64_t &out) {
+    char *end= nullptr;
+    errno= 0;
+    out= is_unsigned ? (int64_t) strtoull(k.c_str(), &end, 10)
+                     : (int64_t) strtoll(k.c_str(), &end, 10);
+    return !errno && end != k.c_str() && !*end;
+  };
+  std::unordered_set<int64_t> dropset;
+  std::unordered_map<int64_t, uint64_t> last;
+  for (auto &k : drop)
+  {
+    int64_t v;
+    if (!parse(k, v))
+      return false;
+    dropset.insert(v);
+  }
+  for (auto &k : keep)
+  {
+    int64_t v;
+    if (!parse(k, v))
+      return false;
+    last.emplace(v, 0);
+  }
+  duckdb::DataChunk &chunk= AppenderAccess::get_chunk(*m_appender);
+  auto &coll_ptr= AppenderAccess::collection_ref(*m_appender);
+  uint64_t idx= 0;
+  auto scan= [&](duckdb::DataChunk &c, bool mark) -> bool {
+    auto &v= c.data[m_lit_pk_field];
+    v.Flatten(c.size());
+    for (duckdb::idx_t r= 0; r < c.size(); r++, idx++)
+    {
+      int64_t key;
+      if (!read_int_key(v, r, key))
+        return false;
+      auto it= last.find(key);
+      if (it != last.end())
+        it->second= idx;
+    }
+    return true;
+  };
+  if (coll_ptr)
+    for (auto &c : coll_ptr->Chunks())
+      if (!scan(c, false))
+        return false;
+  if (chunk.size() && !scan(chunk, false))
+    return false;
+  auto out= duckdb::make_uniq<duckdb::ColumnDataCollection>(
+      duckdb::Allocator::DefaultAllocator(), types);
+  idx= 0;
+  auto keep_rows= [&](duckdb::DataChunk &c) {
+    auto &v= c.data[m_lit_pk_field];
+    v.Flatten(c.size());
+    duckdb::SelectionVector sel(c.size());
+    duckdb::idx_t n= 0;
+    for (duckdb::idx_t r= 0; r < c.size(); r++, idx++)
+    {
+      int64_t key;
+      read_int_key(v, r, key);
+      if (dropset.count(key))
+        continue;
+      auto it= last.find(key);
+      if (it != last.end() && it->second != idx)
+        continue;
+      sel.set_index(n++, r);
+    }
+    if (n == c.size())
+      out->Append(c);
+    else if (n)
+    {
+      c.Slice(sel, n);
+      out->Append(c);
+    }
+  };
+  if (coll_ptr)
+    for (auto &c : coll_ptr->Chunks())
+      keep_rows(c);
+  if (chunk.size())
+    keep_rows(chunk);
+  chunk.Reset();
+  coll_ptr= std::move(out);
+  return true;
+}
+
 bool DeltaAppender::flush_direct(bool idempotent_flag, uint64_t &missing_rows)
 {
   std::vector<std::string> keys, drop, keep;
@@ -1582,7 +1816,15 @@ bool DeltaAppender::flush_direct(bool idempotent_flag, uint64_t &missing_rows)
                         m_boundary && !no_local_rows ? " AND rowid < " + b : "",
                         &deleted))
     return true;
+  bool filtered= (!drop.empty() || !keep.empty()) &&
+                 filter_buffered(drop, keep);
   m_appender->Flush();
+  if (filtered)
+  {
+    if (m_has_delete && m_expected_deletes > 0 && deleted < m_expected_deletes)
+      missing_rows= static_cast<uint64_t>(m_expected_deletes - deleted);
+    return false;
+  }
   if (delete_key_chunks(drop, " AND rowid >= " + b, nullptr))
     return true;
   if (!keep.empty())
@@ -1714,7 +1956,10 @@ bool DeltaAppender::flush(bool idempotent_flag, uint64_t &missing_rows)
     return false;
   }
 
-  m_appender->Flush();
+  if (m_use_tmp_table)
+    m_appender->Flush();
+  else
+    flush_appender(*m_appender);
   if (m_use_tmp_table && m_in_place && m_has_delete && !idempotent_flag)
   {
     if (flush_in_place(missing_rows))
@@ -1764,6 +2009,197 @@ void DeltaAppender::discard()
   if (m_appender)
     m_appender->Clear();
   reset_cycle();
+}
+
+ApplyCfg::ApplyCfg()= default;
+ApplyCfg::~ApplyCfg()= default;
+
+std::unique_ptr<duckdb::DataChunk> ApplyCfg::pool_get() const
+{
+  std::lock_guard<std::mutex> lk(pool_mtx);
+  if (pool.empty())
+    return nullptr;
+  auto c= std::move(pool.back());
+  pool.pop_back();
+  return c;
+}
+
+void ApplyCfg::pool_put(std::unique_ptr<duckdb::DataChunk> chunk) const
+{
+  chunk->Reset();
+  std::lock_guard<std::mutex> lk(pool_mtx);
+  if (pool.size() < 256)
+    pool.push_back(std::move(chunk));
+}
+
+ApplyPart::ApplyPart()= default;
+ApplyPart::ApplyPart(ApplyPart &&)= default;
+ApplyPart &ApplyPart::operator=(ApplyPart &&)= default;
+ApplyPart::~ApplyPart()= default;
+
+bool DeltaAppender::take_txn(ApplyPart &out)
+{
+  if (!logged() || !m_appender)
+    return true;
+  if (!m_cfg)
+  {
+    auto cfg= std::make_shared<ApplyCfg>();
+    cfg->schema= m_schema_name;
+    cfg->table= m_table_name;
+    cfg->def_version= m_def_version;
+    cfg->tmp_table= m_tmp_table_name;
+    cfg->pk_list= m_pk_list;
+    cfg->col_list= m_col_list;
+    cfg->lit_pk_name= m_lit_pk_name;
+    cfg->lit_pk_field= m_lit_pk_field;
+    cfg->use_tmp_table= m_use_tmp_table;
+    cfg->direct= m_direct;
+    m_cfg= std::move(cfg);
+  }
+  out.cfg= m_cfg;
+  out.ops= std::move(m_ops);
+  duckdb::DataChunk &chunk= AppenderAccess::get_chunk(*m_appender);
+  auto *coll= AppenderAccess::get_collection(*m_appender);
+  if (AppenderAccess::get_column(*m_appender) != 0)
+    return true;
+  if ((!coll || !coll->Count()) && chunk.size())
+  {
+    auto fresh= m_cfg->pool_get();
+    if (!fresh)
+    {
+      fresh= std::make_unique<duckdb::DataChunk>();
+      fresh->Initialize(duckdb::Allocator::DefaultAllocator(),
+                        m_appender->GetActiveTypes());
+    }
+    out.chunk= std::make_unique<duckdb::DataChunk>();
+    out.chunk->Move(chunk);
+    chunk.Move(*fresh);
+  }
+  else if ((coll && coll->Count()) || chunk.size())
+  {
+    out.rows= std::make_unique<duckdb::ColumnDataCollection>(
+        duckdb::Allocator::DefaultAllocator(), m_appender->GetActiveTypes());
+    if (coll)
+      for (auto &c : coll->Chunks())
+        out.rows->Append(c);
+    if (chunk.size())
+      out.rows->Append(chunk);
+  }
+  m_appender->Clear();
+  reset_cycle();
+  return false;
+}
+
+bool DeltaAppender::same_cfg(const ApplyCfg &cfg) const
+{
+  return m_use_tmp_table == cfg.use_tmp_table && m_direct == cfg.direct &&
+         m_def_version == cfg.def_version && m_tmp_table_name == cfg.tmp_table &&
+         m_pk_list == cfg.pk_list && m_col_list == cfg.col_list;
+}
+
+bool DeltaAppender::init_like(const ApplyCfg &cfg)
+{
+  m_def_version= cfg.def_version;
+  m_tmp_table_name= cfg.tmp_table;
+  m_pk_list= cfg.pk_list;
+  m_col_list= cfg.col_list;
+  m_lit_pk_name= cfg.lit_pk_name;
+  m_lit_pk_field= cfg.lit_pk_field;
+  m_direct= cfg.direct;
+  try
+  {
+    if (m_use_tmp_table && !m_direct)
+    {
+      std::stringstream ss;
+      ss << "CREATE TEMPORARY TABLE IF NOT EXISTS main."
+         << quote_duckdb_identifier(m_tmp_table_name) << " AS SELECT *, "
+         << "NULL::BOOL AS \"#mdb_delete_flag\", NULL::INT AS \"#mdb_row_no\", "
+         << "NULL::INT AS \"#mdb_trx_no\" FROM "
+         << quote_duckdb_identifier(m_schema_name) << "."
+         << quote_duckdb_identifier(m_table_name) << " LIMIT 0;";
+      if (run_query(ss.str()))
+        return true;
+      std::string schema_name("main");
+      m_appender= std::make_unique<duckdb::Appender>(
+          *m_con, duckdb::Identifier(schema_name),
+          duckdb::Identifier(m_tmp_table_name));
+    }
+    else
+      m_appender= std::make_unique<duckdb::Appender>(
+          *m_con, duckdb::Identifier(m_schema_name),
+          duckdb::Identifier(m_table_name));
+  }
+  catch (std::exception &ex)
+  {
+    m_last_error= duckdb::ErrorData(ex).Message();
+    sql_print_error("DuckDB: Appender init error: %s", m_last_error.c_str());
+    return true;
+  }
+  return false;
+}
+
+bool DeltaAppender::replay(ApplyPart &part)
+{
+  uint64_t base= m_row_count;
+  try
+  {
+    for (auto &op : part.ops)
+    {
+      if (op.upd)
+        m_has_update= true;
+      if (op.del)
+      {
+        ++m_row_count;
+        m_has_delete= true;
+        if (m_lit_pk_field >= 0)
+          m_lit_keys.emplace_back(op.vals, 1);
+        m_delete_keys.push_back(m_schema_name + '\0' + m_table_name + op.vals);
+        note_key(std::move(op.vals), true);
+        continue;
+      }
+      if (m_direct && !m_boundary && m_buffered >= direct_boundary_rows &&
+          compute_boundary())
+        return true;
+      ++m_row_count;
+      ++m_buffered;
+      m_has_insert= true;
+      if (m_use_tmp_table)
+      {
+        if (m_lit_pk_field >= 0)
+          m_lit_keys.emplace_back(op.vals, 1);
+        note_key(std::move(op.vals), false);
+      }
+    }
+    auto add= [&](duckdb::DataChunk &c) {
+      if (m_use_tmp_table && !m_direct && base && c.ColumnCount() >= 2)
+      {
+        auto &v= c.data[c.ColumnCount() - 2];
+        v.Flatten(c.size());
+        auto *no= duckdb::FlatVector::GetDataMutable<int32_t>(v);
+        for (duckdb::idx_t i= 0; i < c.size(); i++)
+          no[i]+= (int32_t) base;
+      }
+      m_appender->AppendDataChunk(c);
+      m_pushed+= c.size();
+    };
+    if (part.chunk)
+    {
+      add(*part.chunk);
+      part.cfg->pool_put(std::move(part.chunk));
+    }
+    if (part.rows)
+      for (auto &c : part.rows->Chunks())
+        add(c);
+  }
+  catch (std::exception &ex)
+  {
+    m_last_error= duckdb::ErrorData(ex).Message();
+    sql_print_error("DuckDB: replay into the apply group failed on %s.%s: %s",
+                    m_schema_name.c_str(), m_table_name.c_str(),
+                    m_last_error.c_str());
+    return true;
+  }
+  return false;
 }
 
 void DeltaAppender::cleanup()
@@ -1885,6 +2321,75 @@ DeltaAppender *DeltaAppenders::find_appender(const std::string &db,
   return it == m_append_infos.end() ? nullptr : it->second.get();
 }
 
+void DeltaAppenders::set_log_ops(bool on)
+{
+  if (m_log_ops == on)
+    return;
+  m_log_ops= on;
+  for (auto &pair : m_append_infos)
+    pair.second->set_log_ops(on);
+}
+
+bool DeltaAppenders::all_logged() const
+{
+  for (auto &pair : m_append_infos)
+    if (!pair.second->idle() && !pair.second->logged())
+      return false;
+  return true;
+}
+
+bool DeltaAppenders::ops_over(size_t n) const
+{
+  for (auto &pair : m_append_infos)
+    if (pair.second->logged_ops() >= n)
+      return true;
+  return false;
+}
+
+bool DeltaAppenders::any_pending() const
+{
+  for (auto &pair : m_append_infos)
+    if (!pair.second->idle())
+      return true;
+  return false;
+}
+
+bool DeltaAppenders::take_txn(std::vector<ApplyPart> &parts)
+{
+  for (auto &pair : m_append_infos)
+  {
+    if (pair.second->idle())
+      continue;
+    parts.emplace_back();
+    if (pair.second->take_txn(parts.back()))
+      return true;
+  }
+  return false;
+}
+
+DeltaAppender *DeltaAppenders::get_appender_like(const ApplyCfg &cfg)
+{
+  auto key= std::make_pair(cfg.schema, cfg.table);
+  auto it= m_append_infos.find(key);
+  if (it != m_append_infos.end())
+  {
+    if (it->second->same_cfg(cfg))
+      return it->second.get();
+    if (!it->second->idle())
+      return nullptr;
+    it->second->discard();
+    m_append_infos.erase(it);
+    m_epoch= next_epoch();
+  }
+  auto appender= std::make_unique<DeltaAppender>(m_con, cfg.schema, cfg.table,
+                                                 cfg.use_tmp_table);
+  if (appender->init_like(cfg))
+    return nullptr;
+  auto *raw= appender.get();
+  m_append_infos[key]= std::move(appender);
+  return raw;
+}
+
 DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
                                             bool insert_only, TABLE *table,
                                             bool in_place)
@@ -1915,6 +2420,7 @@ DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
   }
 
   auto *raw= appender.get();
+  raw->set_log_ops(m_log_ops);
   m_append_infos[key]= std::move(appender);
   return raw;
 }

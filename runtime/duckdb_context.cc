@@ -376,6 +376,24 @@ bool DuckdbThdContext::commit_direct(std::string &error_msg)
   return false;
 }
 
+bool DuckdbThdContext::restart_txn(std::string &error_msg)
+{
+  if (!m_con->HasActiveTransaction())
+    return false;
+  try
+  {
+    m_con->context->transaction.Commit();
+    m_con->SetAutoCommit(false);
+  }
+  catch (std::exception &ex)
+  {
+    error_msg= duckdb::ErrorData(ex).Message();
+    return true;
+  }
+  stream_open= false;
+  return false;
+}
+
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 {
   if (m_appenders && table == m_cached_table &&
@@ -464,6 +482,19 @@ void thd_applier_gtid(THD *thd, uint32 *domain, ulonglong *server,
   *domain= thd->variables.gtid_domain_id;
   *server= thd->variables.server_id;
   *seq= thd->variables.gtid_seq_no;
+}
+
+int thd_wait_prior_commit(THD *thd) { return thd->wait_for_prior_commit(); }
+
+bool thd_other_rw_engine(THD *thd, const handlerton *self)
+{
+  for (Ha_trx_info *ha= thd->transaction->all.ha_list; ha; ha= ha->next())
+    if (ha->ht() != self && ha->is_trx_read_write())
+      return true;
+  for (Ha_trx_info *ha= thd->transaction->stmt.ha_list; ha; ha= ha->next())
+    if (ha->ht() != self && ha->is_trx_read_write())
+      return true;
+  return false;
 }
 
 bool thd_is_row_injection(THD *thd)

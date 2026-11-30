@@ -17,7 +17,6 @@ call mtr.add_suppression("Slave: Duplicate entry");
 --let $group_size_saved= `SELECT @@global.duckdb_apply_group_size`
 --let $group_ms_saved= `SELECT @@global.duckdb_apply_group_ms`
 --source include/stop_slave.inc
-SET GLOBAL duckdb_apply_track_position= ON;
 SET GLOBAL duckdb_apply_group_size= 1000;
 SET GLOBAL duckdb_apply_group_ms= 60000;
 --source include/start_slave.inc
@@ -139,7 +138,6 @@ DROP DATABASE g;
 --sync_slave_with_master
 --source include/stop_slave.inc
 --eval SET GLOBAL duckdb_apply_group_size= $group_size_saved
-SET GLOBAL duckdb_apply_track_position= OFF;
 --eval SET GLOBAL duckdb_apply_group_ms= $group_ms_saved
 --source include/start_slave.inc
 

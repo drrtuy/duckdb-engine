@@ -5,7 +5,6 @@ call mtr.add_suppression("Slave SQL: Could not execute Write_rows");
 call mtr.add_suppression("Slave SQL: Error 'Duplicate entry");
 call mtr.add_suppression("Slave: Duplicate entry");
 include/stop_slave.inc
-SET GLOBAL duckdb_apply_track_position= ON;
 SET GLOBAL duckdb_apply_group_size= 1000;
 SET GLOBAL duckdb_apply_group_ms= 60000;
 include/start_slave.inc
@@ -116,7 +115,6 @@ DROP DATABASE g;
 connection slave;
 include/stop_slave.inc
 SET GLOBAL duckdb_apply_group_size= 1;
-SET GLOBAL duckdb_apply_track_position= OFF;
 SET GLOBAL duckdb_apply_group_ms= 200;
 include/start_slave.inc
 include/rpl_end.inc

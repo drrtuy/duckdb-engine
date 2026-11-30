@@ -21,6 +21,8 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -33,6 +35,51 @@ bool duckdb_local_row_boundary(duckdb::Connection &con,
                                const std::string &schema,
                                const std::string &table, int64_t &boundary,
                                std::string &error);
+
+namespace duckdb
+{
+class ColumnDataCollection;
+class DataChunk;
+}
+
+struct ApplyCfg
+{
+  std::string schema;
+  std::string table;
+  std::string def_version;
+  std::string tmp_table;
+  std::string pk_list;
+  std::string col_list;
+  std::string lit_pk_name;
+  int lit_pk_field{-1};
+  bool use_tmp_table{false};
+  bool direct{false};
+  mutable std::mutex pool_mtx;
+  mutable std::vector<std::unique_ptr<duckdb::DataChunk>> pool;
+  std::unique_ptr<duckdb::DataChunk> pool_get() const;
+  void pool_put(std::unique_ptr<duckdb::DataChunk> chunk) const;
+  ApplyCfg();
+  ~ApplyCfg();
+};
+
+struct ApplyOp
+{
+  bool del;
+  bool upd;
+  std::string vals;
+};
+
+struct ApplyPart
+{
+  std::shared_ptr<const ApplyCfg> cfg;
+  std::vector<ApplyOp> ops;
+  std::unique_ptr<duckdb::ColumnDataCollection> rows;
+  std::unique_ptr<duckdb::DataChunk> chunk;
+  ApplyPart();
+  ApplyPart(ApplyPart &&);
+  ApplyPart &operator=(ApplyPart &&);
+  ~ApplyPart();
+};
 
 class DeltaAppender
 {
@@ -97,6 +144,20 @@ public:
 
   int key_state(TABLE *table, const uchar *rec) const;
 
+  void set_log_ops(bool on) { m_log_ops= on; }
+
+  bool logged() const;
+
+  size_t logged_ops() const { return m_ops.size(); }
+
+  bool take_txn(ApplyPart &out);
+
+  bool init_like(const ApplyCfg &cfg);
+
+  bool same_cfg(const ApplyCfg &cfg) const;
+
+  bool replay(ApplyPart &part);
+
 private:
   struct KeyState
   {
@@ -144,6 +205,11 @@ private:
   bool flush_direct(bool idempotent_flag, uint64_t &missing_rows);
 
   bool flush_in_place(uint64_t &missing_rows);
+  bool filter_buffered(const std::vector<std::string> &drop,
+                       const std::vector<std::string> &keep);
+
+  void flush_appender(duckdb::Appender &app);
+
   bool bg_handoff();
 
   bool bg_join();
@@ -210,6 +276,11 @@ private:
   bool m_has_delete{false};
   TxnMark m_mark;
   std::vector<std::pair<std::string, std::optional<KeyState>>> m_undo;
+  bool m_log_ops{false};
+  std::vector<ApplyOp> m_ops;
+  uint64_t m_ops_rows{0};
+  uint64_t m_ops_ins{0};
+  std::shared_ptr<const ApplyCfg> m_cfg;
 
   std::shared_ptr<duckdb::Connection> m_con;
 
@@ -273,6 +344,18 @@ public:
 
   DeltaAppender *find_appender(const std::string &db, const std::string &tb);
 
+  void set_log_ops(bool on);
+
+  bool all_logged() const;
+
+  bool take_txn(std::vector<ApplyPart> &parts);
+
+  DeltaAppender *get_appender_like(const ApplyCfg &cfg);
+
+  bool any_pending() const;
+
+  bool ops_over(size_t n) const;
+
 private:
   static uint64_t next_epoch()
   {
@@ -286,4 +369,5 @@ private:
   std::map<std::pair<std::string, std::string>, std::unique_ptr<DeltaAppender>>
       m_append_infos;
   uint64_t m_epoch;
+  bool m_log_ops{false};
 };

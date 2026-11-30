@@ -4,3 +4,10 @@ SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_group_ms,
 @@global.duckdb_scheduler_process_partial;
 @@global.duckdb_apply_group_size	@@global.duckdb_apply_group_ms	@@global.duckdb_apply_track_position	@@global.duckdb_apply_key_locks	@@global.duckdb_two_phase_commit	@@global.duckdb_scheduler_process_partial
 1	200	0	0	1	0
+SET GLOBAL duckdb_apply_group_size= 0;
+ERROR HY000: duckdb_apply_group_size must be between 1 and 1000000
+SET GLOBAL duckdb_apply_group_size= 2;
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;
+@@global.duckdb_apply_group_size	@@global.duckdb_apply_track_position
+2	0
+SET GLOBAL duckdb_apply_group_size= 1;
