@@ -26,6 +26,7 @@
 #include <atomic>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 
@@ -77,6 +78,7 @@ static my_bool update_modified_column_only= TRUE;
 static ulonglong autoinc_cache_size= 1000;
 static ulonglong apply_group_size= 1;
 static ulonglong apply_group_ms= 200;
+static ulonglong scan_page_rows= 524288;
 static my_bool apply_track_position= FALSE;
 static const char *const apply_group_needs_position=
     "duckdb_apply_group_size > 1 needs duckdb_apply_track_position=ON";
@@ -1166,11 +1168,7 @@ longlong ha_duckdb::pk_value(const uchar *rec) const
   return wraps ? LONGLONG_MAX : v;
 }
 
-static std::string key_filter_prefix(const char *path)
-{
-  DatabaseTableNames dt(path);
-  return dt.db_name + '\0' + dt.table_name + '\0';
-}
+static std::string key_filter_prefix(const char *path);
 
 struct Pk_bound
 {
@@ -1236,8 +1234,8 @@ bool ha_duckdb::pk_above_bound(const uchar *rec)
     std::string col=
         quote_duckdb_identifier(f->field_name.str, f->field_name.length);
     std::string query= "SELECT max(" + col + ") FROM " + qualified_name();
-    auto *ctx= get_duckdb_context(ha_thd());
-    auto result= myduck::duckdb_query(ctx->get_connection(), query);
+    auto conn= myduck::DuckdbManager::CreateConnection();
+    auto result= myduck::duckdb_query(*conn, query);
     if (result->HasError() || !result->RowCount())
       return false;
     duckdb::Value m= result->Collection().GetValue(0, 0);
@@ -1257,6 +1255,484 @@ bool ha_duckdb::pk_above_bound(const uchar *rec)
   }
   longlong v= pk_value(rec);
   return v != LONGLONG_MAX && v > bound->max.load();
+}
+
+struct Key_filter
+{
+  struct Layer
+  {
+    std::unique_ptr<std::atomic<uint64_t>[]> words;
+    uint64_t mask;
+    uint64_t cap;
+    std::atomic<uint64_t> keys{0};
+  };
+  std::string signature;
+  std::shared_mutex lock;
+  std::vector<std::unique_ptr<Key_filter::Layer>> layers;
+  std::atomic<bool> usable{true};
+  std::atomic<bool> scanned{false};
+  std::atomic<bool> collecting{false};
+  std::atomic<int> unbuffered{0};
+  std::atomic<int> committing{0};
+  std::atomic<uint64_t> epoch{0};
+  std::mutex scan_mtx;
+};
+
+static const size_t key_filter_buffer_max= 1U << 16;
+
+static const uint64_t key_filter_min_keys= 1ULL << 16;
+static const uint64_t key_filter_max_keys= 1ULL << 26;
+static const uint64_t key_filter_max_bytes= 512ULL << 20;
+static std::atomic<uint64_t> key_filter_bytes{0};
+static std::mutex key_filters_mutex;
+static std::unordered_map<std::string, std::shared_ptr<Key_filter>>
+    key_filters;
+
+static uint64_t key_filter_mix(uint64_t x)
+{
+  x+= 0x9e3779b97f4a7c15ULL;
+  x= (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x= (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+static uint64_t key_filter_bits(uint64_t x)
+{
+  return (1ULL << ((x >> 34) & 63)) | (1ULL << ((x >> 40) & 63)) |
+         (1ULL << ((x >> 46) & 63)) | (1ULL << ((x >> 52) & 63)) |
+         (1ULL << ((x >> 58) & 63));
+}
+
+static void key_filter_free(Key_filter *kf)
+{
+  for (auto &l : kf->layers)
+    key_filter_bytes-= l->cap * 2;
+  kf->layers.clear();
+}
+
+static Key_filter::Layer *key_filter_add_layer(Key_filter *kf, uint64_t keys)
+{
+  uint64_t cap= key_filter_min_keys;
+  while (cap < keys)
+    cap<<= 1;
+  uint64_t total= cap;
+  for (auto &l : kf->layers)
+    total+= l->cap;
+  if (total > key_filter_max_keys ||
+      key_filter_bytes.fetch_add(cap * 2) + cap * 2 > key_filter_max_bytes)
+  {
+    key_filter_bytes-= cap * 2;
+    kf->usable= false;
+    key_filter_free(kf);
+    return nullptr;
+  }
+  auto l= std::make_unique<Key_filter::Layer>();
+  l->words.reset(new std::atomic<uint64_t>[cap / 4]());
+  l->mask= cap / 4 - 1;
+  l->cap= cap;
+  kf->layers.push_back(std::move(l));
+  return kf->layers.back().get();
+}
+
+static void key_filter_insert(Key_filter *kf, uint64_t x)
+{
+  {
+    std::shared_lock<std::shared_mutex> g(kf->lock);
+    if (kf->layers.empty())
+      return;
+    Key_filter::Layer *l= kf->layers.back().get();
+    l->words[x & l->mask].fetch_or(key_filter_bits(x),
+                                   std::memory_order_relaxed);
+    if (++l->keys <= l->cap)
+      return;
+  }
+  std::unique_lock<std::shared_mutex> g(kf->lock);
+  if (!kf->layers.empty() && kf->layers.back()->keys > kf->layers.back()->cap)
+    key_filter_add_layer(kf, kf->layers.back()->cap * 2);
+}
+
+static bool key_filter_may_contain(Key_filter *kf, uint64_t x)
+{
+  uint64_t bits= key_filter_bits(x);
+  std::shared_lock<std::shared_mutex> g(kf->lock);
+  if (!kf->usable || kf->layers.empty())
+    return true;
+  for (auto &l : kf->layers)
+    if ((l->words[x & l->mask].load(std::memory_order_relaxed) & bits) == bits)
+      return true;
+  return false;
+}
+
+struct Key_filter_txn : myduck::DuckdbThdContext::KeyHook
+{
+  std::shared_ptr<Key_filter> kf;
+  std::vector<uint64_t> hashes;
+  bool unbuffered= false;
+  bool committing= false;
+
+  void merge()
+  {
+    for (uint64_t x : hashes)
+      key_filter_insert(kf.get(), x);
+    hashes.clear();
+    hashes.shrink_to_fit();
+  }
+
+  void before_commit() override
+  {
+    if (unbuffered)
+      return;
+    {
+      std::shared_lock<std::shared_mutex> lk(kf->lock);
+      if (!kf->collecting)
+      {
+        kf->committing++;
+        committing= true;
+        hashes.clear();
+        return;
+      }
+    }
+    merge();
+  }
+
+  void after_end(bool) override
+  {
+    if (committing)
+      kf->committing--;
+    if (unbuffered)
+      kf->unbuffered--;
+    committing= false;
+    unbuffered= false;
+  }
+};
+
+static void key_filter_disable(Key_filter *kf)
+{
+  std::unique_lock<std::shared_mutex> g(kf->lock);
+  kf->usable= false;
+  key_filter_free(kf);
+}
+
+static std::string key_filter_prefix(const char *path)
+{
+  DatabaseTableNames dt(path);
+  return dt.db_name + '\0' + dt.table_name + '\0';
+}
+
+static void key_filters_forget(const char *path, bool reset)
+{
+  pk_bounds_forget(path);
+  std::string prefix= key_filter_prefix(path);
+  std::lock_guard<std::mutex> g(key_filters_mutex);
+  for (auto it= key_filters.begin(); it != key_filters.end();)
+  {
+    if (it->first.compare(0, prefix.size(), prefix))
+    {
+      ++it;
+      continue;
+    }
+    if (!reset)
+    {
+      it= key_filters.erase(it);
+      continue;
+    }
+    Key_filter *kf= it->second.get();
+    std::unique_lock<std::shared_mutex> lk(kf->lock);
+    key_filter_free(kf);
+    kf->usable= true;
+    kf->scanned= false;
+    kf->collecting= false;
+    kf->epoch= 0;
+    key_filter_add_layer(kf, key_filter_min_keys);
+    ++it;
+  }
+}
+
+static bool key_filter_field(Field *f)
+{
+  switch (f->real_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+    return true;
+  case MYSQL_TYPE_NEWDECIMAL:
+    return static_cast<Field_new_decimal *>(f)->precision <= 38;
+  case MYSQL_TYPE_VARCHAR:
+    return f->type_handler() == &type_handler_varchar;
+  case MYSQL_TYPE_STRING:
+    return f->type_handler() == &type_handler_string;
+  default:
+    return false;
+  }
+}
+
+static uint64_t key_filter_hash(TABLE *table, const KEY *key, const uchar *rec)
+{
+  my_ptrdiff_t diff= rec - table->record[0];
+  MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->read_set);
+  uint64_t h= 0;
+  for (uint i= 0; i < key->user_defined_key_parts; i++)
+  {
+    Field *f= key->key_part[i].field;
+    f->move_field_offset(diff);
+    if (f->cmp_type() == STRING_RESULT)
+    {
+      CHARSET_INFO *cs= f->charset();
+      const uchar *data= f->ptr;
+      size_t len= f->pack_length();
+      if (f->real_type() == MYSQL_TYPE_VARCHAR)
+      {
+        uint lb= static_cast<Field_varstring *>(f)->length_bytes;
+        len= lb == 1 ? (size_t) *data : (size_t) uint2korr(data);
+        data+= lb;
+      }
+      else
+        len= cs->cset->lengthsp(cs, (const char *) data, len);
+      ulong nr1= 1, nr2= 4;
+      cs->coll->hash_sort(cs, data, len, &nr1, &nr2);
+      h= key_filter_mix(h ^ nr1);
+      h= key_filter_mix(h ^ nr2);
+    }
+    else
+    {
+      uint len= f->pack_length();
+      for (uint off= 0; off < len; off+= 8)
+      {
+        uint64_t chunk= 0;
+        memcpy(&chunk, f->ptr + off, MY_MIN(8U, len - off));
+        h= key_filter_mix(h ^ chunk ^ ((uint64_t) off << 56));
+      }
+    }
+    f->move_field_offset(-diff);
+  }
+  dbug_tmp_restore_column_map(&table->read_set, old_map);
+  return h;
+}
+
+Key_filter *ha_duckdb::key_filter(uint keynr)
+{
+  if (m_filters.size() != table->s->keys)
+    m_filters.assign(table->s->keys, nullptr);
+  if (m_filters[keynr])
+    return m_filters[keynr].get();
+  const KEY *key= table->key_info + keynr;
+  if (!key_checkable(key) ||
+      (table->s->db.length == 5 && !memcmp(table->s->db.str, "mysql", 5)))
+    return nullptr;
+  std::string sig;
+  for (uint i= 0; i < key->user_defined_key_parts; i++)
+  {
+    Field *f= key->key_part[i].field;
+    if (!key_filter_field(f))
+      return nullptr;
+    sig.append(f->field_name.str, f->field_name.length);
+    sig+= '\0';
+    sig+= std::to_string(f->real_type()) + ',' +
+          std::to_string(f->charset()->number) + ',' +
+          std::to_string(f->pack_length()) + ',' +
+          std::to_string(f->is_unsigned()) + ';';
+  }
+  std::string name= key_filter_prefix(table->s->normalized_path.str);
+  name.append(key->name.str, key->name.length);
+  std::lock_guard<std::mutex> g(key_filters_mutex);
+  auto &slot= key_filters[name];
+  if (!slot || slot->signature != sig)
+  {
+    auto kf= std::make_shared<Key_filter>();
+    kf->signature= sig;
+    key_filter_add_layer(kf.get(), key_filter_min_keys);
+    slot= kf;
+  }
+  m_filters[keynr]= slot;
+  return slot.get();
+}
+
+bool ha_duckdb::scan_key_filter(uint keynr, Key_filter *kf)
+{
+  std::unique_lock<std::mutex> g(kf->scan_mtx, std::try_to_lock);
+  if (!g.owns_lock())
+    return false;
+  uint64_t epoch= myduck::external_write_epoch.load();
+  if (kf->scanned && kf->epoch == epoch)
+    return true;
+  if (!kf->collecting)
+  {
+    std::unique_lock<std::shared_mutex> lk(kf->lock);
+    if (kf->unbuffered > 0 || kf->committing > 0)
+      return false;
+    kf->collecting= true;
+  }
+  const KEY *key= table->key_info + keynr;
+  auto conn= myduck::DuckdbManager::CreateConnection();
+  std::string t= qualified_name();
+  auto count= myduck::duckdb_query(*conn, "SELECT count(*) FROM " + t);
+  if (count->HasError() || !count->RowCount())
+  {
+    key_filter_disable(kf);
+    return false;
+  }
+  uint64_t rows= count->Collection().GetValue(0, 0).GetValue<int64_t>();
+  Key_filter::Layer *layer;
+  {
+    std::unique_lock<std::shared_mutex> lk(kf->lock);
+    if (!kf->usable ||
+        !(layer= key_filter_add_layer(kf, rows + rows / 2)))
+      return false;
+  }
+  std::string cols;
+  for (uint i= 0; i < key->user_defined_key_parts; i++)
+  {
+    Field *f= key->key_part[i].field;
+    if (i)
+      cols+= ", ";
+    cols+= quote_duckdb_identifier(f->field_name.str, f->field_name.length);
+  }
+  std::unique_ptr<duckdb::QueryResult> result;
+  try
+  {
+    result= conn->Submit("SELECT " + cols + " FROM " + t);
+  }
+  catch (std::exception &)
+  {
+  }
+  if (!result || result->HasError())
+  {
+    key_filter_disable(kf);
+    return false;
+  }
+  THD *thd= ha_thd();
+  std::vector<uchar> buf(table->s->rec_buff_length);
+  my_ptrdiff_t diff= buf.data() - table->record[0];
+  MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->write_set);
+  bool ok= true;
+  try
+  {
+    DuckdbChunkReader reader;
+    while (auto chunk= result->Fetch())
+    {
+      if (!chunk->size())
+        break;
+      reader.reset(*chunk);
+      std::shared_lock<std::shared_mutex> lk(kf->lock);
+      if (!kf->usable)
+      {
+        ok= false;
+        break;
+      }
+      for (size_t r= 0; r < chunk->size(); r++)
+      {
+        bool null= false;
+        for (uint i= 0; i < key->user_defined_key_parts; i++)
+        {
+          Field *f= key->key_part[i].field;
+          f->move_field_offset(diff);
+          f->set_notnull();
+          reader.store(f, i, r, thd);
+          null|= f->is_null();
+          f->move_field_offset(-diff);
+        }
+        if (null)
+          continue;
+        uint64_t x= key_filter_hash(table, key, buf.data());
+        layer->words[x & layer->mask].fetch_or(key_filter_bits(x),
+                                               std::memory_order_relaxed);
+        layer->keys++;
+      }
+    }
+  }
+  catch (std::exception &)
+  {
+    ok= false;
+  }
+  dbug_tmp_restore_column_map(&table->write_set, old_map);
+  if (!ok)
+  {
+    key_filter_disable(kf);
+    return false;
+  }
+  kf->epoch= epoch;
+  kf->scanned= true;
+  return myduck::external_write_epoch.load() == epoch;
+}
+
+bool ha_duckdb::key_filter_absent(uint keynr, const uchar *rec)
+{
+  Key_filter *kf= key_filter(keynr);
+  if (!kf || !kf->usable)
+    return false;
+  if ((!kf->scanned || kf->epoch != myduck::external_write_epoch.load()) &&
+      !scan_key_filter(keynr, kf))
+    return false;
+  Key_filter_txn *own= key_filter_txn(keynr, false);
+  if (own && own->unbuffered)
+    return false;
+  if (own && !own->hashes.empty())
+    own->merge();
+  return !key_filter_may_contain(
+      kf, key_filter_hash(table, table->key_info + keynr, rec));
+}
+
+Key_filter_txn *ha_duckdb::key_filter_txn(uint keynr, bool create)
+{
+  auto *ctx= get_duckdb_context(ha_thd());
+  if (m_key_txns.size() != table->s->keys ||
+      m_key_txn_gen != ctx->key_hook_generation())
+  {
+    m_key_txns.assign(table->s->keys, nullptr);
+    m_key_txn_gen= ctx->key_hook_generation();
+  }
+  if (m_key_txns[keynr])
+    return m_key_txns[keynr];
+  std::shared_ptr<Key_filter> &kf= m_filters[keynr];
+  auto *hook= static_cast<Key_filter_txn *>(ctx->key_hook(kf.get()));
+  if (!hook && create)
+  {
+    auto h= std::make_unique<Key_filter_txn>();
+    h->kf= kf;
+    hook= static_cast<Key_filter_txn *>(ctx->add_key_hook(kf.get(),
+                                                          std::move(h)));
+  }
+  m_key_txns[keynr]= hook;
+  return hook;
+}
+
+void ha_duckdb::key_filter_add(const uchar *rec, const uchar *old_rec)
+{
+  for (uint k= 0; k < table->s->keys; k++)
+  {
+    const KEY *key= table->key_info + k;
+    Key_filter *kf= key_filter(k);
+    if (!kf || !kf->usable || key_has_null(key, rec) ||
+        (old_rec && !key_differs(table, key, old_rec, rec)))
+      continue;
+    if (!kf->collecting)
+    {
+      Key_filter_txn *own= key_filter_txn(k, true);
+      if (own->unbuffered)
+        continue;
+      if (own->hashes.size() < key_filter_buffer_max)
+      {
+        own->hashes.push_back(key_filter_hash(table, key, rec));
+        continue;
+      }
+      {
+        std::shared_lock<std::shared_mutex> lk(kf->lock);
+        if (!kf->collecting)
+        {
+          kf->unbuffered++;
+          own->unbuffered= true;
+          own->hashes.clear();
+          own->hashes.shrink_to_fit();
+          continue;
+        }
+      }
+      own->merge();
+    }
+    key_filter_insert(kf, key_filter_hash(table, key, rec));
+  }
 }
 
 int ha_duckdb::find_key_row(const std::string &query, bool load_row,
@@ -1312,6 +1788,11 @@ int ha_duckdb::key_exists(uint keynr, const uchar *rec, bool *exists)
       *exists= false;
       return 0;
     }
+  }
+  if (key_filter_absent(keynr, rec))
+  {
+    *exists= false;
+    return 0;
   }
   if (!pk || strings ||
       ctx->get_batch_state() == myduck::BatchState::IN_INSERT_ONLY_BATCH)
@@ -1378,7 +1859,7 @@ int ha_duckdb::check_unique_write(const uchar *rec)
   {
     if (!m_bulk_tracked)
     {
-      if (!pk_above_bound(rec))
+      if (!pk_above_bound(rec) && !key_filter_absent(pk, rec))
         m_bulk_need_check= true;
       return 0;
     }
@@ -1388,7 +1869,7 @@ int ha_duckdb::check_unique_write(const uchar *rec)
       m_dup_key= pk;
       return HA_ERR_FOUND_DUPP_KEY;
     }
-    if (state == 0 || pk_above_bound(rec))
+    if (state == 0 || pk_above_bound(rec) || key_filter_absent(pk, rec))
       return 0;
     if (m_pending_keys.empty())
     {
@@ -1678,7 +2159,10 @@ int ha_duckdb::write_row(const uchar *buf)
   }
 
   if (ret == 0)
+  {
     raise_pk_bound(buf);
+    key_filter_add(buf, nullptr);
+  }
   dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
   DBUG_RETURN(ret);
 }
@@ -1894,6 +2378,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   {
     get_duckdb_context(thd)->stmt_sql_rows++;
     raise_pk_bound(new_row);
+    key_filter_add(new_row, old_row);
   }
   DBUG_RETURN(ret);
 }
@@ -2036,6 +2521,7 @@ int ha_duckdb::run_key_query(const std::string &where, bool order)
   }
   current_chunk.reset();
   current_row_index= 0;
+  m_paged= false;
   auto *ctx= get_duckdb_context(ha_thd());
   query_result= myduck::duckdb_query(ctx->get_connection(), query);
   if (query_result->HasError())
@@ -2290,6 +2776,7 @@ int ha_duckdb::prepare_read()
   current_row_index= 0;
   m_have_rowid= false;
   m_scan_rowid= false;
+  m_paged= false;
 
   init_row_reader();
 
@@ -2351,18 +2838,76 @@ void ha_duckdb::build_before_image_where()
 int ha_duckdb::start_scan()
 {
   m_scan_pending= false;
+  m_paged= false;
+  std::string from= quote_duckdb_identifier(std::string(
+                        table->s->db.str, table->s->db.length)) +
+                    "." +
+                    quote_duckdb_identifier(std::string(
+                        table->s->table_name.str,
+                        table->s->table_name.length));
+  auto *ctx= get_duckdb_context(ha_thd());
+  ulonglong est= share ? share->est_rows.load() : 0;
+  if (scan_page_rows && (!est || est > scan_page_rows) &&
+      !table_has_rowid_column(table))
+  {
+    std::string local= std::to_string(duckdb::MAX_ROW_ID);
+    auto bounds= myduck::duckdb_query(
+        ctx->get_connection(),
+        "SELECT max(rowid) FILTER (WHERE rowid < " + local +
+            "), max(rowid) FILTER (WHERE rowid >= " + local + ") FROM " +
+            from);
+    if (!bounds->HasError() && bounds->RowCount())
+    {
+      duckdb::Value committed= bounds->Collection().GetValue(0, 0);
+      duckdb::Value own= bounds->Collection().GetValue(1, 0);
+      m_paged= true;
+      m_page_local= false;
+      m_page_next= 0;
+      m_page_end= committed.IsNull() ? 0 : committed.GetValue<int64_t>() + 1;
+      m_local_end= own.IsNull() ? 0 : own.GetValue<int64_t>() + 1;
+      m_page_query= "SELECT *, rowid FROM " + from + " WHERE ";
+      if (!m_scan_where.empty())
+        m_page_query+= "(" + m_scan_where + ") AND ";
+      return run_scan_page();
+    }
+  }
   std::string query= std::string(m_scan_rowid ? "SELECT *, rowid FROM "
                                               : "SELECT * FROM ") +
-                     quote_duckdb_identifier(std::string(
-                         table->s->db.str, table->s->db.length)) +
-                     "." +
-                     quote_duckdb_identifier(std::string(
-                         table->s->table_name.str,
-                         table->s->table_name.length));
+                     from;
   if (!m_scan_where.empty())
     query+= " WHERE " + m_scan_where;
-  auto *ctx= get_duckdb_context(ha_thd());
   query_result= myduck::duckdb_query(ctx->get_connection(), query);
+  if (query_result->HasError())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR,
+             query_result->GetError().c_str(), "DuckDB");
+    query_result.reset();
+    return HA_ERR_INTERNAL_ERROR;
+  }
+  return 0;
+}
+
+int ha_duckdb::run_scan_page()
+{
+  query_result.reset();
+  current_chunk.reset();
+  if (!m_page_local && m_page_next >= m_page_end)
+  {
+    m_page_local= true;
+    m_page_next= duckdb::MAX_ROW_ID;
+  }
+  long long end= m_page_local ? m_local_end : m_page_end;
+  if (m_page_next >= end)
+    return HA_ERR_END_OF_FILE;
+  long long lo= m_page_next;
+  long long hi= end - lo > (long long) scan_page_rows
+                    ? lo + (long long) scan_page_rows
+                    : end;
+  m_page_next= hi;
+  auto *ctx= get_duckdb_context(ha_thd());
+  query_result= myduck::duckdb_query(
+      ctx->get_connection(), m_page_query + "rowid >= " + std::to_string(lo) +
+                                 " AND rowid < " + std::to_string(hi));
   if (query_result->HasError())
   {
     my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR,
@@ -2377,6 +2922,7 @@ int ha_duckdb::rnd_end()
 {
   DBUG_ENTER("ha_duckdb::rnd_end");
   m_have_rowid= false;
+  m_paged= false;
   query_result.reset();
   current_chunk.reset();
   m_scan_pending= false;
@@ -2403,28 +2949,43 @@ int ha_duckdb::rnd_next(uchar *buf)
 int ha_duckdb::fetch_row(uchar *buf)
 {
 
-  /* fetch new chunk when current chunk is empty */
-  if (!current_chunk || current_row_index >= current_chunk->size())
+  try
   {
-    current_chunk.reset();
-    current_chunk= query_result->Fetch();
-
-    if (!current_chunk)
+    /* fetch new chunk when current chunk is empty */
+    if (!current_chunk || current_row_index >= current_chunk->size())
     {
-      if (query_result->HasError())
-      {
-        my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR,
-                 query_result->GetError().c_str(), "DuckDB");
-        return HA_ERR_INTERNAL_ERROR;
-      }
-      return HA_ERR_END_OF_FILE;
-    }
-    current_row_index= 0;
-    m_reader.reset(*current_chunk);
-  }
+      current_chunk.reset();
+      current_chunk= query_result->Fetch();
 
-  store_chunk_row(buf, *current_chunk, m_reader, current_row_index,
-                  m_scan_rowid);
+      while (!current_chunk || !current_chunk->size())
+      {
+        if (query_result->HasError())
+        {
+          my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR,
+                   query_result->GetError().c_str(), "DuckDB");
+          return HA_ERR_INTERNAL_ERROR;
+        }
+        if (!m_paged)
+          return HA_ERR_END_OF_FILE;
+        int err= run_scan_page();
+        if (err)
+          return err;
+        current_chunk= query_result->Fetch();
+      }
+      current_row_index= 0;
+      m_reader.reset(*current_chunk);
+    }
+
+    store_chunk_row(buf, *current_chunk, m_reader, current_row_index,
+                    m_scan_rowid || m_paged);
+    if (m_paged && !m_scan_rowid)
+      m_have_rowid= false;
+  }
+  catch (std::exception &ex)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR, ex.what(), "DuckDB");
+    return HA_ERR_INTERNAL_ERROR;
+  }
   current_row_index++;
   return 0;
 }
@@ -2439,7 +3000,12 @@ void ha_duckdb::store_chunk_row(uchar *buf, duckdb::DataChunk &chunk,
   if (rowid)
   {
     ncols--;
-    m_cur_rowid= chunk.GetValue(ncols, row).GetValue<int64_t>();
+    duckdb::Vector &rowids= chunk.data[ncols];
+    if (rowids.GetVectorType() == duckdb::VectorType::FLAT_VECTOR &&
+        rowids.GetType().id() == duckdb::LogicalTypeId::BIGINT)
+      m_cur_rowid= duckdb::FlatVector::GetData<int64_t>(rowids)[row];
+    else
+      m_cur_rowid= chunk.GetValue(ncols, row).GetValue<int64_t>();
     m_have_rowid= true;
   }
 
@@ -2682,7 +3248,8 @@ const COND *ha_duckdb::cond_push(const COND *)
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
-  if (myduck::thd_dml_has_order_or_limit(ha_thd()))
+  if (myduck::thd_dml_has_order_or_limit(ha_thd()) ||
+      myduck::thd_has_narrow_decimal_math(ha_thd()))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   DBUG_RETURN(0);
 }
@@ -2749,7 +3316,8 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
                                        __attribute__((unused)))
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
-  if (myduck::thd_dml_has_order_or_limit(ha_thd()))
+  if (myduck::thd_dml_has_order_or_limit(ha_thd()) ||
+      myduck::thd_has_narrow_decimal_math(ha_thd()))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   for (uint k= 0; k < table->s->keys; k++)
   {
@@ -2956,7 +3524,7 @@ int ha_duckdb::delete_table(const char *name)
   if (seq_result == nullptr || seq_result->HasError())
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
 
-  pk_bounds_forget(name);
+  key_filters_forget(name, false);
   DBUG_RETURN(0);
 }
 
@@ -2993,8 +3561,8 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   if (query_result->HasError())
     DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
 
-  pk_bounds_forget(from);
-  pk_bounds_forget(to);
+  key_filters_forget(from, false);
+  key_filters_forget(to, false);
   DBUG_RETURN(0);
 }
 
@@ -3026,7 +3594,7 @@ int ha_duckdb::truncate()
     DBUG_RETURN(HA_DUCKDB_TRUNCATE_TABLE_ERROR);
   }
 
-  pk_bounds_forget(table->s->normalized_path.str);
+  key_filters_forget(table->s->normalized_path.str, true);
   DBUG_RETURN(0);
 }
 
@@ -3417,6 +3985,13 @@ static MYSQL_SYSVAR_ULONGLONG(apply_group_size, apply_group_size,
                               "Values above 1 need duckdb_apply_track_position",
                               check_apply_group_size, NULL, 1, 1, 1000000, 0);
 
+static MYSQL_SYSVAR_ULONGLONG(scan_page_rows, scan_page_rows,
+                              PLUGIN_VAR_RQCMDARG,
+                              "Rows read per DuckDB query by a full table "
+                              "scan through the handler; 0 reads the whole "
+                              "table in one query",
+                              NULL, NULL, 524288, 0, ULONGLONG_MAX, 0);
+
 static MYSQL_SYSVAR_ULONGLONG(apply_group_ms, apply_group_ms,
                               PLUGIN_VAR_RQCMDARG,
                               "Serial replica: maximum age of a group of "
@@ -3562,6 +4137,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(max_temp_directory_size), MYSQL_SYSVAR(max_threads),
     MYSQL_SYSVAR(async_threads),
     MYSQL_SYSVAR(apply_group_size), MYSQL_SYSVAR(apply_group_ms),
+    MYSQL_SYSVAR(scan_page_rows),
     MYSQL_SYSVAR(apply_track_position), MYSQL_SYSVAR(apply_key_locks),
     MYSQL_SYSVAR(two_phase_commit),
     MYSQL_SYSVAR(use_direct_io), MYSQL_SYSVAR(scheduler_process_partial),

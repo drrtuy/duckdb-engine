@@ -1,0 +1,93 @@
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE i (id INT PRIMARY KEY, w INT) ENGINE=InnoDB;
+INSERT INTO i VALUES (1, 10), (2, 20), (3, 30);
+# engine InnoDB
+connect  c1, localhost, root,,;
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, k INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+BEGIN;
+INSERT INTO t VALUES (4, 4);
+UPDATE t SET k= k + 5 WHERE id = 4 LIMIT 1;
+SELECT * FROM t ORDER BY id;
+id	k
+1	1
+2	2
+3	3
+4	9
+UPDATE t, i SET t.k= t.k + i.w WHERE t.id = i.id AND i.id = 2;
+SELECT sum(k), count(*) FROM t;
+sum(k)	count(*)
+35	4
+SELECT t.id, t.k, i.w FROM t JOIN i ON t.id = i.id ORDER BY t.id;
+id	k	w
+1	1	10
+2	22	20
+3	3	30
+DELETE FROM t WHERE id > 2 ORDER BY id LIMIT 1;
+SELECT id, k FROM t WHERE id >= 2 ORDER BY id;
+id	k
+2	22
+4	9
+COMMIT;
+BEGIN;
+UPDATE t SET k= 100 WHERE id = 1 LIMIT 1;
+SELECT * FROM t ORDER BY id;
+id	k
+1	100
+2	22
+4	9
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+id	k
+1	1
+2	22
+4	9
+DROP TABLE t;
+disconnect c1;
+connection default;
+# engine DuckDB
+connect  c1, localhost, root,,;
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, k INT NOT NULL) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+BEGIN;
+INSERT INTO t VALUES (4, 4);
+UPDATE t SET k= k + 5 WHERE id = 4 LIMIT 1;
+SELECT * FROM t ORDER BY id;
+id	k
+1	1
+2	2
+3	3
+4	9
+UPDATE t, i SET t.k= t.k + i.w WHERE t.id = i.id AND i.id = 2;
+SELECT sum(k), count(*) FROM t;
+sum(k)	count(*)
+35	4
+SELECT t.id, t.k, i.w FROM t JOIN i ON t.id = i.id ORDER BY t.id;
+id	k	w
+1	1	10
+2	22	20
+3	3	30
+DELETE FROM t WHERE id > 2 ORDER BY id LIMIT 1;
+SELECT id, k FROM t WHERE id >= 2 ORDER BY id;
+id	k
+2	22
+4	9
+COMMIT;
+BEGIN;
+UPDATE t SET k= 100 WHERE id = 1 LIMIT 1;
+SELECT * FROM t ORDER BY id;
+id	k
+1	100
+2	22
+4	9
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+id	k
+1	1
+2	22
+4	9
+DROP TABLE t;
+disconnect c1;
+connection default;
+DROP TABLE i;
+SET GLOBAL duckdb_dml_in_batch= 0;

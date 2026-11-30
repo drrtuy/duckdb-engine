@@ -1,0 +1,47 @@
+--source ../include/have_duckdb.inc
+
+#
+# With dml_in_batch ON, rows changed row by row stay in the batch until a
+# flush. A pushed-down SELECT in the same transaction did not flush and
+# returned the old rows. Results must match InnoDB.
+#
+
+--let $batch_saved= `SELECT @@global.duckdb_dml_in_batch`
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE i (id INT PRIMARY KEY, w INT) ENGINE=InnoDB;
+INSERT INTO i VALUES (1, 10), (2, 20), (3, 30);
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine $engine
+  connect (c1, localhost, root,,);
+  eval CREATE TABLE t (id INT NOT NULL PRIMARY KEY, k INT NOT NULL) ENGINE=$engine;
+  INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+  BEGIN;
+  INSERT INTO t VALUES (4, 4);
+  UPDATE t SET k= k + 5 WHERE id = 4 LIMIT 1;
+  SELECT * FROM t ORDER BY id;
+  UPDATE t, i SET t.k= t.k + i.w WHERE t.id = i.id AND i.id = 2;
+  SELECT sum(k), count(*) FROM t;
+  SELECT t.id, t.k, i.w FROM t JOIN i ON t.id = i.id ORDER BY t.id;
+  DELETE FROM t WHERE id > 2 ORDER BY id LIMIT 1;
+  SELECT id, k FROM t WHERE id >= 2 ORDER BY id;
+  COMMIT;
+  BEGIN;
+  UPDATE t SET k= 100 WHERE id = 1 LIMIT 1;
+  SELECT * FROM t ORDER BY id;
+  ROLLBACK;
+  SELECT * FROM t ORDER BY id;
+  DROP TABLE t;
+  disconnect c1;
+  connection default;
+  --inc $run
+}
+DROP TABLE i;
+--eval SET GLOBAL duckdb_dml_in_batch= $batch_saved

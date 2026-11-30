@@ -392,6 +392,100 @@ bool thd_dml_has_order_or_limit(THD *thd)
   return sl->order_list.elements || sl->limit_params.explicit_limit;
 }
 
+static bool decimal_math_overflows_in_duckdb(Item_func_or_sum *func)
+{
+  LEX_CSTRING name= func->func_name_cstring();
+  Item **args= func->arguments();
+  uint count= func->argument_count();
+  if (count != 2 || func->result_type() != DECIMAL_RESULT ||
+      name.length != 1 || !strchr("+-*", name.str[0]) ||
+      func->decimal_precision() <= 18)
+    return false;
+  uint scale= 0, int_digits= 0;
+  for (uint i= 0; i < count; i++)
+  {
+    Item *arg= args[i];
+    if ((arg->result_type() != DECIMAL_RESULT &&
+         arg->result_type() != INT_RESULT) ||
+        arg->decimal_precision() > 18)
+      return false;
+    uint arg_scale= arg->result_type() == INT_RESULT ? 0 : arg->decimals;
+    scale= name.str[0] == '*' ? scale + arg_scale : MY_MAX(scale, arg_scale);
+    int_digits= MY_MAX(int_digits, arg->decimal_precision() - arg_scale);
+  }
+  return scale > 18 || 18 - scale < int_digits;
+}
+
+static bool narrow_decimal_math(Item *item)
+{
+  if (!item || !item->fixed())
+    return false;
+  item= item->real_item();
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> it(*static_cast<Item_cond *>(item)->argument_list());
+    for (Item *arg; (arg= it++);)
+      if (narrow_decimal_math(arg))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM && item->type() != Item::SUM_FUNC_ITEM &&
+      item->type() != Item::WINDOW_FUNC_ITEM)
+    return false;
+  Item_func_or_sum *func= static_cast<Item_func_or_sum *>(item);
+  if (item->type() == Item::FUNC_ITEM && decimal_math_overflows_in_duckdb(func))
+    return true;
+  Item **args= func->arguments();
+  for (uint i= 0; i < func->argument_count(); i++)
+    if (narrow_decimal_math(args[i]))
+      return true;
+  return false;
+}
+
+static bool join_list_has_narrow_decimal_math(List<TABLE_LIST> *list)
+{
+  List_iterator_fast<TABLE_LIST> it(*list);
+  for (TABLE_LIST *tl; (tl= it++);)
+  {
+    if (narrow_decimal_math(tl->on_expr))
+      return true;
+    if (tl->nested_join &&
+        join_list_has_narrow_decimal_math(&tl->nested_join->join_list))
+      return true;
+  }
+  return false;
+}
+
+static bool order_has_narrow_decimal_math(ORDER *order)
+{
+  for (; order; order= order->next)
+    if (narrow_decimal_math(*order->item))
+      return true;
+  return false;
+}
+
+bool thd_has_narrow_decimal_math(THD *thd)
+{
+  List_iterator_fast<Item> values(thd->lex->value_list);
+  for (Item *value; (value= values++);)
+    if (narrow_decimal_math(value))
+      return true;
+  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    for (Item *item; (item= items++);)
+      if (narrow_decimal_math(item))
+        return true;
+    if (narrow_decimal_math(sl->where) || narrow_decimal_math(sl->having) ||
+        order_has_narrow_decimal_math(sl->group_list.first) ||
+        order_has_narrow_decimal_math(sl->order_list.first) ||
+        join_list_has_narrow_decimal_math(&sl->top_join_list))
+      return true;
+  }
+  return false;
+}
+
 bool reject_xa_if_active(THD *thd)
 {
   if (!thd->transaction->xid_state.is_explicit_XA())

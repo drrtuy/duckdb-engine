@@ -355,7 +355,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
   if (!sel_lex || has_duckdb_insert_target(thd) ||
       has_unsupported_insert_select_clauses(thd) ||
       query_has_explicit_system_time(thd) ||
-      query_references_invisible_fields(thd))
+      query_references_invisible_fields(thd) ||
+      myduck::thd_has_narrow_decimal_math(thd))
     return nullptr;
 
   std::string query;
@@ -398,7 +399,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       has_duckdb_insert_target(thd) ||
       has_unsupported_insert_select_clauses(thd) ||
       query_has_explicit_system_time(thd) ||
-      query_references_invisible_fields(thd))
+      query_references_invisible_fields(thd) ||
+      myduck::thd_has_narrow_decimal_math(thd))
     return nullptr;
 
   if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
@@ -557,6 +559,21 @@ int ha_duckdb_select_handler::init_scan()
   const std::string sql(query_string.ptr(), query_string.length());
 
   interruptible_ctx= myduck::get_thd_context(thd);
+
+  if (auto *ctx= static_cast<myduck::DuckdbThdContext *>(
+          thd_get_ha_data(thd, duckdb_hton)))
+  {
+    std::string flush_error;
+    if (ctx->flush_appenders(flush_error))
+    {
+      if (has_cross_engine)
+        myduck::clear_external_tables();
+      end_interruptible();
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, flush_error.c_str(),
+               "DuckDB");
+      DBUG_RETURN(HA_ERR_GENERIC);
+    }
+  }
 
   std::string error;
   query_stream= myduck::duckdb_stream_mariadb_query(thd, sql, error, true);

@@ -25,7 +25,11 @@
 
 #include <my_global.h>
 #include <my_bitmap.h>
+#include <atomic>
+#include <memory>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include <mutex>
 
@@ -55,6 +59,38 @@ public:
   {
     std::string error_msg;
     duckdb_trans_rollback(error_msg);
+    end_key_hooks(false);
+  }
+
+  struct KeyHook
+  {
+    virtual ~KeyHook() {}
+    virtual void before_commit()= 0;
+    virtual void after_end(bool committed)= 0;
+  };
+
+  KeyHook *key_hook(const void *owner) const
+  {
+    for (const auto &h : m_key_hooks)
+      if (h.first == owner)
+        return h.second.get();
+    return nullptr;
+  }
+
+  KeyHook *add_key_hook(const void *owner, std::unique_ptr<KeyHook> hook)
+  {
+    m_key_hooks.emplace_back(owner, std::move(hook));
+    return m_key_hooks.back().second.get();
+  }
+
+  uint64_t key_hook_generation() const { return m_key_hook_gen; }
+
+  void end_key_hooks(bool committed)
+  {
+    for (auto &h : m_key_hooks)
+      h.second->after_end(committed);
+    m_key_hooks.clear();
+    m_key_hook_gen= next_key_hook_generation();
   }
 
   bool has_transaction() { return m_con && m_con->HasActiveTransaction(); }
@@ -85,6 +121,8 @@ public:
 
     if (m_con->HasActiveTransaction())
     {
+      for (auto &h : m_key_hooks)
+        h.second->before_commit();
       auto result= duckdb_query(*m_con, "COMMIT");
       if (result->HasError())
       {
@@ -93,6 +131,7 @@ public:
       }
     }
     set_batch_state(BatchState::UNDEFINED);
+    end_key_hooks(true);
     stmt_end();
     txn_doomed= false;
     return false;
@@ -116,10 +155,12 @@ public:
       if (result->HasError())
       {
         error_msg= result->GetError().c_str();
+        end_key_hooks(false);
         return true;
       }
     }
     set_batch_state(BatchState::UNDEFINED);
+    end_key_hooks(false);
     txn_doomed= false;
     return false;
   }
@@ -334,6 +375,13 @@ public:
   void interrupt();
 
 private:
+  static uint64_t next_key_hook_generation()
+  {
+    static std::atomic<uint64_t> generation{0};
+    return ++generation;
+  }
+  std::vector<std::pair<const void *, std::unique_ptr<KeyHook>>> m_key_hooks;
+  uint64_t m_key_hook_gen= next_key_hook_generation();
   std::shared_ptr<duckdb::Connection> m_con;
   std::mutex m_interrupt_mutex;
   /** The connection a kill interrupts; null outside the window */
@@ -376,5 +424,6 @@ void thd_applier_gtid(THD *thd, uint32 *domain, ulonglong *server,
 bool thd_is_row_injection(THD *thd);
 
 bool thd_dml_has_order_or_limit(THD *thd);
+bool thd_has_narrow_decimal_math(THD *thd);
 
 } // namespace myduck

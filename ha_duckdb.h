@@ -51,7 +51,9 @@ void duckdb_mark_side_effect_call(THD *thd);
 
 /* Raises a DuckDB error, or the kill message if the THD was killed. */
 void report_duckdb_error(THD *thd, const std::string &error);
+struct Key_filter;
 struct Pk_bound;
+struct Key_filter_txn;
 
 /** @brief
   Duckdb_share is a class that will be shared among all open handlers.
@@ -230,6 +232,13 @@ private:
   bool m_have_rowid= false;
   long long m_cur_rowid= 0;
   int start_scan();
+  int run_scan_page();
+  bool m_paged= false;
+  bool m_page_local= false;
+  long long m_page_next= 0;
+  long long m_page_end= 0;
+  long long m_local_end= 0;
+  std::string m_page_query;
   void build_before_image_where();
   int prepare_read();
   void refresh_row_estimate();
@@ -266,7 +275,15 @@ private:
   int verify_pending_keys();
   int verify_bulk_rows();
   void undo_deferred_bulk();
+  Key_filter *key_filter(uint keynr);
+  bool key_filter_absent(uint keynr, const uchar *rec);
+  void key_filter_add(const uchar *rec, const uchar *old_rec);
+  bool scan_key_filter(uint keynr, Key_filter *kf);
+  Key_filter_txn *key_filter_txn(uint keynr, bool create);
+  std::vector<std::shared_ptr<Key_filter>> m_filters;
   std::shared_ptr<Pk_bound> m_pk_bound;
+  std::vector<Key_filter_txn *> m_key_txns;
+  uint64_t m_key_txn_gen= 0;
   uint m_dup_key= MAX_KEY;
   bool m_extra_ignore= false;
   bool m_extra_replace= false;

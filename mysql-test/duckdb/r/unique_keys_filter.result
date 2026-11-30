@@ -1,0 +1,125 @@
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE t2 (a INT NOT NULL, b BIGINT NOT NULL, c VARCHAR(20) NOT NULL,
+d DECIMAL(10,2) NOT NULL, PRIMARY KEY (a, b), UNIQUE KEY uc (c),
+UNIQUE KEY ud (d)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t1 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n * 2, n FROM s;
+INSERT INTO t2 VALUES (1, 1, 'abc', 1.50), (1, 2, 'def', 2.50);
+# restart
+INSERT INTO t1 VALUES (500, 0);
+ERROR 23000: Duplicate entry '500' for key 'PRIMARY'
+INSERT INTO t1 VALUES (501, 0);
+INSERT INTO t1 VALUES (501, 1);
+ERROR 23000: Duplicate entry '501' for key 'PRIMARY'
+INSERT IGNORE INTO t1 VALUES (502, 1), (503, 1), (503, 2);
+Warnings:
+Warning	1062	Duplicate entry '502' for key 'PRIMARY'
+Warning	1062	Duplicate entry '503' for key 'PRIMARY'
+SELECT * FROM t1 WHERE id BETWEEN 500 AND 504 ORDER BY id;
+id	v
+500	250
+501	0
+502	251
+503	1
+504	252
+INSERT INTO t2 VALUES (1, 2, 'x', 9);
+ERROR 23000: Duplicate entry '1-2' for key 'PRIMARY'
+INSERT INTO t2 VALUES (2, 2, 'ABC', 9);
+ERROR 23000: Duplicate entry 'ABC' for key 'uc'
+INSERT INTO t2 VALUES (2, 2, 'x', 1.5);
+ERROR 23000: Duplicate entry '1.50' for key 'ud'
+INSERT INTO t2 VALUES (2, 2, 'x', 3);
+UPDATE t2 SET c= 'DEF' WHERE a = 2;
+ERROR 23000: Duplicate entry 'DEF' for key 'uc'
+SELECT run_in_duckdb("INSERT INTO test.t1 VALUES (5001, 0)");
+INSERT INTO t1 VALUES (5001, 1);
+ERROR 23000: Duplicate entry '5001' for key 'PRIMARY'
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (500, 0), (501, 0);
+INSERT INTO t1 VALUES (500, 1);
+ERROR 23000: Duplicate entry '500' for key 'PRIMARY'
+ALTER TABLE t1 ADD COLUMN w INT, ALGORITHM=COPY;
+INSERT INTO t1 VALUES (501, 1, 1);
+ERROR 23000: Duplicate entry '501' for key 'PRIMARY'
+RENAME TABLE t1 TO t3;
+INSERT INTO t3 VALUES (500, 1, 1);
+ERROR 23000: Duplicate entry '500' for key 'PRIMARY'
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t1 VALUES (500, 2);
+SELECT * FROM t1;
+id	v
+500	2
+SELECT * FROM t3 ORDER BY id;
+id	v	w
+500	0	NULL
+501	0	NULL
+SELECT * FROM t2 ORDER BY a, b;
+a	b	c	d
+1	1	abc	1.50
+1	2	def	2.50
+2	2	x	3.00
+# rows written before the first check, committed after it
+CREATE TABLE t4 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t4 VALUES (10, 0);
+connect  c1, localhost, root,,;
+BEGIN;
+INSERT INTO t4 VALUES (20, 1), (30, 1);
+connection default;
+INSERT INTO t4 VALUES (5, 2);
+INSERT INTO t4 VALUES (10, 2);
+ERROR 23000: Duplicate entry '10' for key 'PRIMARY'
+connection c1;
+COMMIT;
+disconnect c1;
+connection default;
+INSERT INTO t4 VALUES (20, 3);
+ERROR 23000: Duplicate entry '20' for key 'PRIMARY'
+INSERT INTO t4 VALUES (30, 3);
+ERROR 23000: Duplicate entry '30' for key 'PRIMARY'
+SELECT * FROM t4 ORDER BY id;
+id	v
+5	2
+10	0
+20	1
+30	1
+# a built filter takes later run_in_duckdb writes, a CHECKPOINT keeps it
+CREATE TABLE t5 (id INT NOT NULL PRIMARY KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t5 VALUES (1), (2), (3);
+INSERT INTO t5 VALUES (4);
+SELECT run_in_duckdb("CHECKPOINT");
+INSERT INTO t5 VALUES (5);
+INSERT INTO t5 VALUES (2);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+SELECT run_in_duckdb("INSERT INTO test.t5 VALUES (100)");
+INSERT INTO t5 VALUES (100);
+ERROR 23000: Duplicate entry '100' for key 'PRIMARY'
+INSERT INTO t5 VALUES (101);
+SELECT * FROM t5 ORDER BY id;
+id
+1
+2
+3
+4
+5
+100
+101
+# more new keys in one transaction than the per-transaction buffer holds
+CREATE TABLE t6 (id INT NOT NULL PRIMARY KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t6 VALUES (0);
+connect  c2, localhost, root,,;
+BEGIN;
+INSERT INTO t6 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 300) SELECT a.n * 1000 + b.n FROM s a, s b;
+connection default;
+INSERT INTO t6 VALUES (1);
+INSERT INTO t6 VALUES (0);
+ERROR 23000: Duplicate entry '0' for key 'PRIMARY'
+connection c2;
+COMMIT;
+disconnect c2;
+connection default;
+INSERT INTO t6 VALUES (150150);
+ERROR 23000: Duplicate entry '150150' for key 'PRIMARY'
+INSERT INTO t6 VALUES (150999);
+SELECT count(*), min(id), max(id) FROM t6;
+count(*)	min(id)	max(id)
+90003	0	300300
+DROP TABLE t1, t2, t3, t4, t5, t6;

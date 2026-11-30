@@ -1,0 +1,33 @@
+--source ../include/have_duckdb.inc
+
+#
+# A pushed-down SELECT runs in DuckDB, which keeps DECIMAL + - * of two
+# values of up to 18 digits within 18 digits. When that type cannot hold
+# the integer part of an operand, as in w_ytd + 795.5999755859375 on a
+# DECIMAL(12,2) column, DuckDB failed with a conversion error. Such
+# queries now run in MariaDB. Results must match InnoDB.
+#
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine $engine
+  eval CREATE TABLE w (w_id INT NOT NULL PRIMARY KEY, w_ytd DECIMAL(12,2) NOT NULL,
+                       price DECIMAL(15,2) NOT NULL, disc DECIMAL(15,2) NOT NULL)
+       ENGINE=$engine;
+  INSERT INTO w VALUES (1, 300000.00, 1000.50, 0.05), (2, 9999999999.99, 20.00, 0.10);
+  SELECT w_id, w_ytd + 795.5999755859375 FROM w ORDER BY w_id;
+  SELECT w_id, w_ytd * 1.000000000001, w_ytd - 0.0000000000001 FROM w ORDER BY w_id;
+  SELECT sum(w_ytd + 1.0000000000001) FROM w;
+  SELECT count(*) FROM w WHERE w_ytd + 0.0000000000001 > 300000;
+  SELECT w_id FROM w WHERE w_id IN (SELECT w_id FROM w WHERE w_ytd + 0.5000000000001 > 1) ORDER BY w_id;
+  SELECT sum(price * (1 - disc)), sum(price + disc) FROM w;
+  DROP TABLE w;
+  --inc $run
+}
+
