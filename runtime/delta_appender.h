@@ -21,6 +21,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 #include "duckdb_manager.h"
 #include "field.h"
 
@@ -56,11 +57,15 @@ public:
 
   ~DeltaAppender() { cleanup(); }
 
-  bool flush(bool idempotent_flag);
+  bool flush(bool idempotent_flag, uint64_t &missing_rows);
 
   void discard();
 
   void cleanup();
+
+  const std::string &last_error() const { return m_last_error; }
+
+  const std::vector<std::string> &delete_keys() const { return m_delete_keys; }
 
 private:
   void generateQuery(std::stringstream &ss, bool delete_flag);
@@ -76,6 +81,8 @@ private:
   std::string m_col_list{""};
 
   uint64_t m_row_count{0};
+  std::string m_last_error;
+  std::vector<std::string> m_delete_keys;
   bool m_has_insert{false};
   bool m_has_update{false};
   bool m_has_delete{false};
@@ -97,11 +104,14 @@ public:
 
   void delete_appender(std::string &db, std::string &tb);
 
-  bool flush_all(bool idempotent_flag, std::string &error_msg);
+  bool flush_all(bool idempotent_flag, std::string &error_msg,
+                 uint64_t *missing_rows= nullptr);
 
   void discard_all();
 
   bool is_empty() { return m_append_infos.empty(); }
+
+  void collect_delete_keys(std::vector<std::string> &keys);
 
   DeltaAppender *get_appender(std::string &db, std::string &tb,
                               bool insert_only, TABLE *table);

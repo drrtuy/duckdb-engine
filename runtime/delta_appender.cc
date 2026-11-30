@@ -162,6 +162,7 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
 
   ++m_row_count;
   m_has_delete= true;
+  std::string key= m_schema_name + '\0' + m_table_name;
 
   try
   {
@@ -174,9 +175,12 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
       if (bitmap_is_set(&m_pk_bitmap, field->field_index))
       {
         int ret= 0;
+        char kbuf[64];
+        String kstr(kbuf, sizeof(kbuf), &my_charset_bin);
         if (!old_row)
         {
           ret= append_mysql_field(field);
+          field->val_str(&kstr);
         }
         else
         {
@@ -184,8 +188,11 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
           field->ptr=
               const_cast<uchar *>(old_row + field->offset(table->record[0]));
           ret= append_mysql_field(field);
+          field->val_str(&kstr);
           field->ptr= saved_ptr;
         }
+        key+= '\0';
+        key.append(kstr.ptr(), kstr.length());
         if (ret)
           return HA_DUCKDB_APPEND_ERROR;
       }
@@ -203,6 +210,7 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
     }
 
     m_appender->EndRow();
+    m_delete_keys.push_back(std::move(key));
   }
   catch (std::exception &ex)
   {
@@ -234,7 +242,13 @@ bool DeltaAppender::Initialize(TABLE *table)
 
     auto ret= myduck::duckdb_query(*m_con, ss.str());
     if (ret->HasError())
+    {
+      sql_print_error("DuckDB: DeltaAppender query failed on %s.%s: %s",
+                      m_schema_name.c_str(), m_table_name.c_str(),
+                      ret->GetError().c_str());
+      m_last_error= ret->GetError();
       return true;
+    }
 
     std::string schema_name("main");
     try
@@ -510,9 +524,10 @@ void DeltaAppender::generateQuery(std::stringstream &ss, bool delete_flag)
   }
 }
 
-bool DeltaAppender::flush(bool idempotent_flag)
+bool DeltaAppender::flush(bool idempotent_flag, uint64_t &missing_rows)
 {
   m_appender->Flush();
+  missing_rows= 0;
 
   if (m_use_tmp_table)
   {
@@ -520,10 +535,42 @@ bool DeltaAppender::flush(bool idempotent_flag)
 
     if (m_has_delete || idempotent_flag)
     {
+      int64_t expected= -1;
+      if (m_has_delete)
+      {
+        ss.str("");
+        ss << "SELECT count(*) FROM (SELECT arg_min(\"#mdb_delete_flag\", "
+              "\"#mdb_row_no\") AS first_is_delete FROM main."
+           << quote_duckdb_identifier(m_tmp_table_name) << " GROUP BY "
+           << m_pk_list << ") WHERE first_is_delete";
+        auto cnt= myduck::duckdb_query(*m_con, ss.str());
+        if (cnt->HasError())
+        {
+          sql_print_error("DuckDB: DeltaAppender query failed on %s.%s: %s",
+                          m_schema_name.c_str(), m_table_name.c_str(),
+                          cnt->GetError().c_str());
+          m_last_error= cnt->GetError();
+          return true;
+        }
+        expected= cnt->Collection().GetValue(0, 0).GetValue<int64_t>();
+      }
+
       generateQuery(ss, true);
       auto ret= myduck::duckdb_query(*m_con, ss.str());
       if (ret->HasError())
+      {
+        sql_print_error("DuckDB: DeltaAppender query failed on %s.%s: %s",
+                        m_schema_name.c_str(), m_table_name.c_str(),
+                        ret->GetError().c_str());
+        m_last_error= ret->GetError();
         return true;
+      }
+      if (expected > 0 && ret->RowCount() > 0)
+      {
+        int64_t deleted= ret->Collection().GetValue(0, 0).GetValue<int64_t>();
+        if (deleted < expected)
+          missing_rows= static_cast<uint64_t>(expected - deleted);
+      }
     }
 
     if (m_has_insert)
@@ -531,14 +578,26 @@ bool DeltaAppender::flush(bool idempotent_flag)
       generateQuery(ss, false);
       auto ret= myduck::duckdb_query(*m_con, ss.str());
       if (ret->HasError())
+      {
+        sql_print_error("DuckDB: DeltaAppender query failed on %s.%s: %s",
+                        m_schema_name.c_str(), m_table_name.c_str(),
+                        ret->GetError().c_str());
+        m_last_error= ret->GetError();
         return true;
+      }
     }
 
     ss.str("");
     ss << "DROP TABLE main." << quote_duckdb_identifier(m_tmp_table_name);
     auto ret= myduck::duckdb_query(*m_con, ss.str());
     if (ret->HasError())
+    {
+      sql_print_error("DuckDB: DeltaAppender query failed on %s.%s: %s",
+                      m_schema_name.c_str(), m_table_name.c_str(),
+                      ret->GetError().c_str());
+      m_last_error= ret->GetError();
       return true;
+    }
   }
 
   return false;
@@ -572,6 +631,15 @@ void DeltaAppenders::delete_appender(std::string &db, std::string &tb)
   m_append_infos.erase(it);
 }
 
+void DeltaAppenders::collect_delete_keys(std::vector<std::string> &keys)
+{
+  for (auto &pair : m_append_infos)
+  {
+    const auto &k= pair.second->delete_keys();
+    keys.insert(keys.end(), k.begin(), k.end());
+  }
+}
+
 void DeltaAppenders::discard_all()
 {
   for (auto &pair : m_append_infos)
@@ -579,15 +647,29 @@ void DeltaAppenders::discard_all()
   m_append_infos.clear();
 }
 
-bool DeltaAppenders::flush_all(bool idempotent_flag, std::string &error_msg)
+bool DeltaAppenders::flush_all(bool idempotent_flag, std::string &error_msg,
+                               uint64_t *missing_rows)
 {
   try
   {
     for (auto &pair : m_append_infos)
     {
-      if (pair.second->flush(idempotent_flag))
+      uint64_t missing= 0;
+      bool failed= pair.second->flush(idempotent_flag, missing);
+      if (missing)
       {
-        error_msg= "DeltaAppender flush failed";
+        sql_print_warning("DuckDB: %llu row(s) to update or delete were not "
+                          "found in %s.%s",
+                          (unsigned long long) missing,
+                          pair.first.first.c_str(), pair.first.second.c_str());
+        if (missing_rows)
+          *missing_rows+= missing;
+      }
+      if (failed)
+      {
+        error_msg= "DeltaAppender flush failed: " + pair.second->last_error();
+        sql_print_error("DuckDB: DeltaAppender flush failed for %s.%s",
+                        pair.first.first.c_str(), pair.first.second.c_str());
         return true;
       }
     }

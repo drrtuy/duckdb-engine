@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <mutex>
+#include <unordered_map>
 
 #include <my_global.h>
 #include <mysql/plugin.h>
@@ -89,6 +91,83 @@ static myduck::DuckdbThdContext *get_duckdb_context(THD *thd)
 
 /* ----- Transaction callbacks ----- */
 
+extern "C" int thd_rpl_deadlock_check(MYSQL_THD thd, MYSQL_THD other_thd);
+
+static std::mutex apply_holders_mutex;
+static std::unordered_map<std::string, THD *> apply_holders;
+
+static void apply_holders_release(THD *thd, myduck::DuckdbThdContext *ctx)
+{
+  if (ctx->held_keys.empty())
+    return;
+  std::lock_guard<std::mutex> guard(apply_holders_mutex);
+  for (const auto &key : ctx->held_keys)
+  {
+    auto it= apply_holders.find(key);
+    if (it != apply_holders.end() && it->second == thd)
+      apply_holders.erase(it);
+  }
+  ctx->held_keys.clear();
+}
+
+static bool is_duckdb_conflict(const std::string &msg)
+{
+  return msg.find("Conflict on") != std::string::npos ||
+         msg.find("TransactionContext Error") != std::string::npos;
+}
+
+static int duckdb_applier_flush(THD *thd, myduck::DuckdbThdContext *ctx,
+                                std::string &error_msg,
+                                uint64_t *missing_rows)
+{
+  if (!myduck::thd_is_replication_applier(thd))
+    return ctx->flush_appenders(error_msg, missing_rows);
+  std::vector<std::string> keys;
+  ctx->collect_delete_keys(keys);
+  if (!ctx->flush_appenders(error_msg, missing_rows))
+  {
+    if (!keys.empty())
+    {
+      std::lock_guard<std::mutex> guard(apply_holders_mutex);
+      for (const auto &key : keys)
+        apply_holders[key]= thd;
+      ctx->held_keys.insert(ctx->held_keys.end(), keys.begin(), keys.end());
+    }
+    return 0;
+  }
+  if (is_duckdb_conflict(error_msg) && !keys.empty())
+  {
+    std::lock_guard<std::mutex> guard(apply_holders_mutex);
+    for (const auto &key : keys)
+    {
+      auto it= apply_holders.find(key);
+      if (it != apply_holders.end() && it->second != thd)
+        thd_rpl_deadlock_check(thd, it->second);
+    }
+  }
+  return 1;
+}
+
+static void duckdb_report_trx_error(int code, const std::string &msg)
+{
+  if (msg.find("Conflict on") != std::string::npos ||
+      msg.find("TransactionContext Error") != std::string::npos)
+  {
+    my_error(ER_LOCK_DEADLOCK, MYF(0));
+    return;
+  }
+  my_error(ER_GET_ERRMSG, MYF(0), code, msg.c_str(), "DuckDB");
+}
+
+static bool duckdb_strict_apply_missing(THD *thd, uint64_t missing_rows)
+{
+  if (!missing_rows || !myduck::thd_is_replication_applier(thd) ||
+      slave_exec_mode_options != SLAVE_EXEC_MODE_STRICT)
+    return false;
+  my_error(ER_KEY_NOT_FOUND, MYF(0), "DuckDB table");
+  return true;
+}
+
 #if MYSQL_VERSION_ID >= 110800
 static int duckdb_prepare(THD *thd, bool all)
 #else
@@ -98,12 +177,15 @@ static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
   if (all || !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
   {
     std::string error_msg;
+    uint64_t missing_rows= 0;
     auto *ctx= get_duckdb_context(thd);
-    if (ctx->flush_appenders(error_msg))
+    if (duckdb_applier_flush(thd, ctx, error_msg, &missing_rows))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+      duckdb_report_trx_error(HA_DUCKDB_APPEND_ERROR, error_msg);
       return 1;
     }
+    if (duckdb_strict_apply_missing(thd, missing_rows))
+      return 1;
   }
   return 0;
 }
@@ -136,19 +218,27 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
 
     /* Safety net: flush if prepare() was not called (no 2PC).
        This is a no-op when appenders were already flushed. */
-    if (ctx->flush_appenders(error_msg))
+    uint64_t missing_rows= 0;
+    if (duckdb_applier_flush(thd, ctx, error_msg, &missing_rows))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+      duckdb_report_trx_error(HA_DUCKDB_APPEND_ERROR, error_msg);
+      ctx->duckdb_trans_rollback(error_msg);
+      return 1;
+    }
+    if (duckdb_strict_apply_missing(thd, missing_rows))
+    {
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
     }
 
     if (ctx->duckdb_trans_commit(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
+      duckdb_report_trx_error(HA_ERR_GENERIC, error_msg);
       ctx->duckdb_trans_rollback(error_msg);
+      apply_holders_release(thd, ctx);
       return 1;
     }
+    apply_holders_release(thd, ctx);
   }
   return 0;
 }
@@ -168,9 +258,11 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
     auto *ctx= get_duckdb_context(thd);
     if (ctx->duckdb_trans_rollback(error_msg))
     {
+      apply_holders_release(thd, ctx);
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
       return 1;
     }
+    apply_holders_release(thd, ctx);
   }
   return 0;
 }
@@ -227,6 +319,7 @@ static int duckdb_close_connection(handlerton *hton, THD *thd)
   {
     /* Unpublish first: duckdb_kill_query() reads it under LOCK_thd_data. */
     thd_set_ha_data(thd, duckdb_hton, nullptr);
+    apply_holders_release(thd, ctx);
     delete ctx;
   }
   return 0;

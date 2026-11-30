@@ -139,11 +139,12 @@ public:
     m_appenders->delete_appender(db, tb);
   }
 
-  bool flush_appenders(std::string &error_msg)
+  bool flush_appenders(std::string &error_msg,
+                       uint64_t *missing_rows= nullptr)
   {
     if (m_appenders && !m_appenders->is_empty())
     {
-      if (m_appenders->flush_all(false, error_msg))
+      if (m_appenders->flush_all(false, error_msg, missing_rows))
         return true;
     }
     set_batch_state(BatchState::UNDEFINED);
@@ -151,6 +152,14 @@ public:
   }
 
   DeltaAppender *get_appender(TABLE *table);
+
+  void collect_delete_keys(std::vector<std::string> &keys)
+  {
+    if (m_appenders)
+      m_appenders->collect_delete_keys(keys);
+  }
+
+  std::vector<std::string> held_keys;
 
   int append_row_insert(TABLE *table, const MY_BITMAP *blob_map);
 
