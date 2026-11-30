@@ -28,12 +28,17 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <utility>
+#include <vector>
 #include <unordered_map>
 
 #include <mutex>
 
 class THD;
+class Item;
 struct TABLE;
+struct st_key;
+typedef struct st_key KEY;
 
 namespace myduck
 {
@@ -211,6 +216,11 @@ public:
   bool txn_touched() const
   {
     return m_appenders && m_appenders->txn_touched();
+  }
+
+  bool table_pending(const std::string &schema, const std::string &table) const
+  {
+    return m_appenders && m_appenders->pending(schema, table);
   }
 
   bool txn_rollback_to_mark()
@@ -434,5 +444,7 @@ bool thd_is_row_injection(THD *thd);
 bool thd_dml_has_order_or_limit(THD *thd);
 bool thd_has_narrow_decimal_math(THD *thd);
 bool thd_reads_table_only(THD *thd, const TABLE_SHARE *share);
+
+bool cond_fixes_key(const Item *cond, const KEY *key);
 
 } // namespace myduck

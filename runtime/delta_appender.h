@@ -50,9 +50,9 @@ public:
   }
 
   DeltaAppender(std::shared_ptr<duckdb::Connection> con, std::string db,
-                std::string tb, bool use_tmp_table)
-      : m_use_tmp_table(use_tmp_table), m_schema_name(db), m_table_name(tb),
-        m_con(con)
+                std::string tb, bool use_tmp_table, bool in_place= false)
+      : m_use_tmp_table(use_tmp_table), m_in_place(use_tmp_table && in_place),
+        m_schema_name(db), m_table_name(tb), m_con(con)
   {
   }
 
@@ -81,7 +81,7 @@ public:
 
   const std::vector<std::string> &delete_keys() const { return m_delete_keys; }
 
-  bool reusable(TABLE *table, bool use_tmp_table) const;
+  bool reusable(TABLE *table, bool use_tmp_table, bool in_place) const;
 
   bool insertion_order_kept() const;
 
@@ -127,7 +127,14 @@ private:
 
   bool flush_direct(bool idempotent_flag, uint64_t &missing_rows);
 
+  bool flush_in_place(uint64_t &missing_rows);
+
   bool m_use_tmp_table;
+  bool m_in_place;
+  bool m_in_update{false};
+  bool m_set_all{false};
+  std::vector<bool> m_changed;
+  std::vector<std::string> m_field_names;
 
   std::string m_schema_name;
   std::string m_table_name;
@@ -188,12 +195,19 @@ public:
 
   bool is_empty() { return m_append_infos.empty(); }
 
+  bool pending(const std::string &db, const std::string &tb) const
+  {
+    auto it= m_append_infos.find(std::make_pair(db, tb));
+    return it != m_append_infos.end() && !it->second->idle();
+  }
+
   void collect_delete_keys(std::vector<std::string> &keys);
 
   void collect_gtid_pos_tables(std::vector<std::string> &tables);
 
   DeltaAppender *get_appender(std::string &db, std::string &tb,
-                              bool insert_only, TABLE *table);
+                              bool insert_only, TABLE *table,
+                              bool in_place= false);
 
   DeltaAppender *find_appender(const std::string &db, const std::string &tb);
 

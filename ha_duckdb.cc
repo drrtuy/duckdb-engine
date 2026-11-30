@@ -1715,10 +1715,6 @@ Key_filter_txn *ha_duckdb::key_filter_txn(uint keynr, bool create)
 
 void ha_duckdb::key_filter_add(const uchar *rec, const uchar *old_rec)
 {
-  if (m_filters_held)
-    return;
-  myduck::DuckdbThdContext *ctx= nullptr;
-  bool held= true;
   for (uint k= 0; k < table->s->keys; k++)
   {
     const KEY *key= table->key_info + k;
@@ -1749,13 +1745,8 @@ void ha_duckdb::key_filter_add(const uchar *rec, const uchar *old_rec)
       }
       own->merge();
     }
-    held= false;
-    if (key_has_null(key, rec) ||
-        (old_rec && !key_differs(table, key, old_rec, rec)))
-      continue;
     key_filter_insert(kf, key_filter_hash(table, key, rec));
   }
-  m_filters_held= held;
 }
 
 int ha_duckdb::find_key_row(const std::string &query, bool load_row,
@@ -2105,7 +2096,6 @@ int ha_duckdb::reset()
   m_bulk_need_check= false;
   m_pending_keys.clear();
   m_checks_needed= -1;
-  m_filters_held= false;
   return 0;
 }
 
@@ -4453,11 +4443,36 @@ const COND *ha_duckdb::cond_push(const COND *)
   DBUG_RETURN(NULL);
 }
 
+bool ha_duckdb::key_point_dml(bool update)
+{
+  THD *thd= ha_thd();
+  if (!pushed_cond ||
+      table->s->primary_key == MAX_KEY || table->s->virtual_fields ||
+      myduck::thd_is_row_injection(thd) ||
+      !myduck::key_has_index(table, table->s->primary_key))
+    return false;
+  KEY *pk= table->key_info + table->s->primary_key;
+  if (!myduck::cond_fixes_key(pushed_cond, pk))
+    return false;
+  for (uint k= 0; update && k < table->s->keys; k++)
+  {
+    KEY *key= table->key_info + k;
+    if (k != table->s->primary_key && !(key->flags & HA_NOSAME))
+      continue;
+    for (uint j= 0; j < key->user_defined_key_parts; j++)
+      if (bitmap_is_set(table->write_set, key->key_part[j].fieldnr - 1))
+        return false;
+  }
+  return !get_duckdb_context(thd)->table_pending(
+      std::string(table->s->db.str, table->s->db.length),
+      std::string(table->s->table_name.str, table->s->table_name.length));
+}
+
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
   if (myduck::thd_dml_has_order_or_limit(ha_thd()) ||
-      myduck::thd_has_narrow_decimal_math(ha_thd()))
+      myduck::thd_has_narrow_decimal_math(ha_thd()) || key_point_dml(false))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   DBUG_RETURN(0);
 }
@@ -4537,6 +4552,8 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
                         key->key_part[i].field->field_index))
         DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   }
+  if (key_point_dml(true))
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   DBUG_RETURN(0);
 }
 

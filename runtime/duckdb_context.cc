@@ -350,7 +350,9 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 
   DeltaAppender *appender= m_appenders->get_appender(
       db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH && !force_mixed,
-      table);
+      table,
+      !thd_is_replication_applier(table->in_use) &&
+          !thd_is_row_injection(table->in_use));
   m_cached_table= appender ? table : nullptr;
   m_cached_share= table->s;
   m_cached_appender= appender;
@@ -534,6 +536,48 @@ bool thd_reads_table_only(THD *thd, const TABLE_SHARE *share)
   for (TABLE_LIST *tl= thd->lex->query_tables; tl; tl= tl->next_global)
     if (tl->table && tl->table->s == share && tl->lock_type >= TL_FIRST_WRITE)
       return false;
+  return true;
+}
+
+static bool key_part_eq_const(const Item *cond, const Field *field)
+{
+  if (cond->type() != Item::FUNC_ITEM ||
+      static_cast<const Item_func *>(cond)->functype() != Item_func::EQ_FUNC)
+    return false;
+  Item **args= static_cast<const Item_func *>(cond)->arguments();
+  for (int i= 0; i < 2; i++)
+  {
+    Item *f= args[i]->real_item();
+    Item *v= args[1 - i];
+    if (f->type() == Item::FIELD_ITEM &&
+        static_cast<Item_field *>(f)->field == field && v->const_item() &&
+        !v->with_subquery() && !v->is_expensive() &&
+        v->cmp_type() == INT_RESULT)
+      return true;
+  }
+  return false;
+}
+
+bool cond_fixes_key(const Item *cond, const KEY *key)
+{
+  for (uint j= 0; j < key->user_defined_key_parts; j++)
+  {
+    const Field *field= key->key_part[j].field;
+    bool fixed= key_part_eq_const(cond, field);
+    if (!fixed && cond->type() == Item::COND_ITEM &&
+        static_cast<const Item_cond *>(cond)->functype() ==
+            Item_func::COND_AND_FUNC)
+    {
+      List_iterator<Item> it(
+          *const_cast<Item_cond *>(static_cast<const Item_cond *>(cond))
+               ->argument_list());
+      while (Item *c= it++)
+        if ((fixed= key_part_eq_const(c, field)))
+          break;
+    }
+    if (!fixed)
+      return false;
+  }
   return true;
 }
 

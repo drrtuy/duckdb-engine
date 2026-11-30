@@ -375,6 +375,7 @@ private:
   int art_range(const key_range *start_key, const key_range *end_key);
   int art_start(myduck::Index_scan &scan);
   int art_serve_next(uchar *buf);
+  bool key_point_dml(bool update);
   std::unique_ptr<duckdb::DataChunk> m_art_chunk;
   DuckdbChunkReader m_art_reader;
   size_t m_art_row= 0;
@@ -414,7 +415,6 @@ private:
   signed char m_pk_usable= -1;
   std::vector<Key_filter_txn *> m_key_txns;
   uint64_t m_key_txn_gen= 0;
-  bool m_filters_held= false;
   bool m_pk_cached= false;
   longlong m_pk_cached_value= 0;
   uint m_dup_key= MAX_KEY;

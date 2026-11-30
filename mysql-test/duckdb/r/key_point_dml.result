@@ -1,0 +1,384 @@
+call mtr.add_suppression("DuckDB: config_duckdb_(env|session) failed: TransactionContext Error: Current transaction is aborted");
+#
+# A single-table UPDATE or DELETE whose WHERE fixes the whole primary
+# key to constants runs row by row in the handler instead of being
+# sent to DuckDB as SQL. MariaDB evaluates the SET values and the
+# WHERE, as for InnoDB, and the rows are read and written through the
+# DuckDB index. Other statements keep the direct path.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20),
+d DECIMAL(10,2), dt DATETIME(6), tm TIME, b BLOB, f DOUBLE, u INT,
+nn INT NOT NULL DEFAULT 0, UNIQUE KEY (u)) ENGINE=InnoDB;
+INSERT INTO p SELECT seq, seq % 10, CONCAT('s', seq), seq * 1.5,
+'2020-01-01 00:00:00' + INTERVAL seq MINUTE, SEC_TO_TIME(seq * 61),
+REPEAT('b', seq % 5), seq / 4, seq, seq FROM seq_1_to_200;
+CREATE TABLE q (id INT NOT NULL PRIMARY KEY, x INT) ENGINE=InnoDB;
+INSERT INTO q SELECT seq, seq * 100 FROM seq_1_to_5;
+SET @rw_req= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE nk (id INT NOT NULL, a INT) ENGINE=InnoDB;
+SET GLOBAL duckdb_require_primary_key= @rw_req;
+INSERT INTO nk SELECT seq, seq FROM seq_1_to_5;
+CREATE TABLE ck (x INT NOT NULL, y INT NOT NULL, a INT,
+PRIMARY KEY (x, y)) ENGINE=InnoDB;
+INSERT INTO ck SELECT seq % 3, seq, seq FROM seq_1_to_9;
+USE key_d;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20),
+d DECIMAL(10,2), dt DATETIME(6), tm TIME, b BLOB, f DOUBLE, u INT,
+nn INT NOT NULL DEFAULT 0, UNIQUE KEY (u)) ENGINE=DuckDB;
+INSERT INTO p SELECT seq, seq % 10, CONCAT('s', seq), seq * 1.5,
+'2020-01-01 00:00:00' + INTERVAL seq MINUTE, SEC_TO_TIME(seq * 61),
+REPEAT('b', seq % 5), seq / 4, seq, seq FROM seq_1_to_200;
+CREATE TABLE q (id INT NOT NULL PRIMARY KEY, x INT) ENGINE=DuckDB;
+INSERT INTO q SELECT seq, seq * 100 FROM seq_1_to_5;
+SET @rw_req= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE nk (id INT NOT NULL, a INT) ENGINE=DuckDB;
+SET GLOBAL duckdb_require_primary_key= @rw_req;
+INSERT INTO nk SELECT seq, seq FROM seq_1_to_5;
+CREATE TABLE ck (x INT NOT NULL, y INT NOT NULL, a INT,
+PRIMARY KEY (x, y)) ENGINE=DuckDB;
+INSERT INTO ck SELECT seq % 3, seq, seq FROM seq_1_to_9;
+# ===== InnoDB =====
+USE key_i;
+UPDATE p SET a = a + 1 WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET a = a WHERE id = 2;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE p SET a = 0 WHERE id = 3 AND a = 999;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE p SET a = 0 WHERE id = 9999;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE p SET a = a + 1 WHERE 4 = id AND s IS NOT NULL;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET a = a + 1 WHERE id IN (5, 6);
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE p SET a = a + 1 WHERE id = '7';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET id = 1008 WHERE id = 8;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET u = 9009 WHERE id = 9;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET s = CONCAT(s, NULL) WHERE id = 10;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET d = d + 795.5999755859375 WHERE id = 11;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+UPDATE p SET a = 12, s = 'twelve', dt = '2022-12-12 12:12:12.121212', b = NULL WHERE id = 12;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM p WHERE id = 13;
+affected rows: 1
+DELETE FROM p WHERE id = 14 AND a < 0;
+affected rows: 0
+DELETE FROM p WHERE id = 9999;
+affected rows: 0
+DELETE FROM p WHERE id BETWEEN 15 AND 16;
+affected rows: 2
+UPDATE ck SET a = a + 100 WHERE x = 1 AND y = 4;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+BEGIN;
+affected rows: 0
+INSERT INTO p (id, a, u) VALUES (600, 1, 600);
+affected rows: 1
+UPDATE p SET a = 2 WHERE id = 17;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET a = 3 WHERE id = 600;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+COMMIT;
+affected rows: 0
+PREPARE su FROM 'UPDATE p SET a = ? WHERE id = ?';
+affected rows: 0
+info: Statement prepared
+SET @a = 180, @id = 18;
+affected rows: 0
+EXECUTE su USING @a, @id;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+SET @a = 181;
+affected rows: 0
+EXECUTE su USING @a, @id;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DEALLOCATE PREPARE su;
+affected rows: 0
+PREPARE sd FROM 'DELETE FROM p WHERE id = ?';
+affected rows: 0
+info: Statement prepared
+SET @id = 19;
+affected rows: 0
+EXECUTE sd USING @id;
+affected rows: 1
+DEALLOCATE PREPARE sd;
+affected rows: 0
+SELECT * FROM p WHERE id <= 20 OR id >= 600 ORDER BY id;
+id	a	s	d	dt	tm	b	f	u	nn
+1	2	s1	1.50	2020-01-01 00:01:00.000000	00:01:01	b	0.25	1	1
+2	2	s2	3.00	2020-01-01 00:02:00.000000	00:02:02	bb	0.5	2	2
+3	3	s3	4.50	2020-01-01 00:03:00.000000	00:03:03	bbb	0.75	3	3
+4	5	s4	6.00	2020-01-01 00:04:00.000000	00:04:04	bbbb	1	4	4
+5	6	s5	7.50	2020-01-01 00:05:00.000000	00:05:05		1.25	5	5
+6	7	s6	9.00	2020-01-01 00:06:00.000000	00:06:06	b	1.5	6	6
+7	8	s7	10.50	2020-01-01 00:07:00.000000	00:07:07	bb	1.75	7	7
+9	9	s9	13.50	2020-01-01 00:09:00.000000	00:09:09	bbbb	2.25	9009	9
+10	0	NULL	15.00	2020-01-01 00:10:00.000000	00:10:10		2.5	10	10
+11	1	s11	812.10	2020-01-01 00:11:00.000000	00:11:11	b	2.75	11	11
+12	12	twelve	18.00	2022-12-12 12:12:12.121212	00:12:12	NULL	3	12	12
+14	4	s14	21.00	2020-01-01 00:14:00.000000	00:14:14	bbbb	3.5	14	14
+17	2	s17	25.50	2020-01-01 00:17:00.000000	00:17:17	bb	4.25	17	17
+18	181	s18	27.00	2020-01-01 00:18:00.000000	00:18:18	bbb	4.5	18	18
+20	0	s20	30.00	2020-01-01 00:20:00.000000	00:20:20		5	20	20
+600	3	NULL	NULL	NULL	NULL	NULL	NULL	600	0
+1008	8	s8	12.00	2020-01-01 00:08:00.000000	00:08:08	bbb	2	8	8
+SELECT * FROM ck ORDER BY x, y;
+x	y	a
+0	3	3
+0	6	6
+0	9	9
+1	1	1
+1	4	104
+1	7	7
+2	2	2
+2	5	5
+2	8	8
+SELECT COUNT(*), SUM(id), SUM(a), SUM(LENGTH(s)), SUM(d), SUM(nn), SUM(u) FROM p;
+COUNT(*)	SUM(id)	SUM(a)	SUM(LENGTH(s))	SUM(d)	SUM(nn)	SUM(u)
+197	21637	1063	680	30851.10	20037	29637
+# ===== DuckDB =====
+USE key_d;
+UPDATE p SET a = a + 1 WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET a = a WHERE id = 2;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE p SET a = 0 WHERE id = 3 AND a = 999;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE p SET a = 0 WHERE id = 9999;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE p SET a = a + 1 WHERE 4 = id AND s IS NOT NULL;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET a = a + 1 WHERE id IN (5, 6);
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE p SET a = a + 1 WHERE id = '7';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET id = 1008 WHERE id = 8;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET u = 9009 WHERE id = 9;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET s = CONCAT(s, NULL) WHERE id = 10;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET d = d + 795.5999755859375 WHERE id = 11;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+UPDATE p SET a = 12, s = 'twelve', dt = '2022-12-12 12:12:12.121212', b = NULL WHERE id = 12;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM p WHERE id = 13;
+affected rows: 1
+DELETE FROM p WHERE id = 14 AND a < 0;
+affected rows: 0
+DELETE FROM p WHERE id = 9999;
+affected rows: 0
+DELETE FROM p WHERE id BETWEEN 15 AND 16;
+affected rows: 2
+UPDATE ck SET a = a + 100 WHERE x = 1 AND y = 4;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+BEGIN;
+affected rows: 0
+INSERT INTO p (id, a, u) VALUES (600, 1, 600);
+affected rows: 1
+UPDATE p SET a = 2 WHERE id = 17;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE p SET a = 3 WHERE id = 600;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+COMMIT;
+affected rows: 0
+PREPARE su FROM 'UPDATE p SET a = ? WHERE id = ?';
+affected rows: 0
+info: Statement prepared
+SET @a = 180, @id = 18;
+affected rows: 0
+EXECUTE su USING @a, @id;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+SET @a = 181;
+affected rows: 0
+EXECUTE su USING @a, @id;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DEALLOCATE PREPARE su;
+affected rows: 0
+PREPARE sd FROM 'DELETE FROM p WHERE id = ?';
+affected rows: 0
+info: Statement prepared
+SET @id = 19;
+affected rows: 0
+EXECUTE sd USING @id;
+affected rows: 1
+DEALLOCATE PREPARE sd;
+affected rows: 0
+SELECT * FROM p WHERE id <= 20 OR id >= 600 ORDER BY id;
+id	a	s	d	dt	tm	b	f	u	nn
+1	2	s1	1.50	2020-01-01 00:01:00.000000	00:01:01	b	0.25	1	1
+2	2	s2	3.00	2020-01-01 00:02:00.000000	00:02:02	bb	0.5	2	2
+3	3	s3	4.50	2020-01-01 00:03:00.000000	00:03:03	bbb	0.75	3	3
+4	5	s4	6.00	2020-01-01 00:04:00.000000	00:04:04	bbbb	1	4	4
+5	6	s5	7.50	2020-01-01 00:05:00.000000	00:05:05		1.25	5	5
+6	7	s6	9.00	2020-01-01 00:06:00.000000	00:06:06	b	1.5	6	6
+7	8	s7	10.50	2020-01-01 00:07:00.000000	00:07:07	bb	1.75	7	7
+9	9	s9	13.50	2020-01-01 00:09:00.000000	00:09:09	bbbb	2.25	9009	9
+10	0	NULL	15.00	2020-01-01 00:10:00.000000	00:10:10		2.5	10	10
+11	1	s11	812.10	2020-01-01 00:11:00.000000	00:11:11	b	2.75	11	11
+12	12	twelve	18.00	2022-12-12 12:12:12.121212	00:12:12	NULL	3	12	12
+14	4	s14	21.00	2020-01-01 00:14:00.000000	00:14:14	bbbb	3.5	14	14
+17	2	s17	25.50	2020-01-01 00:17:00.000000	00:17:17	bb	4.25	17	17
+18	181	s18	27.00	2020-01-01 00:18:00.000000	00:18:18	bbb	4.5	18	18
+20	0	s20	30.00	2020-01-01 00:20:00.000000	00:20:20		5	20	20
+600	3	NULL	NULL	NULL	NULL	NULL	NULL	600	0
+1008	8	s8	12.00	2020-01-01 00:08:00.000000	00:08:08	bbb	2	8	8
+SELECT * FROM ck ORDER BY x, y;
+x	y	a
+0	3	3
+0	6	6
+0	9	9
+1	1	1
+1	4	104
+1	7	7
+2	2	2
+2	5	5
+2	8	8
+SELECT COUNT(*), SUM(id), SUM(a), SUM(LENGTH(s)), SUM(d), SUM(nn), SUM(u) FROM p;
+COUNT(*)	SUM(id)	SUM(a)	SUM(LENGTH(s))	SUM(d)	SUM(nn)	SUM(u)
+197	21637	1063	680	30851.10	20037	29637
+# ===== DuckDB conflicts, statements row by row =====
+connect  c1, localhost, root,, key_d;
+connect  c2, localhost, root,, key_d;
+# update against an uncommitted update
+connection c1;
+BEGIN;
+UPDATE p SET a = 1001 WHERE id = 100 + 1;
+connection c2;
+BEGIN;
+UPDATE p SET a = 1002 WHERE id = 100 + 1;
+ERROR HY000: Got error 168 'TransactionContext Error: Conflict on update!' from DuckDB
+SELECT id, a FROM p WHERE id = 100 + 1;
+ERROR HY000: Got error 122 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
+ROLLBACK;
+connection c1;
+COMMIT;
+SELECT id, a FROM p WHERE id = 100 + 1;
+id	a
+101	1001
+# delete against an uncommitted delete
+connection c1;
+BEGIN;
+DELETE FROM p WHERE id = 100 + 2;
+connection c2;
+BEGIN;
+DELETE FROM p WHERE id = 100 + 2;
+ERROR HY000: Got error 168 'TransactionContext Error: Conflict on tuple deletion!' from DuckDB
+ROLLBACK;
+connection c1;
+COMMIT;
+SELECT COUNT(*) FROM p WHERE id = 100 + 2;
+COUNT(*)
+0
+# update against an update committed after the snapshot
+connection c2;
+BEGIN;
+SELECT id, a FROM p WHERE id = 100 + 3;
+id	a
+103	3
+connection c1;
+UPDATE p SET a = 1003 WHERE id = 100 + 3;
+connection c2;
+UPDATE p SET a = 1004 WHERE id = 100 + 3;
+ERROR HY000: Got error 168 'TransactionContext Error: Conflict on update!' from DuckDB
+COMMIT;
+SELECT id, a FROM p WHERE id = 100 + 3;
+id	a
+103	1003
+# update against an uncommitted delete
+connection c1;
+BEGIN;
+DELETE FROM p WHERE id = 100 + 4;
+connection c2;
+BEGIN;
+UPDATE p SET a = 1005 WHERE id = 100 + 4;
+COMMIT;
+connection c1;
+COMMIT;
+SELECT id, a FROM p WHERE id = 100 + 4;
+id	a
+# delete against an uncommitted update
+connection c1;
+BEGIN;
+UPDATE p SET a = 1006 WHERE id = 100 + 5;
+connection c2;
+BEGIN;
+DELETE FROM p WHERE id = 100 + 5;
+COMMIT;
+connection c1;
+COMMIT;
+SELECT id, a FROM p WHERE id = 100 + 5;
+id	a
+# statements after a conflict in the same transaction
+connection c1;
+BEGIN;
+UPDATE p SET a = 1007 WHERE id = 100 + 6;
+connection c2;
+BEGIN;
+UPDATE p SET a = 1008 WHERE id = 100 + 7;
+UPDATE p SET a = 1008 WHERE id = 100 + 6;
+ERROR HY000: Got error 168 'TransactionContext Error: Conflict on update!' from DuckDB
+UPDATE p SET a = 1009 WHERE id = 100 + 8;
+ERROR HY000: Got error 122 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
+COMMIT;
+connection c1;
+COMMIT;
+SELECT id, a FROM p WHERE id BETWEEN 100 + 6 AND 100 + 8 ORDER BY id;
+id	a
+106	1007
+107	7
+108	8
+disconnect c1;
+disconnect c2;
+connection default;
+SELECT COUNT(*), SUM(id), SUM(a) FROM key_d.p WHERE id BETWEEN 101 AND 110;
+COUNT(*)	SUM(id)	SUM(a)
+7	744	3035
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

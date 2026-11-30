@@ -239,6 +239,8 @@ void DeltaAppender::note_key(std::string key, bool del)
   }
   m_undo.emplace_back(key, it->second);
   KeyState &ks= it->second;
+  if (ks.last_del && !del && !m_in_update)
+    m_set_all= true;
   if (ks.n_ops != 1 || !ks.last_del || del)
     m_simple= false;
   ks.n_ops++;
@@ -262,6 +264,8 @@ void DeltaAppender::reset_cycle()
   m_key_state.clear();
   m_undo.clear();
   m_mark= TxnMark();
+  m_set_all= false;
+  m_changed.assign(m_changed.size(), false);
 }
 
 bool DeltaAppender::insertion_order_kept() const
@@ -273,10 +277,12 @@ bool DeltaAppender::insertion_order_kept() const
   return v.GetValue<bool>();
 }
 
-bool DeltaAppender::reusable(TABLE *table, bool use_tmp_table) const
+bool DeltaAppender::reusable(TABLE *table, bool use_tmp_table,
+                             bool in_place) const
 {
   const LEX_CUSTRING &v= table->s->tabledef_version;
-  return m_use_tmp_table == use_tmp_table && !m_def_version.empty() &&
+  return m_use_tmp_table == use_tmp_table &&
+         m_in_place == (use_tmp_table && in_place) && !m_def_version.empty() &&
          (!m_direct || insertion_order_kept()) &&
          m_def_version.size() == v.length &&
          memcmp(m_def_version.data(), v.str, v.length) == 0;
@@ -343,10 +349,30 @@ int DeltaAppender::append_row_update(TABLE *table, ulonglong trx_no,
                                      const uchar *old_row)
 {
   m_has_update= true;
-  return (append_row_delete(table, trx_no, old_row) ||
-          append_row_insert(table, trx_no, nullptr))
-             ? HA_DUCKDB_APPEND_ERROR
-             : 0;
+  if (m_in_place && old_row)
+  {
+    my_ptrdiff_t diff= old_row - table->record[0];
+    for (uint i= 0; i < table->s->fields && i < m_changed.size(); i++)
+    {
+      Field *f= table->field[i];
+      bool null_now= f->is_null();
+      bool changed= null_now != f->is_null_in_record(old_row) ||
+                    (!null_now && f->cmp_binary(f->ptr, f->ptr + diff));
+      if (!changed)
+        continue;
+      if (bitmap_is_set(&m_pk_bitmap, i))
+        m_set_all= true;
+      else
+        m_changed[i]= true;
+    }
+  }
+  else if (m_in_place)
+    m_set_all= true;
+  m_in_update= true;
+  bool failed= append_row_delete(table, trx_no, old_row) ||
+               append_row_insert(table, trx_no, nullptr);
+  m_in_update= false;
+  return failed ? HA_DUCKDB_APPEND_ERROR : 0;
 }
 
 int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
@@ -476,7 +502,13 @@ bool DeltaAppender::Initialize(TABLE *table)
                                            table->field[i]->field_name.length);
       if (!strcasecmp(table->field[i]->field_name.str, "rowid"))
         m_direct= false;
+      m_field_names.push_back(
+          quote_duckdb_identifier(table->field[i]->field_name.str,
+                                  table->field[i]->field_name.length));
     }
+    m_changed.assign(table->s->fields, false);
+    if (m_in_place)
+      m_direct= false;
   }
 
   if (m_use_tmp_table && !m_direct)
@@ -872,6 +904,94 @@ bool DeltaAppender::flush_direct(bool idempotent_flag, uint64_t &missing_rows)
   return false;
 }
 
+bool DeltaAppender::flush_in_place(uint64_t &missing_rows)
+{
+  std::string target= quote_duckdb_identifier(m_schema_name) + "." +
+                      quote_duckdb_identifier(m_table_name);
+  std::string buf= "main." + quote_duckdb_identifier(m_tmp_table_name);
+  std::vector<std::string> pk, rest;
+  for (size_t i= 0; i < m_field_names.size(); i++)
+  {
+    if (bitmap_is_set(&m_pk_bitmap, (uint) i))
+      pk.push_back(m_field_names[i]);
+    else if (m_set_all || m_changed[i])
+      rest.push_back(m_field_names[i]);
+  }
+  uint64_t n_upd= 0, n_del= 0, n_ins= 0;
+  for (auto &kv : m_key_state)
+  {
+    if (kv.second.first_del)
+      (kv.second.last_del ? n_del : n_upd)++;
+    else if (!kv.second.last_del)
+      n_ins++;
+  }
+
+  std::string upd_src, del_keys, ins_src;
+  const std::string pk_in= "(" + m_pk_list + ") IN (SELECT " + m_pk_list +
+                           " FROM " + buf + " WHERE ";
+  const std::string pk_not_in= "(" + m_pk_list + ") NOT IN (SELECT " +
+                               m_pk_list + " FROM " + buf + " WHERE ";
+  if (m_simple)
+  {
+    upd_src= "SELECT * FROM " + buf + " WHERE NOT \"#mdb_delete_flag\"";
+    if (n_del || n_ins)
+      upd_src+= " AND " + pk_in + "\"#mdb_delete_flag\")";
+    del_keys= "SELECT " + m_pk_list + " FROM " + buf +
+              " WHERE \"#mdb_delete_flag\"";
+    if (n_upd)
+      del_keys+= " AND " + pk_not_in + "NOT \"#mdb_delete_flag\")";
+    ins_src= "SELECT " + m_col_list + " FROM " + buf +
+             " WHERE NOT \"#mdb_delete_flag\"";
+    if (n_upd)
+      ins_src+= " AND " + pk_not_in + "\"#mdb_delete_flag\")";
+  }
+  else
+  {
+    std::string keys= "SELECT " + m_pk_list +
+                      ", arg_min(\"#mdb_delete_flag\", \"#mdb_row_no\") AS "
+                      "\"#mdb_first_del\", arg_max(\"#mdb_delete_flag\", "
+                      "\"#mdb_row_no\") AS \"#mdb_last_del\", "
+                      "max(\"#mdb_row_no\") AS \"#mdb_last_row\" FROM " +
+                      buf + " GROUP BY " + m_pk_list;
+    std::string join;
+    for (size_t i= 0; i < pk.size(); i++)
+      join+= "b." + pk[i] + " = k." + pk[i] + " AND ";
+    std::string latest= "SELECT b.* FROM " + buf + " b JOIN (" + keys +
+                        ") k ON " + join +
+                        "b.\"#mdb_row_no\" = k.\"#mdb_last_row\" WHERE ";
+    upd_src= latest + "k.\"#mdb_first_del\" AND NOT k.\"#mdb_last_del\"";
+    del_keys= "SELECT " + m_pk_list + " FROM (" + keys +
+              ") WHERE \"#mdb_first_del\" AND \"#mdb_last_del\"";
+    ins_src= "SELECT " + m_col_list + " FROM (" + latest +
+             "NOT k.\"#mdb_first_del\" AND NOT k.\"#mdb_last_del\")";
+  }
+
+  int64_t updated= 0, deleted= 0;
+  if (n_upd && !rest.empty())
+  {
+    std::string sql= "UPDATE " + target + " SET ";
+    for (size_t i= 0; i < rest.size(); i++)
+      sql+= (i ? ", " : "") + rest[i] + " = \"#mdb_d\"." + rest[i];
+    sql+= " FROM (" + upd_src + ") \"#mdb_d\" WHERE ";
+    for (size_t i= 0; i < pk.size(); i++)
+      sql+= (i ? " AND " : "") + target + "." + pk[i] + " = \"#mdb_d\"." +
+             pk[i];
+    if (run_query(sql, &updated))
+      return true;
+  }
+  else if (n_upd)
+    updated= (int64_t) n_upd;
+  if (n_del && run_query("DELETE FROM " + target + " WHERE (" + m_pk_list +
+                             ") IN (" + del_keys + ")",
+                         &deleted))
+    return true;
+  if (n_ins && run_query("INSERT INTO " + target + " " + ins_src))
+    return true;
+  if (m_expected_deletes > 0 && updated + deleted < m_expected_deletes)
+    missing_rows= static_cast<uint64_t>(m_expected_deletes - updated - deleted);
+  return false;
+}
+
 bool DeltaAppender::flush(bool idempotent_flag, uint64_t &missing_rows)
 {
   missing_rows= 0;
@@ -887,7 +1007,15 @@ bool DeltaAppender::flush(bool idempotent_flag, uint64_t &missing_rows)
   }
 
   m_appender->Flush();
-  if (m_use_tmp_table)
+  if (m_use_tmp_table && m_in_place && m_has_delete && !idempotent_flag)
+  {
+    if (flush_in_place(missing_rows))
+      return true;
+    if (run_query("DELETE FROM main." +
+                  quote_duckdb_identifier(m_tmp_table_name)))
+      return true;
+  }
+  else if (m_use_tmp_table)
   {
     std::stringstream ss;
 
@@ -1045,20 +1173,23 @@ DeltaAppender *DeltaAppenders::find_appender(const std::string &db,
 }
 
 DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
-                                            bool insert_only, TABLE *table)
+                                            bool insert_only, TABLE *table,
+                                            bool in_place)
 {
   auto key= std::make_pair(db, tb);
   auto it= m_append_infos.find(key);
   if (it != m_append_infos.end())
   {
-    if (!it->second->idle() || it->second->reusable(table, !insert_only))
+    if (!it->second->idle() ||
+        it->second->reusable(table, !insert_only, in_place))
       return it->second.get();
     it->second->discard();
     m_append_infos.erase(it);
     m_epoch= next_epoch();
   }
 
-  auto appender= std::make_unique<DeltaAppender>(m_con, db, tb, !insert_only);
+  auto appender=
+      std::make_unique<DeltaAppender>(m_con, db, tb, !insert_only, in_place);
   try
   {
     if (appender->Initialize(table))
