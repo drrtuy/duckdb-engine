@@ -279,6 +279,67 @@ void DuckdbChunkReader::reset(duckdb::DataChunk &chunk)
   m_formats.resize(n);
   for (size_t i= 0; i < n; i++)
     chunk.data[i].ToUnifiedFormat(chunk.size(), m_formats[i]);
+  m_plans.resize(n);
+}
+
+static bool duckdb_is_ascii(const char *s, size_t n)
+{
+  size_t i= 0;
+  for (; i + 8 <= n; i+= 8)
+  {
+    uint64_t w;
+    memcpy(&w, s + i, sizeof(w));
+    if (w & 0x8080808080808080ULL)
+      return false;
+  }
+  for (; i < n; i++)
+    if ((unsigned char) s[i] & 0x80)
+      return false;
+  return true;
+}
+
+DuckdbChunkReader::ColumnKind DuckdbChunkReader::column_kind(Field *field,
+                                                             size_t col) const
+{
+  if (m_chunk->data[col].GetType().id() != duckdb::LogicalTypeId::VARCHAR ||
+      !field->has_charset() || is_uuid_field(field) ||
+      field->compression_method())
+    return ColumnKind::GENERIC;
+  CHARSET_INFO *cs= field->charset();
+  if (cs->mbminlen != 1 || (cs->state & MY_CS_NONASCII))
+    return ColumnKind::GENERIC;
+  const Type_handler *th= field->type_handler();
+  if (th == &type_handler_string)
+    return ColumnKind::CHAR_TEXT;
+  if (th == &type_handler_varchar)
+    return ColumnKind::VARCHAR_TEXT;
+  return ColumnKind::GENERIC;
+}
+
+bool DuckdbChunkReader::store_text(Field *field, ColumnKind kind,
+                                   const duckdb::string_t &str)
+{
+  const char *data= str.GetData();
+  size_t len= str.GetSize();
+  if (len > field->char_length() || !duckdb_is_ascii(data, len))
+    return false;
+  field->set_notnull();
+  if (kind == ColumnKind::CHAR_TEXT)
+  {
+    memcpy(field->ptr, data, len);
+    if (len < field->field_length)
+      field->charset()->fill((char *) field->ptr + len,
+                             field->field_length - len,
+                             field->charset()->pad_char);
+    return true;
+  }
+  Field_varstring *vf= static_cast<Field_varstring *>(field);
+  if (vf->length_bytes == 1)
+    *field->ptr= (uchar) len;
+  else
+    int2store(field->ptr, (uint16) len);
+  memcpy(field->ptr + vf->length_bytes, data, len);
+  return true;
 }
 
 static bool duckdb_int_value(duckdb::LogicalTypeId id,
@@ -324,7 +385,18 @@ void DuckdbChunkReader::store(Field *field, size_t col, size_t row, THD *thd)
       field->set_null();
     return;
   }
+  ColumnPlan &plan= m_plans[col];
   duckdb::LogicalTypeId id= m_chunk->data[col].GetType().id();
+  if (plan.field != field || plan.type != id)
+  {
+    plan.field= field;
+    plan.type= id;
+    plan.kind= column_kind(field, col);
+  }
+  if (plan.kind != ColumnKind::GENERIC &&
+      store_text(field, plan.kind,
+                 duckdb::UnifiedVectorFormat::GetData<duckdb::string_t>(f)[idx]))
+    return;
   switch (field->type())
   {
   case MYSQL_TYPE_TINY_BLOB:

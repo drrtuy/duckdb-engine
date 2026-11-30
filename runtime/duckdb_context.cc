@@ -30,6 +30,7 @@
 #include "duckdb_types.h"
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
+#include "mariadb_dialect.h"
 
 #include <vector>
 
@@ -112,6 +113,7 @@ void DuckdbThdContext::config_duckdb_env(const std::string &schema)
                     quote_duckdb_identifier(schema);
   std::string sql2= "USE " + quote_duckdb_identifier(schema);
   m_current_schema= schema;
+  m_stmt_cache.clear();
 
   for (auto &sql : {sql1, sql2})
   {
@@ -283,6 +285,9 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
     m_explain_output_str= eo_str;
   }
 
+  if (!config_sql.empty())
+    m_stmt_cache.clear();
+
   /* Execute all config statements */
   for (auto &sql : config_sql)
   {
@@ -291,6 +296,42 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
       sql_print_warning("DuckDB: config_duckdb_session failed: %s (sql=%s)",
                         res->GetError().c_str(), sql.c_str());
   }
+}
+
+duckdb::PreparedStatement *
+DuckdbThdContext::cached_statement(const std::string &query)
+{
+  uint64_t epoch= stmt_cache_epoch.load();
+  if (epoch != m_stmt_cache_epoch)
+  {
+    m_stmt_cache.clear();
+    m_stmt_cache_epoch= epoch;
+  }
+
+  auto it= m_stmt_cache.find(query);
+  if (it != m_stmt_cache.end())
+    return it->second.get();
+
+  duckdb::unique_ptr<duckdb::PreparedStatement> stmt;
+  try
+  {
+    stmt= m_con->Prepare(parse_mariadb_statement(*m_con, query));
+  }
+  catch (std::exception &)
+  {
+    return nullptr;
+  }
+  if (!stmt || stmt->HasError() || stmt->GetNamedParameterMap().size() ||
+      stmt->GetStatementType() != duckdb::StatementType::SELECT_STATEMENT)
+    return nullptr;
+  if (m_stmt_cache.size() >= max_cached_stmts)
+    m_stmt_cache.clear();
+  return m_stmt_cache.emplace(query, std::move(stmt)).first->second.get();
+}
+
+void DuckdbThdContext::drop_cached_statement(const std::string &query)
+{
+  m_stmt_cache.erase(query);
 }
 
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
@@ -484,6 +525,16 @@ bool thd_has_narrow_decimal_math(THD *thd)
       return true;
   }
   return false;
+}
+
+bool thd_reads_table_only(THD *thd, const TABLE_SHARE *share)
+{
+  if (thd->locked_tables_mode != LTM_NONE || thd->in_sub_stmt)
+    return false;
+  for (TABLE_LIST *tl= thd->lex->query_tables; tl; tl= tl->next_global)
+    if (tl->table && tl->table->s == share && tl->lock_type >= TL_FIRST_WRITE)
+      return false;
+  return true;
 }
 
 bool reject_xa_if_active(THD *thd)

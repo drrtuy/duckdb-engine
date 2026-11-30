@@ -462,7 +462,10 @@ bool fn_transfer(THD *thd, const Args &a, FnResult &out)
     myduck::external_write_epoch++;
   bool failed= run_sql(thd, sql, &count);
   if (!WRITE)
+  {
     myduck::external_write_epoch++;
+    myduck::stmt_cache_epoch++;
+  }
   if (failed)
     return true;
   out.num= count.IsNull() ? 0 : count.GetValue<int64_t>();

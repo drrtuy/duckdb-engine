@@ -576,7 +576,9 @@ int ha_duckdb_select_handler::init_scan()
   }
 
   std::string error;
-  query_stream= myduck::duckdb_stream_mariadb_query(thd, sql, error, true);
+  query_stream= has_cross_engine
+                    ? myduck::duckdb_stream_mariadb_query(thd, sql, error, true)
+                    : myduck::duckdb_stream_mariadb_query_cached(thd, sql, error);
 
   if (!query_stream)
   {

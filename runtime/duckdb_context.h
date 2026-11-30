@@ -28,8 +28,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <utility>
-#include <vector>
+#include <unordered_map>
 
 #include <mutex>
 
@@ -136,6 +135,10 @@ public:
     txn_doomed= false;
     return false;
   }
+
+  /** Prepared plan of a pushed-down SELECT, null when it cannot be cached. */
+  duckdb::PreparedStatement *cached_statement(const std::string &query);
+  void drop_cached_statement(const std::string &query);
 
   bool duckdb_trans_rollback(std::string &error_msg)
   {
@@ -399,6 +402,11 @@ private:
   ulonglong m_disabled_optimizers= 0;
   std::string m_explain_output_str;
   std::string m_current_schema;
+  std::unordered_map<std::string,
+                     duckdb::unique_ptr<duckdb::PreparedStatement>>
+      m_stmt_cache;
+  uint64_t m_stmt_cache_epoch= 0;
+  static const size_t max_cached_stmts= 64;
   std::string m_current_timezone; /* zone DuckDB currently has */
   std::string m_unknown_timezone; /* last zone DuckDB rejected */
   int m_repeated_later= -1;       /* value of MARIADB_TZ_REPEATED_LATER_VAR */
@@ -425,5 +433,6 @@ bool thd_is_row_injection(THD *thd);
 
 bool thd_dml_has_order_or_limit(THD *thd);
 bool thd_has_narrow_decimal_math(THD *thd);
+bool thd_reads_table_only(THD *thd, const TABLE_SHARE *share);
 
 } // namespace myduck

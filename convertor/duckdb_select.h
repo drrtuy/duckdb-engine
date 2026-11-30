@@ -44,7 +44,25 @@ public:
   void store(Field *field, size_t col, size_t row, THD *thd);
 
 private:
+  enum class ColumnKind : unsigned char
+  {
+    GENERIC,
+    CHAR_TEXT,
+    VARCHAR_TEXT
+  };
+
+  struct ColumnPlan
+  {
+    const Field *field= nullptr;
+    duckdb::LogicalTypeId type= duckdb::LogicalTypeId::INVALID;
+    ColumnKind kind= ColumnKind::GENERIC;
+  };
+
+  ColumnKind column_kind(Field *field, size_t col) const;
+  bool store_text(Field *field, ColumnKind kind, const duckdb::string_t &str);
+
   duckdb::DataChunk *m_chunk= nullptr;
   std::vector<duckdb::UnifiedVectorFormat> m_formats;
+  std::vector<ColumnPlan> m_plans;
 };
 

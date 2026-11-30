@@ -1,0 +1,19 @@
+SELECT run_in_duckdb("SELECT mdb_collate_cmp('a', 'A', 45), mdb_collate_cmp('a', 'A', 46), mdb_collate_cmp('b', 'A', 45), mdb_collate_cmp('a', 'B', 45)");
+run_in_duckdb("SELECT mdb_collate_cmp('a', 'A', 45), mdb_collate_cmp('a', 'A', 46), mdb_collate_cmp('b', 'A', 45), mdb_collate_cmp('a', 'B', 45)")
+mdb_collate_cmp('a', 'A', 45)	mdb_collate_cmp('a', 'A', 46)	mdb_collate_cmp('b', 'A', 45)	mdb_collate_cmp('a', 'B', 45)	
+INTEGER	INTEGER	INTEGER	INTEGER	
+[ Rows: 1]
+0	1	1	-1
+
+
+SELECT run_in_duckdb("SELECT mdb_collate_in('A', 45, 'a', 'x'), mdb_collate_in('A', 46, 'a', 'x'), mdb_collate_in('x ', 45, 'a', 'x'), mdb_collate_in('z', 45, 'a', 'x')");
+run_in_duckdb("SELECT mdb_collate_in('A', 45, 'a', 'x'), mdb_collate_in('A', 46, 'a', 'x'), mdb_collate_in('x ', 45, 'a', 'x'), mdb_collate_in('z', 45, 'a', 'x')")
+mdb_collate_in('A', 45, 'a', 'x')	mdb_collate_in('A', 46, 'a', 'x')	mdb_collate_in('x ', 45, 'a', 'x')	mdb_collate_in('z', 45, 'a', 'x')	
+BOOLEAN	BOOLEAN	BOOLEAN	BOOLEAN	
+[ Rows: 1]
+true	false	true	false
+
+
+SELECT run_in_duckdb("SELECT mdb_collate_in('a', 99999, 'a')");
+run_in_duckdb("SELECT mdb_collate_in('a', 99999, 'a')")
+Invalid Input Error: mdb_collate_in: unknown collation id 99999

@@ -23,6 +23,8 @@
 #include <sys/types.h>
 #include <atomic>
 #include <memory>
+#include <unordered_map>
+#include <vector>
 
 #include "my_global.h"
 #include "my_base.h"
@@ -145,8 +147,11 @@ public:
   {
     if (!(index_flags(index, 0, true) & HA_READ_NEXT))
       return {DBL_MAX, DBL_MAX};
-    return {0, (double) ranges * DUCKDB_QUERY_COST +
-                   (double) rows * DUCKDB_ROW_COST};
+    double lookup= DUCKDB_QUERY_COST;
+    if (index != table_share->primary_key)
+      lookup+= (double) (share ? share->est_rows.load() : 0) *
+               DUCKDB_FILTER_ROW_COST;
+    return {0, (double) ranges * lookup + (double) rows * DUCKDB_ROW_COST};
   }
 
   IO_AND_CPU_COST rnd_pos_time(ha_rows rows) override
@@ -156,6 +161,12 @@ public:
 
   static constexpr double DUCKDB_QUERY_COST= 0.3;
   static constexpr double DUCKDB_ROW_COST= 0.0005;
+  static constexpr double DUCKDB_FILTER_ROW_COST= 0.0000002;
+  static constexpr uint MRR_UNION_MAX= 16;
+  static constexpr ulonglong KC_WINDOW_START= 64;
+  static constexpr ulonglong KC_WINDOW_MAX= 65536;
+  static constexpr ulonglong KC_MAX_ROWS= 4000000;
+  static constexpr ulonglong KC_WHOLE_MAX_BYTES= 128ULL << 20;
 
   /* Methods implemented in ha_duckdb.cc */
   int open(const char *name, int mode, uint test_if_locked) override;
@@ -179,6 +190,19 @@ public:
   int index_prev(uchar *buf) override;
   int index_first(uchar *buf) override;
   int index_last(uchar *buf) override;
+
+  ha_rows multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
+                                      void *seq_init_param, uint n_ranges,
+                                      uint *bufsz, uint *flags,
+                                      ha_rows limit,
+                                      Cost_estimate *cost) override;
+  ha_rows multi_range_read_info(uint keyno, uint n_ranges, uint keys,
+                                uint key_parts, uint *bufsz, uint *flags,
+                                Cost_estimate *cost) override;
+  int multi_range_read_init(RANGE_SEQ_IF *seq, void *seq_init_param,
+                            uint n_ranges, uint mode,
+                            HANDLER_BUFFER *buf) override;
+  int multi_range_read_next(range_id_t *range_info) override;
 
   int rnd_init(bool scan) override;
   int rnd_end() override;
@@ -245,13 +269,89 @@ private:
   int fetch_row(uchar *buf);
   void store_chunk_row(uchar *buf, duckdb::DataChunk &chunk,
                        DuckdbChunkReader &reader, size_t row, bool rowid);
+  enum class Key_op { EQ, GE, GT, LE, LT };
   bool key_part_pushable(const KEY_PART_INFO *kp) const;
+  int key_part_value(std::string &lit, const KEY_PART_INFO *kp,
+                     const uchar *v) const;
+  bool key_part_cond(std::string &out, const KEY_PART_INFO *kp,
+                     const uchar *v, Key_op op) const;
+  std::string key_range_where(const KEY *key_info, const uchar *lo,
+                              uint lo_len, enum ha_rkey_function lo_flag,
+                              const uchar *hi, uint hi_len,
+                              enum ha_rkey_function hi_flag) const;
+  bool table_read_only_in_stmt() const;
+  std::string key_select_list();
+  std::string key_query_table() const;
   int run_key_query(const std::string &where, bool order);
+  int start_key_query(const std::string &query, bool tagged, bool projected);
   int key_lookup(const uchar *key, key_part_map keypart_map,
                  enum ha_rkey_function find_flag, const key_range *end_key,
                  bool order);
   int next_in_key_range(uchar *buf);
   bool key_row_in_range();
+  struct Mrr_range
+  {
+    std::vector<uchar> lo;
+    std::vector<uchar> hi;
+    enum ha_rkey_function lo_flag;
+    enum ha_rkey_function hi_flag;
+    key_part_map lo_map;
+    key_part_map hi_map;
+    uint range_flag;
+    range_id_t ptr;
+  };
+  bool mrr_batchable(uint keyno) const;
+  int mrr_start_query();
+  bool mrr_row_in_range(const Mrr_range &r);
+  void mrr_match_row();
+  int mrr_next_per_range(range_id_t *range_info);
+  std::vector<Mrr_range> m_mrr_ranges;
+  std::unordered_multimap<ulong, uint> m_mrr_hash;
+  std::vector<std::vector<uint>> m_mrr_branches;
+  std::vector<uint> m_mrr_match;
+  std::vector<uchar> m_mrr_keybuf;
+  size_t m_mrr_match_pos= 0;
+  size_t m_mrr_range_pos= 0;
+  uint m_mrr_key_len= 0;
+  uint m_mrr_parts= 0;
+  bool m_mrr_own= false;
+  bool m_mrr_points= false;
+  bool m_mrr_union= false;
+  bool m_mrr_per_range= false;
+  bool m_mrr_in_range= false;
+  bool m_mrr_no_assoc= false;
+  std::vector<uint> m_proj;
+  bool m_proj_active= false;
+  struct Kc_row
+  {
+    ulong hash;
+    uint32 chunk;
+    uint32 row;
+    bool operator<(const Kc_row &o) const { return hash < o.hash; }
+  };
+  void kc_reset();
+  bool kc_eligible(uint parts) const;
+  int kc_fill(const std::string &where, uint parts);
+  int kc_serve_next(uchar *buf);
+  int kc_lookup(uchar *buf, const uchar *key, key_part_map keypart_map);
+  std::vector<std::unique_ptr<duckdb::DataChunk>> m_kc_chunks;
+  std::vector<Kc_row> m_kc_rows;
+  std::vector<uchar> m_kc_prefix;
+  std::vector<uchar> m_kc_last_prefix;
+  std::vector<uint> m_kc_proj;
+  std::vector<Kc_row>::iterator m_kc_it, m_kc_end;
+  DuckdbChunkReader m_kc_reader;
+  uint32 m_kc_reader_chunk= UINT32_MAX;
+  uint m_kc_parts= 0;
+  uint m_kc_misses= 0;
+  ulonglong m_kc_window= KC_WINDOW_START;
+  longlong m_kc_lo= 0, m_kc_hi= 0, m_kc_last_v= 0;
+  bool m_kc_valid= false;
+  bool m_kc_whole= false;
+  bool m_kc_proj_active= false;
+  bool m_kc_serving= false;
+  bool m_kc_have_last= false;
+  bool m_kc_off= false;
   std::vector<uchar> m_lo_key;
   uint m_lo_len= 0;
   enum ha_rkey_function m_lo_flag= HA_READ_KEY_EXACT;
@@ -263,7 +363,7 @@ private:
   std::string qualified_name() const;
   std::string key_condition(const KEY *key, const uchar *rec) const;
   bool unique_checks_needed();
-  bool pk_bound_usable() const;
+  bool pk_bound_usable();
   longlong pk_value(const uchar *rec) const;
   void raise_pk_bound(const uchar *rec);
   bool pk_above_bound(const uchar *rec);
@@ -282,8 +382,13 @@ private:
   Key_filter_txn *key_filter_txn(uint keynr, bool create);
   std::vector<std::shared_ptr<Key_filter>> m_filters;
   std::shared_ptr<Pk_bound> m_pk_bound;
+  signed char m_checks_needed= -1;
+  signed char m_pk_usable= -1;
   std::vector<Key_filter_txn *> m_key_txns;
   uint64_t m_key_txn_gen= 0;
+  bool m_filters_held= false;
+  bool m_pk_cached= false;
+  longlong m_pk_cached_value= 0;
   uint m_dup_key= MAX_KEY;
   bool m_extra_ignore= false;
   bool m_extra_replace= false;

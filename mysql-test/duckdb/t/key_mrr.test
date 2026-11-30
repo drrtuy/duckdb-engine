@@ -1,0 +1,37 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Multi-range reads on DuckDB tables: IN lists, OR'ed ranges and
+--echo # batched key access joins collect many keys into one DuckDB query.
+--echo # Results are compared with InnoDB.
+--echo #
+
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+--let $engine= InnoDB
+--source ../include/key_mrr_data.inc
+USE key_d;
+--let $engine= DuckDB
+--source ../include/key_mrr_data.inc
+
+--echo # ===== InnoDB =====
+USE key_i;
+--source ../include/key_mrr_queries.inc
+--echo # ===== DuckDB =====
+USE key_d;
+--source ../include/key_mrr_queries.inc
+
+--echo # DuckDB access paths
+SET join_cache_level = 6;
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+SET join_cache_level = 8;
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+SET join_cache_level = DEFAULT;
+EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ka) WHERE a IN (1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46,49,52,55,58);
+
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

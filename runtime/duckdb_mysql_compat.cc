@@ -27,6 +27,8 @@
 */
 
 #include <my_global.h>
+#include "my_sys.h"
+#include "m_ctype.h"
 #include "log.h"
 #include "my_time.h"
 
@@ -42,6 +44,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <unordered_map>
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -2059,6 +2062,114 @@ static void register_dow_functions(duckdb::Catalog &catalog,
   }
 }
 
+static void mdb_collate_cmp_func(duckdb::DataChunk &args,
+                                 duckdb::ExpressionState &,
+                                 duckdb::Vector &result)
+{
+  duckdb::TernaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
+                                   int32_t, int32_t>(
+      args.data[0], args.data[1], args.data[2], result, args.size(),
+      [](duckdb::string_t a, duckdb::string_t b, int32_t id) -> int32_t {
+        thread_local int32_t cached_id= -1;
+        thread_local CHARSET_INFO *cached_cs= nullptr;
+        if (id != cached_id)
+        {
+          CHARSET_INFO *cs= id > 0 ? get_charset((uint) id, MYF(0)) : nullptr;
+          if (!cs)
+            throw duckdb::InvalidInputException(
+                "mdb_collate_cmp: unknown collation id %d", id);
+          cached_cs= cs;
+          cached_id= id;
+        }
+        int r= cached_cs->coll->strnncollsp(
+            cached_cs, (const uchar *) a.GetData(), a.GetSize(),
+            (const uchar *) b.GetData(), b.GetSize());
+        return r < 0 ? -1 : (r > 0 ? 1 : 0);
+      });
+}
+
+struct CollateInState : public duckdb::FunctionLocalState
+{
+  CHARSET_INFO *cs= nullptr;
+  std::unordered_multimap<ulong, std::string> values;
+};
+
+static duckdb::unique_ptr<duckdb::FunctionLocalState>
+mdb_collate_in_init(duckdb::ExpressionState &state,
+                    const duckdb::BoundFunctionExpression &expr,
+                    duckdb::FunctionData *)
+{
+  auto st= duckdb::make_uniq<CollateInState>();
+  auto &context= state.GetContext();
+  for (duckdb::idx_t i= 1; i < expr.GetChildren().size(); i++)
+    if (!expr.GetChildren()[i]->IsFoldable())
+      throw duckdb::InvalidInputException(
+          "mdb_collate_in: collation and values must be constants");
+  auto id= duckdb::ExpressionExecutor::EvaluateScalar(context,
+                                                      *expr.GetChildren()[1]);
+  int32_t coll= id.IsNull() ? 0 : id.GetValue<int32_t>();
+  st->cs= coll > 0 ? get_charset((uint) coll, MYF(0)) : nullptr;
+  if (!st->cs)
+    throw duckdb::InvalidInputException(
+        "mdb_collate_in: unknown collation id %d", coll);
+  for (duckdb::idx_t i= 2; i < expr.GetChildren().size(); i++)
+  {
+    auto v= duckdb::ExpressionExecutor::EvaluateScalar(context,
+                                                       *expr.GetChildren()[i]);
+    if (v.IsNull())
+      continue;
+    std::string str= v.GetValue<std::string>();
+    ulong nr1= 1, nr2= 4;
+    st->cs->hash_sort((const uchar *) str.data(), str.size(), &nr1, &nr2);
+    st->values.emplace(nr1, std::move(str));
+  }
+  return std::move(st);
+}
+
+static void mdb_collate_in_func(duckdb::DataChunk &args,
+                                duckdb::ExpressionState &state,
+                                duckdb::Vector &result)
+{
+  auto &st= duckdb::ExecuteFunctionState::GetFunctionState(state)
+                ->Cast<CollateInState>();
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, bool>(
+      args.data[0], result, args.size(), [&](duckdb::string_t s) -> bool {
+        const uchar *p= (const uchar *) s.GetData();
+        ulong nr1= 1, nr2= 4;
+        st.cs->hash_sort(p, s.GetSize(), &nr1, &nr2);
+        auto range= st.values.equal_range(nr1);
+        for (auto it= range.first; it != range.second; ++it)
+          if (!st.cs->coll->strnncollsp(
+                  st.cs, p, s.GetSize(), (const uchar *) it->second.data(),
+                  it->second.size()))
+            return true;
+        return false;
+      });
+}
+
+static void register_collate_cmp_function(duckdb::Catalog &catalog,
+                                          duckdb::CatalogTransaction transaction)
+{
+  duckdb::ScalarFunctionSet set("mdb_collate_cmp");
+  set.AddFunction(duckdb::ScalarFunction(
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+       duckdb::LogicalType::INTEGER},
+      duckdb::LogicalType::INTEGER, mdb_collate_cmp_func));
+  duckdb::CreateScalarFunctionInfo info(std::move(set));
+  info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+
+  duckdb::ScalarFunctionSet in_set("mdb_collate_in");
+  duckdb::ScalarFunction in_fn(
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER},
+      duckdb::LogicalType::BOOLEAN, mdb_collate_in_func, nullptr, nullptr,
+      mdb_collate_in_init, duckdb::LogicalType::VARCHAR);
+  in_set.AddFunction(in_fn);
+  duckdb::CreateScalarFunctionInfo in_info(std::move(in_set));
+  in_info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+  catalog.CreateFunction(transaction, in_info);
+}
+
 void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
 {
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
@@ -2077,13 +2188,14 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_week_functions(catalog, transaction);
   register_dow_functions(catalog, transaction);
   register_mariadb_datetime_function(catalog, transaction);
+  register_collate_cmp_function(catalog, transaction);
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "
       "(concat, octet_length, length, ascii, ord, hex, oct, bin, locate, mid, "
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
-      "weekday, mariadb_datetime)");
+      "weekday, mariadb_datetime, mdb_collate_cmp, mdb_collate_in)");
 }
 
 } /* namespace myduck */

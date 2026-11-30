@@ -133,8 +133,8 @@ public:
 
     myduck::external_write_epoch++;
     auto res= myduck::duckdb_query(*conn, sql);
-    if (!duckdb_sql_reads_only(sql))
-      myduck::external_write_epoch++;
+    myduck::external_write_epoch++;
+    myduck::stmt_cache_epoch++;
 
     std::string output= res->HasError() ? res->GetError() : res->ToString();
 

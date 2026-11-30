@@ -1,0 +1,40 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Handler reads by secondary keys (KEY / UNIQUE KEY declared in
+--echo # MariaDB) on DuckDB tables, compared with InnoDB.
+--echo #
+
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+--let $engine= InnoDB
+--source ../include/key_secondary_data.inc
+USE key_d;
+--let $engine= DuckDB
+--source ../include/key_secondary_data.inc
+
+--echo # ===== InnoDB =====
+USE key_i;
+--source ../include/key_secondary_queries.inc
+--echo # ===== DuckDB =====
+USE key_d;
+--source ../include/key_secondary_queries.inc
+
+--echo # DuckDB access paths
+EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ka) WHERE a = 5;
+EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ks) WHERE s = 'ABC3';
+EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (kd) WHERE d BETWEEN '2021-03-02' AND '2021-03-04';
+EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ka) WHERE a = 5 OR a IS NULL;
+EXPLAIN UPDATE sk SET u = u + 1 WHERE a = 7;
+
+--echo # A table without a primary key offers no index reads
+CREATE TABLE nopk (a INT, KEY ka (a)) ENGINE=DuckDB;
+INSERT INTO nopk VALUES (1), (2), (2), (NULL);
+EXPLAIN SELECT @v:=1, a FROM nopk WHERE a = 2;
+SELECT @v:=1, COUNT(*) FROM nopk WHERE a = 2;
+
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -75,6 +76,16 @@ duckdb_query(THD *thd, const std::string &query, bool need_config= true);
 duckdb::unique_ptr<DuckdbChunkStream>
 duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &error,
                             bool need_config= true);
+
+/*
+  Like duckdb_stream_mariadb_query(), but a SELECT is prepared once per
+  connection and executed from the cached plan.
+*/
+duckdb::unique_ptr<DuckdbChunkStream>
+duckdb_stream_mariadb_query_cached(THD *thd, const std::string &query,
+                                   std::string &error);
+
+extern std::atomic<uint64_t> stmt_cache_epoch;
 
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(const std::string &query);

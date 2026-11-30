@@ -1,0 +1,164 @@
+#
+# Repeated handler key lookups in one statement (nested loop joins)
+# are served from a cached key range or, after many misses, from a
+# cached copy of the table, when the statement does not write the
+# table. Compared with InnoDB.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE o (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci, d DATE) ENGINE=InnoDB;
+INSERT INTO o SELECT seq, (seq * 37) % 3000 + 1, ELT(1 + seq % 6, 'abc', 'ABC', 'äbc', 'ss', 'ß', 'x '), '2020-01-01' + INTERVAL seq % 50 DAY FROM seq_1_to_2500;
+INSERT INTO o VALUES (2501, NULL, NULL, NULL);
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, v INT, KEY kk (k)) ENGINE=InnoDB;
+INSERT INTO p SELECT seq, IF(seq % 9 = 0, NULL, seq % 700), seq FROM seq_1_to_3000;
+CREATE TABLE ol (w INT NOT NULL, d INT NOT NULL, o INT NOT NULL, n INT NOT NULL, amt INT, PRIMARY KEY (w, d, o, n)) ENGINE=InnoDB;
+INSERT INTO ol SELECT 1 + s.seq % 2, 1 + (s.seq div 2) % 3, s.seq div 6, n.seq, s.seq * n.seq % 97 FROM seq_0_to_1799 s, seq_1_to_4 n WHERE n.seq <= 1 + s.seq % 4;
+CREATE TABLE vs (s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO vs VALUES ('abc', 1), ('ss', 2), ('x', 3), ('zz', 4);
+CREATE TABLE dk (d DATE NOT NULL, n INT NOT NULL, v INT, PRIMARY KEY (d, n)) ENGINE=InnoDB;
+INSERT INTO dk SELECT '2020-01-01' + INTERVAL seq % 50 DAY, seq % 7, seq FROM seq_1_to_350;
+USE key_d;
+CREATE TABLE o (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci, d DATE) ENGINE=DuckDB;
+INSERT INTO o SELECT seq, (seq * 37) % 3000 + 1, ELT(1 + seq % 6, 'abc', 'ABC', 'äbc', 'ss', 'ß', 'x '), '2020-01-01' + INTERVAL seq % 50 DAY FROM seq_1_to_2500;
+INSERT INTO o VALUES (2501, NULL, NULL, NULL);
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, v INT, KEY kk (k)) ENGINE=DuckDB;
+INSERT INTO p SELECT seq, IF(seq % 9 = 0, NULL, seq % 700), seq FROM seq_1_to_3000;
+CREATE TABLE ol (w INT NOT NULL, d INT NOT NULL, o INT NOT NULL, n INT NOT NULL, amt INT, PRIMARY KEY (w, d, o, n)) ENGINE=DuckDB;
+INSERT INTO ol SELECT 1 + s.seq % 2, 1 + (s.seq div 2) % 3, s.seq div 6, n.seq, s.seq * n.seq % 97 FROM seq_0_to_1799 s, seq_1_to_4 n WHERE n.seq <= 1 + s.seq % 4;
+CREATE TABLE vs (s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO vs VALUES ('abc', 1), ('ss', 2), ('x', 3), ('zz', 4);
+CREATE TABLE dk (d DATE NOT NULL, n INT NOT NULL, v INT, PRIMARY KEY (d, n)) ENGINE=DuckDB;
+INSERT INTO dk SELECT '2020-01-01' + INTERVAL seq % 50 DAY, seq % 7, seq FROM seq_1_to_350;
+# ===== InnoDB =====
+USE key_i;
+# ascending outer keys: windows of the primary key
+SELECT @v:=1, COUNT(*), SUM(p.v), SUM(p.k) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id;
+@v:=1	COUNT(*)	SUM(p.v)	SUM(p.k)
+1	2501	3128751	724224
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id + 1000 WHERE o.id % 3 = 0;
+@v:=1	COUNT(*)	SUM(p.v)
+1	666	1332333
+# random outer keys: whole-table cache after repeated misses
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+@v:=1	COUNT(*)	SUM(p.v)
+1	2500	3740750
+SELECT @v:=1, COUNT(*), SUM(p.v), SUM(p.id) FROM o STRAIGHT_JOIN p FORCE INDEX (kk) ON p.k = o.a;
+@v:=1	COUNT(*)	SUM(p.v)	SUM(p.id)
+1	2222	3334816	3334816
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o LEFT JOIN p FORCE INDEX (kk) ON p.k = o.a;
+@v:=1	COUNT(*)	SUM(p.v)
+1	4139	3334816
+SELECT @v:=1, COUNT(*) FROM o WHERE NOT EXISTS (SELECT 1 FROM p FORCE INDEX (kk) WHERE p.k = o.a);
+@v:=1	COUNT(*)
+1	1917
+# collated strings and dates through the cache
+SELECT @v:=1, COUNT(*), SUM(vs.v) FROM o STRAIGHT_JOIN vs FORCE INDEX (PRIMARY) ON vs.s = o.s;
+@v:=1	COUNT(*)	SUM(vs.v)
+1	1666	2915
+SELECT @v:=1, COUNT(*), SUM(dk.v) FROM o STRAIGHT_JOIN dk FORCE INDEX (PRIMARY) ON dk.d = o.d AND dk.n = o.id % 7;
+@v:=1	COUNT(*)	SUM(dk.v)
+1	2500	431250
+SELECT @v:=1, COUNT(*), SUM(dk.v) FROM o STRAIGHT_JOIN dk FORCE INDEX (PRIMARY) ON dk.d = o.d;
+@v:=1	COUNT(*)	SUM(dk.v)
+1	17500	3071250
+# composite key, prefix lookups with an ascending last part
+SELECT @v:=1, COUNT(*), SUM(ol.amt) FROM o STRAIGHT_JOIN ol FORCE INDEX (PRIMARY) ON ol.w = 1 AND ol.d = 2 AND ol.o = o.id;
+@v:=1	COUNT(*)	SUM(ol.amt)
+1	597	28627
+SELECT @v:=1, COUNT(*), SUM(ol.amt) FROM o STRAIGHT_JOIN ol FORCE INDEX (PRIMARY) ON ol.w = 1 + o.id % 2 AND ol.d = 3 AND ol.o = o.id AND ol.n = 1;
+@v:=1	COUNT(*)	SUM(ol.amt)
+1	299	14269
+# statements that write the looked-up table do not use the cache
+UPDATE o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id SET p.v = p.v + o.id WHERE o.id < 800;
+UPDATE p p1 STRAIGHT_JOIN p p2 FORCE INDEX (PRIMARY) ON p2.id = p1.id + 1 SET p1.v = p2.v WHERE p1.id < 500;
+DELETE p FROM o STRAIGHT_JOIN p FORCE INDEX (kk) ON p.k = o.a WHERE o.id < 100;
+INSERT INTO vs SELECT CONCAT('n', o.id), p.v FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id WHERE o.id < 300;
+SELECT @v:=1, COUNT(*), SUM(v), SUM(k) FROM p;
+@v:=1	COUNT(*)	SUM(v)	SUM(k)
+1	2863	4602718	841181
+SELECT @v:=1, COUNT(*), SUM(v) FROM vs;
+@v:=1	COUNT(*)	SUM(v)
+1	289	85706
+# reads in a transaction after own writes
+BEGIN;
+UPDATE p SET v = v * 2 WHERE id <= 1500;
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id;
+@v:=1	COUNT(*)	SUM(p.v)
+1	2387	4674803
+ROLLBACK;
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id;
+@v:=1	COUNT(*)	SUM(p.v)
+1	2387	3293069
+# ===== DuckDB =====
+USE key_d;
+# ascending outer keys: windows of the primary key
+SELECT @v:=1, COUNT(*), SUM(p.v), SUM(p.k) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id;
+@v:=1	COUNT(*)	SUM(p.v)	SUM(p.k)
+1	2501	3128751	724224
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id + 1000 WHERE o.id % 3 = 0;
+@v:=1	COUNT(*)	SUM(p.v)
+1	666	1332333
+# random outer keys: whole-table cache after repeated misses
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+@v:=1	COUNT(*)	SUM(p.v)
+1	2500	3740750
+SELECT @v:=1, COUNT(*), SUM(p.v), SUM(p.id) FROM o STRAIGHT_JOIN p FORCE INDEX (kk) ON p.k = o.a;
+@v:=1	COUNT(*)	SUM(p.v)	SUM(p.id)
+1	2222	3334816	3334816
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o LEFT JOIN p FORCE INDEX (kk) ON p.k = o.a;
+@v:=1	COUNT(*)	SUM(p.v)
+1	4139	3334816
+SELECT @v:=1, COUNT(*) FROM o WHERE NOT EXISTS (SELECT 1 FROM p FORCE INDEX (kk) WHERE p.k = o.a);
+@v:=1	COUNT(*)
+1	1917
+# collated strings and dates through the cache
+SELECT @v:=1, COUNT(*), SUM(vs.v) FROM o STRAIGHT_JOIN vs FORCE INDEX (PRIMARY) ON vs.s = o.s;
+@v:=1	COUNT(*)	SUM(vs.v)
+1	1666	2915
+SELECT @v:=1, COUNT(*), SUM(dk.v) FROM o STRAIGHT_JOIN dk FORCE INDEX (PRIMARY) ON dk.d = o.d AND dk.n = o.id % 7;
+@v:=1	COUNT(*)	SUM(dk.v)
+1	2500	431250
+SELECT @v:=1, COUNT(*), SUM(dk.v) FROM o STRAIGHT_JOIN dk FORCE INDEX (PRIMARY) ON dk.d = o.d;
+@v:=1	COUNT(*)	SUM(dk.v)
+1	17500	3071250
+# composite key, prefix lookups with an ascending last part
+SELECT @v:=1, COUNT(*), SUM(ol.amt) FROM o STRAIGHT_JOIN ol FORCE INDEX (PRIMARY) ON ol.w = 1 AND ol.d = 2 AND ol.o = o.id;
+@v:=1	COUNT(*)	SUM(ol.amt)
+1	597	28627
+SELECT @v:=1, COUNT(*), SUM(ol.amt) FROM o STRAIGHT_JOIN ol FORCE INDEX (PRIMARY) ON ol.w = 1 + o.id % 2 AND ol.d = 3 AND ol.o = o.id AND ol.n = 1;
+@v:=1	COUNT(*)	SUM(ol.amt)
+1	299	14269
+# statements that write the looked-up table do not use the cache
+UPDATE o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id SET p.v = p.v + o.id WHERE o.id < 800;
+UPDATE p p1 STRAIGHT_JOIN p p2 FORCE INDEX (PRIMARY) ON p2.id = p1.id + 1 SET p1.v = p2.v WHERE p1.id < 500;
+DELETE p FROM o STRAIGHT_JOIN p FORCE INDEX (kk) ON p.k = o.a WHERE o.id < 100;
+INSERT INTO vs SELECT CONCAT('n', o.id), p.v FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id WHERE o.id < 300;
+SELECT @v:=1, COUNT(*), SUM(v), SUM(k) FROM p;
+@v:=1	COUNT(*)	SUM(v)	SUM(k)
+1	2863	4602718	841181
+SELECT @v:=1, COUNT(*), SUM(v) FROM vs;
+@v:=1	COUNT(*)	SUM(v)
+1	289	85706
+# reads in a transaction after own writes
+BEGIN;
+UPDATE p SET v = v * 2 WHERE id <= 1500;
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id;
+@v:=1	COUNT(*)	SUM(p.v)
+1	2387	4674803
+ROLLBACK;
+SELECT @v:=1, COUNT(*), SUM(p.v) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.id;
+@v:=1	COUNT(*)	SUM(p.v)
+1	2387	3293069
+# DuckDB access paths
+EXPLAIN SELECT @v:=1, COUNT(*) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	o	ALL	NULL	NULL	NULL	NULL	10	Using where
+1	SIMPLE	p	eq_ref	PRIMARY	PRIMARY	4	key_d.o.a	1	
+EXPLAIN SELECT @v:=1, COUNT(*) FROM o STRAIGHT_JOIN ol FORCE INDEX (PRIMARY) ON ol.w = 1 AND ol.d = 2 AND ol.o = o.id;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	o	ALL	PRIMARY	NULL	NULL	NULL	10	
+1	SIMPLE	ol	ref	PRIMARY	PRIMARY	12	const,const,key_d.o.id	2	
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

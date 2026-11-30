@@ -1,0 +1,297 @@
+#
+# Multi-range reads on DuckDB tables: IN lists, OR'ed ranges and
+# batched key access joins collect many keys into one DuckDB query.
+# Results are compared with InnoDB.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE ii (a INT NOT NULL, b BIGINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=InnoDB;
+INSERT INTO ii SELECT seq % 50, seq, seq FROM seq_1_to_2000;
+CREATE TABLE sk (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci, d DATE, u INT, KEY ka (a), KEY ks (s), KEY kas (a, s), KEY kd (d), UNIQUE KEY uu (u)) ENGINE=InnoDB;
+INSERT INTO sk SELECT seq, IF(seq % 11 = 0, NULL, seq % 37), IF(seq % 13 = 0, NULL, CONCAT(ELT(1 + seq % 4, 'Abc', 'abc', 'äbc', 'x'), seq % 9)), IF(seq % 17 = 0, NULL, '2021-03-01' + INTERVAL seq % 29 DAY), seq * 3 FROM seq_1_to_3000;
+CREATE TABLE vu (k VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO vu VALUES ('abc',1),('ABD',2),('abe ',3),('Äbf',4),('x',5),('y',6),('',7),('ss',8),('ße',9),('Ａ',10),('æ',11);
+CREATE TABLE dt (d DATE NOT NULL, n INT NOT NULL, v INT, PRIMARY KEY (d, n)) ENGINE=InnoDB;
+INSERT INTO dt SELECT '2020-01-01' + INTERVAL (seq % 40) DAY, seq, seq FROM seq_1_to_500;
+CREATE TABLE dc (k DECIMAL(12,3) NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO dc SELECT CAST(seq AS SIGNED) - 250, seq FROM seq_1_to_500;
+USE key_d;
+CREATE TABLE ii (a INT NOT NULL, b BIGINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO ii SELECT seq % 50, seq, seq FROM seq_1_to_2000;
+CREATE TABLE sk (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci, d DATE, u INT, KEY ka (a), KEY ks (s), KEY kas (a, s), KEY kd (d), UNIQUE KEY uu (u)) ENGINE=DuckDB;
+INSERT INTO sk SELECT seq, IF(seq % 11 = 0, NULL, seq % 37), IF(seq % 13 = 0, NULL, CONCAT(ELT(1 + seq % 4, 'Abc', 'abc', 'äbc', 'x'), seq % 9)), IF(seq % 17 = 0, NULL, '2021-03-01' + INTERVAL seq % 29 DAY), seq * 3 FROM seq_1_to_3000;
+CREATE TABLE vu (k VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO vu VALUES ('abc',1),('ABD',2),('abe ',3),('Äbf',4),('x',5),('y',6),('',7),('ss',8),('ße',9),('Ａ',10),('æ',11);
+CREATE TABLE dt (d DATE NOT NULL, n INT NOT NULL, v INT, PRIMARY KEY (d, n)) ENGINE=DuckDB;
+INSERT INTO dt SELECT '2020-01-01' + INTERVAL (seq % 40) DAY, seq, seq FROM seq_1_to_500;
+CREATE TABLE dc (k DECIMAL(12,3) NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO dc SELECT CAST(seq AS SIGNED) - 250, seq FROM seq_1_to_500;
+# ===== InnoDB =====
+USE key_i;
+# IN lists: up to 16 keys run as one UNION ALL, more as one IN list
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ks) WHERE s IN ('abc1','ABC2','äbc3','X4','ss','ß','x 0','Abc5','abc6','abc7','x8','x1','äBc2','abc0','zz','','y','abc3 ','x2','äbc5');
+@v:=1	COUNT(*)	SUM(id)
+1	1614	2422774
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ka) WHERE a IN (1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46,49,52,55,58);
+@v:=1	COUNT(*)	SUM(id)
+1	885	1326535
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ka) WHERE a IN (1, 2, 3) OR a > 30 OR a IS NULL;
+@v:=1	COUNT(*)	SUM(id)
+1	937	1412860
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ka) WHERE a BETWEEN 0 AND 1 OR a BETWEEN 2 AND 3 OR a BETWEEN 4 AND 5 OR a BETWEEN 6 AND 7 OR a BETWEEN 8 AND 9 OR a BETWEEN 10 AND 11 OR a BETWEEN 12 AND 13 OR a BETWEEN 14 AND 15 OR a BETWEEN 16 AND 17 OR a BETWEEN 18 AND 19 OR a BETWEEN 20 AND 21 OR a BETWEEN 22 AND 23 OR a BETWEEN 24 AND 25 OR a BETWEEN 26 AND 27 OR a BETWEEN 28 AND 29 OR a BETWEEN 30 AND 31 OR a BETWEEN 32 AND 33 OR a BETWEEN 34 AND 35 OR a BETWEEN 36 AND 37 OR a BETWEEN 38 AND 39;
+@v:=1	COUNT(*)	SUM(id)
+1	2728	4093092
+SELECT @v:=1, k, v FROM vu WHERE k IN ('ABC','x','SSE','a','ae','Y','abe','', 'äbf','q','r','s','t','u','v','w','zz','ß') ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	abe 	3
+1	x	5
+1	y	6
+1		7
+SELECT @v:=1, k, v FROM vu WHERE k IN ('ABC','x','SSE') ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	x	5
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt WHERE d IN ('2020-01-01','2020-01-02','2020-01-03','2020-01-04','2020-01-05','2020-01-06','2020-01-07','2020-01-08','2020-01-09','2020-01-10','2020-01-11','2020-01-12','2020-01-13','2020-01-14','2020-01-15','2020-01-16','2020-01-17','2020-01-18');
+@v:=1	COUNT(*)	SUM(v)
+1	233	58149
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE (a, b) IN ((1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10),(11,11),(12,12),(13,13),(14,14),(15,15),(16,16),(17,17),(18,18),(1,51),(2,52),(3,53));
+@v:=1	COUNT(*)	SUM(v)
+1	21	327
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE (a, b) IN ((1,1),(2,2),(3,53));
+@v:=1	COUNT(*)	SUM(v)
+1	3	56
+# nested loop joins, one lookup per row
+SET join_cache_level = 2;
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	33	600
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM ii STRAIGHT_JOIN sk FORCE INDEX (ka) ON sk.a = ii.a WHERE ii.b < 30;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	2139	3202566
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	5393	8091010
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	1373	1856436
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 LEFT JOIN sk s2 FORCE INDEX (uu) ON s2.u = s1.id WHERE s1.id < 300;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	299	4950
+SELECT @v:=1, COUNT(*), SUM(dt.v) FROM sk STRAIGHT_JOIN dt FORCE INDEX (PRIMARY) ON dt.d = sk.d WHERE sk.id < 100;
+@v:=1	COUNT(*)	SUM(dt.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(dc.v) FROM sk STRAIGHT_JOIN dc FORCE INDEX (PRIMARY) ON dc.k = sk.a WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(dc.v)
+1	181	48358
+SELECT @v:=1, COUNT(*), SUM(vu.v) FROM sk STRAIGHT_JOIN vu FORCE INDEX (PRIMARY) ON vu.k = sk.s WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(vu.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a IN (SELECT a FROM sk WHERE id < 5);
+@v:=1	COUNT(*)	SUM(v)
+1	160	156400
+# batched key access, join_cache_level = 6
+SET join_cache_level = 6;
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	33	600
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM ii STRAIGHT_JOIN sk FORCE INDEX (ka) ON sk.a = ii.a WHERE ii.b < 30;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	2139	3202566
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	5393	8091010
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	1373	1856436
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 LEFT JOIN sk s2 FORCE INDEX (uu) ON s2.u = s1.id WHERE s1.id < 300;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	299	4950
+SELECT @v:=1, COUNT(*), SUM(dt.v) FROM sk STRAIGHT_JOIN dt FORCE INDEX (PRIMARY) ON dt.d = sk.d WHERE sk.id < 100;
+@v:=1	COUNT(*)	SUM(dt.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(dc.v) FROM sk STRAIGHT_JOIN dc FORCE INDEX (PRIMARY) ON dc.k = sk.a WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(dc.v)
+1	181	48358
+SELECT @v:=1, COUNT(*), SUM(vu.v) FROM sk STRAIGHT_JOIN vu FORCE INDEX (PRIMARY) ON vu.k = sk.s WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(vu.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a IN (SELECT a FROM sk WHERE id < 5);
+@v:=1	COUNT(*)	SUM(v)
+1	160	156400
+# batched key access with hashed keys, join_cache_level = 8
+SET join_cache_level = 8;
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	33	600
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM ii STRAIGHT_JOIN sk FORCE INDEX (ka) ON sk.a = ii.a WHERE ii.b < 30;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	2139	3202566
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	5393	8091010
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	1373	1856436
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 LEFT JOIN sk s2 FORCE INDEX (uu) ON s2.u = s1.id WHERE s1.id < 300;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	299	4950
+SELECT @v:=1, COUNT(*), SUM(dt.v) FROM sk STRAIGHT_JOIN dt FORCE INDEX (PRIMARY) ON dt.d = sk.d WHERE sk.id < 100;
+@v:=1	COUNT(*)	SUM(dt.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(dc.v) FROM sk STRAIGHT_JOIN dc FORCE INDEX (PRIMARY) ON dc.k = sk.a WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(dc.v)
+1	181	48358
+SELECT @v:=1, COUNT(*), SUM(vu.v) FROM sk STRAIGHT_JOIN vu FORCE INDEX (PRIMARY) ON vu.k = sk.s WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(vu.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a IN (SELECT a FROM sk WHERE id < 5);
+@v:=1	COUNT(*)	SUM(v)
+1	160	156400
+SET join_cache_level = DEFAULT;
+# ===== DuckDB =====
+USE key_d;
+# IN lists: up to 16 keys run as one UNION ALL, more as one IN list
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ks) WHERE s IN ('abc1','ABC2','äbc3','X4','ss','ß','x 0','Abc5','abc6','abc7','x8','x1','äBc2','abc0','zz','','y','abc3 ','x2','äbc5');
+@v:=1	COUNT(*)	SUM(id)
+1	1614	2422774
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ka) WHERE a IN (1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46,49,52,55,58);
+@v:=1	COUNT(*)	SUM(id)
+1	885	1326535
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ka) WHERE a IN (1, 2, 3) OR a > 30 OR a IS NULL;
+@v:=1	COUNT(*)	SUM(id)
+1	937	1412860
+SELECT @v:=1, COUNT(*), SUM(id) FROM sk FORCE INDEX (ka) WHERE a BETWEEN 0 AND 1 OR a BETWEEN 2 AND 3 OR a BETWEEN 4 AND 5 OR a BETWEEN 6 AND 7 OR a BETWEEN 8 AND 9 OR a BETWEEN 10 AND 11 OR a BETWEEN 12 AND 13 OR a BETWEEN 14 AND 15 OR a BETWEEN 16 AND 17 OR a BETWEEN 18 AND 19 OR a BETWEEN 20 AND 21 OR a BETWEEN 22 AND 23 OR a BETWEEN 24 AND 25 OR a BETWEEN 26 AND 27 OR a BETWEEN 28 AND 29 OR a BETWEEN 30 AND 31 OR a BETWEEN 32 AND 33 OR a BETWEEN 34 AND 35 OR a BETWEEN 36 AND 37 OR a BETWEEN 38 AND 39;
+@v:=1	COUNT(*)	SUM(id)
+1	2728	4093092
+SELECT @v:=1, k, v FROM vu WHERE k IN ('ABC','x','SSE','a','ae','Y','abe','', 'äbf','q','r','s','t','u','v','w','zz','ß') ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	abe 	3
+1	x	5
+1	y	6
+1		7
+SELECT @v:=1, k, v FROM vu WHERE k IN ('ABC','x','SSE') ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	x	5
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt WHERE d IN ('2020-01-01','2020-01-02','2020-01-03','2020-01-04','2020-01-05','2020-01-06','2020-01-07','2020-01-08','2020-01-09','2020-01-10','2020-01-11','2020-01-12','2020-01-13','2020-01-14','2020-01-15','2020-01-16','2020-01-17','2020-01-18');
+@v:=1	COUNT(*)	SUM(v)
+1	233	58149
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE (a, b) IN ((1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10),(11,11),(12,12),(13,13),(14,14),(15,15),(16,16),(17,17),(18,18),(1,51),(2,52),(3,53));
+@v:=1	COUNT(*)	SUM(v)
+1	21	327
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE (a, b) IN ((1,1),(2,2),(3,53));
+@v:=1	COUNT(*)	SUM(v)
+1	3	56
+# nested loop joins, one lookup per row
+SET join_cache_level = 2;
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	33	600
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM ii STRAIGHT_JOIN sk FORCE INDEX (ka) ON sk.a = ii.a WHERE ii.b < 30;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	2139	3202566
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	5393	8091010
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	1373	1856436
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 LEFT JOIN sk s2 FORCE INDEX (uu) ON s2.u = s1.id WHERE s1.id < 300;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	299	4950
+SELECT @v:=1, COUNT(*), SUM(dt.v) FROM sk STRAIGHT_JOIN dt FORCE INDEX (PRIMARY) ON dt.d = sk.d WHERE sk.id < 100;
+@v:=1	COUNT(*)	SUM(dt.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(dc.v) FROM sk STRAIGHT_JOIN dc FORCE INDEX (PRIMARY) ON dc.k = sk.a WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(dc.v)
+1	181	48358
+SELECT @v:=1, COUNT(*), SUM(vu.v) FROM sk STRAIGHT_JOIN vu FORCE INDEX (PRIMARY) ON vu.k = sk.s WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(vu.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a IN (SELECT a FROM sk WHERE id < 5);
+@v:=1	COUNT(*)	SUM(v)
+1	160	156400
+# batched key access, join_cache_level = 6
+SET join_cache_level = 6;
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	33	600
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM ii STRAIGHT_JOIN sk FORCE INDEX (ka) ON sk.a = ii.a WHERE ii.b < 30;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	2139	3202566
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	5393	8091010
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	1373	1856436
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 LEFT JOIN sk s2 FORCE INDEX (uu) ON s2.u = s1.id WHERE s1.id < 300;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	299	4950
+SELECT @v:=1, COUNT(*), SUM(dt.v) FROM sk STRAIGHT_JOIN dt FORCE INDEX (PRIMARY) ON dt.d = sk.d WHERE sk.id < 100;
+@v:=1	COUNT(*)	SUM(dt.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(dc.v) FROM sk STRAIGHT_JOIN dc FORCE INDEX (PRIMARY) ON dc.k = sk.a WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(dc.v)
+1	181	48358
+SELECT @v:=1, COUNT(*), SUM(vu.v) FROM sk STRAIGHT_JOIN vu FORCE INDEX (PRIMARY) ON vu.k = sk.s WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(vu.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a IN (SELECT a FROM sk WHERE id < 5);
+@v:=1	COUNT(*)	SUM(v)
+1	160	156400
+# batched key access with hashed keys, join_cache_level = 8
+SET join_cache_level = 8;
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	33	600
+SELECT @v:=1, COUNT(*), SUM(sk.id) FROM ii STRAIGHT_JOIN sk FORCE INDEX (ka) ON sk.a = ii.a WHERE ii.b < 30;
+@v:=1	COUNT(*)	SUM(sk.id)
+1	2139	3202566
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	5393	8091010
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	1373	1856436
+SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 LEFT JOIN sk s2 FORCE INDEX (uu) ON s2.u = s1.id WHERE s1.id < 300;
+@v:=1	COUNT(*)	SUM(s2.id)
+1	299	4950
+SELECT @v:=1, COUNT(*), SUM(dt.v) FROM sk STRAIGHT_JOIN dt FORCE INDEX (PRIMARY) ON dt.d = sk.d WHERE sk.id < 100;
+@v:=1	COUNT(*)	SUM(dt.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(dc.v) FROM sk STRAIGHT_JOIN dc FORCE INDEX (PRIMARY) ON dc.k = sk.a WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(dc.v)
+1	181	48358
+SELECT @v:=1, COUNT(*), SUM(vu.v) FROM sk STRAIGHT_JOIN vu FORCE INDEX (PRIMARY) ON vu.k = sk.s WHERE sk.id < 200;
+@v:=1	COUNT(*)	SUM(vu.v)
+1	0	NULL
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a IN (SELECT a FROM sk WHERE id < 5);
+@v:=1	COUNT(*)	SUM(v)
+1	160	156400
+SET join_cache_level = DEFAULT;
+# DuckDB access paths
+SET join_cache_level = 6;
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(sk.id) FROM sk STRAIGHT_JOIN ii FORCE INDEX (PRIMARY) ON ii.a = sk.a AND ii.b = sk.id WHERE sk.id < 400;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	sk	range	PRIMARY,ka,kas	PRIMARY	4	NULL	10	Using where
+1	SIMPLE	ii	eq_ref	PRIMARY	PRIMARY	12	key_d.sk.a,key_d.sk.id	1	Using where; Using join buffer (flat, BKA join)
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (kas) ON s2.a = s1.a AND s2.s = s1.s WHERE s1.id < 500;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	s1	range	PRIMARY,ka,ks,kas	PRIMARY	4	NULL	10	Using where
+1	SIMPLE	s2	ref	kas	kas	88	key_d.s1.a,key_d.s1.s	1	Using join buffer (flat, BKA join)
+SET join_cache_level = 8;
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(s2.id) FROM sk s1 STRAIGHT_JOIN sk s2 FORCE INDEX (ks) ON s2.s = s1.s WHERE s1.id < 50;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	s1	range	PRIMARY,ks	PRIMARY	4	NULL	10	Using where
+1	SIMPLE	s2	ref	ks	ks	83	key_d.s1.s	1	Using join buffer (flat, BKAH join)
+SET join_cache_level = DEFAULT;
+EXPLAIN SELECT @v:=1, id FROM sk FORCE INDEX (ka) WHERE a IN (1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46,49,52,55,58);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	sk	range	ka	ka	5	NULL	10	Using where
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

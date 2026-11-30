@@ -1,0 +1,33 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Repeated handler key lookups in one statement (nested loop joins)
+--echo # are served from a cached key range or, after many misses, from a
+--echo # cached copy of the table, when the statement does not write the
+--echo # table. Compared with InnoDB.
+--echo #
+
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+--let $engine= InnoDB
+--source ../include/key_lookup_cache_data.inc
+USE key_d;
+--let $engine= DuckDB
+--source ../include/key_lookup_cache_data.inc
+
+--echo # ===== InnoDB =====
+USE key_i;
+--source ../include/key_lookup_cache_queries.inc
+--echo # ===== DuckDB =====
+USE key_d;
+--source ../include/key_lookup_cache_queries.inc
+
+--echo # DuckDB access paths
+EXPLAIN SELECT @v:=1, COUNT(*) FROM o STRAIGHT_JOIN p FORCE INDEX (PRIMARY) ON p.id = o.a;
+EXPLAIN SELECT @v:=1, COUNT(*) FROM o STRAIGHT_JOIN ol FORCE INDEX (PRIMARY) ON ol.w = 1 AND ol.d = 2 AND ol.o = o.id;
+
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

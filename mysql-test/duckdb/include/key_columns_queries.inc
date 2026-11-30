@@ -1,0 +1,12 @@
+SELECT @v:=1, id, a FROM t WHERE id = 77;
+SELECT @v:=1, s FROM t FORCE INDEX (ka) WHERE a = 5 ORDER BY id;
+SELECT @v:=1, id, LENGTH(b), d FROM t FORCE INDEX (ka) WHERE a = 3 ORDER BY d, id;
+SELECT @v:=1, id, LEFT(b, 5) FROM t WHERE id BETWEEN 100 AND 140 ORDER BY b, id;
+SELECT @v:=1, COUNT(*), SUM(t.a), SUM(LENGTH(t.b)) FROM u STRAIGHT_JOIN t FORCE INDEX (PRIMARY) ON t.id = u.tid;
+UPDATE u JOIN t FORCE INDEX (PRIMARY) ON t.id = u.tid SET u.v = t.a + LENGTH(t.b) WHERE u.id < 300;
+UPDATE t JOIN u ON u.tid = t.id SET t.s = CONCAT(t.s, '-u'), t.d = t.d + INTERVAL 1 DAY WHERE u.v > 10;
+UPDATE t t1 JOIN t t2 FORCE INDEX (PRIMARY) ON t2.id = t1.id + 1 SET t1.a = t2.a WHERE t1.id BETWEEN 10 AND 30;
+DELETE u FROM u JOIN t FORCE INDEX (PRIMARY) ON t.id = u.tid WHERE t.a = 2;
+INSERT INTO u SELECT id + 10000, id, a FROM t WHERE id BETWEEN 200 AND 260;
+SELECT @v:=1, COUNT(*), SUM(v), SUM(tid) FROM u;
+SELECT @v:=1, COUNT(*), SUM(a), SUM(LENGTH(s)), SUM(TO_DAYS(d)), SUM(LENGTH(b)) FROM t;

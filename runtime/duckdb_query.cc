@@ -331,6 +331,43 @@ duckdb_query_interruptible(THD *thd, const std::string &sql)
   return res;
 }
 
+duckdb::unique_ptr<DuckdbChunkStream>
+duckdb_stream_mariadb_query_cached(THD *thd, const std::string &query,
+                                   std::string &error)
+{
+  auto &connection= prepare_thd_connection(thd, true);
+  auto *ctx= get_thd_context(thd);
+  ctx->begin_interruptible();
+  auto *statement= ctx->cached_statement(query);
+  if (!statement)
+  {
+    auto stream= duckdb_stream_mariadb_query(connection, query, error);
+    ctx->interrupt_if_killed(thd);
+    return stream;
+  }
+
+  log_query(query);
+  try
+  {
+    duckdb::vector<duckdb::Value> no_values;
+    auto res= statement->Submit(no_values);
+    if (res->HasError())
+      error= res->GetError();
+    else
+    {
+      ctx->interrupt_if_killed(thd);
+      return duckdb::make_uniq<DuckdbChunkStream>(std::move(res));
+    }
+  }
+  catch (std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  ctx->drop_cached_statement(query);
+  log_error(error);
+  return nullptr;
+}
+
 static bool append_param_literal(THD *thd, Item_param *param,
                                  std::string &out)
 {
@@ -405,11 +442,15 @@ bool forwarded_query(THD *thd, std::string &out)
   return false;
 }
 
+std::atomic<uint64_t> stmt_cache_epoch{0};
+
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(const std::string &query)
 {
   auto connection= DuckdbManager::CreateConnection();
-  return duckdb_query(*connection, query);
+  auto res= duckdb_query(*connection, query);
+  stmt_cache_epoch++;
+  return res;
 }
 
 } // namespace myduck
