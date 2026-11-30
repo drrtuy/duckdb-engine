@@ -51,7 +51,7 @@ SHOW STATUS LIKE 'Duckdb_rows_update';
 --echo # 4) INSERT SELECT: rows_insert increments
 --echo #
 SHOW STATUS LIKE 'Duckdb_rows_insert';
-INSERT INTO t1 SELECT * FROM t2;
+INSERT INTO t1 SELECT id + 10, v FROM t2;
 SHOW STATUS LIKE 'Duckdb_rows_insert';
 
 --echo #

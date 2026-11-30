@@ -93,6 +93,8 @@ public:
       }
     }
     set_batch_state(BatchState::UNDEFINED);
+    stmt_end();
+    txn_doomed= false;
     return false;
   }
 
@@ -107,6 +109,7 @@ public:
     if (!m_con)
       return true;
 
+    stmt_end();
     if (m_con->HasActiveTransaction())
     {
       auto result= duckdb_query(*m_con, "ROLLBACK");
@@ -117,6 +120,7 @@ public:
       }
     }
     set_batch_state(BatchState::UNDEFINED);
+    txn_doomed= false;
     return false;
   }
 
@@ -142,13 +146,11 @@ public:
 
   bool flush_appenders(std::string &error_msg,
                        uint64_t *missing_rows= nullptr,
-                       bool idempotent= false, bool strict_dup= false,
-                       uint64_t *dup_rows= nullptr)
+                       bool idempotent= false)
   {
     if (m_appenders && !m_appenders->is_empty())
     {
-      if (m_appenders->flush_all(idempotent, error_msg, missing_rows,
-                                 strict_dup, dup_rows))
+      if (m_appenders->flush_all(idempotent, error_msg, missing_rows))
         return true;
     }
     set_batch_state(BatchState::UNDEFINED);
@@ -180,7 +182,41 @@ public:
   bool txn_direct= false;
   bool txn_force_commit= false;
 
+  uint64_t stmt_appended= 0;
+  uint64_t stmt_sql_rows= 0;
+  bool stmt_flushed= false;
+  bool txn_doomed= false;
+
+  void stmt_begin()
+  {
+    stmt_appended= 0;
+    stmt_sql_rows= 0;
+    stmt_flushed= false;
+    if (m_appenders && !txn_direct)
+      m_appenders->txn_mark_all();
+  }
+
+  bool stmt_rollback()
+  {
+    bool wrote= stmt_appended || stmt_sql_rows;
+    bool sql= stmt_sql_rows != 0;
+    bool flushed= stmt_flushed;
+    stmt_end();
+    if (!wrote)
+      return false;
+    return sql || flushed || txn_rollback_to_mark();
+  }
+
+  void stmt_end()
+  {
+    stmt_appended= 0;
+    stmt_sql_rows= 0;
+    stmt_flushed= false;
+  }
+
   DeltaAppender *get_appender(TABLE *table);
+
+  int appender_key_state(TABLE *table, const uchar *rec);
 
   void collect_delete_keys(std::vector<std::string> &keys)
   {
@@ -224,7 +260,6 @@ public:
   ulonglong last_commit_us= 0;
   bool group_failed= false;
   uint64_t group_missing= 0;
-  uint64_t group_dup= 0;
   bool pos_valid= false;
   bool pos_table_ready= false;
   uint32 pos_domain= 0;
@@ -273,7 +308,7 @@ public:
 
   int append_row_update(TABLE *table, const uchar *old_row);
 
-  int append_row_delete(TABLE *table);
+  int append_row_delete(TABLE *table, const uchar *old_row= nullptr);
 
   void set_in_copy_ddl(bool in) { in_copy_ddl= in; }
   bool is_in_copy_ddl() const { return in_copy_ddl; }

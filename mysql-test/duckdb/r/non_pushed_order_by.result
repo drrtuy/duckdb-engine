@@ -1,0 +1,82 @@
+# engine InnoDB
+CREATE TABLE t (id INT PRIMARY KEY, k INT) ENGINE=InnoDB;
+CREATE TABLE v (id VARCHAR(20) PRIMARY KEY, k INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE c (a INT, b VARCHAR(5), k INT, PRIMARY KEY (a,b)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t VALUES (1,5),(2,4),(3,3),(4,2),(5,1);
+INSERT INTO v VALUES ('a',3),('b',2),('c',1),('d',0);
+INSERT INTO c VALUES (1,'x',1),(1,'y',2),(2,'x',3),(3,'z',4);
+SET @a= 0;
+SELECT id, (@a:= @a + 1) AS n FROM t WHERE id > 1 ORDER BY id DESC;
+id	n
+5	1
+4	2
+3	3
+2	4
+SELECT id, (@a:= @a + 1) AS n FROM t WHERE id = 3 ORDER BY id;
+id	n
+3	5
+SELECT id, (@a:= @a + 1) AS n FROM t ORDER BY k LIMIT 2;
+id	n
+5	6
+4	7
+SELECT id, (@a:= @a + 1) AS n FROM v WHERE id = 'b' ORDER BY id;
+id	n
+b	8
+SELECT id, (@a:= @a + 1) AS n FROM v WHERE id > 'a' ORDER BY id DESC;
+id	n
+d	9
+c	10
+b	11
+SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a = 1 ORDER BY b DESC;
+a	b	n
+1	y	12
+1	x	13
+SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a = 1 AND b = 'y' ORDER BY a;
+a	b	n
+1	y	14
+SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a >= 2 ORDER BY a DESC, b;
+a	b	n
+3	z	15
+2	x	16
+DROP TABLE t, v, c;
+# engine DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, k INT) ENGINE=DuckDB;
+CREATE TABLE v (id VARCHAR(20) PRIMARY KEY, k INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE c (a INT, b VARCHAR(5), k INT, PRIMARY KEY (a,b)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t VALUES (1,5),(2,4),(3,3),(4,2),(5,1);
+INSERT INTO v VALUES ('a',3),('b',2),('c',1),('d',0);
+INSERT INTO c VALUES (1,'x',1),(1,'y',2),(2,'x',3),(3,'z',4);
+SET @a= 0;
+SELECT id, (@a:= @a + 1) AS n FROM t WHERE id > 1 ORDER BY id DESC;
+id	n
+5	1
+4	2
+3	3
+2	4
+SELECT id, (@a:= @a + 1) AS n FROM t WHERE id = 3 ORDER BY id;
+id	n
+3	5
+SELECT id, (@a:= @a + 1) AS n FROM t ORDER BY k LIMIT 2;
+id	n
+5	6
+4	7
+SELECT id, (@a:= @a + 1) AS n FROM v WHERE id = 'b' ORDER BY id;
+id	n
+b	8
+SELECT id, (@a:= @a + 1) AS n FROM v WHERE id > 'a' ORDER BY id DESC;
+id	n
+d	9
+c	10
+b	11
+SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a = 1 ORDER BY b DESC;
+a	b	n
+1	y	12
+1	x	13
+SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a = 1 AND b = 'y' ORDER BY a;
+a	b	n
+1	y	14
+SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a >= 2 ORDER BY a DESC, b;
+a	b	n
+3	z	15
+2	x	16
+DROP TABLE t, v, c;

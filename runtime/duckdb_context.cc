@@ -317,6 +317,15 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
   return appender;
 }
 
+int DuckdbThdContext::appender_key_state(TABLE *table, const uchar *rec)
+{
+  if (!m_appenders)
+    return -1;
+  DatabaseTableNames dt(table->s->normalized_path.str);
+  DeltaAppender *appender= m_appenders->find_appender(dt.db_name, dt.table_name);
+  return appender ? appender->key_state(table, rec) : -1;
+}
+
 int DuckdbThdContext::append_row_insert(TABLE *table,
                                         const MY_BITMAP *blob_map)
 {
@@ -332,10 +341,11 @@ int DuckdbThdContext::append_row_update(TABLE *table, const uchar *old_row)
                : HA_DUCKDB_APPEND_ERROR;
 }
 
-int DuckdbThdContext::append_row_delete(TABLE *table)
+int DuckdbThdContext::append_row_delete(TABLE *table, const uchar *old_row)
 {
   DeltaAppender *delta= get_appender(table);
-  return delta ? delta->append_row_delete(table, 0) : HA_DUCKDB_APPEND_ERROR;
+  return delta ? delta->append_row_delete(table, 0, old_row)
+               : HA_DUCKDB_APPEND_ERROR;
 }
 
 bool DuckdbThdContext::prune_gtid_pos_tables(

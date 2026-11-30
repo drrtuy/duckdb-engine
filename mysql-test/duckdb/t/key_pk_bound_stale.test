@@ -1,0 +1,44 @@
+--source ../include/have_duckdb.inc
+--source include/not_msan.inc
+
+SET @saved_file_io= @@GLOBAL.duckdb_allow_file_io;
+SET GLOBAL duckdb_allow_file_io= ON;
+
+--echo # FLUSH TABLES in the middle of a transaction
+CREATE TABLE p (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO p VALUES (1, 1), (2, 2), (10, 10);
+BEGIN;
+INSERT INTO p VALUES (1000, 1);
+connect (c2, localhost, root,,);
+FLUSH TABLES;
+disconnect c2;
+connection default;
+--error ER_DUP_ENTRY
+INSERT INTO p VALUES (1000, 2);
+COMMIT;
+SELECT * FROM p ORDER BY id;
+DROP TABLE p;
+
+--echo # rows loaded from a file raise the bound
+--let $csv= $MYSQLTEST_VARDIR/tmp/key_pk_bound_stale.csv
+CREATE TABLE k (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE f (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO k VALUES (1), (2), (10);
+INSERT INTO k VALUES (3);
+SET @saved_iterations= @@max_recursive_iterations;
+SET max_recursive_iterations= 1000000;
+INSERT INTO f WITH RECURSIVE r (n) AS
+  (SELECT 11 UNION ALL SELECT n + 1 FROM r WHERE n < 1000)
+  SELECT n FROM r;
+SET max_recursive_iterations= @saved_iterations;
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--eval SELECT duckdb_export_csv('f', '$csv') AS exported
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--eval SELECT duckdb_load_csv('k', '$csv') AS loaded
+--error ER_DUP_ENTRY
+INSERT INTO k VALUES (500);
+SELECT COUNT(*), COUNT(DISTINCT id) FROM k;
+--remove_file $csv
+DROP TABLE k, f;
+
+SET GLOBAL duckdb_allow_file_io= @saved_file_io;

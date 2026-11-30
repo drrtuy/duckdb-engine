@@ -1,0 +1,37 @@
+--source ../include/have_duckdb.inc
+
+#
+# Queries that are not pushed down to DuckDB (here: user variable
+# assignments) read DuckDB tables through the handler. With ORDER BY and
+# primary key lookups or ranges they failed with ER_ILLEGAL_HA (1031)
+# before the handler read rows by primary key. The DuckDB results must
+# match InnoDB for integer, VARCHAR and composite primary keys.
+#
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine $engine
+  eval CREATE TABLE t (id INT PRIMARY KEY, k INT) ENGINE=$engine;
+  eval CREATE TABLE v (id VARCHAR(20) PRIMARY KEY, k INT) ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  eval CREATE TABLE c (a INT, b VARCHAR(5), k INT, PRIMARY KEY (a,b)) ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  INSERT INTO t VALUES (1,5),(2,4),(3,3),(4,2),(5,1);
+  INSERT INTO v VALUES ('a',3),('b',2),('c',1),('d',0);
+  INSERT INTO c VALUES (1,'x',1),(1,'y',2),(2,'x',3),(3,'z',4);
+  SET @a= 0;
+  SELECT id, (@a:= @a + 1) AS n FROM t WHERE id > 1 ORDER BY id DESC;
+  SELECT id, (@a:= @a + 1) AS n FROM t WHERE id = 3 ORDER BY id;
+  SELECT id, (@a:= @a + 1) AS n FROM t ORDER BY k LIMIT 2;
+  SELECT id, (@a:= @a + 1) AS n FROM v WHERE id = 'b' ORDER BY id;
+  SELECT id, (@a:= @a + 1) AS n FROM v WHERE id > 'a' ORDER BY id DESC;
+  SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a = 1 ORDER BY b DESC;
+  SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a = 1 AND b = 'y' ORDER BY a;
+  SELECT a, b, (@a:= @a + 1) AS n FROM c WHERE a >= 2 ORDER BY a DESC, b;
+  DROP TABLE t, v, c;
+  --inc $run
+}

@@ -1,0 +1,45 @@
+SET @saved_file_io= @@GLOBAL.duckdb_allow_file_io;
+SET GLOBAL duckdb_allow_file_io= ON;
+# FLUSH TABLES in the middle of a transaction
+CREATE TABLE p (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO p VALUES (1, 1), (2, 2), (10, 10);
+BEGIN;
+INSERT INTO p VALUES (1000, 1);
+connect  c2, localhost, root,,;
+FLUSH TABLES;
+disconnect c2;
+connection default;
+INSERT INTO p VALUES (1000, 2);
+ERROR 23000: Duplicate entry '1000' for key 'PRIMARY'
+COMMIT;
+SELECT * FROM p ORDER BY id;
+id	v
+1	1
+2	2
+10	10
+1000	1
+DROP TABLE p;
+# rows loaded from a file raise the bound
+CREATE TABLE k (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE f (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO k VALUES (1), (2), (10);
+INSERT INTO k VALUES (3);
+SET @saved_iterations= @@max_recursive_iterations;
+SET max_recursive_iterations= 1000000;
+INSERT INTO f WITH RECURSIVE r (n) AS
+(SELECT 11 UNION ALL SELECT n + 1 FROM r WHERE n < 1000)
+SELECT n FROM r;
+SET max_recursive_iterations= @saved_iterations;
+SELECT duckdb_export_csv('f', 'MYSQLTEST_VARDIR/tmp/key_pk_bound_stale.csv') AS exported;
+exported
+990
+SELECT duckdb_load_csv('k', 'MYSQLTEST_VARDIR/tmp/key_pk_bound_stale.csv') AS loaded;
+loaded
+990
+INSERT INTO k VALUES (500);
+ERROR 23000: Duplicate entry '500' for key 'PRIMARY'
+SELECT COUNT(*), COUNT(DISTINCT id) FROM k;
+COUNT(*)	COUNT(DISTINCT id)
+994	994
+DROP TABLE k, f;
+SET GLOBAL duckdb_allow_file_io= @saved_file_io;

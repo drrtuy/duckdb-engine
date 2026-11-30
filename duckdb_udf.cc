@@ -38,6 +38,7 @@
 #include "ha_duckdb.h"
 #include "duckdb_query.h"
 #include "duckdb_manager.h"
+#include "duckdb_config.h"
 
 extern my_bool allow_run_in_duckdb;
 
@@ -99,7 +100,9 @@ public:
       return NULL;
     }
 
+    myduck::external_write_epoch++;
     auto res= myduck::duckdb_query(*conn, sql);
+    myduck::external_write_epoch++;
 
     std::string output= res->HasError() ? res->GetError() : res->ToString();
 

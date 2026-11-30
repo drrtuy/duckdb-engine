@@ -37,6 +37,7 @@ my_bool global_use_dio= FALSE;
 my_bool global_scheduler_process_partial= FALSE;
 my_bool use_double_for_decimal= TRUE;
 my_bool require_primary_key= TRUE;
+std::atomic<uint64_t> external_write_epoch{1};
 
 const char *explain_output_names[]= {"ALL", "OPTIMIZED_ONLY", "PHYSICAL_ONLY",
                                      NullS};

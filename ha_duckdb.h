@@ -51,6 +51,7 @@ void duckdb_mark_side_effect_call(THD *thd);
 
 /* Raises a DuckDB error, or the kill message if the THD was killed. */
 void report_duckdb_error(THD *thd, const std::string &error);
+struct Pk_bound;
 
 /** @brief
   Duckdb_share is a class that will be shared among all open handlers.
@@ -186,6 +187,7 @@ public:
   int info(uint) override;
   int extra(enum ha_extra_function operation) override;
   int external_lock(THD *thd, int lock_type) override;
+  int start_stmt(THD *thd, thr_lock_type lock_type) override;
   int delete_all_rows(void) override;
   const COND *cond_push(const COND *cond) override;
   int direct_delete_rows_init() override;
@@ -201,6 +203,9 @@ public:
   int create(const char *name, TABLE *form,
              HA_CREATE_INFO *create_info) override;
   int truncate() override;
+  void start_bulk_insert(ha_rows rows, uint flags) override;
+  int end_bulk_insert() override;
+  int reset() override;
 
   uint lock_count(void) const override;
   THR_LOCK_DATA **store_lock(THD *thd, THR_LOCK_DATA **to,
@@ -244,6 +249,36 @@ private:
   bool m_idx_reading= false;
   MY_BITMAP m_blob_map;
   bool m_first_write{true};
+
+  void init_row_reader();
+  std::string qualified_name() const;
+  std::string key_condition(const KEY *key, const uchar *rec) const;
+  bool unique_checks_needed();
+  bool pk_bound_usable() const;
+  longlong pk_value(const uchar *rec) const;
+  void raise_pk_bound(const uchar *rec);
+  bool pk_above_bound(const uchar *rec);
+  Pk_bound *pk_bound();
+  int find_key_row(const std::string &query, bool load_row, bool *found);
+  int key_exists(uint keynr, const uchar *rec, bool *exists);
+  int check_unique_write(const uchar *rec);
+  int check_unique_update(const uchar *old_rec, const uchar *new_rec);
+  int verify_pending_keys();
+  int verify_bulk_rows();
+  void undo_deferred_bulk();
+  std::shared_ptr<Pk_bound> m_pk_bound;
+  uint m_dup_key= MAX_KEY;
+  bool m_extra_ignore= false;
+  bool m_extra_replace= false;
+  bool m_extra_update= false;
+  bool m_bulk= false;
+  bool m_bulk_started= false;
+  bool m_bulk_tracked= false;
+  bool m_bulk_need_check= false;
+  bool m_bulk_defer= false;
+  longlong m_bulk_boundary= 0;
+  std::vector<std::string> m_pending_keys;
+  longlong m_pending_boundary= 0;
 };
 
 #endif // HA_DUCKDB_H

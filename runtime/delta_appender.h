@@ -28,6 +28,11 @@
 #include "duckdb_manager.h"
 #include "field.h"
 
+bool duckdb_local_row_boundary(duckdb::Connection &con,
+                               const std::string &schema,
+                               const std::string &table, int64_t &boundary,
+                               std::string &error);
+
 class DeltaAppender
 {
 public:
@@ -60,8 +65,7 @@ public:
 
   ~DeltaAppender() { cleanup(); }
 
-  bool flush(bool idempotent_flag, uint64_t &missing_rows,
-             bool strict_dup= false, uint64_t *dup_rows= nullptr);
+  bool flush(bool idempotent_flag, uint64_t &missing_rows);
 
   void txn_mark();
 
@@ -82,6 +86,8 @@ public:
   bool insertion_order_kept() const;
 
   bool idle() const { return m_row_count == 0; }
+
+  int key_state(TABLE *table, const uchar *rec) const;
 
 private:
   struct KeyState
@@ -105,7 +111,6 @@ private:
     size_t delete_keys{0};
   };
 
-  bool count_existing_inserts(uint64_t &dup_rows);
 
   void generateQuery(std::stringstream &ss, bool delete_flag);
 
@@ -171,8 +176,7 @@ public:
   void delete_appender(std::string &db, std::string &tb);
 
   bool flush_all(bool idempotent_flag, std::string &error_msg,
-                 uint64_t *missing_rows= nullptr, bool strict_dup= false,
-                 uint64_t *dup_rows= nullptr);
+                 uint64_t *missing_rows= nullptr);
 
   void txn_mark_all();
 
@@ -190,6 +194,8 @@ public:
 
   DeltaAppender *get_appender(std::string &db, std::string &tb,
                               bool insert_only, TABLE *table);
+
+  DeltaAppender *find_appender(const std::string &db, const std::string &tb);
 
 private:
   static uint64_t next_epoch()

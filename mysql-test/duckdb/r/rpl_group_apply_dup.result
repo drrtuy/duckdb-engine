@@ -1,0 +1,122 @@
+include/master-slave.inc
+[connection master]
+connection slave;
+call mtr.add_suppression("Slave SQL: Could not execute Write_rows");
+call mtr.add_suppression("Slave SQL: Error 'Duplicate entry");
+call mtr.add_suppression("Slave: Duplicate entry");
+include/stop_slave.inc
+SET GLOBAL duckdb_apply_track_position= ON;
+SET GLOBAL duckdb_apply_group_size= 1000;
+SET GLOBAL duckdb_apply_group_ms= 60000;
+include/start_slave.inc
+connection master;
+CREATE DATABASE g CHARACTER SET utf8mb4;
+CREATE TABLE g.t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE g.c (a INT, b VARCHAR(10), v INT, PRIMARY KEY (a,b)) ENGINE=InnoDB;
+connection slave;
+ALTER TABLE g.t ENGINE=DuckDB;
+ALTER TABLE g.c ENGINE=DuckDB;
+# Duplicate behind a backlog of 10 transactions
+include/stop_slave.inc
+INSERT INTO g.t VALUES (15, 150);
+connection master;
+INSERT INTO g.t VALUES (15, 15);
+INSERT INTO g.t VALUES (16, 16);
+INSERT INTO g.c VALUES (1, 'x', 1);
+connection slave;
+START SLAVE;
+include/wait_for_slave_sql_error.inc [errno=1062]
+SELECT * FROM g.t ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+7	7
+8	8
+9	9
+10	10
+15	150
+stopped_before_duplicate
+1
+include/stop_slave_io.inc
+DELETE FROM g.t WHERE id= 15;
+SET GLOBAL duckdb_apply_group_ms= 100;
+include/start_slave.inc
+connection master;
+connection slave;
+SELECT * FROM g.t WHERE id > 10 ORDER BY id;
+id	v
+15	15
+16	16
+SELECT * FROM g.c ORDER BY a, b;
+a	b	v
+1	x	1
+# Composite key duplicate inside a pending group
+include/stop_slave.inc
+SET GLOBAL duckdb_apply_group_ms= 60000;
+INSERT INTO g.c VALUES (2, 'y', 200);
+connection master;
+INSERT INTO g.c VALUES (1, 'y', 1);
+INSERT INTO g.c VALUES (2, 'y', 2);
+connection slave;
+START SLAVE;
+include/wait_for_slave_sql_error.inc [errno=1062]
+SELECT * FROM g.c ORDER BY a, b;
+a	b	v
+1	x	1
+1	y	1
+2	y	200
+include/stop_slave_io.inc
+DELETE FROM g.c WHERE a= 2;
+SET GLOBAL duckdb_apply_group_ms= 100;
+include/start_slave.inc
+connection master;
+connection slave;
+SELECT * FROM g.c ORDER BY a, b;
+a	b	v
+1	x	1
+1	y	1
+2	y	2
+# Duplicate arriving while the replica is idle
+connection slave;
+INSERT INTO g.t VALUES (25, 250);
+connection master;
+INSERT INTO g.t VALUES (21, 21);
+connection slave;
+connection master;
+INSERT INTO g.t VALUES (25, 25);
+connection slave;
+include/wait_for_slave_sql_error.inc [errno=1062]
+include/stop_slave_io.inc
+DELETE FROM g.t WHERE id= 25;
+include/start_slave.inc
+connection master;
+connection slave;
+SELECT * FROM g.t WHERE id > 20 ORDER BY id;
+id	v
+21	21
+25	25
+# STOP SLAVE commits a pending group
+SET GLOBAL duckdb_apply_group_ms= 60000;
+include/stop_slave.inc
+include/start_slave.inc
+connection master;
+connection slave;
+include/stop_slave.inc
+SELECT COUNT(*) FROM g.t WHERE id BETWEEN 30 AND 35;
+COUNT(*)
+6
+include/start_slave.inc
+NOT FOUND /grouped applied transaction\(s\) were discarded/ in mysqld.2.err
+connection master;
+DROP DATABASE g;
+connection slave;
+include/stop_slave.inc
+SET GLOBAL duckdb_apply_group_size= 1;
+SET GLOBAL duckdb_apply_track_position= OFF;
+SET GLOBAL duckdb_apply_group_ms= 200;
+include/start_slave.inc
+include/rpl_end.inc

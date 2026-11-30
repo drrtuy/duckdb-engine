@@ -1,0 +1,112 @@
+--source ../include/have_duckdb.inc
+
+#
+# A multi-row INSERT that fails on a duplicate key in an explicit
+# transaction must not leave any of its rows behind, as in InnoDB. Earlier
+# statements of the transaction stay. When the rows were already written by
+# SQL and cannot be removed, the transaction cannot be committed.
+#
+
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO s VALUES (6000, 0);
+
+--echo # buffered rows are undone
+BEGIN;
+INSERT INTO s VALUES (1, 1);
+--error ER_DUP_ENTRY
+INSERT INTO s VALUES (7001, 1), (6000, 2);
+INSERT INTO s VALUES (2, 2);
+COMMIT;
+SELECT * FROM s ORDER BY id;
+
+--echo # a single failing row writes nothing
+BEGIN;
+INSERT INTO s VALUES (3, 3);
+--error ER_DUP_ENTRY
+INSERT INTO s VALUES (6000, 3);
+INSERT INTO s VALUES (4, 4);
+COMMIT;
+SELECT * FROM s ORDER BY id;
+
+--echo # rows written by SQL: the transaction is refused at COMMIT
+SET GLOBAL duckdb_dml_in_batch= OFF;
+connect (c2, localhost, root,,);
+BEGIN;
+INSERT INTO s VALUES (10, 1);
+--error ER_DUP_ENTRY
+INSERT INTO s VALUES (7002, 1), (6000, 2);
+--error ER_GET_ERRMSG
+INSERT INTO s VALUES (11, 2);
+--error ER_GET_ERRMSG
+COMMIT;
+ROLLBACK;
+disconnect c2;
+connection default;
+SET GLOBAL duckdb_dml_in_batch= ON;
+SELECT * FROM s ORDER BY id;
+DROP TABLE s;
+
+--echo # a failed read-only statement does not use the counters of an earlier one
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO i VALUES (1);
+INSERT INTO d VALUES (1);
+BEGIN;
+--error ER_DUP_ENTRY
+INSERT INTO i SELECT id FROM d;
+INSERT INTO d VALUES (2);
+COMMIT;
+SELECT * FROM d ORDER BY id;
+DROP TABLE d, i;
+
+--echo # under LOCK TABLES every statement takes its own mark
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1);
+SET autocommit= 0;
+LOCK TABLES t WRITE;
+UPDATE t SET id= 101 WHERE id= 1;
+INSERT INTO t VALUES (500, 5);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (101, 0);
+COMMIT;
+UNLOCK TABLES;
+SET autocommit= 1;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+
+--echo # rows that already left the appender cannot be undone
+CREATE TABLE b (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE g (id INT PRIMARY KEY) ENGINE=InnoDB;
+SET @saved_iterations= @@max_recursive_iterations;
+SET max_recursive_iterations= 1000000;
+INSERT INTO g WITH RECURSIVE r (n) AS
+  (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 103000)
+  SELECT n FROM r;
+SET max_recursive_iterations= @saved_iterations;
+BEGIN;
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO b SELECT id, IF(id = 102500, 'x', id) FROM g ORDER BY id;
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT COUNT(*) FROM b;
+DROP TABLE b, g;
+
+--echo # in-place changes by key cannot be undone
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO u VALUES (1, 1);
+BEGIN;
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO u VALUES (1, 0), (2, 2), (3, 'x') ON DUPLICATE KEY UPDATE v= v + 10;
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM u ORDER BY id;
+
+--echo # a failed UPDATE that changed rows cannot be undone
+INSERT INTO u VALUES (2, 2), (3, 2147483647);
+BEGIN;
+--error ER_WARN_DATA_OUT_OF_RANGE
+UPDATE u SET v= v + 1 ORDER BY id;
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM u ORDER BY id;
+DROP TABLE u;
