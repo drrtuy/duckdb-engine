@@ -1,0 +1,48 @@
+--source ../include/have_duckdb.inc
+
+#
+# UPDATE/DELETE with ORDER BY or LIMIT were forwarded verbatim to DuckDB,
+# which has no such syntax, and failed with a parser error. They must take
+# the row-by-row path and give the same rows as InnoDB.
+#
+
+--let $batch_saved= `SELECT @@global.duckdb_dml_in_batch`
+
+--let $run= 0
+while ($run < 3)
+{
+  --let $engine= DuckDB
+  --let $batch= OFF
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  if ($run == 2)
+  {
+    --let $batch= ON
+  }
+  --echo # engine $engine, dml_in_batch $batch
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  connect (c1, localhost, root,,);
+  eval CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=$engine;
+  INSERT INTO t1 VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6);
+  --enable_info
+  UPDATE t1 SET v=v+10 ORDER BY id LIMIT 2;
+  UPDATE t1 SET v=v+100 WHERE v < 10 ORDER BY id DESC LIMIT 1;
+  SELECT * FROM t1 ORDER BY id;
+  DELETE FROM t1 ORDER BY id DESC LIMIT 2;
+  DELETE FROM t1 WHERE v > 10 LIMIT 1;
+  --disable_info
+  SELECT * FROM t1 ORDER BY id;
+  BEGIN;
+  UPDATE t1 SET v=0 ORDER BY v DESC LIMIT 1;
+  DELETE FROM t1 ORDER BY id LIMIT 1;
+  COMMIT;
+  SELECT * FROM t1 ORDER BY id;
+  DROP TABLE t1;
+  disconnect c1;
+  connection default;
+  --inc $run
+}
+
+eval SET GLOBAL duckdb_dml_in_batch= $batch_saved;

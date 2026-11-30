@@ -77,6 +77,8 @@ public:
   };
   alignas(16) std::atomic<Autoinc_range> autoinc_range{{0, 0}};
   mysql_mutex_t autoinc_refill_mutex;
+  std::atomic<ulonglong> est_rows{0};
+  std::atomic<ulonglong> est_time_us{0};
   Duckdb_share();
   ~Duckdb_share()
   {
@@ -111,10 +113,7 @@ public:
             HA_CAN_DIRECT_UPDATE_AND_DELETE);
   }
 
-  ulong index_flags(uint inx, uint part, bool all_parts) const override
-  {
-    return 0;
-  }
+  ulong index_flags(uint inx, uint part, bool all_parts) const override;
 
   uint max_supported_record_length() const override
   {
@@ -127,18 +126,33 @@ public:
 
   uint max_supported_key_length() const override { return 10240; }
 
+  uint max_supported_key_part_length() const override { return 3072; }
+
   IO_AND_CPU_COST scan_time() override
   {
     IO_AND_CPU_COST cost;
     cost.io= (double) (stats.records + stats.deleted) * DISK_READ_COST;
-    cost.cpu= 0;
+    cost.cpu= DUCKDB_QUERY_COST +
+              (double) (share ? share->est_rows.load() : 0) * DUCKDB_ROW_COST;
     return cost;
   }
 
-  IO_AND_CPU_COST keyread_time(uint, ulong, ha_rows, ulonglong) override
+  IO_AND_CPU_COST keyread_time(uint index, ulong ranges, ha_rows rows,
+                               ulonglong) override
   {
-    return {DBL_MAX, DBL_MAX};
+    if (!(index_flags(index, 0, true) & HA_READ_NEXT))
+      return {DBL_MAX, DBL_MAX};
+    return {0, (double) ranges * DUCKDB_QUERY_COST +
+                   (double) rows * DUCKDB_ROW_COST};
   }
+
+  IO_AND_CPU_COST rnd_pos_time(ha_rows rows) override
+  {
+    return {0, (double) rows * DUCKDB_ROW_COST};
+  }
+
+  static constexpr double DUCKDB_QUERY_COST= 0.3;
+  static constexpr double DUCKDB_ROW_COST= 0.0005;
 
   /* Methods implemented in ha_duckdb.cc */
   int open(const char *name, int mode, uint test_if_locked) override;
@@ -151,9 +165,14 @@ public:
   int update_row(const uchar *old_data, const uchar *new_data) override;
   int delete_row(const uchar *buf) override;
 
+  int index_init(uint idx, bool sorted) override;
+  int index_end() override;
   int index_read_map(uchar *buf, const uchar *key, key_part_map keypart_map,
                      enum ha_rkey_function find_flag) override;
   int index_next(uchar *buf) override;
+  int read_range_first(const key_range *start_key, const key_range *end_key,
+                       bool eq_range, bool sorted) override;
+  int read_range_next() override;
   int index_prev(uchar *buf) override;
   int index_first(uchar *buf) override;
   int index_last(uchar *buf) override;
@@ -207,6 +226,22 @@ private:
   long long m_cur_rowid= 0;
   int start_scan();
   void build_before_image_where();
+  int prepare_read();
+  void refresh_row_estimate();
+  int fetch_row(uchar *buf);
+  void store_chunk_row(uchar *buf, duckdb::DataChunk &chunk,
+                       DuckdbChunkReader &reader, size_t row, bool rowid);
+  bool key_part_pushable(const KEY_PART_INFO *kp) const;
+  int run_key_query(const std::string &where, bool order);
+  int key_lookup(const uchar *key, key_part_map keypart_map,
+                 enum ha_rkey_function find_flag, const key_range *end_key,
+                 bool order);
+  int next_in_key_range(uchar *buf);
+  bool key_row_in_range();
+  std::vector<uchar> m_lo_key;
+  uint m_lo_len= 0;
+  enum ha_rkey_function m_lo_flag= HA_READ_KEY_EXACT;
+  bool m_idx_reading= false;
   MY_BITMAP m_blob_map;
   bool m_first_write{true};
 };

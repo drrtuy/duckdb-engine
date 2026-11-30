@@ -172,7 +172,8 @@ id	val
 SELECT d.id, i.c2
 FROM t_duck d
 JOIN t_versioned FOR SYSTEM_TIME ALL AS i ON d.id=i.c1;
-ERROR HY000: Storage engine DUCKDB of the table `cross_engine_join`.`t_duck` doesn't have this option
+id	c2
+1	0
 
 # (13) Invisible columns in window specifications use MariaDB fallback
 

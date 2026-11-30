@@ -376,6 +376,12 @@ bool thd_is_row_injection(THD *thd)
   return thd->lex->is_stmt_row_injection();
 }
 
+bool thd_dml_has_order_or_limit(THD *thd)
+{
+  SELECT_LEX *sl= thd->lex->first_select_lex();
+  return sl->order_list.elements || sl->limit_params.explicit_limit;
+}
+
 bool reject_xa_if_active(THD *thd)
 {
   if (!thd->transaction->xid_state.is_explicit_XA())

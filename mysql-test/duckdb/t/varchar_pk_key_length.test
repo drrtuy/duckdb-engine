@@ -1,0 +1,25 @@
+--source ../include/have_duckdb.inc
+
+#
+# A VARCHAR(64) utf8mb4 primary key needs 256 bytes. The engine reported the
+# handler default of 255 bytes per key part, so CREATE TABLE failed with
+# ER_TOO_LONG_KEY although InnoDB accepts the same table.
+#
+
+CREATE TABLE t1 (id VARCHAR(64) PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t1 VALUES (REPEAT('a', 64), 1), ('b', 2);
+SELECT LENGTH(id), v FROM t1 ORDER BY v;
+
+CREATE TABLE t2 (a VARCHAR(200), b VARCHAR(200), v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t2 VALUES (REPEAT('x', 200), REPEAT('y', 200), 1);
+SELECT LENGTH(a), LENGTH(b), v FROM t2;
+
+CREATE TABLE t3 (id VARCHAR(768) PRIMARY KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+SHOW CREATE TABLE t3;
+
+--error ER_TOO_LONG_KEY
+CREATE TABLE t4 (id VARCHAR(769) PRIMARY KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+--error ER_TOO_LONG_KEY
+CREATE TABLE t4 (id VARCHAR(769) PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+DROP TABLE t1, t2, t3;

@@ -340,4 +340,6 @@ void thd_applier_gtid(THD *thd, uint32 *domain, ulonglong *server,
 /** Return true when THD applies row events (replication or BINLOG). */
 bool thd_is_row_injection(THD *thd);
 
+bool thd_dml_has_order_or_limit(THD *thd);
+
 } // namespace myduck
