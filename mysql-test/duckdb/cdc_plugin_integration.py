@@ -9,7 +9,7 @@ import traceback
 
 
 ROOT = Path(tempfile.mkdtemp(prefix='cdc-plugin-', dir='/tmp'))
-PLUGIN = Path('/git/duckdb-engine/build/ha_duckdb.so')
+PLUGIN = Path(os.environ.get('CDC_TEST_PLUGIN', Path(__file__).resolve().parents[2] / 'build' / 'ha_duckdb.so'))
 TLS = Path('/usr/share/mariadb/mariadb-test/std_data')
 PASSWORD = 'cdc_isolated_test_42'
 SERVERS = {}
