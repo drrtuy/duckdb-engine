@@ -393,7 +393,7 @@ GuardedQuackServer::Dispatch(duckdb::MemoryStream &body,
     LoginContext login;
     login.peer= peer;
     LoginScope scope(login, body);
-    return HandleMessage(body);
+    return HandleMessage(body, peer);
   }
 
   /* Any other message: only for a session we admitted, from its peer */
@@ -401,7 +401,7 @@ GuardedQuackServer::Dispatch(duckdb::MemoryStream &body,
   if (!guard->Sessions().Find(header.connection_id, entry) ||
       entry.peer_ip != peer)
     return duckdb::make_uniq<ErrorResponse>(BAD_SESSION);
-  auto response= HandleMessage(body);
+  auto response= HandleMessage(body, peer);
   /* Only errors that cannot tell about objects the client may not see reach
      it as they are: the gates' own answers, and execution errors, which
      only happen once access was granted. Binder, catalog, I/O, extension

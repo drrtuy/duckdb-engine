@@ -101,4 +101,6 @@ IF(TARGET duckdb)
   )
 ENDIF()
 
+SET(CPACK_DEBIAN_PACKAGE_RECOMMENDS "tzdata")
+
 include(CPack)
