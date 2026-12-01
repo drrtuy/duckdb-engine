@@ -3,6 +3,7 @@ Architecture: amd64 arm64
 Depends: mariadb-server (= ${server:Version}),
          ${misc:Depends},
          ${shlibs:Depends}
+Recommends: tzdata
 Description: MariaDB DuckDB storage engine
  The MariaDB DuckDB storage engine embeds DuckDB as a pluggable storage
  engine, enabling fast analytical (OLAP) query processing directly
