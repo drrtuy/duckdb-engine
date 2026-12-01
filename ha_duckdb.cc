@@ -1919,7 +1919,7 @@ extern Plugin_function plugin_descriptor_function_quack_bridge_test;
   , {MariaDB_FUNCTION_PLUGIN, &plugin_descriptor_function_##SYM, NAME,        \
      "MariaDB Foundation", DESC, PLUGIN_LICENSE_GPL, NULL, NULL,             \
      PLUGIN_HEX_VERSION, NULL, NULL, PLUGIN_VERSION,                          \
-     MariaDB_PLUGIN_MATURITY_GAMMA}
+     MariaDB_PLUGIN_MATURITY_STABLE}
 
 DUCKDB_WRAPPER_FUNCTIONS(DUCKDB_DECLARE_FN)
 
@@ -1937,7 +1937,7 @@ maria_declare_plugin(duckdb)
     duckdb_status_variables,       /* status variables */
     duckdb_system_variables,       /* system variables */
     PLUGIN_VERSION,                /* string version */
-    MariaDB_PLUGIN_MATURITY_GAMMA  /* maturity */
+    MariaDB_PLUGIN_MATURITY_STABLE /* maturity */
 },
 {
     MariaDB_FUNCTION_PLUGIN,
@@ -1952,7 +1952,7 @@ maria_declare_plugin(duckdb)
     NULL,                          /* status variables */
     NULL,                          /* system variables */
     PLUGIN_VERSION,                /* string version */
-    MariaDB_PLUGIN_MATURITY_GAMMA  /* maturity */
+    MariaDB_PLUGIN_MATURITY_STABLE /* maturity */
 },
 {
     MariaDB_FUNCTION_PLUGIN,
@@ -1967,7 +1967,7 @@ maria_declare_plugin(duckdb)
     NULL,                          /* status variables */
     NULL,                          /* system variables */
     "1.0",                         /* string version */
-    MariaDB_PLUGIN_MATURITY_GAMMA  /* maturity */
+    MariaDB_PLUGIN_MATURITY_STABLE /* maturity */
 }
 DUCKDB_WRAPPER_FUNCTIONS(DUCKDB_FN_ENTRY)
 maria_declare_plugin_end;
