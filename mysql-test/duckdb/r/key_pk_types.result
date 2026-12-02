@@ -1,0 +1,903 @@
+#
+# Handler reads by primary keys of every column type the DuckDB
+# handler can push: the same statements run on InnoDB and on DuckDB
+# and must give the same rows. @v:=1 keeps SELECTs out of the DuckDB
+# pushdown so they use the handler key reads.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE ii (a INT NOT NULL, b BIGINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=InnoDB;
+INSERT INTO ii SELECT seq % 50, IF(seq % 3 = 0, 18446744073709551615 - seq, seq), seq FROM seq_1_to_2000;
+CREATE TABLE iv (a INT NOT NULL, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL, v INT, PRIMARY KEY (a, s)) ENGINE=InnoDB;
+INSERT INTO iv SELECT seq % 7, CONCAT(ELT(1 + seq % 6, 'ab', 'Bb', 'Äc', 'ss', 'ße', 'x '), seq), seq FROM seq_1_to_420 WHERE seq % 30 < 5;
+CREATE TABLE vc (k VARCHAR(20) COLLATE utf8mb4_general_ci NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO vc VALUES ('abc',1),('ABD',2),('abe ',3),('Äbf',4),('x',5),('y',6),('',7),('ss',8),('ß',9),('😀',10),('O''Neil',11);
+CREATE TABLE vu (k VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO vu VALUES ('abc',1),('ABD',2),('abe ',3),('Äbf',4),('x',5),('y',6),('',7),('ss',8),('ße',9),('Ａ',10),('æ',11);
+CREATE TABLE vb (k VARCHAR(20) COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO vb VALUES ('a',1),('a\t',2),('A',3),('b',4),('ab',5),('a!',6),('Ä',7),('',8);
+CREATE TABLE vn (k VARCHAR(20) COLLATE utf8mb4_nopad_bin NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO vn VALUES ('a',1),('a ',2),('A',3),('b',4);
+CREATE TABLE ch (k CHAR(10) COLLATE utf8mb4_unicode_ci NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO ch VALUES ('abc',1),('ABD',2),('x',3),('Ä',4);
+CREATE TABLE vbin (k VARBINARY(10) NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO vbin VALUES (0x00,1),(0x0001,2),(0x61,3),(0x41,4),(0xff00,5),('',6);
+CREATE TABLE bin (k BINARY(4) NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO bin VALUES (0x01,1),(0x0102,2),(0x61626364,3),(0x41,4);
+CREATE TABLE dt (d DATE NOT NULL, t DATETIME(6) NOT NULL, v INT, PRIMARY KEY (d, t)) ENGINE=InnoDB;
+INSERT INTO dt SELECT '2020-01-01' + INTERVAL (seq % 40) DAY, '2020-01-01 10:00:00' + INTERVAL (seq * 1777) SECOND + INTERVAL seq MICROSECOND, seq FROM seq_1_to_500;
+INSERT INTO dt VALUES ('1000-01-01','1000-01-01 00:00:00',-1),('9999-12-31','9999-12-31 23:59:59.999999',-2);
+CREATE TABLE dc (k DECIMAL(12,3) NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO dc SELECT (CAST(seq AS SIGNED) - 250) * 1.125, seq FROM seq_1_to_500;
+CREATE TABLE dcw (k DECIMAL(38,10) NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO dcw VALUES (1234567890123456789012345678.0123456789,1),(-0.0000000001,2),(0,3);
+CREATE TABLE yr (k YEAR NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO yr SELECT 1901 + seq, seq FROM seq_0_to_200;
+CREATE TABLE en (k ENUM('x','b','a') NOT NULL, t TIME NOT NULL, v INT, PRIMARY KEY (k, t)) ENGINE=InnoDB;
+INSERT INTO en VALUES ('a','10:00:00',1),('b','-01:00:00',2),('x','25:00:00',3),('a','00:00:01',4);
+USE key_d;
+CREATE TABLE ii (a INT NOT NULL, b BIGINT UNSIGNED NOT NULL, v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO ii SELECT seq % 50, IF(seq % 3 = 0, 18446744073709551615 - seq, seq), seq FROM seq_1_to_2000;
+CREATE TABLE iv (a INT NOT NULL, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL, v INT, PRIMARY KEY (a, s)) ENGINE=DuckDB;
+INSERT INTO iv SELECT seq % 7, CONCAT(ELT(1 + seq % 6, 'ab', 'Bb', 'Äc', 'ss', 'ße', 'x '), seq), seq FROM seq_1_to_420 WHERE seq % 30 < 5;
+CREATE TABLE vc (k VARCHAR(20) COLLATE utf8mb4_general_ci NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO vc VALUES ('abc',1),('ABD',2),('abe ',3),('Äbf',4),('x',5),('y',6),('',7),('ss',8),('ß',9),('😀',10),('O''Neil',11);
+CREATE TABLE vu (k VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO vu VALUES ('abc',1),('ABD',2),('abe ',3),('Äbf',4),('x',5),('y',6),('',7),('ss',8),('ße',9),('Ａ',10),('æ',11);
+CREATE TABLE vb (k VARCHAR(20) COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO vb VALUES ('a',1),('a\t',2),('A',3),('b',4),('ab',5),('a!',6),('Ä',7),('',8);
+CREATE TABLE vn (k VARCHAR(20) COLLATE utf8mb4_nopad_bin NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO vn VALUES ('a',1),('a ',2),('A',3),('b',4);
+CREATE TABLE ch (k CHAR(10) COLLATE utf8mb4_unicode_ci NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO ch VALUES ('abc',1),('ABD',2),('x',3),('Ä',4);
+CREATE TABLE vbin (k VARBINARY(10) NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO vbin VALUES (0x00,1),(0x0001,2),(0x61,3),(0x41,4),(0xff00,5),('',6);
+CREATE TABLE bin (k BINARY(4) NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO bin VALUES (0x01,1),(0x0102,2),(0x61626364,3),(0x41,4);
+CREATE TABLE dt (d DATE NOT NULL, t DATETIME(6) NOT NULL, v INT, PRIMARY KEY (d, t)) ENGINE=DuckDB;
+INSERT INTO dt SELECT '2020-01-01' + INTERVAL (seq % 40) DAY, '2020-01-01 10:00:00' + INTERVAL (seq * 1777) SECOND + INTERVAL seq MICROSECOND, seq FROM seq_1_to_500;
+INSERT INTO dt VALUES ('1000-01-01','1000-01-01 00:00:00',-1),('9999-12-31','9999-12-31 23:59:59.999999',-2);
+CREATE TABLE dc (k DECIMAL(12,3) NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO dc SELECT (CAST(seq AS SIGNED) - 250) * 1.125, seq FROM seq_1_to_500;
+CREATE TABLE dcw (k DECIMAL(38,10) NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO dcw VALUES (1234567890123456789012345678.0123456789,1),(-0.0000000001,2),(0,3);
+CREATE TABLE yr (k YEAR NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO yr SELECT 1901 + seq, seq FROM seq_0_to_200;
+CREATE TABLE en (k ENUM('x','b','a') NOT NULL, t TIME NOT NULL, v INT, PRIMARY KEY (k, t)) ENGINE=DuckDB;
+INSERT INTO en VALUES ('a','10:00:00',1),('b','-01:00:00',2),('x','25:00:00',3),('a','00:00:01',4);
+# ===== InnoDB =====
+USE key_i;
+# composite (INT, BIGINT UNSIGNED)
+SELECT @v:=1, a, b, v FROM ii WHERE a = 7 AND b = 7;
+@v:=1	a	b	v
+1	7	7	7
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a = 7;
+@v:=1	COUNT(*)	SUM(v)
+1	40	39280
+SELECT @v:=1, a, b, v FROM ii WHERE a = 7 AND b > 1000 ORDER BY b;
+@v:=1	a	b	v
+1	7	1007	1007
+1	7	1057	1057
+1	7	1157	1157
+1	7	1207	1207
+1	7	1307	1307
+1	7	1357	1357
+1	7	1457	1457
+1	7	1507	1507
+1	7	1607	1607
+1	7	1657	1657
+1	7	1757	1757
+1	7	1807	1807
+1	7	1907	1907
+1	7	1957	1957
+1	7	18446744073709549758	1857
+1	7	18446744073709549908	1707
+1	7	18446744073709550058	1557
+1	7	18446744073709550208	1407
+1	7	18446744073709550358	1257
+1	7	18446744073709550508	1107
+1	7	18446744073709550658	957
+1	7	18446744073709550808	807
+1	7	18446744073709550958	657
+1	7	18446744073709551108	507
+1	7	18446744073709551258	357
+1	7	18446744073709551408	207
+1	7	18446744073709551558	57
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a BETWEEN 3 AND 5;
+@v:=1	COUNT(*)	SUM(v)
+1	120	117480
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE (a, b) > (48, 1900);
+@v:=1	COUNT(*)	SUM(v)
+1	55	57230
+SELECT @v:=1, a, b FROM ii WHERE a IN (1, 2) AND b IN (51, 52, 1952) ORDER BY a, b;
+@v:=1	a	b
+1	2	52
+1	2	1952
+SELECT @v:=1, a, b FROM ii WHERE a = 3 AND b BETWEEN 100 AND 18446744073709550000 ORDER BY b;
+@v:=1	a	b
+1	3	103
+1	3	203
+1	3	253
+1	3	353
+1	3	403
+1	3	503
+1	3	553
+1	3	653
+1	3	703
+1	3	803
+1	3	853
+1	3	953
+1	3	1003
+1	3	1103
+1	3	1153
+1	3	1253
+1	3	1303
+1	3	1403
+1	3	1453
+1	3	1553
+1	3	1603
+1	3	1703
+1	3	1753
+1	3	1853
+1	3	1903
+1	3	18446744073709549662
+1	3	18446744073709549812
+1	3	18446744073709549962
+# composite (INT, VARCHAR uca1400_ai_ci)
+SELECT @v:=1, a, s, v FROM iv WHERE a = 3 AND s = 'SS3';
+@v:=1	a	s	v
+1	3	ss3	3
+SELECT @v:=1, a, s, v FROM iv WHERE a = 3 AND s = 'BB31';
+@v:=1	a	s	v
+1	3	Bb31	31
+SELECT @v:=1, a, s, v FROM iv WHERE a = 3 ORDER BY v;
+@v:=1	a	s	v
+1	3	ss3	3
+1	3	Bb31	31
+1	3	ße94	94
+1	3	Äc122	122
+1	3	ab150	150
+1	3	ss213	213
+1	3	Bb241	241
+1	3	ße304	304
+1	3	Äc332	332
+1	3	ab360	360
+SELECT @v:=1, a, s FROM iv WHERE a = 2 AND s > 'ab' ORDER BY v;
+@v:=1	a	s
+1	2	ab30
+1	2	ss93
+1	2	Bb121
+1	2	ße184
+1	2	ab240
+1	2	ss303
+1	2	Bb331
+1	2	ße394
+SELECT @v:=1, a, s FROM iv WHERE a IN (1, 4) AND s IN ('BB1', 'SSE4', 'ß2', 'x 3', 'äC8', 'ss4') ORDER BY v;
+@v:=1	a	s
+1	1	Bb1
+SELECT @v:=1, COUNT(*) FROM iv WHERE s = 'SS3';
+@v:=1	COUNT(*)
+1	1
+# VARCHAR utf8mb4_general_ci
+SELECT @v:=1, k, v FROM vc WHERE k = 'ABC';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM vc WHERE k = 'abe';
+@v:=1	k	v
+1	abe 	3
+SELECT @v:=1, k FROM vc WHERE k = 'äbf';
+@v:=1	k
+SELECT @v:=1, k, v FROM vc WHERE k > 'abd' ORDER BY v;
+@v:=1	k	v
+1	abe 	3
+1	Äbf	4
+1	x	5
+1	y	6
+1	ss	8
+1	ß	9
+1	😀	10
+1	O'Neil	11
+SELECT @v:=1, k, v FROM vc WHERE k IN ('x', 'Y', '', 's', '😁') ORDER BY v;
+@v:=1	k	v
+1	x	5
+1	y	6
+1		7
+SELECT @v:=1, k FROM vc WHERE k = 'o''neil';
+@v:=1	k
+1	O'Neil
+SELECT @v:=1, k, v FROM vc WHERE k BETWEEN 'ab' AND 'abe' ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	ABD	2
+1	abe 	3
+SELECT @v:=1, k, v FROM vc WHERE k < 'b' ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	ABD	2
+1	abe 	3
+1	Äbf	4
+1		7
+1	ß	9
+# VARCHAR utf8mb4_uca1400_ai_ci
+SELECT @v:=1, k, v FROM vu WHERE k = 'ABC';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM vu WHERE k = 'abe';
+@v:=1	k	v
+1	abe 	3
+SELECT @v:=1, k FROM vu WHERE k = 'SS';
+@v:=1	k
+1	ss
+SELECT @v:=1, k FROM vu WHERE k = 'a';
+@v:=1	k
+SELECT @v:=1, k FROM vu WHERE k = 'ae';
+@v:=1	k
+SELECT @v:=1, k FROM vu WHERE k = 'ssE';
+@v:=1	k
+SELECT @v:=1, k, v FROM vu WHERE k >= 'Ab' AND k < 'b' ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	ABD	2
+1	abe 	3
+1	ße	9
+SELECT @v:=1, k, v FROM vu WHERE k IN ('X', 'sse', 'A', 'AE') ORDER BY v;
+@v:=1	k	v
+1	x	5
+# VARCHAR utf8mb4_bin (PAD SPACE)
+SELECT @v:=1, HEX(k), v FROM vb WHERE k = 'a';
+@v:=1	HEX(k)	v
+1	61	1
+SELECT @v:=1, HEX(k), v FROM vb WHERE k = 'a  ';
+@v:=1	HEX(k)	v
+1	61	1
+SELECT @v:=1, HEX(k), v FROM vb WHERE k > 'a' ORDER BY v;
+@v:=1	HEX(k)	v
+1	62	4
+1	6162	5
+1	6121	6
+1	C383E2809E	7
+SELECT @v:=1, HEX(k), v FROM vb WHERE k IN ('A', 'b', '') ORDER BY v;
+@v:=1	HEX(k)	v
+1	41	3
+1	62	4
+1		8
+SELECT @v:=1, HEX(k), v FROM vb WHERE k BETWEEN 'a' AND 'ab' ORDER BY v;
+@v:=1	HEX(k)	v
+1	61	1
+1	6162	5
+1	6121	6
+# VARCHAR utf8mb4_nopad_bin
+SELECT @v:=1, HEX(k), v FROM vn WHERE k = 'a';
+@v:=1	HEX(k)	v
+1	61	1
+SELECT @v:=1, HEX(k), v FROM vn WHERE k = 'a ';
+@v:=1	HEX(k)	v
+1	6120	2
+SELECT @v:=1, HEX(k), v FROM vn WHERE k >= 'a' ORDER BY v;
+@v:=1	HEX(k)	v
+1	61	1
+1	6120	2
+1	62	4
+# CHAR utf8mb4_unicode_ci
+SELECT @v:=1, k, v FROM ch WHERE k = 'ABC';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM ch WHERE k = 'abc  ';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM ch WHERE k > 'abd' ORDER BY v;
+@v:=1	k	v
+1	x	3
+SELECT @v:=1, k, v FROM ch WHERE k IN ('a', 'X', 'abd') ORDER BY v;
+@v:=1	k	v
+1	ABD	2
+1	x	3
+# VARBINARY and BINARY
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k = 0x00;
+@v:=1	HEX(k)	v
+1	00	1
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k = '';
+@v:=1	HEX(k)	v
+1		6
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k > 0x00 ORDER BY v;
+@v:=1	HEX(k)	v
+1	0001	2
+1	61	3
+1	41	4
+1	FF00	5
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k IN (0x61, 0x0001, 0xff) ORDER BY v;
+@v:=1	HEX(k)	v
+1	0001	2
+1	61	3
+SELECT @v:=1, HEX(k), v FROM bin WHERE k = 0x01;
+@v:=1	HEX(k)	v
+SELECT @v:=1, HEX(k), v FROM bin WHERE k = 0x01000000;
+@v:=1	HEX(k)	v
+1	01000000	1
+SELECT @v:=1, HEX(k), v FROM bin WHERE k > 0x0101 ORDER BY v;
+@v:=1	HEX(k)	v
+1	01020000	2
+1	61626364	3
+1	41000000	4
+SELECT @v:=1, HEX(k), v FROM bin WHERE k IN (0x61626364, 0x41) ORDER BY v;
+@v:=1	HEX(k)	v
+1	61626364	3
+# DATE, DATETIME(6)
+SELECT @v:=1, d, t, v FROM dt WHERE d = '2020-01-05' AND t = '2020-01-01 10:59:14.000002';
+@v:=1	d	t	v
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt WHERE d = '2020-01-05';
+@v:=1	COUNT(*)	SUM(v)
+1	13	3172
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt WHERE d BETWEEN '2020-01-03' AND '2020-01-06';
+@v:=1	COUNT(*)	SUM(v)
+1	52	12662
+SELECT @v:=1, d, t FROM dt WHERE d = '2020-01-07' AND t > '2020-01-05' ORDER BY t;
+@v:=1	d	t
+1	2020-01-07	2020-01-05 15:41:02.000206
+1	2020-01-07	2020-01-06 11:25:42.000246
+1	2020-01-07	2020-01-07 07:10:22.000286
+1	2020-01-07	2020-01-08 02:55:02.000326
+1	2020-01-07	2020-01-08 22:39:42.000366
+1	2020-01-07	2020-01-09 18:24:22.000406
+1	2020-01-07	2020-01-10 14:09:02.000446
+1	2020-01-07	2020-01-11 09:53:42.000486
+SELECT @v:=1, v FROM dt WHERE d IN ('1000-01-01', '9999-12-31') ORDER BY v;
+@v:=1	v
+1	-2
+1	-1
+SELECT @v:=1, v FROM dt WHERE d = '9999-12-31' AND t = '9999-12-31 23:59:59.999999';
+@v:=1	v
+1	-2
+SELECT @v:=1, COUNT(*) FROM dt WHERE d = '0000-00-00';
+@v:=1	COUNT(*)
+1	0
+SELECT @v:=1, COUNT(*) FROM dt WHERE d > '2020-02-05';
+@v:=1	COUNT(*)
+1	49
+# DECIMAL
+SELECT @v:=1, k, v FROM dc WHERE k = 1.125;
+@v:=1	k	v
+1	1.125	251
+SELECT @v:=1, k, v FROM dc WHERE k = -281.250;
+@v:=1	k	v
+SELECT @v:=1, COUNT(*), SUM(v) FROM dc WHERE k BETWEEN -10 AND 10.5;
+@v:=1	COUNT(*)	SUM(v)
+1	18	4509
+SELECT @v:=1, k FROM dc WHERE k IN (0, 2.25, 3.3) ORDER BY k;
+@v:=1	k
+1	0.000
+1	2.250
+SELECT @v:=1, k FROM dc WHERE k > 279 ORDER BY k;
+@v:=1	k
+1	280.125
+1	281.250
+SELECT @v:=1, k, v FROM dcw WHERE k = 1234567890123456789012345678.0123456789;
+@v:=1	k	v
+1	1234567890123456789012345678.0123456789	1
+SELECT @v:=1, k, v FROM dcw WHERE k = -0.0000000001;
+@v:=1	k	v
+1	-0.0000000001	2
+SELECT @v:=1, k FROM dcw WHERE k < 1 ORDER BY k;
+@v:=1	k
+1	-0.0000000001
+1	0.0000000000
+# YEAR
+SELECT @v:=1, k, v FROM yr WHERE k = 2000;
+@v:=1	k	v
+1	2000	99
+SELECT @v:=1, COUNT(*) FROM yr WHERE k BETWEEN 1950 AND 1960;
+@v:=1	COUNT(*)
+1	11
+SELECT @v:=1, k FROM yr WHERE k IN (1901, 2101, 1999) ORDER BY k;
+@v:=1	k
+1	1901
+1	1999
+1	2101
+# ENUM, TIME (not pushed to DuckDB, filtered in the handler)
+SELECT @v:=1, k, t, v FROM en WHERE k = 'a' AND t = '10:00:00';
+@v:=1	k	t	v
+1	a	10:00:00	1
+SELECT @v:=1, k, v FROM en WHERE k = 'a' ORDER BY t;
+@v:=1	k	v
+1	a	4
+1	a	1
+SELECT @v:=1, v FROM en WHERE t > '01:00:00' ORDER BY v;
+@v:=1	v
+1	1
+1	3
+# DML by key
+UPDATE ii SET v = v + 1 WHERE a = 3 AND b = 3;
+UPDATE ii SET v = -v WHERE a = 4;
+DELETE FROM ii WHERE a = 6 AND b BETWEEN 1 AND 300;
+SELECT COUNT(*), SUM(v), SUM(b) FROM ii;
+COUNT(*)	SUM(v)	SUM(b)
+1996	1922056	12285531553090562043300
+UPDATE vu SET v = v * 10 WHERE k = 'abc';
+DELETE FROM vu WHERE k = 'Y';
+UPDATE vu SET k = 'zz' WHERE k = 'x';
+SELECT @v:=1, k, v FROM vu ORDER BY v, k;
+@v:=1	k	v
+1	ABD	2
+1	abe 	3
+1	Äbf	4
+1	zz	5
+1		7
+1	ss	8
+1	ße	9
+1	abc	10
+1	Ａ	10
+1	æ	11
+UPDATE iv SET v = v + 100 WHERE a = 3 AND s = 'ss3';
+DELETE FROM iv WHERE a = 1 AND s > 'x';
+SELECT @v:=1, COUNT(*), SUM(v) FROM iv;
+@v:=1	COUNT(*)	SUM(v)
+1	70	14310
+UPDATE dt SET v = v + 1000 WHERE d = '2020-01-09';
+DELETE FROM dc WHERE k BETWEEN 1 AND 5;
+UPDATE vb SET v = v + 10 WHERE k = 'a';
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt;
+@v:=1	COUNT(*)	SUM(v)
+1	502	138247
+SELECT @v:=1, COUNT(*), SUM(v) FROM dc;
+@v:=1	COUNT(*)	SUM(v)
+1	496	124240
+SELECT @v:=1, HEX(k), v FROM vb ORDER BY v;
+@v:=1	HEX(k)	v
+1	6109	2
+1	41	3
+1	62	4
+1	6162	5
+1	6121	6
+1	C383E2809E	7
+1		8
+1	61	11
+# prepared statements
+PREPARE s FROM 'SELECT a, s, v, @v:=1 FROM iv WHERE a = ? AND s = ?';
+SET @a = 3, @b = 'BB31';
+EXECUTE s USING @a, @b;
+a	s	v	@v:=1
+3	Bb31	31	1
+SET @a = 1, @b = 'äc8';
+EXECUTE s USING @a, @b;
+a	s	v	@v:=1
+DEALLOCATE PREPARE s;
+# pending writes in a transaction
+BEGIN;
+INSERT INTO iv VALUES (6, 'new', 1);
+UPDATE iv SET v = 77 WHERE a = 6 AND s = 'NEW';
+SELECT @v:=1, a, s, v FROM iv WHERE a = 6 AND s = 'new';
+@v:=1	a	s	v
+1	6	new	77
+DELETE FROM iv WHERE a = 6 AND s = 'new';
+SELECT @v:=1, COUNT(*) FROM iv WHERE a = 6 AND s = 'new';
+@v:=1	COUNT(*)
+1	0
+COMMIT;
+# ===== DuckDB =====
+USE key_d;
+# composite (INT, BIGINT UNSIGNED)
+SELECT @v:=1, a, b, v FROM ii WHERE a = 7 AND b = 7;
+@v:=1	a	b	v
+1	7	7	7
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a = 7;
+@v:=1	COUNT(*)	SUM(v)
+1	40	39280
+SELECT @v:=1, a, b, v FROM ii WHERE a = 7 AND b > 1000 ORDER BY b;
+@v:=1	a	b	v
+1	7	1007	1007
+1	7	1057	1057
+1	7	1157	1157
+1	7	1207	1207
+1	7	1307	1307
+1	7	1357	1357
+1	7	1457	1457
+1	7	1507	1507
+1	7	1607	1607
+1	7	1657	1657
+1	7	1757	1757
+1	7	1807	1807
+1	7	1907	1907
+1	7	1957	1957
+1	7	18446744073709549758	1857
+1	7	18446744073709549908	1707
+1	7	18446744073709550058	1557
+1	7	18446744073709550208	1407
+1	7	18446744073709550358	1257
+1	7	18446744073709550508	1107
+1	7	18446744073709550658	957
+1	7	18446744073709550808	807
+1	7	18446744073709550958	657
+1	7	18446744073709551108	507
+1	7	18446744073709551258	357
+1	7	18446744073709551408	207
+1	7	18446744073709551558	57
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE a BETWEEN 3 AND 5;
+@v:=1	COUNT(*)	SUM(v)
+1	120	117480
+SELECT @v:=1, COUNT(*), SUM(v) FROM ii WHERE (a, b) > (48, 1900);
+@v:=1	COUNT(*)	SUM(v)
+1	55	57230
+SELECT @v:=1, a, b FROM ii WHERE a IN (1, 2) AND b IN (51, 52, 1952) ORDER BY a, b;
+@v:=1	a	b
+1	2	52
+1	2	1952
+SELECT @v:=1, a, b FROM ii WHERE a = 3 AND b BETWEEN 100 AND 18446744073709550000 ORDER BY b;
+@v:=1	a	b
+1	3	103
+1	3	203
+1	3	253
+1	3	353
+1	3	403
+1	3	503
+1	3	553
+1	3	653
+1	3	703
+1	3	803
+1	3	853
+1	3	953
+1	3	1003
+1	3	1103
+1	3	1153
+1	3	1253
+1	3	1303
+1	3	1403
+1	3	1453
+1	3	1553
+1	3	1603
+1	3	1703
+1	3	1753
+1	3	1853
+1	3	1903
+1	3	18446744073709549662
+1	3	18446744073709549812
+1	3	18446744073709549962
+# composite (INT, VARCHAR uca1400_ai_ci)
+SELECT @v:=1, a, s, v FROM iv WHERE a = 3 AND s = 'SS3';
+@v:=1	a	s	v
+1	3	ss3	3
+SELECT @v:=1, a, s, v FROM iv WHERE a = 3 AND s = 'BB31';
+@v:=1	a	s	v
+1	3	Bb31	31
+SELECT @v:=1, a, s, v FROM iv WHERE a = 3 ORDER BY v;
+@v:=1	a	s	v
+1	3	ss3	3
+1	3	Bb31	31
+1	3	ße94	94
+1	3	Äc122	122
+1	3	ab150	150
+1	3	ss213	213
+1	3	Bb241	241
+1	3	ße304	304
+1	3	Äc332	332
+1	3	ab360	360
+SELECT @v:=1, a, s FROM iv WHERE a = 2 AND s > 'ab' ORDER BY v;
+@v:=1	a	s
+1	2	ab30
+1	2	ss93
+1	2	Bb121
+1	2	ße184
+1	2	ab240
+1	2	ss303
+1	2	Bb331
+1	2	ße394
+SELECT @v:=1, a, s FROM iv WHERE a IN (1, 4) AND s IN ('BB1', 'SSE4', 'ß2', 'x 3', 'äC8', 'ss4') ORDER BY v;
+@v:=1	a	s
+1	1	Bb1
+SELECT @v:=1, COUNT(*) FROM iv WHERE s = 'SS3';
+@v:=1	COUNT(*)
+1	1
+# VARCHAR utf8mb4_general_ci
+SELECT @v:=1, k, v FROM vc WHERE k = 'ABC';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM vc WHERE k = 'abe';
+@v:=1	k	v
+1	abe 	3
+SELECT @v:=1, k FROM vc WHERE k = 'äbf';
+@v:=1	k
+SELECT @v:=1, k, v FROM vc WHERE k > 'abd' ORDER BY v;
+@v:=1	k	v
+1	abe 	3
+1	Äbf	4
+1	x	5
+1	y	6
+1	ss	8
+1	ß	9
+1	😀	10
+1	O'Neil	11
+SELECT @v:=1, k, v FROM vc WHERE k IN ('x', 'Y', '', 's', '😁') ORDER BY v;
+@v:=1	k	v
+1	x	5
+1	y	6
+1		7
+SELECT @v:=1, k FROM vc WHERE k = 'o''neil';
+@v:=1	k
+1	O'Neil
+SELECT @v:=1, k, v FROM vc WHERE k BETWEEN 'ab' AND 'abe' ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	ABD	2
+1	abe 	3
+SELECT @v:=1, k, v FROM vc WHERE k < 'b' ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	ABD	2
+1	abe 	3
+1	Äbf	4
+1		7
+1	ß	9
+# VARCHAR utf8mb4_uca1400_ai_ci
+SELECT @v:=1, k, v FROM vu WHERE k = 'ABC';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM vu WHERE k = 'abe';
+@v:=1	k	v
+1	abe 	3
+SELECT @v:=1, k FROM vu WHERE k = 'SS';
+@v:=1	k
+1	ss
+SELECT @v:=1, k FROM vu WHERE k = 'a';
+@v:=1	k
+SELECT @v:=1, k FROM vu WHERE k = 'ae';
+@v:=1	k
+SELECT @v:=1, k FROM vu WHERE k = 'ssE';
+@v:=1	k
+SELECT @v:=1, k, v FROM vu WHERE k >= 'Ab' AND k < 'b' ORDER BY v;
+@v:=1	k	v
+1	abc	1
+1	ABD	2
+1	abe 	3
+1	ße	9
+SELECT @v:=1, k, v FROM vu WHERE k IN ('X', 'sse', 'A', 'AE') ORDER BY v;
+@v:=1	k	v
+1	x	5
+# VARCHAR utf8mb4_bin (PAD SPACE)
+SELECT @v:=1, HEX(k), v FROM vb WHERE k = 'a';
+@v:=1	HEX(k)	v
+1	61	1
+SELECT @v:=1, HEX(k), v FROM vb WHERE k = 'a  ';
+@v:=1	HEX(k)	v
+1	61	1
+SELECT @v:=1, HEX(k), v FROM vb WHERE k > 'a' ORDER BY v;
+@v:=1	HEX(k)	v
+1	62	4
+1	6162	5
+1	6121	6
+1	C383E2809E	7
+SELECT @v:=1, HEX(k), v FROM vb WHERE k IN ('A', 'b', '') ORDER BY v;
+@v:=1	HEX(k)	v
+1	41	3
+1	62	4
+1		8
+SELECT @v:=1, HEX(k), v FROM vb WHERE k BETWEEN 'a' AND 'ab' ORDER BY v;
+@v:=1	HEX(k)	v
+1	61	1
+1	6162	5
+1	6121	6
+# VARCHAR utf8mb4_nopad_bin
+SELECT @v:=1, HEX(k), v FROM vn WHERE k = 'a';
+@v:=1	HEX(k)	v
+1	61	1
+SELECT @v:=1, HEX(k), v FROM vn WHERE k = 'a ';
+@v:=1	HEX(k)	v
+1	6120	2
+SELECT @v:=1, HEX(k), v FROM vn WHERE k >= 'a' ORDER BY v;
+@v:=1	HEX(k)	v
+1	61	1
+1	6120	2
+1	62	4
+# CHAR utf8mb4_unicode_ci
+SELECT @v:=1, k, v FROM ch WHERE k = 'ABC';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM ch WHERE k = 'abc  ';
+@v:=1	k	v
+1	abc	1
+SELECT @v:=1, k, v FROM ch WHERE k > 'abd' ORDER BY v;
+@v:=1	k	v
+1	x	3
+SELECT @v:=1, k, v FROM ch WHERE k IN ('a', 'X', 'abd') ORDER BY v;
+@v:=1	k	v
+1	ABD	2
+1	x	3
+# VARBINARY and BINARY
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k = 0x00;
+@v:=1	HEX(k)	v
+1	00	1
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k = '';
+@v:=1	HEX(k)	v
+1		6
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k > 0x00 ORDER BY v;
+@v:=1	HEX(k)	v
+1	0001	2
+1	61	3
+1	41	4
+1	FF00	5
+SELECT @v:=1, HEX(k), v FROM vbin WHERE k IN (0x61, 0x0001, 0xff) ORDER BY v;
+@v:=1	HEX(k)	v
+1	0001	2
+1	61	3
+SELECT @v:=1, HEX(k), v FROM bin WHERE k = 0x01;
+@v:=1	HEX(k)	v
+SELECT @v:=1, HEX(k), v FROM bin WHERE k = 0x01000000;
+@v:=1	HEX(k)	v
+1	01000000	1
+SELECT @v:=1, HEX(k), v FROM bin WHERE k > 0x0101 ORDER BY v;
+@v:=1	HEX(k)	v
+1	01020000	2
+1	61626364	3
+1	41000000	4
+SELECT @v:=1, HEX(k), v FROM bin WHERE k IN (0x61626364, 0x41) ORDER BY v;
+@v:=1	HEX(k)	v
+1	61626364	3
+# DATE, DATETIME(6)
+SELECT @v:=1, d, t, v FROM dt WHERE d = '2020-01-05' AND t = '2020-01-01 10:59:14.000002';
+@v:=1	d	t	v
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt WHERE d = '2020-01-05';
+@v:=1	COUNT(*)	SUM(v)
+1	13	3172
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt WHERE d BETWEEN '2020-01-03' AND '2020-01-06';
+@v:=1	COUNT(*)	SUM(v)
+1	52	12662
+SELECT @v:=1, d, t FROM dt WHERE d = '2020-01-07' AND t > '2020-01-05' ORDER BY t;
+@v:=1	d	t
+1	2020-01-07	2020-01-05 15:41:02.000206
+1	2020-01-07	2020-01-06 11:25:42.000246
+1	2020-01-07	2020-01-07 07:10:22.000286
+1	2020-01-07	2020-01-08 02:55:02.000326
+1	2020-01-07	2020-01-08 22:39:42.000366
+1	2020-01-07	2020-01-09 18:24:22.000406
+1	2020-01-07	2020-01-10 14:09:02.000446
+1	2020-01-07	2020-01-11 09:53:42.000486
+SELECT @v:=1, v FROM dt WHERE d IN ('1000-01-01', '9999-12-31') ORDER BY v;
+@v:=1	v
+1	-2
+1	-1
+SELECT @v:=1, v FROM dt WHERE d = '9999-12-31' AND t = '9999-12-31 23:59:59.999999';
+@v:=1	v
+1	-2
+SELECT @v:=1, COUNT(*) FROM dt WHERE d = '0000-00-00';
+@v:=1	COUNT(*)
+1	0
+SELECT @v:=1, COUNT(*) FROM dt WHERE d > '2020-02-05';
+@v:=1	COUNT(*)
+1	49
+# DECIMAL
+SELECT @v:=1, k, v FROM dc WHERE k = 1.125;
+@v:=1	k	v
+1	1.125	251
+SELECT @v:=1, k, v FROM dc WHERE k = -281.250;
+@v:=1	k	v
+SELECT @v:=1, COUNT(*), SUM(v) FROM dc WHERE k BETWEEN -10 AND 10.5;
+@v:=1	COUNT(*)	SUM(v)
+1	18	4509
+SELECT @v:=1, k FROM dc WHERE k IN (0, 2.25, 3.3) ORDER BY k;
+@v:=1	k
+1	0.000
+1	2.250
+SELECT @v:=1, k FROM dc WHERE k > 279 ORDER BY k;
+@v:=1	k
+1	280.125
+1	281.250
+SELECT @v:=1, k, v FROM dcw WHERE k = 1234567890123456789012345678.0123456789;
+@v:=1	k	v
+1	1234567890123456789012345678.0123456789	1
+SELECT @v:=1, k, v FROM dcw WHERE k = -0.0000000001;
+@v:=1	k	v
+1	-0.0000000001	2
+SELECT @v:=1, k FROM dcw WHERE k < 1 ORDER BY k;
+@v:=1	k
+1	-0.0000000001
+1	0.0000000000
+# YEAR
+SELECT @v:=1, k, v FROM yr WHERE k = 2000;
+@v:=1	k	v
+1	2000	99
+SELECT @v:=1, COUNT(*) FROM yr WHERE k BETWEEN 1950 AND 1960;
+@v:=1	COUNT(*)
+1	11
+SELECT @v:=1, k FROM yr WHERE k IN (1901, 2101, 1999) ORDER BY k;
+@v:=1	k
+1	1901
+1	1999
+1	2101
+# ENUM, TIME (not pushed to DuckDB, filtered in the handler)
+SELECT @v:=1, k, t, v FROM en WHERE k = 'a' AND t = '10:00:00';
+@v:=1	k	t	v
+1	a	10:00:00	1
+SELECT @v:=1, k, v FROM en WHERE k = 'a' ORDER BY t;
+@v:=1	k	v
+1	a	4
+1	a	1
+SELECT @v:=1, v FROM en WHERE t > '01:00:00' ORDER BY v;
+@v:=1	v
+1	1
+1	3
+# DML by key
+UPDATE ii SET v = v + 1 WHERE a = 3 AND b = 3;
+UPDATE ii SET v = -v WHERE a = 4;
+DELETE FROM ii WHERE a = 6 AND b BETWEEN 1 AND 300;
+SELECT COUNT(*), SUM(v), SUM(b) FROM ii;
+COUNT(*)	SUM(v)	SUM(b)
+1996	1922056	12285531553090562043300
+UPDATE vu SET v = v * 10 WHERE k = 'abc';
+DELETE FROM vu WHERE k = 'Y';
+UPDATE vu SET k = 'zz' WHERE k = 'x';
+SELECT @v:=1, k, v FROM vu ORDER BY v, k;
+@v:=1	k	v
+1	ABD	2
+1	abe 	3
+1	Äbf	4
+1	zz	5
+1		7
+1	ss	8
+1	ße	9
+1	abc	10
+1	Ａ	10
+1	æ	11
+UPDATE iv SET v = v + 100 WHERE a = 3 AND s = 'ss3';
+DELETE FROM iv WHERE a = 1 AND s > 'x';
+SELECT @v:=1, COUNT(*), SUM(v) FROM iv;
+@v:=1	COUNT(*)	SUM(v)
+1	70	14310
+UPDATE dt SET v = v + 1000 WHERE d = '2020-01-09';
+DELETE FROM dc WHERE k BETWEEN 1 AND 5;
+UPDATE vb SET v = v + 10 WHERE k = 'a';
+SELECT @v:=1, COUNT(*), SUM(v) FROM dt;
+@v:=1	COUNT(*)	SUM(v)
+1	502	138247
+SELECT @v:=1, COUNT(*), SUM(v) FROM dc;
+@v:=1	COUNT(*)	SUM(v)
+1	496	124240
+SELECT @v:=1, HEX(k), v FROM vb ORDER BY v;
+@v:=1	HEX(k)	v
+1	6109	2
+1	41	3
+1	62	4
+1	6162	5
+1	6121	6
+1	C383E2809E	7
+1		8
+1	61	11
+# prepared statements
+PREPARE s FROM 'SELECT a, s, v, @v:=1 FROM iv WHERE a = ? AND s = ?';
+SET @a = 3, @b = 'BB31';
+EXECUTE s USING @a, @b;
+a	s	v	@v:=1
+3	Bb31	31	1
+SET @a = 1, @b = 'äc8';
+EXECUTE s USING @a, @b;
+a	s	v	@v:=1
+DEALLOCATE PREPARE s;
+# pending writes in a transaction
+BEGIN;
+INSERT INTO iv VALUES (6, 'new', 1);
+UPDATE iv SET v = 77 WHERE a = 6 AND s = 'NEW';
+SELECT @v:=1, a, s, v FROM iv WHERE a = 6 AND s = 'new';
+@v:=1	a	s	v
+1	6	new	77
+DELETE FROM iv WHERE a = 6 AND s = 'new';
+SELECT @v:=1, COUNT(*) FROM iv WHERE a = 6 AND s = 'new';
+@v:=1	COUNT(*)
+1	0
+COMMIT;
+# DuckDB access paths
+EXPLAIN SELECT @v:=1, v FROM iv WHERE a = 3 AND s = 'BB31';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	iv	const	PRIMARY	PRIMARY	86	const,const	1	
+EXPLAIN SELECT @v:=1, v FROM vu WHERE k >= 'Ab' AND k < 'b';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	vu	range	PRIMARY	PRIMARY	82	NULL	3	Using where
+EXPLAIN SELECT @v:=1, v FROM dt WHERE d BETWEEN '2020-01-03' AND '2020-01-06';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	dt	range	PRIMARY	PRIMARY	3	NULL	167	Using where
+EXPLAIN SELECT @v:=1, v FROM dc WHERE k IN (0, 2.25, 3.3);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	dc	range	PRIMARY	PRIMARY	6	NULL	3	Using where
+EXPLAIN UPDATE vb SET v = v + 10 WHERE k = 'a';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	vb	range	PRIMARY	PRIMARY	82	NULL	1	Using where
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

@@ -1,0 +1,439 @@
+# engine InnoDB, dml_in_batch OFF
+SET GLOBAL duckdb_dml_in_batch= OFF;
+connect  c1, localhost, root,,;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+affected rows: 0
+INSERT INTO t VALUES (1,1),(2,2);
+affected rows: 2
+info: Records: 2  Duplicates: 0  Warnings: 0
+INSERT INTO t VALUES (2,20);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO t VALUES (3,3),(2,22);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO t VALUES (7,7),(7,8);
+ERROR 23000: Duplicate entry '7' for key 'PRIMARY'
+INSERT IGNORE INTO t VALUES (2,200),(4,4),(4,40);
+affected rows: 1
+info: Records: 3  Duplicates: 2  Warnings: 2
+Warnings:
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+Warning	1062	Duplicate entry '4' for key 'PRIMARY'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+Warning	1062	Duplicate entry '4' for key 'PRIMARY'
+affected rows: 2
+REPLACE INTO t VALUES (1,100),(5,5);
+affected rows: 3
+info: Records: 2  Duplicates: 1  Warnings: 0
+REPLACE INTO t VALUES (5,5);
+affected rows: 1
+INSERT INTO t VALUES (1,1),(6,6) ON DUPLICATE KEY UPDATE v=v+1000;
+affected rows: 3
+info: Records: 2  Duplicates: 1  Warnings: 0
+INSERT INTO t VALUES (6,6) ON DUPLICATE KEY UPDATE v=6;
+affected rows: 0
+INSERT INTO t VALUES (6,0) ON DUPLICATE KEY UPDATE id=60;
+affected rows: 2
+INSERT INTO t VALUES (60,0) ON DUPLICATE KEY UPDATE id=1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+UPDATE IGNORE t SET id=2 WHERE id=1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+SHOW WARNINGS;
+Level	Code	Message
+affected rows: 0
+UPDATE t SET id=2 WHERE id=1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE t SET id=id+100 WHERE id>3;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+SELECT * FROM t ORDER BY id;
+id	v
+1	1100
+2	2
+104	4
+105	5
+160	6
+affected rows: 5
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+affected rows: 0
+INSERT INTO s SELECT id, v FROM t;
+affected rows: 5
+info: Records: 5  Duplicates: 0  Warnings: 0
+INSERT INTO s SELECT id + 1000, v FROM t UNION ALL SELECT id, v FROM t WHERE id < 3;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT IGNORE INTO s SELECT id, v + 1 FROM t WHERE id < 5;
+affected rows: 0
+info: Records: 2  Duplicates: 2  Warnings: 2
+Warnings:
+Warning	1062	Duplicate entry '1' for key 'PRIMARY'
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+REPLACE INTO s SELECT id, v + 2 FROM t WHERE id < 5;
+affected rows: 4
+info: Records: 2  Duplicates: 2  Warnings: 0
+BEGIN;
+affected rows: 0
+INSERT INTO s VALUES (6000,1);
+affected rows: 1
+UPDATE s SET v=7 WHERE id=6000;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+INSERT INTO s VALUES (6000,2);
+ERROR 23000: Duplicate entry '6000' for key 'PRIMARY'
+INSERT INTO s VALUES (6001,2);
+affected rows: 1
+COMMIT;
+affected rows: 0
+SELECT * FROM s ORDER BY id;
+id	v
+1	1102
+2	4
+104	4
+105	5
+160	6
+6000	7
+6001	2
+affected rows: 7
+CREATE TABLE c (a INT, b VARCHAR(10), v INT, PRIMARY KEY (a,b)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+affected rows: 0
+INSERT INTO c VALUES (1,'x',1);
+affected rows: 1
+INSERT INTO c VALUES (1,'x',2);
+ERROR 23000: Duplicate entry '1-x' for key 'PRIMARY'
+INSERT INTO c VALUES (1,'X',2);
+ERROR 23000: Duplicate entry '1-X' for key 'PRIMARY'
+INSERT IGNORE INTO c VALUES (1,'x',3),(1,'y',3);
+affected rows: 1
+info: Records: 2  Duplicates: 1  Warnings: 1
+Warnings:
+Warning	1062	Duplicate entry '1-x' for key 'PRIMARY'
+REPLACE INTO c VALUES (1,'x',9);
+affected rows: 2
+INSERT INTO c VALUES (1,'y',0) ON DUPLICATE KEY UPDATE v=v*10;
+affected rows: 2
+SELECT * FROM c ORDER BY a,b;
+a	b	v
+1	x	9
+1	y	30
+affected rows: 2
+CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY (a), UNIQUE KEY (b)) ENGINE=InnoDB;
+affected rows: 0
+INSERT INTO u VALUES (1,1,1),(2,2,2),(3,3,3);
+affected rows: 3
+info: Records: 3  Duplicates: 0  Warnings: 0
+INSERT INTO u VALUES (4,1,4);
+ERROR 23000: Duplicate entry '1' for key 'a'
+REPLACE INTO u VALUES (4,1,2);
+affected rows: 3
+INSERT INTO u VALUES (5,NULL,NULL),(6,NULL,NULL);
+affected rows: 2
+info: Records: 2  Duplicates: 0  Warnings: 0
+UPDATE u SET a=3 WHERE id=4;
+ERROR 23000: Duplicate entry '3' for key 'a'
+INSERT INTO u VALUES (8,4,8) ON DUPLICATE KEY UPDATE b=b+10;
+affected rows: 1
+SELECT * FROM u ORDER BY id;
+id	a	b
+3	3	3
+4	1	2
+5	NULL	NULL
+6	NULL	NULL
+8	4	8
+affected rows: 5
+DROP TABLE t, s, c, u;
+disconnect c1;
+connection default;
+# engine DuckDB, dml_in_batch OFF
+SET GLOBAL duckdb_dml_in_batch= OFF;
+connect  c1, localhost, root,,;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+affected rows: 0
+INSERT INTO t VALUES (1,1),(2,2);
+affected rows: 2
+info: Records: 2  Duplicates: 0  Warnings: 0
+INSERT INTO t VALUES (2,20);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO t VALUES (3,3),(2,22);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO t VALUES (7,7),(7,8);
+ERROR 23000: Duplicate entry '7' for key 'PRIMARY'
+INSERT IGNORE INTO t VALUES (2,200),(4,4),(4,40);
+affected rows: 1
+info: Records: 3  Duplicates: 2  Warnings: 2
+Warnings:
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+Warning	1062	Duplicate entry '4' for key 'PRIMARY'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+Warning	1062	Duplicate entry '4' for key 'PRIMARY'
+affected rows: 2
+REPLACE INTO t VALUES (1,100),(5,5);
+affected rows: 3
+info: Records: 2  Duplicates: 1  Warnings: 0
+REPLACE INTO t VALUES (5,5);
+affected rows: 1
+INSERT INTO t VALUES (1,1),(6,6) ON DUPLICATE KEY UPDATE v=v+1000;
+affected rows: 3
+info: Records: 2  Duplicates: 1  Warnings: 0
+INSERT INTO t VALUES (6,6) ON DUPLICATE KEY UPDATE v=6;
+affected rows: 0
+INSERT INTO t VALUES (6,0) ON DUPLICATE KEY UPDATE id=60;
+affected rows: 2
+INSERT INTO t VALUES (60,0) ON DUPLICATE KEY UPDATE id=1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+UPDATE IGNORE t SET id=2 WHERE id=1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+SHOW WARNINGS;
+Level	Code	Message
+affected rows: 0
+UPDATE t SET id=2 WHERE id=1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE t SET id=id+100 WHERE id>3;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+SELECT * FROM t ORDER BY id;
+id	v
+1	1100
+2	2
+104	4
+105	5
+160	6
+affected rows: 5
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+affected rows: 0
+INSERT INTO s SELECT id, v FROM t;
+affected rows: 5
+info: Records: 5  Duplicates: 0  Warnings: 0
+INSERT INTO s SELECT id + 1000, v FROM t UNION ALL SELECT id, v FROM t WHERE id < 3;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT IGNORE INTO s SELECT id, v + 1 FROM t WHERE id < 5;
+affected rows: 0
+info: Records: 2  Duplicates: 2  Warnings: 2
+Warnings:
+Warning	1062	Duplicate entry '1' for key 'PRIMARY'
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+REPLACE INTO s SELECT id, v + 2 FROM t WHERE id < 5;
+affected rows: 4
+info: Records: 2  Duplicates: 2  Warnings: 0
+BEGIN;
+affected rows: 0
+INSERT INTO s VALUES (6000,1);
+affected rows: 1
+UPDATE s SET v=7 WHERE id=6000;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+INSERT INTO s VALUES (6000,2);
+ERROR 23000: Duplicate entry '6000' for key 'PRIMARY'
+INSERT INTO s VALUES (6001,2);
+affected rows: 1
+COMMIT;
+affected rows: 0
+SELECT * FROM s ORDER BY id;
+id	v
+1	1102
+2	4
+104	4
+105	5
+160	6
+6000	7
+6001	2
+affected rows: 7
+CREATE TABLE c (a INT, b VARCHAR(10), v INT, PRIMARY KEY (a,b)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+affected rows: 0
+INSERT INTO c VALUES (1,'x',1);
+affected rows: 1
+INSERT INTO c VALUES (1,'x',2);
+ERROR 23000: Duplicate entry '1-x' for key 'PRIMARY'
+INSERT INTO c VALUES (1,'X',2);
+ERROR 23000: Duplicate entry '1-X' for key 'PRIMARY'
+INSERT IGNORE INTO c VALUES (1,'x',3),(1,'y',3);
+affected rows: 1
+info: Records: 2  Duplicates: 1  Warnings: 1
+Warnings:
+Warning	1062	Duplicate entry '1-x' for key 'PRIMARY'
+REPLACE INTO c VALUES (1,'x',9);
+affected rows: 2
+INSERT INTO c VALUES (1,'y',0) ON DUPLICATE KEY UPDATE v=v*10;
+affected rows: 2
+SELECT * FROM c ORDER BY a,b;
+a	b	v
+1	x	9
+1	y	30
+affected rows: 2
+CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY (a), UNIQUE KEY (b)) ENGINE=DuckDB;
+affected rows: 0
+INSERT INTO u VALUES (1,1,1),(2,2,2),(3,3,3);
+affected rows: 3
+info: Records: 3  Duplicates: 0  Warnings: 0
+INSERT INTO u VALUES (4,1,4);
+ERROR 23000: Duplicate entry '1' for key 'a'
+REPLACE INTO u VALUES (4,1,2);
+affected rows: 3
+INSERT INTO u VALUES (5,NULL,NULL),(6,NULL,NULL);
+affected rows: 2
+info: Records: 2  Duplicates: 0  Warnings: 0
+UPDATE u SET a=3 WHERE id=4;
+ERROR 23000: Duplicate entry '3' for key 'a'
+INSERT INTO u VALUES (8,4,8) ON DUPLICATE KEY UPDATE b=b+10;
+affected rows: 1
+SELECT * FROM u ORDER BY id;
+id	a	b
+3	3	3
+4	1	2
+5	NULL	NULL
+6	NULL	NULL
+8	4	8
+affected rows: 5
+DROP TABLE t, s, c, u;
+disconnect c1;
+connection default;
+# engine DuckDB, dml_in_batch ON
+SET GLOBAL duckdb_dml_in_batch= ON;
+connect  c1, localhost, root,,;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+affected rows: 0
+INSERT INTO t VALUES (1,1),(2,2);
+affected rows: 2
+info: Records: 2  Duplicates: 0  Warnings: 0
+INSERT INTO t VALUES (2,20);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO t VALUES (3,3),(2,22);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO t VALUES (7,7),(7,8);
+ERROR 23000: Duplicate entry '7' for key 'PRIMARY'
+INSERT IGNORE INTO t VALUES (2,200),(4,4),(4,40);
+affected rows: 1
+info: Records: 3  Duplicates: 2  Warnings: 2
+Warnings:
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+Warning	1062	Duplicate entry '4' for key 'PRIMARY'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+Warning	1062	Duplicate entry '4' for key 'PRIMARY'
+affected rows: 2
+REPLACE INTO t VALUES (1,100),(5,5);
+affected rows: 3
+info: Records: 2  Duplicates: 1  Warnings: 0
+REPLACE INTO t VALUES (5,5);
+affected rows: 1
+INSERT INTO t VALUES (1,1),(6,6) ON DUPLICATE KEY UPDATE v=v+1000;
+affected rows: 3
+info: Records: 2  Duplicates: 1  Warnings: 0
+INSERT INTO t VALUES (6,6) ON DUPLICATE KEY UPDATE v=6;
+affected rows: 0
+INSERT INTO t VALUES (6,0) ON DUPLICATE KEY UPDATE id=60;
+affected rows: 2
+INSERT INTO t VALUES (60,0) ON DUPLICATE KEY UPDATE id=1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+UPDATE IGNORE t SET id=2 WHERE id=1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+SHOW WARNINGS;
+Level	Code	Message
+affected rows: 0
+UPDATE t SET id=2 WHERE id=1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE t SET id=id+100 WHERE id>3;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+SELECT * FROM t ORDER BY id;
+id	v
+1	1100
+2	2
+104	4
+105	5
+160	6
+affected rows: 5
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+affected rows: 0
+INSERT INTO s SELECT id, v FROM t;
+affected rows: 5
+info: Records: 5  Duplicates: 0  Warnings: 0
+INSERT INTO s SELECT id + 1000, v FROM t UNION ALL SELECT id, v FROM t WHERE id < 3;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT IGNORE INTO s SELECT id, v + 1 FROM t WHERE id < 5;
+affected rows: 0
+info: Records: 2  Duplicates: 2  Warnings: 2
+Warnings:
+Warning	1062	Duplicate entry '1' for key 'PRIMARY'
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+REPLACE INTO s SELECT id, v + 2 FROM t WHERE id < 5;
+affected rows: 4
+info: Records: 2  Duplicates: 2  Warnings: 0
+BEGIN;
+affected rows: 0
+INSERT INTO s VALUES (6000,1);
+affected rows: 1
+UPDATE s SET v=7 WHERE id=6000;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+INSERT INTO s VALUES (6000,2);
+ERROR 23000: Duplicate entry '6000' for key 'PRIMARY'
+INSERT INTO s VALUES (6001,2);
+affected rows: 1
+COMMIT;
+affected rows: 0
+SELECT * FROM s ORDER BY id;
+id	v
+1	1102
+2	4
+104	4
+105	5
+160	6
+6000	7
+6001	2
+affected rows: 7
+CREATE TABLE c (a INT, b VARCHAR(10), v INT, PRIMARY KEY (a,b)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+affected rows: 0
+INSERT INTO c VALUES (1,'x',1);
+affected rows: 1
+INSERT INTO c VALUES (1,'x',2);
+ERROR 23000: Duplicate entry '1-x' for key 'PRIMARY'
+INSERT INTO c VALUES (1,'X',2);
+ERROR 23000: Duplicate entry '1-X' for key 'PRIMARY'
+INSERT IGNORE INTO c VALUES (1,'x',3),(1,'y',3);
+affected rows: 1
+info: Records: 2  Duplicates: 1  Warnings: 1
+Warnings:
+Warning	1062	Duplicate entry '1-x' for key 'PRIMARY'
+REPLACE INTO c VALUES (1,'x',9);
+affected rows: 2
+INSERT INTO c VALUES (1,'y',0) ON DUPLICATE KEY UPDATE v=v*10;
+affected rows: 2
+SELECT * FROM c ORDER BY a,b;
+a	b	v
+1	x	9
+1	y	30
+affected rows: 2
+CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY (a), UNIQUE KEY (b)) ENGINE=DuckDB;
+affected rows: 0
+INSERT INTO u VALUES (1,1,1),(2,2,2),(3,3,3);
+affected rows: 3
+info: Records: 3  Duplicates: 0  Warnings: 0
+INSERT INTO u VALUES (4,1,4);
+ERROR 23000: Duplicate entry '1' for key 'a'
+REPLACE INTO u VALUES (4,1,2);
+affected rows: 3
+INSERT INTO u VALUES (5,NULL,NULL),(6,NULL,NULL);
+affected rows: 2
+info: Records: 2  Duplicates: 0  Warnings: 0
+UPDATE u SET a=3 WHERE id=4;
+ERROR 23000: Duplicate entry '3' for key 'a'
+INSERT INTO u VALUES (8,4,8) ON DUPLICATE KEY UPDATE b=b+10;
+affected rows: 1
+SELECT * FROM u ORDER BY id;
+id	a	b
+3	3	3
+4	1	2
+5	NULL	NULL
+6	NULL	NULL
+8	4	8
+affected rows: 5
+DROP TABLE t, s, c, u;
+disconnect c1;
+connection default;
+SET GLOBAL duckdb_dml_in_batch= 0;

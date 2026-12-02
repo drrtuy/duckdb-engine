@@ -1,0 +1,2 @@
+eval CREATE TABLE sk (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci, d DATE, u INT, KEY ka (a), KEY ks (s), KEY kas (a, s), KEY kd (d), UNIQUE KEY uu (u), KEY pre (s(3))) ENGINE=$engine;
+INSERT INTO sk SELECT seq, IF(seq % 11 = 0, NULL, seq % 37), IF(seq % 13 = 0, NULL, CONCAT(ELT(1 + seq % 4, 'Abc', 'abc', 'äbc', 'x'), seq % 9)), IF(seq % 17 = 0, NULL, '2021-03-01' + INTERVAL seq % 29 DAY), seq * 3 FROM seq_1_to_3000;

@@ -1,0 +1,28 @@
+--source ../include/have_duckdb.inc
+
+#
+# duckdb_two_phase_commit cannot be changed at run time. The server decides
+# when a transaction registers an engine whether the engine has a prepare
+# hook and calls it unchecked at COMMIT, so removing the hook while a
+# transaction is open would call a NULL pointer.
+#
+
+SELECT @@global.duckdb_two_phase_commit;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL duckdb_two_phase_commit= OFF;
+SELECT @@global.duckdb_two_phase_commit;
+
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+
+BEGIN;
+INSERT INTO d VALUES (1, 10);
+INSERT INTO i VALUES (1);
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL duckdb_two_phase_commit= OFF;
+COMMIT;
+
+SELECT * FROM d;
+SELECT * FROM i;
+
+DROP TABLE d, i;

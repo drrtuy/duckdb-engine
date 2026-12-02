@@ -1,0 +1,202 @@
+#
+# A single-table SELECT with an equality on a single-column integer
+# primary key runs in the handler, through the DuckDB index, instead
+# of being pushed down to DuckDB. Compared with InnoDB.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, s VARCHAR(20), d DATE, n DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO p SELECT seq, IF(seq % 7 = 0, NULL, seq % 100), IF(seq % 5 = 0, NULL, CONCAT('s', seq)), '2020-01-01' + INTERVAL seq DAY, seq / 4 FROM seq_1_to_2000;
+CREATE TABLE u (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO u VALUES (0, 1), (9223372036854775808, 2), (18446744073709551615, 3);
+CREATE TABLE t (id TINYINT NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (-128, 1), (0, 2), (127, 3);
+USE key_d;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, s VARCHAR(20), d DATE, n DECIMAL(10,2)) ENGINE=DuckDB;
+INSERT INTO p SELECT seq, IF(seq % 7 = 0, NULL, seq % 100), IF(seq % 5 = 0, NULL, CONCAT('s', seq)), '2020-01-01' + INTERVAL seq DAY, seq / 4 FROM seq_1_to_2000;
+CREATE TABLE u (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO u VALUES (0, 1), (9223372036854775808, 2), (18446744073709551615, 3);
+CREATE TABLE t (id TINYINT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (-128, 1), (0, 2), (127, 3);
+# ===== InnoDB =====
+USE key_i;
+SELECT k FROM p WHERE id = 5;
+k
+5
+SELECT * FROM p WHERE id = 35;
+id	k	s	d	n
+35	NULL	NULL	2020-02-05	8.75
+SELECT id, k, s, d, n FROM p WHERE 40 = id;
+id	k	s	d	n
+40	40	NULL	2020-02-10	10.00
+SELECT CONCAT(s, '-', k), k + 1, d + INTERVAL 1 MONTH, n * 3, COALESCE(k, -1) FROM p WHERE id = 70;
+CONCAT(s, '-', k)	k + 1	d + INTERVAL 1 MONTH	n * 3	COALESCE(k, -1)
+NULL	NULL	2020-04-11	52.50	-1
+SELECT k FROM p WHERE id = 5 AND k > 100;
+k
+SELECT k FROM p WHERE id = 5 AND s = 's5';
+k
+SELECT k FROM p WHERE id = 0;
+k
+SELECT k FROM p WHERE id = 2001;
+k
+SELECT k FROM p WHERE id = 99999999999;
+k
+SELECT k FROM p WHERE id = -5;
+k
+SELECT k FROM p WHERE id = 5 LIMIT 0;
+k
+SELECT k FROM p WHERE id = 5 LIMIT 1;
+k
+5
+SELECT k FROM p WHERE id = 10 + 2;
+k
+12
+SELECT id, s IS NULL, k IS NULL FROM p WHERE id = 140;
+id	s IS NULL	k IS NULL
+140	1	1
+SELECT v FROM u WHERE id = 18446744073709551615;
+v
+3
+SELECT v FROM u WHERE id = 9223372036854775808;
+v
+2
+SELECT v FROM u WHERE id = -1;
+v
+SELECT v FROM t WHERE id = -128;
+v
+1
+SELECT v FROM t WHERE id = 127;
+v
+3
+SELECT v FROM t WHERE id = 300;
+v
+PREPARE ps FROM 'SELECT k, s FROM p WHERE id = ?';
+SET @x= 9;
+EXECUTE ps USING @x;
+k	s
+9	s9
+SET @x= 2500;
+EXECUTE ps USING @x;
+k	s
+SET @x= 10;
+EXECUTE ps USING @x;
+k	s
+10	NULL
+DEALLOCATE PREPARE ps;
+BEGIN;
+UPDATE p SET k = 999 WHERE id = 11;
+DELETE FROM p WHERE id = 12;
+INSERT INTO p (id, k) VALUES (3000, 3);
+SELECT k FROM p WHERE id = 11;
+k
+999
+SELECT k FROM p WHERE id = 12;
+k
+SELECT k FROM p WHERE id = 3000;
+k
+3
+ROLLBACK;
+SELECT k FROM p WHERE id = 11;
+k
+11
+SELECT k FROM p WHERE id = 12;
+k
+12
+SELECT k FROM p WHERE id = 3000;
+k
+# ===== DuckDB =====
+USE key_d;
+SELECT k FROM p WHERE id = 5;
+k
+5
+SELECT * FROM p WHERE id = 35;
+id	k	s	d	n
+35	NULL	NULL	2020-02-05	8.75
+SELECT id, k, s, d, n FROM p WHERE 40 = id;
+id	k	s	d	n
+40	40	NULL	2020-02-10	10.00
+SELECT CONCAT(s, '-', k), k + 1, d + INTERVAL 1 MONTH, n * 3, COALESCE(k, -1) FROM p WHERE id = 70;
+CONCAT(s, '-', k)	k + 1	d + INTERVAL 1 MONTH	n * 3	COALESCE(k, -1)
+NULL	NULL	2020-04-11	52.50	-1
+SELECT k FROM p WHERE id = 5 AND k > 100;
+k
+SELECT k FROM p WHERE id = 5 AND s = 's5';
+k
+SELECT k FROM p WHERE id = 0;
+k
+SELECT k FROM p WHERE id = 2001;
+k
+SELECT k FROM p WHERE id = 99999999999;
+k
+SELECT k FROM p WHERE id = -5;
+k
+SELECT k FROM p WHERE id = 5 LIMIT 0;
+k
+SELECT k FROM p WHERE id = 5 LIMIT 1;
+k
+5
+SELECT k FROM p WHERE id = 10 + 2;
+k
+12
+SELECT id, s IS NULL, k IS NULL FROM p WHERE id = 140;
+id	s IS NULL	k IS NULL
+140	1	1
+SELECT v FROM u WHERE id = 18446744073709551615;
+v
+3
+SELECT v FROM u WHERE id = 9223372036854775808;
+v
+2
+SELECT v FROM u WHERE id = -1;
+v
+SELECT v FROM t WHERE id = -128;
+v
+1
+SELECT v FROM t WHERE id = 127;
+v
+3
+SELECT v FROM t WHERE id = 300;
+v
+PREPARE ps FROM 'SELECT k, s FROM p WHERE id = ?';
+SET @x= 9;
+EXECUTE ps USING @x;
+k	s
+9	s9
+SET @x= 2500;
+EXECUTE ps USING @x;
+k	s
+SET @x= 10;
+EXECUTE ps USING @x;
+k	s
+10	NULL
+DEALLOCATE PREPARE ps;
+BEGIN;
+UPDATE p SET k = 999 WHERE id = 11;
+DELETE FROM p WHERE id = 12;
+INSERT INTO p (id, k) VALUES (3000, 3);
+SELECT k FROM p WHERE id = 11;
+k
+999
+SELECT k FROM p WHERE id = 12;
+k
+SELECT k FROM p WHERE id = 3000;
+k
+3
+ROLLBACK;
+SELECT k FROM p WHERE id = 11;
+k
+11
+SELECT k FROM p WHERE id = 12;
+k
+12
+SELECT k FROM p WHERE id = 3000;
+k
+# DuckDB access paths
+EXPLAIN SELECT k FROM p WHERE id = 5;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	p	const	PRIMARY	PRIMARY	4	const	1	
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

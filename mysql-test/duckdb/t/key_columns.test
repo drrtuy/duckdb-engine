@@ -1,0 +1,32 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Handler key reads fetch only the columns the statement needs when
+--echo # the table is not written by the statement. Compared with InnoDB,
+--echo # including BLOBs, filesort by row id and
+--echo # multi-table UPDATE/DELETE that read and write the same table.
+--echo #
+
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+--let $engine= InnoDB
+--source ../include/key_columns_data.inc
+USE key_d;
+--let $engine= DuckDB
+--source ../include/key_columns_data.inc
+
+--echo # ===== InnoDB =====
+USE key_i;
+--source ../include/key_columns_queries.inc
+--echo # ===== DuckDB =====
+USE key_d;
+--source ../include/key_columns_queries.inc
+
+--echo # DuckDB access paths
+EXPLAIN SELECT @v:=1, COUNT(*), SUM(t.a) FROM u STRAIGHT_JOIN t FORCE INDEX (PRIMARY) ON t.id = u.tid;
+
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

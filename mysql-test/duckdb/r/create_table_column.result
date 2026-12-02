@@ -757,7 +757,8 @@ t1	NOT NULL	NOT NULL
 run_in_duckdb("SELECT index_name, comment, tags, is_unique, is_primary, expressions FROM duckdb_indexes()  WHERE schema_name = 'duckdb_db' AND table_name = 't1'")
 index_name	comment	tags	is_unique	is_primary	expressions	
 VARCHAR	VARCHAR	MAP(VARCHAR, VARCHAR)	BOOLEAN	BOOLEAN	VARCHAR	
-[ Rows: 0]
+[ Rows: 1]
+t1__mdb_pk	NULL	{}	false	false	[id]
 
 
 # ④ Print SEQUENCE of t1 ##
@@ -819,7 +820,8 @@ t1	NOT NULL	NOT NULL
 run_in_duckdb("SELECT index_name, comment, tags, is_unique, is_primary, expressions FROM duckdb_indexes()  WHERE schema_name = 'duckdb_db' AND table_name = 't1'")
 index_name	comment	tags	is_unique	is_primary	expressions	
 VARCHAR	VARCHAR	MAP(VARCHAR, VARCHAR)	BOOLEAN	BOOLEAN	VARCHAR	
-[ Rows: 0]
+[ Rows: 1]
+t1__mdb_pk	NULL	{}	false	false	[id]
 
 
 # ④ Print SEQUENCE of t1 ##
@@ -881,7 +883,8 @@ t1	NOT NULL	NOT NULL
 run_in_duckdb("SELECT index_name, comment, tags, is_unique, is_primary, expressions FROM duckdb_indexes()  WHERE schema_name = 'duckdb_db' AND table_name = 't1'")
 index_name	comment	tags	is_unique	is_primary	expressions	
 VARCHAR	VARCHAR	MAP(VARCHAR, VARCHAR)	BOOLEAN	BOOLEAN	VARCHAR	
-[ Rows: 0]
+[ Rows: 1]
+t1__mdb_pk	NULL	{}	false	false	[id]
 
 
 # ④ Print SEQUENCE of t1 ##

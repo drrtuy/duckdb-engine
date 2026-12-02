@@ -1,0 +1,39 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+call mtr.add_suppression("DuckDB: config_duckdb_(env|session) failed: TransactionContext Error: Current transaction is aborted");
+
+--echo #
+--echo # A single-table UPDATE or DELETE whose WHERE fixes the whole primary
+--echo # key to constants runs row by row in the handler instead of being
+--echo # sent to DuckDB as SQL. MariaDB evaluates the SET values and the
+--echo # WHERE, as for InnoDB, and the rows are read and written through the
+--echo # DuckDB index. Other statements keep the direct path.
+--echo #
+
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+--let $engine= InnoDB
+--source ../include/key_row_writes_data.inc
+USE key_d;
+--let $engine= DuckDB
+--source ../include/key_row_writes_data.inc
+
+--echo # ===== InnoDB =====
+USE key_i;
+--let $engine= InnoDB
+--source ../include/key_point_dml_queries.inc
+--echo # ===== DuckDB =====
+USE key_d;
+--let $engine= DuckDB
+--source ../include/key_point_dml_queries.inc
+
+--echo # ===== DuckDB conflicts, statements row by row =====
+--let $rw_base= 100
+--source ../include/key_row_writes_conflicts.inc
+SELECT COUNT(*), SUM(id), SUM(a) FROM key_d.p WHERE id BETWEEN 101 AND 110;
+
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

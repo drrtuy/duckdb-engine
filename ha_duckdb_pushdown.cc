@@ -34,6 +34,8 @@
 #include "cross_engine_scan.h"
 #include "duckdb_config.h"
 #include "duckdb_log.h"
+#include "ha_duckdb.h"
+#include <algorithm>
 
 extern handlerton *duckdb_hton;
 
@@ -241,10 +243,11 @@ static bool is_query_token(const std::string &sql, size_t start, size_t length)
 
 static bool extract_source_query(THD *thd, std::string &source)
 {
-  if (myduck::mariadb_query_has_lexical_mismatch(
-          thd, thd->query(), thd->query_length()))
+  std::string sql;
+  if (myduck::forwarded_query(thd, sql))
     return false;
-  const std::string sql(thd->query(), thd->query_length());
+  if (myduck::mariadb_query_has_lexical_mismatch(thd, sql.data(), sql.size()))
+    return false;
   const bool strip_prefix= thd->lex->sql_command == SQLCOM_INSERT_SELECT;
   const bool backslash_escapes= thd->backslash_escapes();
   size_t i= 0;
@@ -341,6 +344,88 @@ static bool has_unsupported_insert_select_clauses(THD *thd)
          (thd->lex->duplicates == DUP_UPDATE || thd->lex->has_returning());
 }
 
+static Field *eq_const_field(Item *cond, TABLE *table)
+{
+  if (cond->type() != Item::FUNC_ITEM ||
+      static_cast<Item_func *>(cond)->functype() != Item_func::EQ_FUNC)
+    return nullptr;
+  Item **args= static_cast<Item_func *>(cond)->arguments();
+  for (int i= 0; i < 2; i++)
+  {
+    Item *f= args[i]->real_item();
+    Item *v= args[1 - i];
+    if (f->type() != Item::FIELD_ITEM || !v->const_item() ||
+        v->with_subquery())
+      continue;
+    Field *field= static_cast<Item_field *>(f)->field;
+    Item_result ft= field->cmp_type(), vt= v->cmp_type();
+    if (field->table == table &&
+        (ft == vt || (ft == DECIMAL_RESULT && vt == INT_RESULT) ||
+         (ft == TIME_RESULT && vt == STRING_RESULT)))
+      return field;
+  }
+  return nullptr;
+}
+
+static bool is_index_lookup_select(THD *thd, SELECT_LEX *sel_lex,
+                                   SELECT_LEX_UNIT *sel_unit)
+{
+  if (thd->lex->sql_command != SQLCOM_SELECT || sel_unit ||
+      sel_lex->master_unit()->outer_select() ||
+      sel_lex->master_unit()->first_select() != sel_lex ||
+      sel_lex->next_select() || sel_lex->first_inner_unit() ||
+      sel_lex->have_window_funcs() || sel_lex->group_list.elements ||
+      sel_lex->having || (sel_lex->options & SELECT_DISTINCT) ||
+      sel_lex->select_lock != SELECT_LEX::NONE || !sel_lex->where)
+    return false;
+  TABLE_LIST *tl= thd->lex->query_tables;
+  if (!tl || tl->next_global || tl->derived || !tl->table ||
+      tl->table->file->ht != duckdb_hton)
+    return false;
+  TABLE *table= tl->table;
+  std::vector<Field *> eq;
+  Item *where= sel_lex->where;
+  if (Field *f= eq_const_field(where, table))
+    eq.push_back(f);
+  else if (where->type() == Item::COND_ITEM &&
+           static_cast<Item_cond *>(where)->functype() ==
+               Item_func::COND_AND_FUNC)
+  {
+    List_iterator<Item> it(*static_cast<Item_cond *>(where)->argument_list());
+    while (Item *c= it++)
+      if (Field *f= eq_const_field(c, table))
+        eq.push_back(f);
+  }
+  if (eq.empty())
+    return false;
+  bool stats_read= false;
+  for (uint k= 0; k < table->s->keys; k++)
+  {
+    if (!myduck::key_has_index(table, k))
+      continue;
+    KEY *key= table->key_info + k;
+    uint n= 0;
+    while (n < key->user_defined_key_parts &&
+           std::find(eq.begin(), eq.end(), key->key_part[n].field) != eq.end())
+      n++;
+    if (!n)
+      continue;
+    if (n == key->user_defined_key_parts)
+      return true;
+    if (!key->rec_per_key)
+      continue;
+    if (!key->rec_per_key[n - 1] && !stats_read)
+    {
+      table->file->info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK);
+      stats_read= true;
+    }
+    ulong rpk= key->rec_per_key[n - 1];
+    if (rpk && rpk <= STANDARD_VECTOR_SIZE)
+      return true;
+  }
+  return false;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -354,7 +439,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
   if (!sel_lex || has_duckdb_insert_target(thd) ||
       has_unsupported_insert_select_clauses(thd) ||
       query_has_explicit_system_time(thd) ||
-      query_references_invisible_fields(thd))
+      query_references_invisible_fields(thd) ||
+      myduck::thd_has_narrow_decimal_math(thd))
     return nullptr;
 
   std::string query;
@@ -376,6 +462,10 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
   if (sel_lex->uncacheable & UNCACHEABLE_SIDEEFFECT)
     return nullptr;
 
+  if (is_index_lookup_select(thd, sel_lex, sel_unit))
+    return nullptr;
+
+  myduck::count_select_pushdown();
   auto *handler=
       new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
   if (!external_tables.empty())
@@ -397,7 +487,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       has_duckdb_insert_target(thd) ||
       has_unsupported_insert_select_clauses(thd) ||
       query_has_explicit_system_time(thd) ||
-      query_references_invisible_fields(thd))
+      query_references_invisible_fields(thd) ||
+      myduck::thd_has_narrow_decimal_math(thd))
     return nullptr;
 
   if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
@@ -470,6 +561,7 @@ void ha_duckdb_select_handler::end_interruptible()
 {
   if (interruptible_ctx)
   {
+    interruptible_ctx->stream_open= false;
     interruptible_ctx->end_interruptible();
     interruptible_ctx= nullptr;
   }
@@ -515,7 +607,11 @@ int ha_duckdb_select_handler::init_scan()
         {
           myduck::register_external_table(tbl->table_name.str, tbl->table);
 
-          if (sl->where)
+          bool outer_inner= false;
+          for (TABLE_LIST *t= tbl; t && !outer_inner; t= t->embedding)
+            outer_inner= t->outer_join != 0;
+
+          if (sl->where && !outer_inner)
           {
             COND *table_cond=
                 make_cond_for_table(thd, sl->where, tbl->table->map,
@@ -553,8 +649,25 @@ int ha_duckdb_select_handler::init_scan()
 
   interruptible_ctx= myduck::get_thd_context(thd);
 
+  if (auto *ctx= static_cast<myduck::DuckdbThdContext *>(
+          thd_get_ha_data(thd, duckdb_hton)))
+  {
+    std::string flush_error;
+    if (ctx->flush_appenders(flush_error))
+    {
+      if (has_cross_engine)
+        myduck::clear_external_tables();
+      end_interruptible();
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, flush_error.c_str(),
+               "DuckDB");
+      DBUG_RETURN(HA_ERR_GENERIC);
+    }
+  }
+
   std::string error;
-  query_stream= myduck::duckdb_stream_mariadb_query(thd, sql, error, true);
+  query_stream= has_cross_engine
+                    ? myduck::duckdb_stream_mariadb_query(thd, sql, error, true)
+                    : myduck::duckdb_stream_mariadb_query_cached(thd, sql, error);
 
   if (!query_stream)
   {
@@ -607,10 +720,14 @@ int ha_duckdb_select_handler::next_row()
         report_duckdb_error(thd, query_stream->GetError());
         DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
       }
+      if (auto *ctx= static_cast<myduck::DuckdbThdContext *>(
+              thd_get_ha_data(thd, duckdb_hton)))
+        ctx->stream_open= false;
       DBUG_RETURN(HA_ERR_END_OF_FILE);
     }
 
     current_row_index= 0;
+    m_reader.reset(*current_chunk);
   }
 
   /*
@@ -633,11 +750,7 @@ int ha_duckdb_select_handler::next_row()
   }
 
   for (size_t col_idx= 0; col_idx < col_count; col_idx++)
-  {
-    duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
-    Field *field= table->field[col_idx];
-    store_duckdb_field_in_mysql_format(field, value, thd);
-  }
+    m_reader.store(table->field[col_idx], col_idx, current_row_index, thd);
 
   current_row_index++;
   DBUG_RETURN(0);

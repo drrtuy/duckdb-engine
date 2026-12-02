@@ -1,0 +1,99 @@
+--source ../include/have_duckdb.inc
+
+#
+# DuckDB tables carry no key constraints, so duplicate primary or unique
+# keys were stored silently and REPLACE, INSERT ... ON DUPLICATE KEY UPDATE,
+# INSERT IGNORE and UPDATE IGNORE never saw a duplicate. The handler now
+# checks unique keys itself. Every block runs on InnoDB and on DuckDB with
+# dml_in_batch OFF and ON; the results must be the same.
+#
+
+--let $batch_saved= `SELECT @@global.duckdb_dml_in_batch`
+
+--let $run= 0
+while ($run < 3)
+{
+  --let $engine= DuckDB
+  --let $batch= OFF
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  if ($run == 2)
+  {
+    --let $batch= ON
+  }
+  --echo # engine $engine, dml_in_batch $batch
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  connect (c1, localhost, root,,);
+  --enable_info
+
+  eval CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=$engine;
+  INSERT INTO t VALUES (1,1),(2,2);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (2,20);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (3,3),(2,22);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (7,7),(7,8);
+  INSERT IGNORE INTO t VALUES (2,200),(4,4),(4,40);
+  SHOW WARNINGS;
+  REPLACE INTO t VALUES (1,100),(5,5);
+  REPLACE INTO t VALUES (5,5);
+  INSERT INTO t VALUES (1,1),(6,6) ON DUPLICATE KEY UPDATE v=v+1000;
+  INSERT INTO t VALUES (6,6) ON DUPLICATE KEY UPDATE v=6;
+  INSERT INTO t VALUES (6,0) ON DUPLICATE KEY UPDATE id=60;
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (60,0) ON DUPLICATE KEY UPDATE id=1;
+  UPDATE IGNORE t SET id=2 WHERE id=1;
+  SHOW WARNINGS;
+  --error ER_DUP_ENTRY
+  UPDATE t SET id=2 WHERE id=1;
+  UPDATE t SET id=id+100 WHERE id>3;
+  SELECT * FROM t ORDER BY id;
+
+  eval CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=$engine;
+  INSERT INTO s SELECT id, v FROM t;
+  --error ER_DUP_ENTRY
+  INSERT INTO s SELECT id + 1000, v FROM t UNION ALL SELECT id, v FROM t WHERE id < 3;
+  INSERT IGNORE INTO s SELECT id, v + 1 FROM t WHERE id < 5;
+  REPLACE INTO s SELECT id, v + 2 FROM t WHERE id < 5;
+  BEGIN;
+  INSERT INTO s VALUES (6000,1);
+  UPDATE s SET v=7 WHERE id=6000;
+  --error ER_DUP_ENTRY
+  INSERT INTO s VALUES (6000,2);
+  INSERT INTO s VALUES (6001,2);
+  COMMIT;
+  SELECT * FROM s ORDER BY id;
+
+  eval CREATE TABLE c (a INT, b VARCHAR(10), v INT, PRIMARY KEY (a,b)) ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  INSERT INTO c VALUES (1,'x',1);
+  --error ER_DUP_ENTRY
+  INSERT INTO c VALUES (1,'x',2);
+  --error ER_DUP_ENTRY
+  INSERT INTO c VALUES (1,'X',2);
+  INSERT IGNORE INTO c VALUES (1,'x',3),(1,'y',3);
+  REPLACE INTO c VALUES (1,'x',9);
+  INSERT INTO c VALUES (1,'y',0) ON DUPLICATE KEY UPDATE v=v*10;
+  SELECT * FROM c ORDER BY a,b;
+
+  eval CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY (a), UNIQUE KEY (b)) ENGINE=$engine;
+  INSERT INTO u VALUES (1,1,1),(2,2,2),(3,3,3);
+  --error ER_DUP_ENTRY
+  INSERT INTO u VALUES (4,1,4);
+  REPLACE INTO u VALUES (4,1,2);
+  INSERT INTO u VALUES (5,NULL,NULL),(6,NULL,NULL);
+  --error ER_DUP_ENTRY
+  UPDATE u SET a=3 WHERE id=4;
+  INSERT INTO u VALUES (8,4,8) ON DUPLICATE KEY UPDATE b=b+10;
+  SELECT * FROM u ORDER BY id;
+
+  --disable_info
+  DROP TABLE t, s, c, u;
+  disconnect c1;
+  connection default;
+  --inc $run
+}
+
+eval SET GLOBAL duckdb_dml_in_batch= $batch_saved;

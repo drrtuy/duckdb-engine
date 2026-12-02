@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 
 class THD;
@@ -76,6 +78,16 @@ duckdb::unique_ptr<DuckdbChunkStream>
 duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &error,
                             bool need_config= true);
 
+/*
+  Like duckdb_stream_mariadb_query(), but a SELECT is prepared once per
+  connection and executed from the cached plan.
+*/
+duckdb::unique_ptr<DuckdbChunkStream>
+duckdb_stream_mariadb_query_cached(THD *thd, const std::string &query,
+                                   std::string &error);
+
+extern std::atomic<uint64_t> stmt_cache_epoch;
+
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(const std::string &query);
 
@@ -86,5 +98,11 @@ duckdb_query(const std::string &query);
 */
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query_interruptible(THD *thd, const std::string &sql);
+
+bool forwarded_query(THD *thd, std::string &out);
+
+duckdb::optional_ptr<duckdb::CatalogEntry>
+find_table_entry(duckdb::ClientContext &context, const std::string &schema,
+                 const std::string &table);
 
 } // namespace myduck

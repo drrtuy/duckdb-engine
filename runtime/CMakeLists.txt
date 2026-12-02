@@ -8,6 +8,8 @@ SET(DUCKDB_RUNTIME_SOURCES
   mariadb_dialect_expression.cc
   mariadb_dialect_select.cc
   duckdb_context.cc
+  duckdb_index_lookup.cc
+  wal_group_sync.cc
   delta_appender.cc
   cross_engine_scan.cc
   duckdb_mysql_compat.cc

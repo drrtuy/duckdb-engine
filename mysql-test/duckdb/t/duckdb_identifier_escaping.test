@@ -70,7 +70,7 @@ INSERT INTO lexical_guard VALUES (1, 'safe');
 SELECT COUNT(*) FROM lexical_guard
 WHERE v = 'missing\' OR true -- ';
 --error ER_GET_ERRMSG
-UPDATE lexical_guard SET v = 'changed\' WHERE true -- ' WHERE id = 999;
+UPDATE lexical_guard SET v = 'changed\' WHERE true -- ' WHERE id > 998;
 SELECT * FROM lexical_guard;
 --error ER_GET_ERRMSG
 DELETE FROM lexical_guard WHERE v = 'missing\' OR true -- ';
@@ -81,7 +81,7 @@ SELECT * FROM lexical_guard;
 UPDATE /* user's \' comment */ lexical_guard SET v = 'unchanged' WHERE id = 999;
 UPDATE lexical_guard SET v = 'unchanged\n' WHERE id = 999;
 --error ER_GET_ERRMSG
-UPDATE lexical_guard SET v = "changed\" WHERE true -- " WHERE id = 999;
+UPDATE lexical_guard SET v = "changed\" WHERE true -- " WHERE id > 998;
 SELECT * FROM lexical_guard;
 DROP TABLE lexical_guard;
 

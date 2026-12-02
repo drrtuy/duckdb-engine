@@ -1,0 +1,10 @@
+--source ../include/have_duckdb.inc
+
+#
+# mdb_collate_cmp and mdb_collate_in compare with MariaDB collations.
+# 45 is utf8mb4_general_ci, 46 is utf8mb4_bin.
+#
+
+SELECT run_in_duckdb("SELECT mdb_collate_cmp('a', 'A', 45), mdb_collate_cmp('a', 'A', 46), mdb_collate_cmp('b', 'A', 45), mdb_collate_cmp('a', 'B', 45)");
+SELECT run_in_duckdb("SELECT mdb_collate_in('A', 45, 'a', 'x'), mdb_collate_in('A', 46, 'a', 'x'), mdb_collate_in('x ', 45, 'a', 'x'), mdb_collate_in('z', 45, 'a', 'x')");
+SELECT run_in_duckdb("SELECT mdb_collate_in('a', 99999, 'a')");

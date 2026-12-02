@@ -1,0 +1,41 @@
+--source ../include/have_duckdb.inc
+
+#
+# A direct UPDATE or DELETE runs the statement text in DuckDB. DuckDB keeps
+# DECIMAL + - * on two values of up to 18 digits within 18 digits, so
+# w_ytd + 795.5999755859375 on a DECIMAL(12,2) column failed with a
+# conversion error where MariaDB computes the exact sum. Such statements now
+# run row by row. Results must match InnoDB.
+#
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine $engine
+  eval CREATE TABLE w (w_id INT NOT NULL PRIMARY KEY, w_ytd DECIMAL(12,2) NOT NULL,
+                       c_balance DECIMAL(12,2) NOT NULL, rate DECIMAL(4,4) NOT NULL)
+       ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  INSERT INTO w VALUES (1, 300000.00, -10.00, 0.0825), (2, 9999999999.99, 0, 0.5);
+  --enable_info
+  UPDATE w SET w_ytd = w_ytd + 795.5999755859375 WHERE w_id = 1;
+  UPDATE w SET c_balance = c_balance - 562.8099975585938, w_ytd = w_ytd + 1 WHERE w_id = 1;
+  UPDATE w SET w_ytd = w_ytd * 1.000000000001 WHERE w_id = 1;
+  UPDATE w SET c_balance = c_balance + 1.5 WHERE w_id = 2;
+  DELETE FROM w WHERE w_ytd + 0.0000000000001 < 0;
+  --disable_info
+  PREPARE s FROM 'UPDATE w SET w_ytd = w_ytd + ? WHERE w_id = ?';
+  SET @v= 12.3400000000001, @id= 2;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  EXECUTE s USING @v, @id;
+  SET @id= 1;
+  EXECUTE s USING @v, @id;
+  DEALLOCATE PREPARE s;
+  SELECT * FROM w ORDER BY w_id;
+  DROP TABLE w;
+  --inc $run
+}

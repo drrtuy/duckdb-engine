@@ -1,0 +1,125 @@
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO s VALUES (6000, 0);
+# buffered rows are undone
+BEGIN;
+INSERT INTO s VALUES (1, 1);
+INSERT INTO s VALUES (7001, 1), (6000, 2);
+ERROR 23000: Duplicate entry '6000' for key 'PRIMARY'
+INSERT INTO s VALUES (2, 2);
+COMMIT;
+SELECT * FROM s ORDER BY id;
+id	v
+1	1
+2	2
+6000	0
+# a single failing row writes nothing
+BEGIN;
+INSERT INTO s VALUES (3, 3);
+INSERT INTO s VALUES (6000, 3);
+ERROR 23000: Duplicate entry '6000' for key 'PRIMARY'
+INSERT INTO s VALUES (4, 4);
+COMMIT;
+SELECT * FROM s ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6000	0
+# rows written by SQL: the transaction is refused at COMMIT
+SET GLOBAL duckdb_dml_in_batch= OFF;
+connect  c2, localhost, root,,;
+BEGIN;
+INSERT INTO s VALUES (10, 1);
+INSERT INTO s VALUES (7002, 1), (6000, 2);
+ERROR 23000: Duplicate entry '6000' for key 'PRIMARY'
+INSERT INTO s VALUES (11, 2);
+ERROR HY000: Got error 168 'an earlier statement of this transaction changed rows and failed, the changes cannot be undone: ROLLBACK the transaction' from DuckDB
+COMMIT;
+ERROR HY000: Got error 168 'an earlier statement of this transaction changed rows and failed, the changes cannot be undone: ROLLBACK the transaction' from DuckDB
+ROLLBACK;
+disconnect c2;
+connection default;
+SET GLOBAL duckdb_dml_in_batch= ON;
+SELECT * FROM s ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6000	0
+DROP TABLE s;
+# a failed read-only statement does not use the counters of an earlier one
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO i VALUES (1);
+INSERT INTO d VALUES (1);
+BEGIN;
+INSERT INTO i SELECT id FROM d;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO d VALUES (2);
+COMMIT;
+SELECT * FROM d ORDER BY id;
+id
+1
+2
+DROP TABLE d, i;
+# under LOCK TABLES every statement takes its own mark
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1);
+SET autocommit= 0;
+LOCK TABLES t WRITE;
+UPDATE t SET id= 101 WHERE id= 1;
+INSERT INTO t VALUES (500, 5);
+INSERT INTO t VALUES (101, 0);
+ERROR 23000: Duplicate entry '101' for key 'PRIMARY'
+COMMIT;
+UNLOCK TABLES;
+SET autocommit= 1;
+SELECT * FROM t ORDER BY id;
+id	v
+101	1
+500	5
+DROP TABLE t;
+# rows that already left the appender cannot be undone
+CREATE TABLE b (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE g (id INT PRIMARY KEY) ENGINE=InnoDB;
+SET @saved_iterations= @@max_recursive_iterations;
+SET max_recursive_iterations= 1000000;
+INSERT INTO g WITH RECURSIVE r (n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 103000)
+SELECT n FROM r;
+SET max_recursive_iterations= @saved_iterations;
+BEGIN;
+INSERT INTO b SELECT id, IF(id = 102500, 'x', id) FROM g ORDER BY id;
+ERROR 22007: Incorrect integer value: 'x' for column `test`.`b`.`v` at row 102500
+COMMIT;
+ERROR HY000: Got error 168 'an earlier statement of this transaction changed rows and failed, the changes cannot be undone: ROLLBACK the transaction' from DuckDB
+SELECT COUNT(*) FROM b;
+COUNT(*)
+0
+DROP TABLE b, g;
+# in-place changes by key cannot be undone
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO u VALUES (1, 1);
+BEGIN;
+INSERT INTO u VALUES (1, 0), (2, 2), (3, 'x') ON DUPLICATE KEY UPDATE v= v + 10;
+ERROR 22007: Incorrect integer value: 'x' for column `test`.`u`.`v` at row 3
+COMMIT;
+ERROR HY000: Got error 168 'an earlier statement of this transaction changed rows and failed, the changes cannot be undone: ROLLBACK the transaction' from DuckDB
+SELECT * FROM u ORDER BY id;
+id	v
+1	1
+# a failed UPDATE that changed rows cannot be undone
+INSERT INTO u VALUES (2, 2), (3, 2147483647);
+BEGIN;
+UPDATE u SET v= v + 1 ORDER BY id;
+ERROR 22003: Out of range value for column 'v' at row 3
+COMMIT;
+ERROR HY000: Got error 168 'an earlier statement of this transaction changed rows and failed, the changes cannot be undone: ROLLBACK the transaction' from DuckDB
+SELECT * FROM u ORDER BY id;
+id	v
+1	1
+2	2
+3	2147483647
+DROP TABLE u;

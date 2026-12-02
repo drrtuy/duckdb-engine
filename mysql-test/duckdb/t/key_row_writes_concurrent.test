@@ -1,0 +1,162 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+--source include/have_log_bin.inc
+
+call mtr.add_suppression("DuckDB: config_duckdb_(env|session) failed: TransactionContext Error: Current transaction is aborted");
+
+--echo #
+--echo # Concurrent increments of shared rows from sessions that change the
+--echo # row by key through the DuckDB index (ROW binlog and a point WHERE)
+--echo # and from sessions whose statement runs in DuckDB (range WHERE). A
+--echo # transaction that hits a write conflict is rolled back; the totals
+--echo # must equal the sum of the committed increments.
+--echo #
+
+CREATE DATABASE kcw CHARACTER SET utf8mb4;
+USE kcw;
+CREATE TABLE w (w_id INT NOT NULL PRIMARY KEY, w_ytd DECIMAL(12,2),
+  w_name VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO w SELECT seq, 300000, CONCAT('w', seq) FROM seq_1_to_2;
+CREATE TABLE d (d_w_id INT NOT NULL, d_id INT NOT NULL, d_ytd DECIMAL(12,2),
+  d_next_o_id INT, PRIMARY KEY (d_w_id, d_id)) ENGINE=DuckDB;
+INSERT INTO d SELECT a.seq, b.seq, 30000, 3001 FROM seq_1_to_2 a, seq_1_to_2 b;
+
+--let $by_key0= query_get_value(SHOW GLOBAL STATUS LIKE 'Duckdb_rows_update_by_key', Value, 1)
+--connect (s1, localhost, root,, kcw)
+SET SESSION binlog_format= ROW;
+--connect (s2, localhost, root,, kcw)
+SET SESSION binlog_format= STATEMENT;
+--connect (s3, localhost, root,, kcw)
+SET SESSION binlog_format= STATEMENT;
+--connect (s4, localhost, root,, kcw)
+SET SESSION binlog_format= ROW;
+
+--disable_query_log
+--disable_result_log
+--let $done_w1= 0
+--let $done_w2= 0
+--let $done_d= 0
+--let $ok= 0
+--let $failed= 0
+--let $i= 1
+while ($i <= 40)
+{
+  --let $s= 1
+  while ($s <= 4)
+  {
+    --connection s$s
+    --let $w= `SELECT 1 + ($i + $s) % 2`
+    --let $dd= `SELECT 1 + ($i DIV 2 + $s) % 2`
+    --let $x= `SELECT $i * 10 + $s`
+    eval SET @w= $w, @d= $dd, @x= $x, @bad= 0;
+    BEGIN;
+    if ($s == 3)
+    {
+      --send_eval UPDATE w SET w_ytd = w_ytd + $x / 100 WHERE w_id BETWEEN $w AND $w
+    }
+    if ($s != 3)
+    {
+      --send_eval UPDATE w SET w_ytd = w_ytd + $x / 100 WHERE w_id = $w
+    }
+    --inc $s
+  }
+  --let $pending= 0
+  --let $s= 1
+  while ($s <= 4)
+  {
+    --connection s$s
+    --error 0,1296
+    --reap
+    if ($mysql_errno)
+    {
+      SET @bad= 1;
+    }
+    --let $bad= `SELECT @bad`
+    if (!$bad)
+    {
+      --let $w= `SELECT @w`
+      --let $dd= `SELECT @d`
+      --let $x= `SELECT @x`
+      if ($s == 3)
+      {
+        --send_eval UPDATE d SET d_ytd = d_ytd + $x / 100 WHERE d_w_id BETWEEN $w AND $w AND d_id BETWEEN $dd AND $dd
+      }
+      if ($s != 3)
+      {
+        --send_eval UPDATE d SET d_ytd = d_ytd + $x / 100 WHERE d_w_id = $w AND d_id = $dd
+      }
+      --let $pending= $pending,$s
+    }
+    --inc $s
+  }
+  --let $s= 1
+  while ($s <= 4)
+  {
+    --connection default
+    --let $sent= `SELECT FIND_IN_SET($s, '$pending')`
+    --connection s$s
+    if ($sent)
+    {
+      --error 0,1296
+      --reap
+      if ($mysql_errno)
+      {
+        SET @bad= 1;
+      }
+    }
+    --let $bad= `SELECT @bad`
+    if ($bad)
+    {
+      ROLLBACK;
+      --inc $failed
+    }
+    if (!$bad)
+    {
+      --error 0,1296
+      COMMIT;
+      --let $cerr= $mysql_errno
+      if ($cerr)
+      {
+        ROLLBACK;
+        --inc $failed
+      }
+      if (!$cerr)
+      {
+        --let $w= `SELECT @w`
+        --let $x= `SELECT @x`
+        if ($w == 1)
+        {
+          --let $done_w1= `SELECT $done_w1 + $x`
+        }
+        if ($w == 2)
+        {
+          --let $done_w2= `SELECT $done_w2 + $x`
+        }
+        --let $done_d= `SELECT $done_d + $x`
+        --inc $ok
+      }
+    }
+    --inc $s
+  }
+  --inc $i
+}
+--enable_result_log
+--enable_query_log
+
+--connection default
+--let $by_key1= query_get_value(SHOW GLOBAL STATUS LIKE 'Duckdb_rows_update_by_key', Value, 1)
+--let $some_ok= `SELECT $ok > 0 AND $failed > 0 AND $ok + $failed = 160`
+--echo committed and rolled back transactions seen, all accounted: $some_ok
+--let $some_key= `SELECT $by_key1 > $by_key0`
+--echo rows changed by key: $some_key
+--disable_query_log
+eval SELECT w_id, w_ytd - 300000 = CASE w_id WHEN 1 THEN $done_w1 WHEN 2 THEN $done_w2 END / 100 AS w_ytd_matches FROM w ORDER BY w_id;
+eval SELECT SUM(d_ytd) - 4 * 30000 = $done_d / 100 AS d_ytd_matches FROM d;
+--enable_query_log
+
+--disconnect s1
+--disconnect s2
+--disconnect s3
+--disconnect s4
+USE test;
+DROP DATABASE kcw;

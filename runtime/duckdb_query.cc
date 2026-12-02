@@ -29,8 +29,15 @@
 #include "duckdb_context.h"
 #include "duckdb_manager.h"
 #include "duckdb_log.h"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <vector>
+
+extern handlerton *duckdb_hton;
 
 namespace myduck
 {
@@ -291,6 +298,7 @@ duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &err
   auto *ctx= get_thd_context(thd);
   /* Opened after the session setup so a kill cannot fail it. */
   ctx->begin_interruptible();
+  ctx->stream_open= true;
   auto stream= duckdb_stream_mariadb_query(connection, query, error);
   ctx->interrupt_if_killed(thd);
   return stream;
@@ -325,11 +333,150 @@ duckdb_query_interruptible(THD *thd, const std::string &sql)
   return res;
 }
 
+duckdb::unique_ptr<DuckdbChunkStream>
+duckdb_stream_mariadb_query_cached(THD *thd, const std::string &query,
+                                   std::string &error)
+{
+  auto &connection= prepare_thd_connection(thd, true);
+  auto *ctx= get_thd_context(thd);
+  ctx->begin_interruptible();
+  ctx->stream_open= true;
+  auto *statement= ctx->cached_statement(query);
+  if (!statement)
+  {
+    auto stream= duckdb_stream_mariadb_query(connection, query, error);
+    ctx->interrupt_if_killed(thd);
+    return stream;
+  }
+
+  log_query(query);
+  try
+  {
+    duckdb::vector<duckdb::Value> no_values;
+    auto res= statement->Submit(no_values);
+    if (res->HasError())
+      error= res->GetError();
+    else
+    {
+      ctx->interrupt_if_killed(thd);
+      return duckdb::make_uniq<DuckdbChunkStream>(std::move(res));
+    }
+  }
+  catch (std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  ctx->drop_cached_statement(query);
+  log_error(error);
+  return nullptr;
+}
+
+static bool append_param_literal(THD *thd, Item_param *param,
+                                 std::string &out)
+{
+  if (param->const_is_null())
+  {
+    out+= "NULL";
+    return false;
+  }
+  if (param->has_no_value())
+    return true;
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> buf;
+  if (param->type_handler()->cmp_type() != STRING_RESULT)
+  {
+    const String *val= param->query_val_str(thd, &buf);
+    if (!val)
+      return true;
+    out.append(val->ptr(), val->length());
+    return false;
+  }
+  String *val= param->val_str(&buf);
+  if (!val)
+    return true;
+  out+= '\'';
+  for (const char *c= val->ptr(), *end= c + val->length(); c < end; c++)
+  {
+    if (*c == '\'')
+      out+= "''";
+    else if (*c == '\\' || *c == '\0')
+    {
+      out+= "' || chr(";
+      out+= std::to_string((int) (unsigned char) *c);
+      out+= ") || '";
+    }
+    else
+      out+= *c;
+  }
+  out+= '\'';
+  return false;
+}
+
+bool forwarded_query(THD *thd, std::string &out)
+{
+  out.assign(thd->query(), thd->query_length());
+  if (!thd->lex->param_list.elements || !thd->stmt_arena ||
+      !thd->stmt_arena->is_stmt_execute() || thd->stmt_arena == thd)
+    return false;
+  Statement *stmt= static_cast<Statement *>(thd->stmt_arena);
+  if (stmt->query() != thd->query())
+    return false;
+  std::vector<Item_param *> params;
+  List_iterator_fast<Item_param> it(thd->lex->param_list);
+  for (Item_param *p; (p= it++);)
+    params.push_back(p);
+  std::sort(params.begin(), params.end(), [](Item_param *a, Item_param *b) {
+    return a->pos_in_query < b->pos_in_query;
+  });
+  std::string expanded;
+  size_t from= 0;
+  for (Item_param *p : params)
+  {
+    size_t pos= (size_t) p->pos_in_query;
+    if (pos < from || pos + p->len_in_query > out.size() ||
+        p->len_in_query != 1 || out[pos] != '?')
+      return true;
+    expanded.append(out, from, pos - from);
+    if (append_param_literal(thd, p, expanded))
+      return true;
+    from= pos + p->len_in_query;
+  }
+  expanded.append(out, from, std::string::npos);
+  out.swap(expanded);
+  return false;
+}
+
+std::atomic<uint64_t> stmt_cache_epoch{0};
+
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(const std::string &query)
 {
   auto connection= DuckdbManager::CreateConnection();
-  return duckdb_query(*connection, query);
+  auto res= duckdb_query(*connection, query);
+  stmt_cache_epoch++;
+  return res;
+}
+
+static const duckdb::Identifier &default_catalog_name()
+{
+  static const duckdb::Identifier name(
+      std::string(DUCKDB_FILE_NAME, sizeof(DUCKDB_FILE_NAME) - 4));
+  return name;
+}
+
+duckdb::optional_ptr<duckdb::CatalogEntry>
+find_table_entry(duckdb::ClientContext &context, const std::string &schema,
+                 const std::string &table)
+{
+  auto &catalog= duckdb::Catalog::GetCatalog(context, default_catalog_name());
+  duckdb::CatalogEntryRetriever retriever(context);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  return catalog.GetEntry(
+      retriever, duckdb::Identifier(schema),
+      duckdb::EntryLookupInfo(duckdb::CatalogType::TABLE_ENTRY,
+                              duckdb::Identifier(table)),
+      duckdb::OnEntryNotFound::RETURN_NULL);
+#pragma GCC diagnostic pop
 }
 
 } // namespace myduck

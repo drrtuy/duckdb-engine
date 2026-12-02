@@ -1,0 +1,40 @@
+--source ../include/have_duckdb.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+#
+# Replication of UPDATE and DELETE into a DuckDB table without a primary
+# key: rows with NULL columns and duplicate rows must change one by one.
+#
+
+--connection master
+CREATE DATABASE np CHARACTER SET utf8mb4;
+CREATE TABLE np.t (a INT, b VARCHAR(10), c INT) ENGINE=InnoDB;
+--sync_slave_with_master
+SET GLOBAL duckdb_require_primary_key= OFF;
+ALTER TABLE np.t ENGINE=DuckDB;
+
+--connection master
+INSERT INTO np.t VALUES (1, 'x', 10), (1, 'x', 10), (2, NULL, 20), (2, NULL, 20), (NULL, NULL, NULL), (NULL, NULL, NULL);
+--sync_slave_with_master
+SELECT * FROM np.t ORDER BY a, b, c;
+
+--connection master
+UPDATE np.t SET c= 11 WHERE a = 1 LIMIT 1;
+UPDATE np.t SET c= 21 WHERE a = 2 AND b IS NULL LIMIT 1;
+DELETE FROM np.t WHERE a IS NULL LIMIT 1;
+--sync_slave_with_master
+SELECT * FROM np.t ORDER BY a, b, c;
+--let $diff_tables= master:np.t, slave:np.t
+--source include/diff_tables.inc
+
+--connection master
+DELETE FROM np.t WHERE a = 2;
+--sync_slave_with_master
+SELECT * FROM np.t ORDER BY a, b, c;
+
+--connection slave
+SET GLOBAL duckdb_require_primary_key= ON;
+--connection master
+DROP DATABASE np;
+--source include/rpl_end.inc

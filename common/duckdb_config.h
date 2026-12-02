@@ -23,6 +23,7 @@
 #include "duckdb/common/types.hpp"
 #include <my_global.h>
 #include "typelib.h"
+#include <atomic>
 
 class THD;
 
@@ -41,6 +42,9 @@ extern my_bool global_use_dio;
 extern my_bool global_scheduler_process_partial;
 extern my_bool use_double_for_decimal;
 extern my_bool require_primary_key;
+extern std::atomic<uint64_t> external_write_epoch;
+extern my_bool global_disable_dict_fsst;
+extern char *global_storage_compatibility;
 
 std::string BytesToHumanReadableString(uint64_t bytes,
                                        uint64_t multiplier= 1024);

@@ -278,13 +278,25 @@ void DMLConvertor::generate_where_clause(String &query)
 
   query.append(STRING_WITH_LEN(" WHERE "));
 
+  if (m_use_rowid)
+  {
+    query.append(STRING_WITH_LEN("rowid = "));
+    query.append_longlong(m_rowid);
+    query.append(STRING_WITH_LEN(" AND "));
+  }
+
   for (auto field : fields)
   {
     append_quoted_identifier(query, field->field_name.str,
                              field->field_name.length);
-    query.append(STRING_WITH_LEN(" = "));
+    if (where_value_is_null(field))
+      query.append(STRING_WITH_LEN(" IS NULL"));
+    else
+    {
+      query.append(STRING_WITH_LEN(" = "));
 
-    append_where_value(query, field);
+      append_where_value(query, field);
+    }
 
     query.append(STRING_WITH_LEN(" AND "));
   }

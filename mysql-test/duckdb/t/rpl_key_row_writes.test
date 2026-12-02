@@ -1,0 +1,69 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # Rows changed by primary key through the DuckDB index on the master
+--echo # must give complete ROW events: a DuckDB and an InnoDB replica apply
+--echo # them to the same rows as the master has.
+--echo #
+
+--connection master
+CREATE DATABASE rkw CHARACTER SET utf8mb4;
+USE rkw;
+CREATE TABLE d (id INT PRIMARY KEY, a INT, s VARCHAR(20), dt DATETIME(6),
+  b BLOB) ENGINE=DuckDB;
+SET sql_log_bin= 0;
+CREATE TABLE i (id INT PRIMARY KEY, a INT, s VARCHAR(20), dt DATETIME(6),
+  b BLOB) ENGINE=DuckDB;
+SET sql_log_bin= 1;
+--sync_slave_with_master
+USE rkw;
+CREATE TABLE i (id INT PRIMARY KEY, a INT, s VARCHAR(20), dt DATETIME(6),
+  b BLOB) ENGINE=InnoDB;
+
+--connection master
+INSERT INTO d SELECT seq, seq, CONCAT('s', seq),
+  '2020-01-01' + INTERVAL seq HOUR, REPEAT('b', seq % 4) FROM seq_1_to_50;
+INSERT INTO i SELECT * FROM d;
+--let $rw_u0= query_get_value(SHOW GLOBAL STATUS LIKE 'Duckdb_rows_update_by_key', Value, 1)
+--let $rw_d0= query_get_value(SHOW GLOBAL STATUS LIKE 'Duckdb_rows_delete_by_key', Value, 1)
+UPDATE d SET a = a * 10, s = 'u1' WHERE id = 1;
+UPDATE d SET dt = NULL, b = 'blob' WHERE id = 2;
+DELETE FROM d WHERE id = 3;
+UPDATE d SET a = a + 1 WHERE id IN (4, 5, 6);
+UPDATE d SET id = 1007 WHERE id = 7;
+UPDATE i SET a = a * 10, s = 'u1' WHERE id = 1;
+UPDATE i SET dt = NULL, b = 'blob' WHERE id = 2;
+DELETE FROM i WHERE id = 3;
+UPDATE i SET a = a + 1 WHERE id IN (4, 5, 6);
+UPDATE i SET id = 1007 WHERE id = 7;
+BEGIN;
+UPDATE d SET a = 0 WHERE id = 8;
+DELETE FROM d WHERE id = 9;
+UPDATE i SET a = 0 WHERE id = 8;
+DELETE FROM i WHERE id = 9;
+COMMIT;
+BEGIN;
+UPDATE d SET a = -1 WHERE id = 10;
+UPDATE i SET a = -1 WHERE id = 10;
+ROLLBACK;
+--let $rw_u= query_get_value(SHOW GLOBAL STATUS LIKE 'Duckdb_rows_update_by_key', Value, 1)
+--let $rw_d= query_get_value(SHOW GLOBAL STATUS LIKE 'Duckdb_rows_delete_by_key', Value, 1)
+--let $rw_du= `SELECT $rw_u - $rw_u0`
+--let $rw_dd= `SELECT $rw_d - $rw_d0`
+--echo # by key on the master: updated $rw_du, deleted $rw_dd
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM d;
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM i;
+SELECT * FROM d WHERE id <= 10 OR id > 1000 ORDER BY id;
+--sync_slave_with_master
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM d;
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM i;
+SELECT * FROM d WHERE id <= 10 OR id > 1000 ORDER BY id;
+SELECT * FROM i WHERE id <= 10 OR id > 1000 ORDER BY id;
+
+--connection master
+DROP DATABASE rkw;
+--sync_slave_with_master
+--source include/rpl_end.inc

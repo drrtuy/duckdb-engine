@@ -1,0 +1,37 @@
+--enable_info
+UPDATE p SET a = a + 1 WHERE id = 1;
+UPDATE p SET a = a WHERE id = 2;
+UPDATE p SET a = 0 WHERE id = 3 AND a = 999;
+UPDATE p SET a = 0 WHERE id = 9999;
+UPDATE p SET a = a + 1 WHERE 4 = id AND s IS NOT NULL;
+UPDATE p SET a = a + 1 WHERE id IN (5, 6);
+UPDATE p SET a = a + 1 WHERE id = '7';
+UPDATE p SET id = 1008 WHERE id = 8;
+UPDATE p SET u = 9009 WHERE id = 9;
+UPDATE p SET s = CONCAT(s, NULL) WHERE id = 10;
+UPDATE p SET d = d + 795.5999755859375 WHERE id = 11;
+UPDATE p SET a = 12, s = 'twelve', dt = '2022-12-12 12:12:12.121212', b = NULL WHERE id = 12;
+DELETE FROM p WHERE id = 13;
+DELETE FROM p WHERE id = 14 AND a < 0;
+DELETE FROM p WHERE id = 9999;
+DELETE FROM p WHERE id BETWEEN 15 AND 16;
+UPDATE ck SET a = a + 100 WHERE x = 1 AND y = 4;
+BEGIN;
+INSERT INTO p (id, a, u) VALUES (600, 1, 600);
+UPDATE p SET a = 2 WHERE id = 17;
+UPDATE p SET a = 3 WHERE id = 600;
+COMMIT;
+PREPARE su FROM 'UPDATE p SET a = ? WHERE id = ?';
+SET @a = 180, @id = 18;
+EXECUTE su USING @a, @id;
+SET @a = 181;
+EXECUTE su USING @a, @id;
+DEALLOCATE PREPARE su;
+PREPARE sd FROM 'DELETE FROM p WHERE id = ?';
+SET @id = 19;
+EXECUTE sd USING @id;
+DEALLOCATE PREPARE sd;
+--disable_info
+SELECT * FROM p WHERE id <= 20 OR id >= 600 ORDER BY id;
+SELECT * FROM ck ORDER BY x, y;
+SELECT COUNT(*), SUM(id), SUM(a), SUM(LENGTH(s)), SUM(d), SUM(nn), SUM(u) FROM p;

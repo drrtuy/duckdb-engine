@@ -1,0 +1,29 @@
+--source ../include/have_duckdb.inc
+
+#
+# Table filters of the cross-engine scan are applied on the InnoDB side.
+# A table on the inner side of an outer join must still return its NULL
+# rows. Results of DuckDB + InnoDB must match InnoDB + InnoDB.
+#
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine of the left table: $engine
+  eval CREATE TABLE l (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=$engine;
+  CREATE TABLE r (id INT NOT NULL PRIMARY KEY, c INT, d INT NOT NULL) ENGINE=InnoDB;
+  INSERT INTO l VALUES (1, 1), (2, 1), (3, 2), (4, 2);
+  INSERT INTO r VALUES (1, 10, 5), (2, NULL, 6), (3, 30, 7), (9, 90, 8);
+  SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE r.c IS NULL ORDER BY l.id;
+  SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id AND r.d > 5 ORDER BY l.id;
+  SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE l.g = 2 ORDER BY l.id;
+  SELECT l.id, r.c FROM l LEFT JOIN r ON l.id = r.id WHERE r.d > 5 ORDER BY l.id;
+  SELECT l.id, r.c FROM r RIGHT JOIN l ON l.id = r.id WHERE r.id IS NULL ORDER BY l.id;
+  DROP TABLE l, r;
+  --inc $run
+}

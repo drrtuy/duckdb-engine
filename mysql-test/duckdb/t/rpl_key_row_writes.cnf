@@ -1,0 +1,14 @@
+!include suite/rpl/my.cnf
+
+[mysqld]
+plugin-maturity=experimental
+plugin-load-add=ha_duckdb.so
+character-set-server=utf8mb4
+binlog-format=ROW
+binlog-row-image=FULL
+
+[mysqld.1]
+innodb
+
+[mysqld.2]
+innodb

@@ -60,6 +60,7 @@
 #include "duckdb_manager.h"
 #include "duckdb_types.h"
 #include "ha_table_exists_compat.h"
+#include "duckdb_config.h"
 
 extern my_bool allow_duckdb_file_io;
 extern char *duckdb_remote_url_prefixes;
@@ -457,7 +458,15 @@ bool fn_transfer(THD *thd, const Args &a, FnResult &out)
   else
     sql= "INSERT INTO " + table + " SELECT * FROM " + SQL + "(" + path + ")";
   duckdb::Value count;
-  if (run_sql(thd, sql, &count))
+  if (!WRITE)
+    myduck::external_write_epoch++;
+  bool failed= run_sql(thd, sql, &count);
+  if (!WRITE)
+  {
+    myduck::external_write_epoch++;
+    myduck::stmt_cache_epoch++;
+  }
+  if (failed)
     return true;
   out.num= count.IsNull() ? 0 : count.GetValue<int64_t>();
   return false;

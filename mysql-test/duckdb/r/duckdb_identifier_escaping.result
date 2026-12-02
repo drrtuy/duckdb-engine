@@ -87,7 +87,7 @@ SELECT COUNT(*) FROM lexical_guard
 WHERE v = 'missing\' OR true -- ';
 COUNT(*)
 0
-UPDATE lexical_guard SET v = 'changed\' WHERE true -- ' WHERE id = 999;
+UPDATE lexical_guard SET v = 'changed\' WHERE true -- ' WHERE id > 998;
 ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT * FROM lexical_guard;
 id	v
@@ -104,7 +104,7 @@ id	v
 1	safe
 UPDATE /* user's \' comment */ lexical_guard SET v = 'unchanged' WHERE id = 999;
 UPDATE lexical_guard SET v = 'unchanged\n' WHERE id = 999;
-UPDATE lexical_guard SET v = "changed\" WHERE true -- " WHERE id = 999;
+UPDATE lexical_guard SET v = "changed\" WHERE true -- " WHERE id > 998;
 ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT * FROM lexical_guard;
 id	v

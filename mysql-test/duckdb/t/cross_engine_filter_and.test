@@ -1,0 +1,33 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+#
+# Conjunctions on one column of the InnoDB table of a cross-engine join.
+# A part of such a conjunction that cannot be sent to InnoDB must still be
+# applied, not dropped. No query is known where the filter reaches the scan
+# in that form, this guards the conversion. Results of DuckDB + InnoDB must
+# match InnoDB + InnoDB.
+#
+
+--let $run= 0
+while ($run < 2)
+{
+  --let $engine= DuckDB
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  --echo # engine of the left table: $engine
+  eval CREATE TABLE l (id INT NOT NULL PRIMARY KEY, g INT NOT NULL) ENGINE=$engine;
+  CREATE TABLE r (id INT NOT NULL PRIMARY KEY, c INT) ENGINE=InnoDB;
+  INSERT INTO l SELECT seq, 1 FROM seq_1_to_20;
+  INSERT INTO r SELECT seq, IF(seq % 5 = 0, NULL, seq) FROM seq_1_to_20;
+  SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND r.c % 2 = 0 AND r.c < 11;
+  SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE (r.c > 5 AND r.c % 2 = 0 AND r.c < 11) OR r.c = 1;
+  SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 0 AND r.c IN (1, 2, NULL);
+  SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c BETWEEN 5 AND 13 AND r.c <> 7 AND r.c <> 8.5;
+  SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND r.c < 13 AND r.c NOT IN (7, 8, NULL);
+  SELECT group_concat(l.id ORDER BY l.id) FROM l JOIN r ON l.id = r.id WHERE r.c > 5 AND (r.c <> 7 OR r.c IS NULL);
+  DROP TABLE l, r;
+  --inc $run
+}

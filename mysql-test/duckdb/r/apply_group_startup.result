@@ -1,0 +1,3 @@
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;
+@@global.duckdb_apply_group_size	@@global.duckdb_apply_track_position
+3	0

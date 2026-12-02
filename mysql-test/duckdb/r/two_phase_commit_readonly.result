@@ -1,0 +1,23 @@
+SELECT @@global.duckdb_two_phase_commit;
+@@global.duckdb_two_phase_commit
+1
+SET GLOBAL duckdb_two_phase_commit= OFF;
+ERROR HY000: Variable 'duckdb_two_phase_commit' is a read only variable
+SELECT @@global.duckdb_two_phase_commit;
+@@global.duckdb_two_phase_commit
+1
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+BEGIN;
+INSERT INTO d VALUES (1, 10);
+INSERT INTO i VALUES (1);
+SET GLOBAL duckdb_two_phase_commit= OFF;
+ERROR HY000: Variable 'duckdb_two_phase_commit' is a read only variable
+COMMIT;
+SELECT * FROM d;
+id	v
+1	10
+SELECT * FROM i;
+id
+1
+DROP TABLE d, i;

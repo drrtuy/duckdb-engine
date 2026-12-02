@@ -1,0 +1,26 @@
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE s (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO s VALUES (1, 0);
+# short connections take over cached handlers of finished ones
+ERROR 23000: Duplicate entry '0' for key 'PRIMARY'
+# a connection killed in the middle of a transaction
+connect  k1, localhost, root,,;
+BEGIN;
+INSERT INTO t VALUES (100000, 1);
+connection default;
+KILL ID;
+disconnect k1;
+connect  k2, localhost, root,,;
+INSERT INTO t VALUES (100001, 1);
+REPLACE INTO t VALUES (100001, 2);
+INSERT INTO t VALUES (10, 1);
+ERROR 23000: Duplicate entry '10' for key 'PRIMARY'
+disconnect k2;
+connection default;
+SELECT count(*), sum(id), sum(v) FROM t;
+count(*)	sum(id)	sum(v)
+121	123521	242
+SELECT count(*) FROM s;
+count(*)
+41
+DROP TABLE t, s;

@@ -1,0 +1,45 @@
+include/master-slave.inc
+[connection master]
+connection master;
+CREATE DATABASE np CHARACTER SET utf8mb4;
+CREATE TABLE np.t (a INT, b VARCHAR(10), c INT) ENGINE=InnoDB;
+connection slave;
+SET GLOBAL duckdb_require_primary_key= OFF;
+ALTER TABLE np.t ENGINE=DuckDB;
+connection master;
+INSERT INTO np.t VALUES (1, 'x', 10), (1, 'x', 10), (2, NULL, 20), (2, NULL, 20), (NULL, NULL, NULL), (NULL, NULL, NULL);
+connection slave;
+SELECT * FROM np.t ORDER BY a, b, c;
+a	b	c
+1	x	10
+1	x	10
+2	NULL	20
+2	NULL	20
+NULL	NULL	NULL
+NULL	NULL	NULL
+connection master;
+UPDATE np.t SET c= 11 WHERE a = 1 LIMIT 1;
+UPDATE np.t SET c= 21 WHERE a = 2 AND b IS NULL LIMIT 1;
+DELETE FROM np.t WHERE a IS NULL LIMIT 1;
+connection slave;
+SELECT * FROM np.t ORDER BY a, b, c;
+a	b	c
+1	x	10
+1	x	11
+2	NULL	20
+2	NULL	21
+NULL	NULL	NULL
+include/diff_tables.inc [master:np.t, slave:np.t]
+connection master;
+DELETE FROM np.t WHERE a = 2;
+connection slave;
+SELECT * FROM np.t ORDER BY a, b, c;
+a	b	c
+1	x	10
+1	x	11
+NULL	NULL	NULL
+connection slave;
+SET GLOBAL duckdb_require_primary_key= ON;
+connection master;
+DROP DATABASE np;
+include/rpl_end.inc

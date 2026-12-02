@@ -1,0 +1,92 @@
+include/master-slave.inc
+[connection master]
+#
+# Rows changed by primary key through the DuckDB index on the master
+# must give complete ROW events: a DuckDB and an InnoDB replica apply
+# them to the same rows as the master has.
+#
+connection master;
+CREATE DATABASE rkw CHARACTER SET utf8mb4;
+USE rkw;
+CREATE TABLE d (id INT PRIMARY KEY, a INT, s VARCHAR(20), dt DATETIME(6),
+b BLOB) ENGINE=DuckDB;
+SET sql_log_bin= 0;
+CREATE TABLE i (id INT PRIMARY KEY, a INT, s VARCHAR(20), dt DATETIME(6),
+b BLOB) ENGINE=DuckDB;
+SET sql_log_bin= 1;
+connection slave;
+USE rkw;
+CREATE TABLE i (id INT PRIMARY KEY, a INT, s VARCHAR(20), dt DATETIME(6),
+b BLOB) ENGINE=InnoDB;
+connection master;
+INSERT INTO d SELECT seq, seq, CONCAT('s', seq),
+'2020-01-01' + INTERVAL seq HOUR, REPEAT('b', seq % 4) FROM seq_1_to_50;
+INSERT INTO i SELECT * FROM d;
+UPDATE d SET a = a * 10, s = 'u1' WHERE id = 1;
+UPDATE d SET dt = NULL, b = 'blob' WHERE id = 2;
+DELETE FROM d WHERE id = 3;
+UPDATE d SET a = a + 1 WHERE id IN (4, 5, 6);
+UPDATE d SET id = 1007 WHERE id = 7;
+UPDATE i SET a = a * 10, s = 'u1' WHERE id = 1;
+UPDATE i SET dt = NULL, b = 'blob' WHERE id = 2;
+DELETE FROM i WHERE id = 3;
+UPDATE i SET a = a + 1 WHERE id IN (4, 5, 6);
+UPDATE i SET id = 1007 WHERE id = 7;
+BEGIN;
+UPDATE d SET a = 0 WHERE id = 8;
+DELETE FROM d WHERE id = 9;
+UPDATE i SET a = 0 WHERE id = 8;
+DELETE FROM i WHERE id = 9;
+COMMIT;
+BEGIN;
+UPDATE d SET a = -1 WHERE id = 10;
+UPDATE i SET a = -1 WHERE id = 10;
+ROLLBACK;
+# by key on the master: updated 14, deleted 4
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM d;
+COUNT(*)	SUM(id)	SUM(a)	GROUP_CONCAT(DISTINCT s ORDER BY s)	SUM(LENGTH(b))	COUNT(dt)
+48	2263	1267	s10,s11,s12,s13,s14,s15,s16,s17,s18,s19,s2,s20,s21,s22,s23,s24,s25,s26,s27,s28,s29,s30,s31,s32,s33,s34,s35,s36,s37,s38,s39,s4,s40,s41,s42,s43,s44,s45,s46,s47,s48,s49,s5,s50,s6,s7,s8,u1	73	47
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM i;
+COUNT(*)	SUM(id)	SUM(a)	GROUP_CONCAT(DISTINCT s ORDER BY s)	SUM(LENGTH(b))	COUNT(dt)
+48	2263	1267	s10,s11,s12,s13,s14,s15,s16,s17,s18,s19,s2,s20,s21,s22,s23,s24,s25,s26,s27,s28,s29,s30,s31,s32,s33,s34,s35,s36,s37,s38,s39,s4,s40,s41,s42,s43,s44,s45,s46,s47,s48,s49,s5,s50,s6,s7,s8,u1	73	47
+SELECT * FROM d WHERE id <= 10 OR id > 1000 ORDER BY id;
+id	a	s	dt	b
+1	10	u1	2020-01-01 01:00:00.000000	b
+2	2	s2	NULL	blob
+4	5	s4	2020-01-01 04:00:00.000000	
+5	6	s5	2020-01-01 05:00:00.000000	b
+6	7	s6	2020-01-01 06:00:00.000000	bb
+8	0	s8	2020-01-01 08:00:00.000000	
+10	10	s10	2020-01-01 10:00:00.000000	bb
+1007	7	s7	2020-01-01 07:00:00.000000	bbb
+connection slave;
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM d;
+COUNT(*)	SUM(id)	SUM(a)	GROUP_CONCAT(DISTINCT s ORDER BY s)	SUM(LENGTH(b))	COUNT(dt)
+48	2263	1267	s10,s11,s12,s13,s14,s15,s16,s17,s18,s19,s2,s20,s21,s22,s23,s24,s25,s26,s27,s28,s29,s30,s31,s32,s33,s34,s35,s36,s37,s38,s39,s4,s40,s41,s42,s43,s44,s45,s46,s47,s48,s49,s5,s50,s6,s7,s8,u1	73	47
+SELECT COUNT(*), SUM(id), SUM(a), GROUP_CONCAT(DISTINCT s ORDER BY s), SUM(LENGTH(b)), COUNT(dt) FROM i;
+COUNT(*)	SUM(id)	SUM(a)	GROUP_CONCAT(DISTINCT s ORDER BY s)	SUM(LENGTH(b))	COUNT(dt)
+48	2263	1267	s10,s11,s12,s13,s14,s15,s16,s17,s18,s19,s2,s20,s21,s22,s23,s24,s25,s26,s27,s28,s29,s30,s31,s32,s33,s34,s35,s36,s37,s38,s39,s4,s40,s41,s42,s43,s44,s45,s46,s47,s48,s49,s5,s50,s6,s7,s8,u1	73	47
+SELECT * FROM d WHERE id <= 10 OR id > 1000 ORDER BY id;
+id	a	s	dt	b
+1	10	u1	2020-01-01 01:00:00.000000	b
+2	2	s2	NULL	blob
+4	5	s4	2020-01-01 04:00:00.000000	
+5	6	s5	2020-01-01 05:00:00.000000	b
+6	7	s6	2020-01-01 06:00:00.000000	bb
+8	0	s8	2020-01-01 08:00:00.000000	
+10	10	s10	2020-01-01 10:00:00.000000	bb
+1007	7	s7	2020-01-01 07:00:00.000000	bbb
+SELECT * FROM i WHERE id <= 10 OR id > 1000 ORDER BY id;
+id	a	s	dt	b
+1	10	u1	2020-01-01 01:00:00.000000	b
+2	2	s2	NULL	blob
+4	5	s4	2020-01-01 04:00:00.000000	
+5	6	s5	2020-01-01 05:00:00.000000	b
+6	7	s6	2020-01-01 06:00:00.000000	bb
+8	0	s8	2020-01-01 08:00:00.000000	
+10	10	s10	2020-01-01 10:00:00.000000	bb
+1007	7	s7	2020-01-01 07:00:00.000000	bbb
+connection master;
+DROP DATABASE rkw;
+connection slave;
+include/rpl_end.inc

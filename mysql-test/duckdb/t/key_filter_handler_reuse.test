@@ -1,0 +1,51 @@
+--source ../include/have_duckdb.inc
+
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE s (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO s VALUES (1, 0);
+
+--echo # short connections take over cached handlers of finished ones
+--disable_query_log
+--let $i= 0
+while ($i < 60)
+{
+  connect (c$i, localhost, root,,);
+  BEGIN;
+  eval INSERT INTO t VALUES ($i * 10, 1), ($i * 10 + 1, 1);
+  eval REPLACE INTO t VALUES ($i * 10 + 2, 2), ($i * 10 + 1, 3);
+  if ($i == 20)
+  {
+    --error ER_DUP_ENTRY
+    INSERT INTO t VALUES (0, 9);
+  }
+  eval INSERT INTO s VALUES ($i + 100, 1);
+  if ($i < 40)
+  {
+    COMMIT;
+  }
+  disconnect c$i;
+  connection default;
+  --inc $i
+}
+--enable_query_log
+
+--echo # a connection killed in the middle of a transaction
+connect (k1, localhost, root,,);
+BEGIN;
+INSERT INTO t VALUES (100000, 1);
+--let $kid= `SELECT CONNECTION_ID()`
+connection default;
+--replace_result $kid ID
+eval KILL $kid;
+disconnect k1;
+connect (k2, localhost, root,,);
+INSERT INTO t VALUES (100001, 1);
+REPLACE INTO t VALUES (100001, 2);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (10, 1);
+disconnect k2;
+connection default;
+
+SELECT count(*), sum(id), sum(v) FROM t;
+SELECT count(*) FROM s;
+DROP TABLE t, s;

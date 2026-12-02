@@ -1,0 +1,16 @@
+eval CREATE TABLE warehouse (w_id INT NOT NULL, w_name VARCHAR(10), w_tax DECIMAL(4,4), w_ytd DECIMAL(12,2), PRIMARY KEY (w_id)) ENGINE=$engine;
+INSERT INTO warehouse SELECT seq, CONCAT('w', seq), 0.0100 * seq, 300000 FROM seq_1_to_2;
+eval CREATE TABLE district (d_w_id INT NOT NULL, d_id INT NOT NULL, d_tax DECIMAL(4,4), d_ytd DECIMAL(12,2), d_next_o_id INT, PRIMARY KEY (d_w_id, d_id)) ENGINE=$engine;
+INSERT INTO district SELECT w.seq, d.seq, 0.0010 * d.seq, 30000, 31 FROM seq_1_to_2 w, seq_1_to_10 d;
+eval CREATE TABLE customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, c_id INT NOT NULL, c_last VARCHAR(16), c_first VARCHAR(16), c_credit CHAR(2), c_discount DECIMAL(4,4), c_balance DECIMAL(12,2), c_since DATETIME, PRIMARY KEY (c_w_id, c_d_id, c_id), KEY idx_customer_name (c_w_id, c_d_id, c_last, c_first)) ENGINE=$engine;
+INSERT INTO customer SELECT w.seq, d.seq, c.seq, ELT(1 + c.seq % 5, 'BARBARABLE', 'barOUGHTPRI', 'ÄBLEPRES', 'OUGHTESE', 'ANTICALLY'), CONCAT('f', (c.seq * 7) % 30), IF(c.seq % 10 = 0, 'BC', 'GC'), 0.0001 * c.seq, -10, '2020-01-01 00:00:00' + INTERVAL c.seq HOUR FROM seq_1_to_2 w, seq_1_to_10 d, seq_1_to_30 c;
+eval CREATE TABLE item (i_id INT NOT NULL, i_price DECIMAL(5,2), i_name VARCHAR(24), PRIMARY KEY (i_id)) ENGINE=$engine;
+INSERT INTO item SELECT seq, 1 + seq % 100, CONCAT('item', seq) FROM seq_1_to_200;
+eval CREATE TABLE stock (s_w_id INT NOT NULL, s_i_id INT NOT NULL, s_quantity INT, s_ytd DECIMAL(8,2), s_order_cnt INT, PRIMARY KEY (s_w_id, s_i_id)) ENGINE=$engine;
+INSERT INTO stock SELECT w.seq, i.seq, 10 + (i.seq * 13) % 90, 0, 0 FROM seq_1_to_2 w, seq_1_to_200 i;
+eval CREATE TABLE oorder (o_w_id INT NOT NULL, o_d_id INT NOT NULL, o_id INT NOT NULL, o_c_id INT, o_carrier_id INT, o_ol_cnt INT, o_entry_d DATETIME, PRIMARY KEY (o_w_id, o_d_id, o_id), UNIQUE KEY idx_order (o_w_id, o_d_id, o_c_id, o_id)) ENGINE=$engine;
+INSERT INTO oorder SELECT w.seq, d.seq, o.seq, 1 + (o.seq * 7) % 30, IF(o.seq < 21, 1 + o.seq % 10, NULL), 5 + o.seq % 6, '2020-02-01 00:00:00' + INTERVAL o.seq MINUTE FROM seq_1_to_2 w, seq_1_to_10 d, seq_1_to_30 o;
+eval CREATE TABLE new_order (no_w_id INT NOT NULL, no_d_id INT NOT NULL, no_o_id INT NOT NULL, PRIMARY KEY (no_w_id, no_d_id, no_o_id)) ENGINE=$engine;
+INSERT INTO new_order SELECT o_w_id, o_d_id, o_id FROM oorder WHERE o_id >= 21;
+eval CREATE TABLE order_line (ol_w_id INT NOT NULL, ol_d_id INT NOT NULL, ol_o_id INT NOT NULL, ol_number INT NOT NULL, ol_i_id INT NOT NULL, ol_delivery_d DATETIME, ol_amount DECIMAL(6,2), ol_supply_w_id INT, ol_quantity DECIMAL(6,2), PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number)) ENGINE=$engine;
+INSERT INTO order_line SELECT o_w_id, o_d_id, o_id, n.seq, 1 + (o_id * 31 + n.seq * 17 + o_d_id) % 200, IF(o_id < 21, o_entry_d, NULL), IF(o_id < 21, 0, (o_id * n.seq) % 100), o_w_id, 5 FROM oorder, seq_1_to_10 n WHERE n.seq <= o_ol_cnt;

@@ -28,6 +28,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb_query.h"
+#include "duckdb_select.h"
 
 #include <vector>
 #include <string>
@@ -72,6 +73,7 @@ private:
   std::unique_ptr<myduck::DuckdbChunkStream> query_stream;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index;
+  DuckdbChunkReader m_reader;
 
   StringBuffer<4096> query_string;
 

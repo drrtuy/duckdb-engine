@@ -38,8 +38,40 @@
 #include "ha_duckdb.h"
 #include "duckdb_query.h"
 #include "duckdb_manager.h"
+#include "duckdb_config.h"
 
 extern my_bool allow_run_in_duckdb;
+
+static bool duckdb_sql_reads_only(const std::string &sql)
+{
+  static const char *const reads[]= {"SELECT", "PRAGMA", "CHECKPOINT", "SHOW",
+                                     "DESCRIBE", "SUMMARIZE"};
+  size_t pos= 0;
+  while (pos < sql.size())
+  {
+    size_t end= sql.find(';', pos);
+    if (end == std::string::npos)
+      end= sql.size();
+    size_t i= pos;
+    while (i < end && isspace((unsigned char) sql[i]))
+      i++;
+    if (i < end)
+    {
+      bool read= false;
+      for (const char *word : reads)
+      {
+        size_t n= strlen(word);
+        if (i + n <= end && !strncasecmp(sql.c_str() + i, word, n) &&
+            (i + n == end || !isalnum((unsigned char) sql[i + n])))
+          read= true;
+      }
+      if (!read)
+        return false;
+    }
+    pos= end + 1;
+  }
+  return true;
+}
 
 class Item_func_run_in_duckdb : public Item_str_func
 {
@@ -99,7 +131,13 @@ public:
       return NULL;
     }
 
+    bool writes= !duckdb_sql_reads_only(sql);
+    if (writes)
+      myduck::external_write_epoch++;
     auto res= myduck::duckdb_query(*conn, sql);
+    if (writes)
+      myduck::external_write_epoch++;
+    myduck::stmt_cache_epoch++;
 
     std::string output= res->HasError() ? res->GetError() : res->ToString();
 

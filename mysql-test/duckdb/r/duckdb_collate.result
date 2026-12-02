@@ -1,5 +1,5 @@
-CREATE TABLE t1 (col1 VARCHAR(20) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY) ENGINE=DuckDB;
-INSERT INTO t1 VALUES ('B'), ('a'), ('b');
+CREATE TABLE t1 (id INT PRIMARY KEY, col1 VARCHAR(20) COLLATE utf8mb4_0900_ai_ci) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, 'B'), (2, 'a'), (3, 'b');
 #
 # 1) modify the scope of default_collation to local
 #
@@ -33,25 +33,25 @@ SELECT 'a' = 'A' FROM t1 LIMIT 1;
 #
 connection default;
 SET duckdb_force_no_collation = false;
-SELECT * FROM t1 WHERE col1 = 'A';
+SELECT col1 FROM t1 WHERE col1 = 'A';
 col1
 a
 SELECT min(col1) FROM t1;
 min(col1)
 a
-SELECT * FROM t1 ORDER BY col1;
+SELECT col1 FROM t1 ORDER BY col1;
 col1
 a
 B
 b
 SET duckdb_force_no_collation = true;
-SELECT * FROM t1 WHERE col1 = 'A';
+SELECT col1 FROM t1 WHERE col1 = 'A';
 col1
 a
 SELECT min(col1) FROM t1;
 min(col1)
 a
-SELECT * FROM t1 ORDER BY col1;
+SELECT col1 FROM t1 ORDER BY col1;
 col1
 a
 B

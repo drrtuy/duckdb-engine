@@ -1,0 +1,251 @@
+#
+# TPC-C shaped statements through the handler key reads: composite
+# primary keys, the customer last name key, point, range and update
+# by key, and batched key access joins. Compared with InnoDB.
+#
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+USE key_i;
+CREATE TABLE warehouse (w_id INT NOT NULL, w_name VARCHAR(10), w_tax DECIMAL(4,4), w_ytd DECIMAL(12,2), PRIMARY KEY (w_id)) ENGINE=InnoDB;
+INSERT INTO warehouse SELECT seq, CONCAT('w', seq), 0.0100 * seq, 300000 FROM seq_1_to_2;
+CREATE TABLE district (d_w_id INT NOT NULL, d_id INT NOT NULL, d_tax DECIMAL(4,4), d_ytd DECIMAL(12,2), d_next_o_id INT, PRIMARY KEY (d_w_id, d_id)) ENGINE=InnoDB;
+INSERT INTO district SELECT w.seq, d.seq, 0.0010 * d.seq, 30000, 31 FROM seq_1_to_2 w, seq_1_to_10 d;
+CREATE TABLE customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, c_id INT NOT NULL, c_last VARCHAR(16), c_first VARCHAR(16), c_credit CHAR(2), c_discount DECIMAL(4,4), c_balance DECIMAL(12,2), c_since DATETIME, PRIMARY KEY (c_w_id, c_d_id, c_id), KEY idx_customer_name (c_w_id, c_d_id, c_last, c_first)) ENGINE=InnoDB;
+INSERT INTO customer SELECT w.seq, d.seq, c.seq, ELT(1 + c.seq % 5, 'BARBARABLE', 'barOUGHTPRI', 'ÄBLEPRES', 'OUGHTESE', 'ANTICALLY'), CONCAT('f', (c.seq * 7) % 30), IF(c.seq % 10 = 0, 'BC', 'GC'), 0.0001 * c.seq, -10, '2020-01-01 00:00:00' + INTERVAL c.seq HOUR FROM seq_1_to_2 w, seq_1_to_10 d, seq_1_to_30 c;
+CREATE TABLE item (i_id INT NOT NULL, i_price DECIMAL(5,2), i_name VARCHAR(24), PRIMARY KEY (i_id)) ENGINE=InnoDB;
+INSERT INTO item SELECT seq, 1 + seq % 100, CONCAT('item', seq) FROM seq_1_to_200;
+CREATE TABLE stock (s_w_id INT NOT NULL, s_i_id INT NOT NULL, s_quantity INT, s_ytd DECIMAL(8,2), s_order_cnt INT, PRIMARY KEY (s_w_id, s_i_id)) ENGINE=InnoDB;
+INSERT INTO stock SELECT w.seq, i.seq, 10 + (i.seq * 13) % 90, 0, 0 FROM seq_1_to_2 w, seq_1_to_200 i;
+CREATE TABLE oorder (o_w_id INT NOT NULL, o_d_id INT NOT NULL, o_id INT NOT NULL, o_c_id INT, o_carrier_id INT, o_ol_cnt INT, o_entry_d DATETIME, PRIMARY KEY (o_w_id, o_d_id, o_id), UNIQUE KEY idx_order (o_w_id, o_d_id, o_c_id, o_id)) ENGINE=InnoDB;
+INSERT INTO oorder SELECT w.seq, d.seq, o.seq, 1 + (o.seq * 7) % 30, IF(o.seq < 21, 1 + o.seq % 10, NULL), 5 + o.seq % 6, '2020-02-01 00:00:00' + INTERVAL o.seq MINUTE FROM seq_1_to_2 w, seq_1_to_10 d, seq_1_to_30 o;
+CREATE TABLE new_order (no_w_id INT NOT NULL, no_d_id INT NOT NULL, no_o_id INT NOT NULL, PRIMARY KEY (no_w_id, no_d_id, no_o_id)) ENGINE=InnoDB;
+INSERT INTO new_order SELECT o_w_id, o_d_id, o_id FROM oorder WHERE o_id >= 21;
+CREATE TABLE order_line (ol_w_id INT NOT NULL, ol_d_id INT NOT NULL, ol_o_id INT NOT NULL, ol_number INT NOT NULL, ol_i_id INT NOT NULL, ol_delivery_d DATETIME, ol_amount DECIMAL(6,2), ol_supply_w_id INT, ol_quantity DECIMAL(6,2), PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number)) ENGINE=InnoDB;
+INSERT INTO order_line SELECT o_w_id, o_d_id, o_id, n.seq, 1 + (o_id * 31 + n.seq * 17 + o_d_id) % 200, IF(o_id < 21, o_entry_d, NULL), IF(o_id < 21, 0, (o_id * n.seq) % 100), o_w_id, 5 FROM oorder, seq_1_to_10 n WHERE n.seq <= o_ol_cnt;
+USE key_d;
+CREATE TABLE warehouse (w_id INT NOT NULL, w_name VARCHAR(10), w_tax DECIMAL(4,4), w_ytd DECIMAL(12,2), PRIMARY KEY (w_id)) ENGINE=DuckDB;
+INSERT INTO warehouse SELECT seq, CONCAT('w', seq), 0.0100 * seq, 300000 FROM seq_1_to_2;
+CREATE TABLE district (d_w_id INT NOT NULL, d_id INT NOT NULL, d_tax DECIMAL(4,4), d_ytd DECIMAL(12,2), d_next_o_id INT, PRIMARY KEY (d_w_id, d_id)) ENGINE=DuckDB;
+INSERT INTO district SELECT w.seq, d.seq, 0.0010 * d.seq, 30000, 31 FROM seq_1_to_2 w, seq_1_to_10 d;
+CREATE TABLE customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, c_id INT NOT NULL, c_last VARCHAR(16), c_first VARCHAR(16), c_credit CHAR(2), c_discount DECIMAL(4,4), c_balance DECIMAL(12,2), c_since DATETIME, PRIMARY KEY (c_w_id, c_d_id, c_id), KEY idx_customer_name (c_w_id, c_d_id, c_last, c_first)) ENGINE=DuckDB;
+INSERT INTO customer SELECT w.seq, d.seq, c.seq, ELT(1 + c.seq % 5, 'BARBARABLE', 'barOUGHTPRI', 'ÄBLEPRES', 'OUGHTESE', 'ANTICALLY'), CONCAT('f', (c.seq * 7) % 30), IF(c.seq % 10 = 0, 'BC', 'GC'), 0.0001 * c.seq, -10, '2020-01-01 00:00:00' + INTERVAL c.seq HOUR FROM seq_1_to_2 w, seq_1_to_10 d, seq_1_to_30 c;
+CREATE TABLE item (i_id INT NOT NULL, i_price DECIMAL(5,2), i_name VARCHAR(24), PRIMARY KEY (i_id)) ENGINE=DuckDB;
+INSERT INTO item SELECT seq, 1 + seq % 100, CONCAT('item', seq) FROM seq_1_to_200;
+CREATE TABLE stock (s_w_id INT NOT NULL, s_i_id INT NOT NULL, s_quantity INT, s_ytd DECIMAL(8,2), s_order_cnt INT, PRIMARY KEY (s_w_id, s_i_id)) ENGINE=DuckDB;
+INSERT INTO stock SELECT w.seq, i.seq, 10 + (i.seq * 13) % 90, 0, 0 FROM seq_1_to_2 w, seq_1_to_200 i;
+CREATE TABLE oorder (o_w_id INT NOT NULL, o_d_id INT NOT NULL, o_id INT NOT NULL, o_c_id INT, o_carrier_id INT, o_ol_cnt INT, o_entry_d DATETIME, PRIMARY KEY (o_w_id, o_d_id, o_id), UNIQUE KEY idx_order (o_w_id, o_d_id, o_c_id, o_id)) ENGINE=DuckDB;
+INSERT INTO oorder SELECT w.seq, d.seq, o.seq, 1 + (o.seq * 7) % 30, IF(o.seq < 21, 1 + o.seq % 10, NULL), 5 + o.seq % 6, '2020-02-01 00:00:00' + INTERVAL o.seq MINUTE FROM seq_1_to_2 w, seq_1_to_10 d, seq_1_to_30 o;
+CREATE TABLE new_order (no_w_id INT NOT NULL, no_d_id INT NOT NULL, no_o_id INT NOT NULL, PRIMARY KEY (no_w_id, no_d_id, no_o_id)) ENGINE=DuckDB;
+INSERT INTO new_order SELECT o_w_id, o_d_id, o_id FROM oorder WHERE o_id >= 21;
+CREATE TABLE order_line (ol_w_id INT NOT NULL, ol_d_id INT NOT NULL, ol_o_id INT NOT NULL, ol_number INT NOT NULL, ol_i_id INT NOT NULL, ol_delivery_d DATETIME, ol_amount DECIMAL(6,2), ol_supply_w_id INT, ol_quantity DECIMAL(6,2), PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number)) ENGINE=DuckDB;
+INSERT INTO order_line SELECT o_w_id, o_d_id, o_id, n.seq, 1 + (o_id * 31 + n.seq * 17 + o_d_id) % 200, IF(o_id < 21, o_entry_d, NULL), IF(o_id < 21, 0, (o_id * n.seq) % 100), o_w_id, 5 FROM oorder, seq_1_to_10 n WHERE n.seq <= o_ol_cnt;
+# ===== InnoDB =====
+USE key_i;
+# NewOrder
+SELECT @v:=1, w_tax FROM warehouse WHERE w_id = 2;
+@v:=1	w_tax
+1	0.0200
+SELECT @v:=1, d_next_o_id, d_tax FROM district WHERE d_w_id = 2 AND d_id = 7;
+@v:=1	d_next_o_id	d_tax
+1	31	0.0070
+UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = 2 AND d_id = 7;
+SELECT @v:=1, c_discount, c_last, c_credit FROM customer WHERE c_w_id = 2 AND c_d_id = 7 AND c_id = 12;
+@v:=1	c_discount	c_last	c_credit
+1	0.0012	ÄBLEPRES	GC
+INSERT INTO oorder VALUES (2, 7, 31, 12, NULL, 3, '2020-03-01 00:00:00');
+INSERT INTO new_order VALUES (2, 7, 31);
+SELECT @v:=1, i_price, i_name FROM item WHERE i_id = 77;
+@v:=1	i_price	i_name
+1	78.00	item77
+SELECT @v:=1, s_quantity FROM stock WHERE s_i_id = 77 AND s_w_id = 2;
+@v:=1	s_quantity
+1	21
+UPDATE stock SET s_quantity = s_quantity - 5, s_ytd = s_ytd + 5, s_order_cnt = s_order_cnt + 1 WHERE s_i_id = 77 AND s_w_id = 2;
+INSERT INTO order_line VALUES (2, 7, 31, 1, 77, NULL, 12.50, 2, 5), (2, 7, 31, 2, 78, NULL, 3.10, 2, 5), (2, 7, 31, 3, 79, NULL, 7.00, 2, 5);
+# Payment
+UPDATE warehouse SET w_ytd = w_ytd + 100.25 WHERE w_id = 1;
+UPDATE district SET d_ytd = d_ytd + 100.25 WHERE d_w_id = 1 AND d_id = 3;
+SELECT @v:=1, c_id, c_first, c_last FROM customer WHERE c_w_id = 1 AND c_d_id = 3 AND c_last = 'barbarable' ORDER BY c_first, c_id;
+@v:=1	c_id	c_first	c_last
+1	30	f0	BARBARABLE
+1	10	f10	BARBARABLE
+1	15	f15	BARBARABLE
+1	20	f20	BARBARABLE
+1	25	f25	BARBARABLE
+1	5	f5	BARBARABLE
+SELECT @v:=1, c_id, c_first FROM customer WHERE c_w_id = 1 AND c_d_id = 3 AND c_last = 'ablepres' ORDER BY c_first, c_id;
+@v:=1	c_id	c_first
+UPDATE customer SET c_balance = c_balance - 100.25 WHERE c_w_id = 1 AND c_d_id = 3 AND c_id = 5;
+# OrderStatus
+SELECT @v:=1, o_id, o_carrier_id, o_entry_d FROM oorder WHERE o_w_id = 1 AND o_d_id = 4 AND o_c_id = 8 ORDER BY o_id DESC LIMIT 1;
+@v:=1	o_id	o_carrier_id	o_entry_d
+1	1	2	2020-02-01 00:01:00
+SELECT @v:=1, ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_delivery_d FROM order_line WHERE ol_o_id = 13 AND ol_d_id = 4 AND ol_w_id = 1 ORDER BY ol_number;
+@v:=1	ol_i_id	ol_supply_w_id	ol_quantity	ol_amount	ol_delivery_d
+1	25	1	5.00	0.00	2020-02-01 00:13:00
+1	42	1	5.00	0.00	2020-02-01 00:13:00
+1	59	1	5.00	0.00	2020-02-01 00:13:00
+1	76	1	5.00	0.00	2020-02-01 00:13:00
+1	93	1	5.00	0.00	2020-02-01 00:13:00
+1	110	1	5.00	0.00	2020-02-01 00:13:00
+# Delivery
+SELECT @v:=1, no_o_id FROM new_order WHERE no_d_id = 5 AND no_w_id = 1 ORDER BY no_o_id ASC LIMIT 1;
+@v:=1	no_o_id
+1	21
+DELETE FROM new_order WHERE no_o_id = 21 AND no_d_id = 5 AND no_w_id = 1;
+SELECT @v:=1, o_c_id FROM oorder WHERE o_id = 21 AND o_d_id = 5 AND o_w_id = 1;
+@v:=1	o_c_id
+1	28
+UPDATE oorder SET o_carrier_id = 3 WHERE o_id = 21 AND o_d_id = 5 AND o_w_id = 1;
+UPDATE order_line SET ol_delivery_d = '2020-03-02 00:00:00' WHERE ol_o_id = 21 AND ol_d_id = 5 AND ol_w_id = 1;
+SELECT @v:=1, SUM(ol_amount) FROM order_line WHERE ol_o_id = 21 AND ol_d_id = 5 AND ol_w_id = 1;
+@v:=1	SUM(ol_amount)
+1	356.00
+UPDATE customer SET c_balance = c_balance + 10 WHERE c_id = 14 AND c_d_id = 5 AND c_w_id = 1;
+# StockLevel
+SELECT @v:=1, COUNT(DISTINCT (s_i_id)) FROM order_line, stock WHERE ol_w_id = 2 AND ol_d_id = 7 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_w_id = 2 AND s_i_id = ol_i_id AND s_quantity < 50;
+@v:=1	COUNT(DISTINCT (s_i_id))
+1	34
+SET join_cache_level = 6;
+SELECT @v:=1, COUNT(DISTINCT (s_i_id)) FROM order_line STRAIGHT_JOIN stock FORCE INDEX (PRIMARY) ON s_w_id = ol_w_id AND s_i_id = ol_i_id WHERE ol_w_id = 2 AND ol_d_id = 7 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_quantity < 50;
+@v:=1	COUNT(DISTINCT (s_i_id))
+1	34
+SELECT @v:=1, COUNT(*), SUM(ol_amount), SUM(c_balance) FROM order_line STRAIGHT_JOIN oorder FORCE INDEX (PRIMARY) ON o_w_id = ol_w_id AND o_d_id = ol_d_id AND o_id = ol_o_id STRAIGHT_JOIN customer FORCE INDEX (PRIMARY) ON c_w_id = o_w_id AND c_d_id = o_d_id AND c_id = o_c_id WHERE ol_w_id = 1;
+@v:=1	COUNT(*)	SUM(ol_amount)	SUM(c_balance)
+1	2250	37010.00	-23342.25
+SET join_cache_level = DEFAULT;
+# final state
+SELECT @v:=1, COUNT(*), SUM(d_next_o_id), SUM(d_ytd) FROM district;
+@v:=1	COUNT(*)	SUM(d_next_o_id)	SUM(d_ytd)
+1	20	621	600100.25
+SELECT @v:=1, COUNT(*), SUM(s_quantity), SUM(s_order_cnt) FROM stock;
+@v:=1	COUNT(*)	SUM(s_quantity)	SUM(s_order_cnt)
+1	400	21695	1
+SELECT @v:=1, COUNT(*), SUM(c_balance) FROM customer;
+@v:=1	COUNT(*)	SUM(c_balance)
+1	600	-6090.25
+SELECT @v:=1, COUNT(*), SUM(o_carrier_id) FROM oorder;
+@v:=1	COUNT(*)	SUM(o_carrier_id)
+1	601	2203
+SELECT @v:=1, COUNT(*), SUM(no_o_id) FROM new_order;
+@v:=1	COUNT(*)	SUM(no_o_id)
+1	200	5110
+SELECT @v:=1, COUNT(*), SUM(ol_amount), COUNT(ol_delivery_d) FROM order_line;
+@v:=1	COUNT(*)	SUM(ol_amount)	COUNT(ol_delivery_d)
+1	4503	74042.60	2968
+# ===== DuckDB =====
+USE key_d;
+# NewOrder
+SELECT @v:=1, w_tax FROM warehouse WHERE w_id = 2;
+@v:=1	w_tax
+1	0.0200
+SELECT @v:=1, d_next_o_id, d_tax FROM district WHERE d_w_id = 2 AND d_id = 7;
+@v:=1	d_next_o_id	d_tax
+1	31	0.0070
+UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = 2 AND d_id = 7;
+SELECT @v:=1, c_discount, c_last, c_credit FROM customer WHERE c_w_id = 2 AND c_d_id = 7 AND c_id = 12;
+@v:=1	c_discount	c_last	c_credit
+1	0.0012	ÄBLEPRES	GC
+INSERT INTO oorder VALUES (2, 7, 31, 12, NULL, 3, '2020-03-01 00:00:00');
+INSERT INTO new_order VALUES (2, 7, 31);
+SELECT @v:=1, i_price, i_name FROM item WHERE i_id = 77;
+@v:=1	i_price	i_name
+1	78.00	item77
+SELECT @v:=1, s_quantity FROM stock WHERE s_i_id = 77 AND s_w_id = 2;
+@v:=1	s_quantity
+1	21
+UPDATE stock SET s_quantity = s_quantity - 5, s_ytd = s_ytd + 5, s_order_cnt = s_order_cnt + 1 WHERE s_i_id = 77 AND s_w_id = 2;
+INSERT INTO order_line VALUES (2, 7, 31, 1, 77, NULL, 12.50, 2, 5), (2, 7, 31, 2, 78, NULL, 3.10, 2, 5), (2, 7, 31, 3, 79, NULL, 7.00, 2, 5);
+# Payment
+UPDATE warehouse SET w_ytd = w_ytd + 100.25 WHERE w_id = 1;
+UPDATE district SET d_ytd = d_ytd + 100.25 WHERE d_w_id = 1 AND d_id = 3;
+SELECT @v:=1, c_id, c_first, c_last FROM customer WHERE c_w_id = 1 AND c_d_id = 3 AND c_last = 'barbarable' ORDER BY c_first, c_id;
+@v:=1	c_id	c_first	c_last
+1	30	f0	BARBARABLE
+1	10	f10	BARBARABLE
+1	15	f15	BARBARABLE
+1	20	f20	BARBARABLE
+1	25	f25	BARBARABLE
+1	5	f5	BARBARABLE
+SELECT @v:=1, c_id, c_first FROM customer WHERE c_w_id = 1 AND c_d_id = 3 AND c_last = 'ablepres' ORDER BY c_first, c_id;
+@v:=1	c_id	c_first
+UPDATE customer SET c_balance = c_balance - 100.25 WHERE c_w_id = 1 AND c_d_id = 3 AND c_id = 5;
+# OrderStatus
+SELECT @v:=1, o_id, o_carrier_id, o_entry_d FROM oorder WHERE o_w_id = 1 AND o_d_id = 4 AND o_c_id = 8 ORDER BY o_id DESC LIMIT 1;
+@v:=1	o_id	o_carrier_id	o_entry_d
+1	1	2	2020-02-01 00:01:00
+SELECT @v:=1, ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_delivery_d FROM order_line WHERE ol_o_id = 13 AND ol_d_id = 4 AND ol_w_id = 1 ORDER BY ol_number;
+@v:=1	ol_i_id	ol_supply_w_id	ol_quantity	ol_amount	ol_delivery_d
+1	25	1	5.00	0.00	2020-02-01 00:13:00
+1	42	1	5.00	0.00	2020-02-01 00:13:00
+1	59	1	5.00	0.00	2020-02-01 00:13:00
+1	76	1	5.00	0.00	2020-02-01 00:13:00
+1	93	1	5.00	0.00	2020-02-01 00:13:00
+1	110	1	5.00	0.00	2020-02-01 00:13:00
+# Delivery
+SELECT @v:=1, no_o_id FROM new_order WHERE no_d_id = 5 AND no_w_id = 1 ORDER BY no_o_id ASC LIMIT 1;
+@v:=1	no_o_id
+1	21
+DELETE FROM new_order WHERE no_o_id = 21 AND no_d_id = 5 AND no_w_id = 1;
+SELECT @v:=1, o_c_id FROM oorder WHERE o_id = 21 AND o_d_id = 5 AND o_w_id = 1;
+@v:=1	o_c_id
+1	28
+UPDATE oorder SET o_carrier_id = 3 WHERE o_id = 21 AND o_d_id = 5 AND o_w_id = 1;
+UPDATE order_line SET ol_delivery_d = '2020-03-02 00:00:00' WHERE ol_o_id = 21 AND ol_d_id = 5 AND ol_w_id = 1;
+SELECT @v:=1, SUM(ol_amount) FROM order_line WHERE ol_o_id = 21 AND ol_d_id = 5 AND ol_w_id = 1;
+@v:=1	SUM(ol_amount)
+1	356.00
+UPDATE customer SET c_balance = c_balance + 10 WHERE c_id = 14 AND c_d_id = 5 AND c_w_id = 1;
+# StockLevel
+SELECT @v:=1, COUNT(DISTINCT (s_i_id)) FROM order_line, stock WHERE ol_w_id = 2 AND ol_d_id = 7 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_w_id = 2 AND s_i_id = ol_i_id AND s_quantity < 50;
+@v:=1	COUNT(DISTINCT (s_i_id))
+1	34
+SET join_cache_level = 6;
+SELECT @v:=1, COUNT(DISTINCT (s_i_id)) FROM order_line STRAIGHT_JOIN stock FORCE INDEX (PRIMARY) ON s_w_id = ol_w_id AND s_i_id = ol_i_id WHERE ol_w_id = 2 AND ol_d_id = 7 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_quantity < 50;
+@v:=1	COUNT(DISTINCT (s_i_id))
+1	34
+SELECT @v:=1, COUNT(*), SUM(ol_amount), SUM(c_balance) FROM order_line STRAIGHT_JOIN oorder FORCE INDEX (PRIMARY) ON o_w_id = ol_w_id AND o_d_id = ol_d_id AND o_id = ol_o_id STRAIGHT_JOIN customer FORCE INDEX (PRIMARY) ON c_w_id = o_w_id AND c_d_id = o_d_id AND c_id = o_c_id WHERE ol_w_id = 1;
+@v:=1	COUNT(*)	SUM(ol_amount)	SUM(c_balance)
+1	2250	37010.00	-23342.25
+SET join_cache_level = DEFAULT;
+# final state
+SELECT @v:=1, COUNT(*), SUM(d_next_o_id), SUM(d_ytd) FROM district;
+@v:=1	COUNT(*)	SUM(d_next_o_id)	SUM(d_ytd)
+1	20	621	600100.25
+SELECT @v:=1, COUNT(*), SUM(s_quantity), SUM(s_order_cnt) FROM stock;
+@v:=1	COUNT(*)	SUM(s_quantity)	SUM(s_order_cnt)
+1	400	21695	1
+SELECT @v:=1, COUNT(*), SUM(c_balance) FROM customer;
+@v:=1	COUNT(*)	SUM(c_balance)
+1	600	-6090.25
+SELECT @v:=1, COUNT(*), SUM(o_carrier_id) FROM oorder;
+@v:=1	COUNT(*)	SUM(o_carrier_id)
+1	601	2203
+SELECT @v:=1, COUNT(*), SUM(no_o_id) FROM new_order;
+@v:=1	COUNT(*)	SUM(no_o_id)
+1	200	5110
+SELECT @v:=1, COUNT(*), SUM(ol_amount), COUNT(ol_delivery_d) FROM order_line;
+@v:=1	COUNT(*)	SUM(ol_amount)	COUNT(ol_delivery_d)
+1	4503	74042.60	2968
+# DuckDB access paths
+EXPLAIN SELECT @v:=1, c_discount FROM customer WHERE c_w_id = 2 AND c_d_id = 7 AND c_id = 12;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	customer	const	PRIMARY,idx_customer_name	PRIMARY	12	const,const,const	1	
+EXPLAIN SELECT @v:=1, c_id FROM customer WHERE c_w_id = 1 AND c_d_id = 3 AND c_last = 'barbarable';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	customer	ref	PRIMARY,idx_customer_name	PRIMARY	8	const,const	27	Using where
+EXPLAIN SELECT @v:=1, ol_i_id FROM order_line WHERE ol_o_id = 13 AND ol_d_id = 4 AND ol_w_id = 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	order_line	ref	PRIMARY	PRIMARY	12	const,const,const	7	
+EXPLAIN UPDATE stock SET s_quantity = s_quantity - 5 WHERE s_i_id = 77 AND s_w_id = 2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	stock	range	PRIMARY	PRIMARY	8	NULL	1	Using where
+SET join_cache_level = 6;
+EXPLAIN SELECT @v:=1, COUNT(DISTINCT (s_i_id)) FROM order_line STRAIGHT_JOIN stock FORCE INDEX (PRIMARY) ON s_w_id = ol_w_id AND s_i_id = ol_i_id WHERE ol_w_id = 2 AND ol_d_id = 7 AND ol_o_id < 32 AND ol_o_id >= 12 AND s_quantity < 50;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	order_line	range	PRIMARY	PRIMARY	12	NULL	68	Using where
+1	SIMPLE	stock	eq_ref	PRIMARY	PRIMARY	8	const,key_d.order_line.ol_i_id	1	Using where
+SET join_cache_level = DEFAULT;
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

@@ -1,0 +1,11 @@
+eval CREATE TABLE o (id INT NOT NULL PRIMARY KEY, a INT, s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci, d DATE) ENGINE=$engine;
+INSERT INTO o SELECT seq, (seq * 37) % 3000 + 1, ELT(1 + seq % 6, 'abc', 'ABC', 'äbc', 'ss', 'ß', 'x '), '2020-01-01' + INTERVAL seq % 50 DAY FROM seq_1_to_2500;
+INSERT INTO o VALUES (2501, NULL, NULL, NULL);
+eval CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, v INT, KEY kk (k)) ENGINE=$engine;
+INSERT INTO p SELECT seq, IF(seq % 9 = 0, NULL, seq % 700), seq FROM seq_1_to_3000;
+eval CREATE TABLE ol (w INT NOT NULL, d INT NOT NULL, o INT NOT NULL, n INT NOT NULL, amt INT, PRIMARY KEY (w, d, o, n)) ENGINE=$engine;
+INSERT INTO ol SELECT 1 + s.seq % 2, 1 + (s.seq div 2) % 3, s.seq div 6, n.seq, s.seq * n.seq % 97 FROM seq_0_to_1799 s, seq_1_to_4 n WHERE n.seq <= 1 + s.seq % 4;
+eval CREATE TABLE vs (s VARCHAR(20) COLLATE utf8mb4_uca1400_ai_ci NOT NULL PRIMARY KEY, v INT) ENGINE=$engine;
+INSERT INTO vs VALUES ('abc', 1), ('ss', 2), ('x', 3), ('zz', 4);
+eval CREATE TABLE dk (d DATE NOT NULL, n INT NOT NULL, v INT, PRIMARY KEY (d, n)) ENGINE=$engine;
+INSERT INTO dk SELECT '2020-01-01' + INTERVAL seq % 50 DAY, seq % 7, seq FROM seq_1_to_350;

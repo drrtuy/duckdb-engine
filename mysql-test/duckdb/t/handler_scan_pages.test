@@ -1,0 +1,68 @@
+--source ../include/have_duckdb.inc
+
+#
+# A full scan through the handler read the whole table in one DuckDB query
+# and kept the result in memory, so parallel CHECKSUM TABLE on large tables
+# ran the server out of memory. The scan now reads rowid ranges of
+# duckdb_scan_page_rows rows. Rows of the open transaction must stay
+# visible and every row must be read once, also while the statement
+# changes the table. Results must match InnoDB.
+#
+
+--let $batch_saved= `SELECT @@global.duckdb_dml_in_batch`
+--let $page_saved= `SELECT @@global.duckdb_scan_page_rows`
+--let $pk_saved= `SELECT @@global.duckdb_require_primary_key`
+SET GLOBAL duckdb_require_primary_key= OFF;
+SET GLOBAL duckdb_scan_page_rows= 3;
+
+--let $run= 0
+while ($run < 3)
+{
+  --let $engine= DuckDB
+  --let $batch= OFF
+  if ($run == 0)
+  {
+    --let $engine= InnoDB
+  }
+  if ($run == 2)
+  {
+    --let $batch= ON
+  }
+  --echo # engine $engine, dml_in_batch $batch
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  connect (c1, localhost, root,,);
+  eval CREATE TABLE t (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, c VARCHAR(10)) ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  eval CREATE TABLE n (a INT, b INT) ENGINE=$engine DEFAULT CHARSET=utf8mb4;
+  INSERT INTO t VALUES (1,1,'a'),(2,2,'b'),(3,3,'c'),(4,4,'d'),(5,5,'e'),(6,6,'f'),(7,7,'g'),(8,8,'h'),(9,9,'i'),(10,10,'j');
+  INSERT INTO n VALUES (1,1),(2,2),(2,2),(3,NULL),(4,4),(5,5),(6,6);
+  SELECT count(*), sum(k) INTO @cnt, @sum FROM t;
+  SELECT @cnt, @sum;
+  BEGIN;
+  INSERT INTO t VALUES (11,11,'k'),(12,12,'l'),(13,13,'m'),(14,14,'n');
+  DELETE FROM t WHERE id = 2;
+  UPDATE t SET k= k + 100 ORDER BY id LIMIT 100;
+  SELECT count(*), sum(k) INTO @cnt, @sum FROM t;
+  SELECT @cnt, @sum;
+  DELETE FROM t WHERE k > 105 ORDER BY id LIMIT 100;
+  SELECT count(*), sum(k), group_concat(id ORDER BY id) INTO @cnt, @sum, @ids FROM t;
+  SELECT @cnt, @sum, @ids;
+  COMMIT;
+  BEGIN;
+  UPDATE n SET b= b + 10 LIMIT 100;
+  DELETE FROM n WHERE a = 2 LIMIT 1;
+  INSERT INTO n VALUES (7, 7);
+  SELECT count(*), sum(b) INTO @cnt, @sum FROM n;
+  SELECT @cnt, @sum;
+  ROLLBACK;
+  SELECT * FROM t ORDER BY id;
+  SELECT * FROM n ORDER BY a, b;
+  DROP TABLE t, n;
+  disconnect c1;
+  connection default;
+  --inc $run
+}
+--disable_query_log
+--eval SET GLOBAL duckdb_dml_in_batch= $batch_saved
+--eval SET GLOBAL duckdb_scan_page_rows= $page_saved
+--eval SET GLOBAL duckdb_require_primary_key= $pk_saved
+--enable_query_log

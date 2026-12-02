@@ -1,0 +1,8 @@
+--source ../include/have_duckdb.inc
+
+#
+# duckdb_apply_group_size > 1 on the command line is kept at startup
+# without duckdb_apply_track_position.
+#
+
+SELECT @@global.duckdb_apply_group_size, @@global.duckdb_apply_track_position;

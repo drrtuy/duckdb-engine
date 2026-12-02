@@ -1,0 +1,78 @@
+# engine InnoDB
+CREATE TABLE w (w_id INT NOT NULL PRIMARY KEY, w_ytd DECIMAL(12,2) NOT NULL,
+c_balance DECIMAL(12,2) NOT NULL, rate DECIMAL(4,4) NOT NULL)
+ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO w VALUES (1, 300000.00, -10.00, 0.0825), (2, 9999999999.99, 0, 0.5);
+UPDATE w SET w_ytd = w_ytd + 795.5999755859375 WHERE w_id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'w_ytd' at row 1
+UPDATE w SET c_balance = c_balance - 562.8099975585938, w_ytd = w_ytd + 1 WHERE w_id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'c_balance' at row 1
+UPDATE w SET w_ytd = w_ytd * 1.000000000001 WHERE w_id = 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'w_ytd' at row 1
+UPDATE w SET c_balance = c_balance + 1.5 WHERE w_id = 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM w WHERE w_ytd + 0.0000000000001 < 0;
+affected rows: 0
+PREPARE s FROM 'UPDATE w SET w_ytd = w_ytd + ? WHERE w_id = ?';
+SET @v= 12.3400000000001, @id= 2;
+EXECUTE s USING @v, @id;
+ERROR 22003: Out of range value for column 'w_ytd' at row 1
+SET @id= 1;
+EXECUTE s USING @v, @id;
+Warnings:
+Note	1265	Data truncated for column 'w_ytd' at row 1
+DEALLOCATE PREPARE s;
+SELECT * FROM w ORDER BY w_id;
+w_id	w_ytd	c_balance	rate
+1	300808.94	-572.81	0.0825
+2	9999999999.99	1.50	0.5000
+DROP TABLE w;
+# engine DuckDB
+CREATE TABLE w (w_id INT NOT NULL PRIMARY KEY, w_ytd DECIMAL(12,2) NOT NULL,
+c_balance DECIMAL(12,2) NOT NULL, rate DECIMAL(4,4) NOT NULL)
+ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO w VALUES (1, 300000.00, -10.00, 0.0825), (2, 9999999999.99, 0, 0.5);
+UPDATE w SET w_ytd = w_ytd + 795.5999755859375 WHERE w_id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'w_ytd' at row 1
+UPDATE w SET c_balance = c_balance - 562.8099975585938, w_ytd = w_ytd + 1 WHERE w_id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'c_balance' at row 1
+UPDATE w SET w_ytd = w_ytd * 1.000000000001 WHERE w_id = 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'w_ytd' at row 1
+UPDATE w SET c_balance = c_balance + 1.5 WHERE w_id = 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM w WHERE w_ytd + 0.0000000000001 < 0;
+affected rows: 0
+PREPARE s FROM 'UPDATE w SET w_ytd = w_ytd + ? WHERE w_id = ?';
+SET @v= 12.3400000000001, @id= 2;
+EXECUTE s USING @v, @id;
+ERROR 22003: Out of range value for column 'w_ytd' at row 1
+SET @id= 1;
+EXECUTE s USING @v, @id;
+Warnings:
+Note	1265	Data truncated for column 'w_ytd' at row 1
+DEALLOCATE PREPARE s;
+SELECT * FROM w ORDER BY w_id;
+w_id	w_ytd	c_balance	rate
+1	300808.94	-572.81	0.0825
+2	9999999999.99	1.50	0.5000
+DROP TABLE w;

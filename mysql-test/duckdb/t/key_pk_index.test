@@ -1,0 +1,25 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # DuckDB tables keep a DuckDB index on a primary key of integer, DATE
+--echo # or DECIMAL columns, named <table>__mdb_pk, and on NOT NULL secondary
+--echo # keys of these types, named <table>__mdb_k_<key>. The indexes follow
+--echo # renames and ALTER TABLE, and are dropped when a key no longer
+--echo # qualifies. Data and key lookups are compared with InnoDB.
+--echo #
+
+CREATE DATABASE key_i CHARACTER SET utf8mb4;
+CREATE DATABASE key_d CHARACTER SET utf8mb4;
+--echo # ===== InnoDB =====
+USE key_i;
+--let $engine= InnoDB
+--source ../include/key_pk_index_ddl.inc
+--echo # ===== DuckDB =====
+USE key_d;
+--let $engine= DuckDB
+--source ../include/key_pk_index_ddl.inc
+
+USE test;
+DROP DATABASE key_i;
+DROP DATABASE key_d;

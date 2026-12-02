@@ -1,0 +1,25 @@
+--source ../include/have_duckdb.inc
+
+#
+# Commits share one WAL fsync. Committed rows must be there, from
+# several connections.
+#
+
+CREATE TABLE t (id INT PRIMARY KEY, c INT NOT NULL) ENGINE=DuckDB;
+
+connect (c1, localhost, root,,);
+connect (c2, localhost, root,,);
+--connection c1
+BEGIN;
+INSERT INTO t VALUES (1, 1), (2, 1);
+--connection c2
+BEGIN;
+INSERT INTO t VALUES (3, 2);
+COMMIT;
+--connection c1
+COMMIT;
+--connection default
+SELECT * FROM t ORDER BY id;
+--disconnect c1
+--disconnect c2
+DROP TABLE t;

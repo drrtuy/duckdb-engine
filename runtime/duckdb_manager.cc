@@ -26,6 +26,7 @@
 #include "sys_vars_shared.h"
 #include "log.h"
 #include "duckdb_config.h"
+#include "wal_group_sync.h"
 
 #undef UNKNOWN
 
@@ -107,6 +108,7 @@ bool DuckdbManager::Initialize()
   if (global_use_dio)
     config.options.main_database_options["io_mode"]=
         duckdb::Value("DIRECT_IO");
+  config.file_system= make_wal_group_sync_file_system();
 
   /*
     Use the DuckDB v2.0.0 on-disk storage format for newly created databases.
@@ -117,11 +119,12 @@ bool DuckdbManager::Initialize()
     an existing database file keeps the version it was created with.
     Files written in this format cannot be opened by DuckDB v1.x.
   */
-  config.options.storage_compatibility=
-      duckdb::StorageCompatibility::FromString("v2.0.0");
+  config.options.storage_compatibility= duckdb::StorageCompatibility::FromString(
+      global_storage_compatibility ? global_storage_compatibility : "v2.0.0");
 
   if (global_max_threads != 0)
     config.options.maximum_threads= global_max_threads;
+
 
   /*
     DuckDB v2 starts a separate pool of async I/O threads, by default
@@ -163,6 +166,10 @@ bool DuckdbManager::Initialize()
     config.options.maximum_swap_space= global_max_temp_directory_size;
 
   config.options.checkpoint_wal_size= checkpoint_threshold;
+
+  config.SetOptionByName(
+      "scheduler_process_partial",
+      duckdb::Value::BOOLEAN(global_scheduler_process_partial ? true : false));
 
   /* Temp directory: user-specified or default (data directory) */
   {
@@ -322,6 +329,10 @@ bool DuckdbManager::Initialize()
                "'allocator_flush_threshold', 'checkpoint_threshold', "
                "'TimeZone', 'default_collation', 'merge_join_threshold', "
                "'disabled_optimizers', 'explain_output']");
+    if (global_disable_dict_fsst)
+      duckdb::DBConfig::GetConfig(*m_database->instance)
+          .SetDisabledCompressionMethods(
+              {duckdb::CompressionType::COMPRESSION_DICT_FSST});
     init_query("SET lock_configuration=true");
 
     sql_print_information("DuckDB: DuckdbManager::Initialize succeed, path=%s",
