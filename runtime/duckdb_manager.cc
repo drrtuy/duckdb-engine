@@ -242,12 +242,11 @@ bool DuckdbManager::Initialize()
       Register MariaDB-compatible SQL macros for functions that DuckDB
       lacks but MariaDB pushes down via the original query text.
     */
-    init_query("CREATE OR REPLACE MACRO adddate(d, i) AS d + i");
     /* addtime/subtime registered as C++ UDFs */
     /* curdate/curtime — MariaDB aliases */
     /* datediff(d1, d2) — MariaDB returns days, DuckDB needs 3-arg form */
     init_query("CREATE OR REPLACE MACRO datediff(d1, d2) AS "
-               "(d1::DATE - d2::DATE)");
+               "date_diff('day', d2::DATE, d1::DATE)");
     init_query("CREATE OR REPLACE MACRO curdate() AS current_date");
     init_query("CREATE OR REPLACE MACRO curtime(fsp := 0) AS current_time");
     /* utc_time/utc_timestamp/utc_date — UTC wall-clock; fsp ignored */
@@ -261,7 +260,6 @@ bool DuckdbManager::Initialize()
     init_query("CREATE OR REPLACE MACRO time_to_sec(t) AS "
                "(date_part('hour', t)*3600 + date_part('minute', t)*60 "
                "+ date_part('second', t))::BIGINT");
-    init_query("CREATE OR REPLACE MACRO subdate(d, i) AS d - i");
     init_query("CREATE OR REPLACE MACRO insert(str, pos, len, newstr) AS "
                "CASE WHEN pos < 1 OR pos > length(str) THEN str "
                "ELSE substr(str, 1, pos - 1) || newstr || "
@@ -285,6 +283,8 @@ bool DuckdbManager::Initialize()
     /* Register MySQL-compatible function overloads */
     register_mariadb_compat_functions(*m_database->instance);
     register_mariadb_time_zone_functions(*m_database->instance);
+    init_query("CREATE OR REPLACE MACRO adddate(d, i) AS duckdb_native_add(d, i)");
+    init_query("CREATE OR REPLACE MACRO subdate(d, i) AS duckdb_native_subtract(d, i)");
     /* unix_timestamp([ts]) — epoch seconds; no arg = now().
        mariadb_datetime() (duckdb_mysql_compat.cc) turns numbers,
        strings, TIME and DATE into a naive TIMESTAMP the way MariaDB
@@ -308,6 +308,14 @@ bool DuckdbManager::Initialize()
 
     /* Quack: stock entry points closed, sessions guarded (MDEV-41383) */
     m_quack_guard= quack_guard::Install(*m_database->instance, *con);
+
+    if (disabled_compression_methods && *disabled_compression_methods)
+    {
+      std::string methods= disabled_compression_methods;
+      if (methods.find('\'') != std::string::npos)
+        throw std::runtime_error("duckdb_disabled_compression_methods must not contain quotes");
+      init_query("SET disabled_compression_methods='" + methods + "'");
+    }
 
     /*
       Lock the DuckDB configuration so SQL reaching DuckDB (pushdown,

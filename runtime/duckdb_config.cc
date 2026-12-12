@@ -33,6 +33,7 @@ ulonglong global_max_threads= 0;
 ulonglong global_async_threads= 0;
 ulonglong appender_allocator_flush_threshold= 0;
 ulonglong checkpoint_threshold= 268435456; /* 256 MB */
+char *disabled_compression_methods= nullptr;
 my_bool global_use_dio= FALSE;
 my_bool global_scheduler_process_partial= TRUE;
 my_bool use_double_for_decimal= TRUE;

@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "cdc_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
 #include "delta_appender.h"
@@ -146,6 +147,10 @@ public:
       if (m_appenders->flush_all(false, error_msg))
         return true;
     }
+    uint64_t stage_first= 0, stage_last= 0;
+    if (CdcStage::TakeMerge(stage_first, stage_last) &&
+        CdcStage::Merge(*m_con, stage_first, stage_last, error_msg))
+      return true;
     set_batch_state(BatchState::UNDEFINED);
     return false;
   }
@@ -215,5 +220,6 @@ bool thd_is_replication_applier(THD *thd);
 
 /** Return true when THD applies row events (replication or BINLOG). */
 bool thd_is_row_injection(THD *thd);
+bool thd_is_binlog_row_injection(THD *thd);
 
 } // namespace myduck

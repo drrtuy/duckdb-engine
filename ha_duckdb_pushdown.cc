@@ -280,8 +280,6 @@ static bool extract_source_query(THD *thd, std::string &source)
     }
     if (c == '(')
     {
-      if (!strip_prefix && depth == 0)
-        return false;
       depth++;
       i++;
       continue;
@@ -305,7 +303,8 @@ static bool extract_source_query(THD *thd, std::string &source)
           break;
         i++;
       }
-      bool query_token= depth == 0 && is_query_token(sql, start, i - start);
+      bool query_token= (depth == 0 || !strip_prefix) &&
+                        is_query_token(sql, start, i - start);
       if (!strip_prefix)
       {
         if (!query_token)

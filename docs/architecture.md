@@ -44,7 +44,47 @@ DuckDB is embedded into MariaDB as a **storage engine plugin** (`ha_duckdb`). Ma
 
 ### Shutdown (`duckdb_deinit_func`)
 
-`DuckdbManager::Cleanup()` destroys the DuckDB instance and closes the database file.
+`quack_pre_shutdown()` (`ha_duckdb_quack.cc`) stops Quack and calls
+`duckdb_stop_cdc()` (`duckdb_plugin_api.cc`) before shared server SQL infrastructure
+is torn down. A temporary plugin-manager reference pins a compatible optional
+`DUCKDB_CDC` consumer while its `stop_and_join` callback drains its workers and
+closes local SQL sessions. `duckdb_deinit_func()` (`ha_duckdb.cc`) repeats the stop
+as a fallback before `DuckdbManager::Cleanup()` destroys the only DuckDB instance.
+Hot replacement/unload is not a supported lifecycle.
+
+### Engine SDK and optional CDC consumer
+
+The engine builds and packages without CDC sources or Connector/C. Its public
+engine-side implementation owns staging, native decoding, checkpoints and online
+compaction. The optional daemon is built and released from a separate repository.
+
+The installed SDK contains `include/duckdb-engine/duckdb_plugin_api.h` and a
+relocatable `duckdb-engine` CMake package exporting `duckdb-engine::sdk`,
+`DUCKDB_ENGINE_PLUGIN_VERSION` and `DUCKDB_ENGINE_SERVER_VERSION`. The current
+release is `2.0.1-2`, with ABI 9 (`;duckdb-api=9`); both plugin descriptors remain
+STABLE. Consumers must match the full plugin release, server SDK and ABI, and
+validate metadata before reading the extended plugin `info` structure. The
+`duckdb_engine_api_v1` name is historical, not ABI version 1.
+
+The SDK's `duckdb_apply_release_version(target)` packaging adapter is called after
+`MARIADB_ADD_PLUGIN` in the consumer's MariaDB SDK project. The consumer supplies
+its own `DUCKDB_PLUGIN_VERSION` and numeric `DUCKDB_PLUGIN_CMAKE_VERSION`, and must
+check them against the exported engine release/server values. This adapter uses
+MariaDB's package macros and the author/description from that plugin declaration;
+it is not a standalone replacement for `find_package(mariadb-plugin)`.
+
+`duckdb_plugin_api.cc` implements the C boundary. DuckDB C++ objects and allocation
+ownership never cross it: native/checkpointer handles must be released by their
+matching engine destroy/stop functions. Callback context stays valid until the
+checkpointer is stopped; report/error pointers are borrowed for the duration of
+the callback. `catalog_snapshot` uses caller-owned buffers and returns the required
+byte count without a partial write when capacity is insufficient. Its payload is
+length-prefixed N/V cells, not a NUL-terminated string. Stage/native error buffers
+are bounded and NUL-terminated when supplied; their return conventions differ
+from the `duckdb_api_result` values used by catalog snapshots and compaction.
+`native_prepare` returns 1 for prepared input, 0 for fallback, and -1 for errors.
+Worker/merge state is thread-local; consumers must maintain ordered commits and
+stop all calls before engine teardown.
 
 ---
 

@@ -1,4 +1,6 @@
 /build/
+/build-sdk/
+/build-package/
 /compile_commands.json
 /.cache/
 /.claude/

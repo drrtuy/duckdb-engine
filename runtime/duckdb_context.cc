@@ -103,18 +103,30 @@ void DuckdbThdContext::interrupt()
     m_interruptible->Interrupt();
 }
 
+static std::string quote_sql_string(const std::string &str);
+
 void DuckdbThdContext::config_duckdb_env(const std::string &schema)
 {
   if (schema.empty() || schema == m_current_schema)
     return;
 
-  std::string sql1= "CREATE SCHEMA IF NOT EXISTS " +
-                    quote_duckdb_identifier(schema);
+  auto listed= duckdb_query(
+      get_connection(),
+      "SELECT 1 FROM duckdb_schemas() WHERE database_name = current_database() "
+      "AND lower(schema_name) = lower(" + quote_sql_string(schema) + ")");
+  auto chunk= listed->HasError() ? nullptr : listed->Fetch();
+  const bool schema_exists= chunk && chunk->size() > 0;
+
+  std::string sql1= schema_exists ? std::string()
+                                  : "CREATE SCHEMA IF NOT EXISTS " +
+                                        quote_duckdb_identifier(schema);
   std::string sql2= "USE " + quote_duckdb_identifier(schema);
   m_current_schema= schema;
 
   for (auto &sql : {sql1, sql2})
   {
+    if (sql.empty())
+      continue;
     auto res= duckdb_query(get_connection(), sql);
     if (res && res->HasError())
       sql_print_warning("DuckDB: config_duckdb_env failed: %s (sql=%s)",
@@ -335,6 +347,11 @@ bool thd_is_replication_applier(THD *thd)
 bool thd_is_row_injection(THD *thd)
 {
   return thd->lex->is_stmt_row_injection();
+}
+
+bool thd_is_binlog_row_injection(THD *thd)
+{
+  return thd->rgi_fake && thd_is_row_injection(thd);
 }
 
 bool reject_xa_if_active(THD *thd)

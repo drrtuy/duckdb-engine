@@ -262,7 +262,7 @@ SET SESSION TRANSACTION READ WRITE;
 SET @saved_run= @@GLOBAL.duckdb_allow_run_in_duckdb;
 SET GLOBAL duckdb_allow_run_in_duckdb= ON;
 CREATE TABLE big (id BIGINT PRIMARY KEY, s VARCHAR(40)) ENGINE=DuckDB CHARSET=utf8mb4;
-SELECT run_in_duckdb("COPY (SELECT i AS id, i::VARCHAR AS s FROM range(20000000) t(i)) TO 'MYSQLTEST_VARDIR/tmp/wrappers_big.parquet' (FORMAT PARQUET)") IS NOT NULL AS generated;
+SELECT (@duckdb_wrappers_copy := run_in_duckdb("COPY (SELECT i AS id, i::VARCHAR AS s FROM range(20000000) t(i)) TO 'MYSQLTEST_VARDIR/tmp/wrappers_big.parquet' (FORMAT PARQUET)")) IS NOT NULL AS generated;
 generated
 1
 # max_statement_time (its message differs between server versions)

@@ -8,6 +8,8 @@ SET(DUCKDB_RUNTIME_SOURCES
   mariadb_dialect_expression.cc
   mariadb_dialect_select.cc
   duckdb_context.cc
+  cdc_checkpointer.cc
+  cdc_native_stage.cc
   delta_appender.cc
   cross_engine_scan.cc
   duckdb_mysql_compat.cc
@@ -37,6 +39,10 @@ TARGET_LINK_LIBRARIES(mariadb_dialect_test PRIVATE duckdb_runtime ${DUCKDB_LIBRA
   -Wl,--wrap=_ZN6duckdb21PEGTransformerFactory26TransformTopLevelStatementERNS_13TokenIteratorERNS_13ParserOptionsERKNS_15CompiledGrammarE)
 
 IF(DUCKDB_UNIT_TESTS)
+  ADD_EXECUTABLE(cdc_stage_name_test cdc_stage_name_test.cc)
+  SET_TARGET_PROPERTIES(cdc_stage_name_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
   ADD_EXECUTABLE(fiber_context_test fiber_context_test.cc fiber_context.cpp)
   SET_TARGET_PROPERTIES(fiber_context_test PROPERTIES
     CXX_STANDARD 17

@@ -164,7 +164,7 @@ FILE(GLOB_RECURSE _QUACK_SUBMODULE_FILES CONFIGURE_DEPENDS
 SET_PROPERTY(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              ${_QUACK_SUBMODULE_FILES} ${_QUACK_PATCHES})
 
-SET(_DUCKDB_GIT_DESCRIBE "v${DUCKDB_PLUGIN_VERSION}")
+SET(_DUCKDB_GIT_DESCRIBE "v${DUCKDB_PLUGIN_CMAKE_VERSION}")
 
 # DuckDB v2 no longer builds an extension loader archive. Render its
 # static_extension_loader.c.in template (as duckdb_write_static_extension_loader()

@@ -25,6 +25,17 @@
 #undef UNKNOWN
 
 #include "delta_appender.h"
+#include "cdc_stage.h"
+#include "cdc_stage_rows.h"
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <string_view>
+#include <vector>
 #include "duckdb_query.h"
 #include "duckdb_config.h"
 #include "ddl_convertor.h"
@@ -124,7 +135,7 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
     if (m_use_tmp_table)
     {
       m_appender->Append<int64_t>(0);
-      m_appender->Append<int64_t>(m_row_count);
+      m_appender->Append<int64_t>(m_stage ? myduck::CdcStage::NextRow() : m_row_count);
       m_appender->Append<int64_t>(trx_no);
     }
 
@@ -144,10 +155,18 @@ int DeltaAppender::append_row_update(TABLE *table, ulonglong trx_no,
                                      const uchar *old_row)
 {
   m_has_update= true;
-  return (append_row_delete(table, trx_no, old_row) ||
-          append_row_insert(table, trx_no, nullptr))
-             ? HA_DUCKDB_APPEND_ERROR
-             : 0;
+  bool key_changed= !old_row || !m_use_tmp_table;
+  for (uint i= 0; !key_changed && i < table->s->fields; i++)
+  {
+    Field *field= table->field[i];
+    if (bitmap_is_set(&m_pk_bitmap, field->field_index) &&
+        (field->is_null_in_record(old_row) != field->is_null() ||
+         field->cmp_binary(field->ptr, old_row + field->offset(table->record[0]))))
+      key_changed= true;
+  }
+  if (key_changed && append_row_delete(table, trx_no, old_row))
+    return HA_DUCKDB_APPEND_ERROR;
+  return append_row_insert(table, trx_no, nullptr) ? HA_DUCKDB_APPEND_ERROR : 0;
 }
 
 int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
@@ -198,7 +217,7 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
     if (m_use_tmp_table)
     {
       m_appender->Append<int64_t>(1);
-      m_appender->Append<int64_t>(m_row_count);
+      m_appender->Append<int64_t>(m_stage ? myduck::CdcStage::NextRow() : m_row_count);
       m_appender->Append<int64_t>(trx_no);
     }
 
@@ -218,19 +237,51 @@ bool DeltaAppender::Initialize(TABLE *table)
 {
   if (m_use_tmp_table)
   {
+    m_stage= myduck::CdcStage::Active();
+    if (m_stage)
+    {
+      m_stage_generation= myduck::CdcStage::Generation();
+      m_tmp_table_name= myduck::CdcStage::TableName(
+          m_schema_name, m_table_name, m_stage_generation,
+          myduck::CdcStage::Worker());
+      std::stringstream ss;
+      ss << "CREATE TABLE IF NOT EXISTS cdc_stage.main."
+         << quote_duckdb_identifier(m_tmp_table_name)
+         << " AS SELECT *, FALSE AS \"#mdb_delete_flag\", "
+            "CAST(0 AS BIGINT) AS \"#mdb_row_no\", "
+            "CAST(0 AS BIGINT) AS \"#mdb_trx_no\" FROM "
+         << quote_duckdb_identifier(m_schema_name) << "."
+         << quote_duckdb_identifier(m_table_name) << " LIMIT 0;";
+      auto ret= myduck::duckdb_query(*m_con, ss.str());
+      if (ret->HasError())
+      {
+        sql_print_error("DuckDB: stage table error: %s",
+                        ret->GetError().c_str());
+        return true;
+      }
+      try
+      {
+        m_appender= std::make_unique<duckdb::Appender>(
+            *m_con, duckdb::Identifier("cdc_stage"), duckdb::Identifier("main"),
+            duckdb::Identifier(m_tmp_table_name));
+      }
+      catch (std::exception &ex)
+      {
+        sql_print_error("DuckDB: Appender init error (stage): %s", ex.what());
+        return true;
+      }
+    }
+    else
+    {
     m_tmp_table_name= buf_table_name(m_schema_name, m_table_name);
 
     std::stringstream ss;
     ss << "CREATE TEMPORARY TABLE IF NOT EXISTS main."
-       << quote_duckdb_identifier(m_tmp_table_name) << " AS FROM "
+       << quote_duckdb_identifier(m_tmp_table_name)
+       << " AS SELECT *, NULL::BOOL AS \"#mdb_delete_flag\","
+          " NULL::INT AS \"#mdb_row_no\", NULL::INT AS \"#mdb_trx_no\" FROM "
        << quote_duckdb_identifier(m_schema_name) << "."
        << quote_duckdb_identifier(m_table_name) << " LIMIT 0;";
-    ss << "ALTER TABLE main." << quote_duckdb_identifier(m_tmp_table_name)
-       << " ADD COLUMN \"#mdb_delete_flag\" BOOL;";
-    ss << "ALTER TABLE main." << quote_duckdb_identifier(m_tmp_table_name)
-       << " ADD COLUMN \"#mdb_row_no\" INT;";
-    ss << "ALTER TABLE main." << quote_duckdb_identifier(m_tmp_table_name)
-       << " ADD COLUMN \"#mdb_trx_no\" INT;";
 
     auto ret= myduck::duckdb_query(*m_con, ss.str());
     if (ret->HasError())
@@ -247,6 +298,7 @@ bool DeltaAppender::Initialize(TABLE *table)
     {
       sql_print_error("DuckDB: Appender init error (tmp): %s", ex.what());
       return true;
+    }
     }
 
     if (table->s->primary_key == MAX_KEY)
@@ -514,11 +566,19 @@ bool DeltaAppender::flush(bool idempotent_flag)
 {
   m_appender->Flush();
 
+  if (m_stage)
+  {
+    myduck::CdcStage::Register(m_stage_generation, m_schema_name, m_table_name,
+                               m_tmp_table_name,
+                               m_pk_list, m_col_list);
+    return false;
+  }
+
   if (m_use_tmp_table)
   {
     std::stringstream ss;
 
-    if (m_has_delete || idempotent_flag)
+    if (m_has_delete || m_has_update || idempotent_flag)
     {
       generateQuery(ss, true);
       auto ret= myduck::duckdb_query(*m_con, ss.str());
@@ -555,6 +615,8 @@ void DeltaAppender::cleanup()
   if (m_use_tmp_table)
   {
     my_bitmap_free(&m_pk_bitmap);
+    if (m_stage)
+      return;
     std::stringstream ss;
     ss << "DROP TABLE IF EXISTS main." << quote_duckdb_identifier(m_tmp_table_name)
        << ";";
@@ -611,7 +673,8 @@ DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
   if (it != m_append_infos.end())
     return it->second.get();
 
-  auto appender= std::make_unique<DeltaAppender>(m_con, db, tb, !insert_only);
+  auto appender= std::make_unique<DeltaAppender>(
+      m_con, db, tb, !insert_only || myduck::CdcStage::Active());
   try
   {
     if (appender->Initialize(table))
@@ -626,4 +689,757 @@ DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
   auto *raw= appender.get();
   m_append_infos[key]= std::move(appender);
   return raw;
+}
+
+namespace myduck
+{
+namespace
+{
+struct StageTarget
+{
+  std::string pk_list;
+  std::string col_list;
+  std::vector<std::string> tables;
+  std::vector<std::shared_ptr<StageRows>> rows;
+};
+struct MergeTarget
+{
+  std::string pk_list;
+  std::string col_list;
+  std::vector<std::pair<uint64_t, std::string>> tables;
+  std::vector<std::shared_ptr<StageRows>> rows;
+};
+using StageTargets= std::map<std::pair<std::string, std::string>, StageTarget>;
+thread_local bool stage_active= false;
+thread_local unsigned stage_worker= 0;
+thread_local uint64_t stage_generation= 0;
+thread_local uint64_t stage_row= 0;
+thread_local bool stage_merge= false;
+thread_local uint64_t stage_merge_first= 0;
+thread_local uint64_t stage_merge_last= 0;
+std::mutex stage_mutex;
+std::map<uint64_t, StageTargets> stage_targets;
+struct Retention
+{
+  bool active= false;
+  bool broken= false;
+  std::pair<std::string, std::string> target;
+  std::string keys_table;
+  bool filled= false;
+  std::string pk_list;
+  uint64_t rows= 0;
+  uint64_t held= 0;
+  uint64_t held_bytes= 0;
+  std::map<std::string, uint64_t> table_bytes;
+  std::vector<std::string> created;
+};
+uint64_t RetainMaxBytes()
+{
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  if (const char *value= std::getenv("DUCKDB_CDC_TEST_RETAIN_MAX_BYTES"))
+    return std::strtoull(value, nullptr, 10);
+#endif
+  return uint64_t(1) << 30;
+}
+uint64_t RetainMaxRows()
+{
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  if (const char *value= std::getenv("DUCKDB_CDC_TEST_RETAIN_MAX_ROWS"))
+    return std::strtoull(value, nullptr, 10);
+#endif
+  return 20000000;
+}
+std::mutex retain_mutex;
+Retention retention;
+
+bool SameName(const std::string &left, const std::string &right)
+{
+  return left.size() == right.size() &&
+         std::equal(left.begin(), left.end(), right.begin(),
+                    [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) ==
+                                                std::tolower(static_cast<unsigned char>(b)); });
+}
+
+void RetainStageKeys(const std::pair<std::string, std::string> &target,
+                     const std::vector<std::string> &stages, const std::string &pk_list)
+{
+  std::lock_guard<std::mutex> guard(retain_mutex);
+  if (!retention.active || retention.broken || stages.empty() ||
+      !SameName(target.first, retention.target.first) || !SameName(target.second, retention.target.second))
+    return;
+  auto connection= DuckdbManager::CreateConnection();
+  if (!connection)
+  {
+    retention.broken= true;
+    return;
+  }
+  const std::string keys=
+      "cdc_stage.main." + quote_duckdb_identifier(retention.keys_table);
+  if (!retention.filled)
+  {
+    auto created= myduck::duckdb_query(
+        *connection, "CREATE TABLE IF NOT EXISTS " + keys + " AS SELECT " + pk_list +
+                         " FROM cdc_stage.main." + quote_duckdb_identifier(stages.front()) +
+                         " LIMIT 0");
+    if (created->HasError())
+    {
+      retention.broken= true;
+      return;
+    }
+    retention.filled= true;
+    retention.pk_list= pk_list;
+    retention.created.push_back(retention.keys_table);
+  }
+  for (const auto &stage : stages)
+  {
+    auto added= myduck::duckdb_query(
+        *connection, "INSERT INTO " + keys + " SELECT DISTINCT " + pk_list +
+                         " FROM cdc_stage.main." + quote_duckdb_identifier(stage));
+    if (added->HasError())
+    {
+      retention.broken= true;
+      return;
+    }
+    if (auto chunk= added->Fetch())
+      if (chunk->size() == 1)
+      {
+        const uint64_t count= chunk->GetValue(0, 0).GetValue<int64_t>();
+        retention.rows+= count;
+        retention.held+= count;
+      }
+    auto sized= myduck::duckdb_query(
+        *connection, "SELECT coalesce(sum(octet_length(CAST(ROW(" + pk_list + ") AS VARCHAR))), 0) FROM (SELECT DISTINCT " +
+                         pk_list + " FROM cdc_stage.main." + quote_duckdb_identifier(stage) + ")");
+    if (sized->HasError())
+    {
+      retention.broken= true;
+      return;
+    }
+    if (auto chunk= sized->Fetch())
+      if (chunk->size() == 1)
+      {
+        const uint64_t bytes= chunk->GetValue(0, 0).GetValue<int64_t>();
+        retention.table_bytes[retention.keys_table]+= bytes;
+        retention.held_bytes+= bytes;
+      }
+    if (retention.held > RetainMaxRows() || retention.held_bytes > RetainMaxBytes())
+    {
+      retention.broken= true;
+      sql_print_warning("DuckDB CDC: online compaction of %s.%s is abandoned, more than %llu changed keys or "
+                        "%llu bytes of keys were kept during the copy",
+                        retention.target.first.c_str(), retention.target.second.c_str(),
+                        static_cast<unsigned long long>(RetainMaxRows()),
+                        static_cast<unsigned long long>(RetainMaxBytes()));
+      return;
+    }
+  }
+}
+
+bool DropStageTables(duckdb::Connection &connection,
+                     const std::vector<std::string> &names, std::string &error)
+{
+  bool failed= false;
+  for (const auto &name : names)
+  {
+    auto dropped= myduck::duckdb_query(
+        connection,
+        "DROP TABLE IF EXISTS cdc_stage.main." + quote_duckdb_identifier(name));
+    if (dropped->HasError() && !failed)
+    {
+      error= dropped->GetError();
+      failed= true;
+    }
+  }
+  return failed;
+}
+}
+
+void CdcStage::SetWorker(bool active, unsigned worker, uint64_t base,
+                         uint64_t generation)
+{
+  stage_active= active;
+  stage_worker= worker;
+  stage_generation= generation;
+  stage_row= base;
+}
+
+bool CdcStage::Active() { return stage_active; }
+uint64_t CdcStage::NextRow() { return ++stage_row; }
+unsigned CdcStage::Worker() { return stage_worker; }
+uint64_t CdcStage::Generation() { return stage_generation; }
+
+void CdcStage::RequestMerge(uint64_t first, uint64_t last)
+{
+  stage_merge= true;
+  stage_merge_first= first;
+  stage_merge_last= last;
+}
+
+bool CdcStage::TakeMerge(uint64_t &first, uint64_t &last)
+{
+  bool pending= stage_merge;
+  first= stage_merge_first;
+  last= stage_merge_last;
+  stage_merge= false;
+  return pending;
+}
+
+void CdcStage::Register(uint64_t generation, const std::string &schema,
+                        const std::string &table,
+                        const std::string &stage_table,
+                        const std::string &pk_list,
+                        const std::string &col_list)
+{
+  std::lock_guard<std::mutex> guard(stage_mutex);
+  auto &target= stage_targets[generation][{schema, table}];
+  target.pk_list= pk_list;
+  target.col_list= col_list;
+  for (const auto &present : target.tables)
+    if (present == stage_table)
+      return;
+  target.tables.push_back(stage_table);
+}
+
+void CdcStage::RegisterRows(uint64_t generation, const std::string &schema,
+                            const std::string &table, const std::string &pk_list,
+                            const std::string &col_list, std::shared_ptr<StageRows> rows)
+{
+  std::lock_guard<std::mutex> guard(stage_mutex);
+  auto &target= stage_targets[generation][{schema, table}];
+  target.pk_list= pk_list;
+  target.col_list= col_list;
+  target.rows.push_back(std::move(rows));
+}
+
+static std::atomic<uint64_t> stage_keys_counter{0};
+
+static void GatherRows(duckdb::DataChunk &out, duckdb::DataChunk &source, const std::vector<duckdb::idx_t> &columns,
+                       const duckdb::vector<duckdb::LogicalType> &types, const std::vector<duckdb::sel_t> &rows)
+{
+  out.Initialize(duckdb::Allocator::DefaultAllocator(), types);
+  duckdb::SelectionVector selection(const_cast<duckdb::sel_t *>(rows.data()), rows.size());
+  for (size_t j= 0; j < columns.size(); ++j)
+    duckdb::VectorOperations::Copy(source.data[columns[j]], out.data[j], selection, rows.size(), 0, 0);
+  out.SetChildCardinality(rows.size());
+}
+
+static bool MaterializeRows(duckdb::Connection &connection, const std::string &schema, const std::string &table,
+                            StageRows &rows, std::string &name, std::string &error)
+{
+  name= CdcStage::TableName(schema, table, rows.generation, rows.worker);
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  if (std::getenv("DUCKDB_CDC_TEST_MATERIALIZE_LOG"))
+    sql_print_information("DuckDB CDC test: in-memory rows of %s.%s materialised", schema.c_str(), table.c_str());
+#endif
+  auto created= myduck::duckdb_query(
+      connection, "CREATE TABLE IF NOT EXISTS cdc_stage.main." + quote_duckdb_identifier(name) +
+                      " AS SELECT *, FALSE AS \"#mdb_delete_flag\", CAST(0 AS BIGINT) AS \"#mdb_row_no\", "
+                      "CAST(0 AS BIGINT) AS \"#mdb_trx_no\" FROM " + quote_duckdb_identifier(schema) + "." +
+                      quote_duckdb_identifier(table) + " LIMIT 0");
+  if (created->HasError())
+  {
+    error= created->GetError();
+    return true;
+  }
+  try
+  {
+    duckdb::Appender appender(connection, duckdb::Identifier("cdc_stage"), duckdb::Identifier("main"),
+                              duckdb::Identifier(name));
+    for (auto &chunk : rows.chunks)
+      appender.AppendDataChunk(*chunk);
+    appender.Close();
+  }
+  catch (const std::exception &e)
+  {
+    error= e.what();
+    return true;
+  }
+  return false;
+}
+
+using RowGroup= std::pair<const StageRows *, uint32_t>;
+
+struct RowsPlan
+{
+  std::string schema, table, pk_list, target, keys_name, keys_table, match;
+  std::vector<std::shared_ptr<StageRows>> rows;
+  std::map<RowGroup, std::vector<duckdb::sel_t>> inserts;
+};
+
+static bool PrepareRows(duckdb::Connection &side, const std::string &schema, const std::string &table,
+                        const std::string &pk_list, std::vector<std::shared_ptr<StageRows>> rows,
+                        RowsPlan &plan, std::string &error)
+{
+  std::sort(rows.begin(), rows.end(), [](const std::shared_ptr<StageRows> &a, const std::shared_ptr<StageRows> &b) {
+    return a->generation != b->generation ? a->generation < b->generation : a->worker < b->worker;
+  });
+  struct Winner
+  {
+    const StageRows *rows;
+    uint32_t chunk;
+    uint32_t row;
+    bool erase;
+  };
+  std::unordered_map<std::string_view, Winner> winners;
+  for (const auto &stage : rows)
+  {
+    const size_t flag_column= stage->types.size() - 3;
+    size_t cursor= 0;
+    for (size_t c= 0; c < stage->chunks.size(); ++c)
+    {
+      auto &chunk= *stage->chunks[c];
+      const auto *erased= duckdb::FlatVector::GetData<bool>(chunk.data[flag_column]);
+      for (duckdb::idx_t i= 0; i < chunk.size(); ++i)
+      {
+        auto placed= winners.try_emplace(std::string_view(stage->keys[cursor++]));
+        auto &winner= placed.first->second;
+        winner.rows= stage.get();
+        winner.chunk= static_cast<uint32_t>(c);
+        winner.row= static_cast<uint32_t>(i);
+        winner.erase= erased[i];
+      }
+    }
+  }
+  std::map<RowGroup, std::vector<duckdb::sel_t>> deletes;
+  for (const auto &entry : winners)
+  {
+    const auto &winner= entry.second;
+    deletes[{winner.rows, winner.chunk}].push_back(static_cast<duckdb::sel_t>(winner.row));
+    if (!winner.erase)
+      plan.inserts[{winner.rows, winner.chunk}].push_back(static_cast<duckdb::sel_t>(winner.row));
+  }
+  plan.schema= schema;
+  plan.table= table;
+  plan.pk_list= pk_list;
+  plan.target= quote_duckdb_identifier(schema) + "." + quote_duckdb_identifier(table);
+  plan.rows= std::move(rows);
+  const auto &names = plan.rows.front()->pk_names;
+  const auto &text = plan.rows.front()->pk_text;
+  for (size_t j= 0; j < names.size(); ++j)
+  {
+    if (j) plan.match+= " AND ";
+    if (text[j])
+      plan.match+= "encode(t." + names[j] + ") = encode(k." + names[j] + ")";
+    else
+      plan.match+= "t." + names[j] + " = k." + names[j];
+  }
+  if (deletes.empty())
+    return false;
+  plan.keys_name= "k_" + std::to_string(++stage_keys_counter);
+  plan.keys_table= "cdc_stage.main." + quote_duckdb_identifier(plan.keys_name);
+  auto created= myduck::duckdb_query(side, "CREATE TABLE " + plan.keys_table + " AS SELECT " + pk_list +
+                                               " FROM " + plan.target + " LIMIT 0");
+  if (created->HasError())
+  {
+    error= "create keys: " + created->GetError();
+    return true;
+  }
+  try
+  {
+    duckdb::Appender appender(side, duckdb::Identifier("cdc_stage"), duckdb::Identifier("main"),
+                              duckdb::Identifier(plan.keys_name));
+    for (auto &group : deletes)
+    {
+      const StageRows &stage= *group.first.first;
+      auto &chunk= *stage.chunks[group.first.second];
+      duckdb::vector<duckdb::LogicalType> key_types;
+      for (auto column : stage.pk_columns)
+        key_types.push_back(stage.types[column]);
+      duckdb::DataChunk keys;
+      GatherRows(keys, chunk, stage.pk_columns, key_types, group.second);
+      appender.AppendDataChunk(keys);
+    }
+    appender.Close();
+  }
+  catch (const std::exception &e)
+  {
+    error= std::string("keys: ") + e.what();
+    return true;
+  }
+  return false;
+}
+
+static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, RowsPlan &plan, std::string &error)
+{
+  if (!plan.keys_table.empty())
+  {
+    auto removed= myduck::duckdb_query(connection, "DELETE FROM " + plan.target + " AS t WHERE EXISTS (SELECT 1 FROM " +
+                                                       plan.keys_table + " AS k WHERE " + plan.match + ")");
+    auto dropped= myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.keys_table);
+    if (removed->HasError())
+    {
+      error= "delete: " + removed->GetError();
+      return true;
+    }
+    if (dropped->HasError())
+    {
+      error= "drop keys: " + dropped->GetError();
+      return true;
+    }
+    plan.keys_table.clear();
+  }
+  if (plan.inserts.empty())
+    return false;
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  sql_print_information("DuckDB CDC test: inserting winners of %s.%s", plan.schema.c_str(), plan.table.c_str());
+#endif
+  try
+  {
+    duckdb::Appender appender(connection, duckdb::Identifier(plan.schema), duckdb::Identifier(plan.table));
+    for (auto &group : plan.inserts)
+    {
+      const StageRows &stage= *group.first.first;
+      auto &chunk= *stage.chunks[group.first.second];
+      const size_t columns= stage.types.size() - 3;
+      duckdb::vector<duckdb::LogicalType> types(stage.types.begin(), stage.types.begin() + columns);
+      std::vector<duckdb::idx_t> all(columns);
+      for (size_t j= 0; j < columns; ++j)
+        all[j]= j;
+      duckdb::DataChunk projected;
+      GatherRows(projected, chunk, all, types, group.second);
+      appender.AppendDataChunk(projected);
+    }
+    appender.Close();
+  }
+  catch (const std::exception &e)
+  {
+    error= std::string("inserts: ") + e.what();
+    return true;
+  }
+  return false;
+}
+
+static void DropKeysTables(duckdb::Connection &side, const std::map<std::pair<std::string, std::string>, RowsPlan> &plans)
+{
+  for (const auto &plan : plans)
+    if (!plan.second.keys_table.empty())
+      myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.second.keys_table);
+}
+
+static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t last, std::string &error)
+{
+  std::map<std::pair<std::string, std::string>, MergeTarget> targets;
+  {
+    std::lock_guard<std::mutex> guard(stage_mutex);
+    for (auto found= stage_targets.lower_bound(first);
+         found != stage_targets.end() && found->first <= last; ++found)
+      for (const auto &entry : found->second)
+      {
+        auto &target= targets[entry.first];
+        target.pk_list= entry.second.pk_list;
+        target.col_list= entry.second.col_list;
+        for (const auto &name : entry.second.tables)
+          target.tables.emplace_back(found->first, name);
+        for (const auto &rows : entry.second.rows)
+          target.rows.push_back(rows);
+      }
+  }
+  std::shared_ptr<duckdb::Connection> side;
+  std::map<std::pair<std::string, std::string>, RowsPlan> plans;
+  const bool failed= [&] {
+    for (auto &entry : targets)
+    {
+      auto &target= entry.second;
+      if (target.rows.empty())
+        continue;
+      if (!side)
+      {
+        side= DuckdbManager::CreateConnection();
+        if (!side)
+        {
+          error= "DuckDB connection unavailable";
+          return true;
+        }
+      }
+      if (target.tables.empty())
+      {
+        if (PrepareRows(*side, entry.first.first, entry.first.second, target.pk_list, target.rows,
+                        plans[entry.first], error))
+          return true;
+        continue;
+      }
+      for (const auto &rows : target.rows)
+      {
+        std::string materialized;
+        if (MaterializeRows(*side, entry.first.first, entry.first.second, *rows, materialized, error))
+          return true;
+        target.tables.emplace_back(rows->generation, materialized);
+        {
+          std::lock_guard<std::mutex> guard(stage_mutex);
+          auto &registered= stage_targets[rows->generation][entry.first];
+          if (std::find(registered.tables.begin(), registered.tables.end(), materialized) == registered.tables.end())
+            registered.tables.push_back(materialized);
+          registered.rows.erase(std::remove(registered.rows.begin(), registered.rows.end(), rows),
+                                registered.rows.end());
+        }
+      }
+    }
+    for (auto &entry : targets)
+    {
+      auto &target= entry.second;
+      auto planned= plans.find(entry.first);
+      if (planned != plans.end())
+      {
+        if (ApplyRows(connection, *side, planned->second, error))
+          return true;
+        continue;
+      }
+      const std::string name= quote_duckdb_identifier(entry.first.first) + "." +
+                              quote_duckdb_identifier(entry.first.second);
+      std::string keys, rows;
+      for (const auto &stage : target.tables)
+      {
+        const std::string source=
+            "cdc_stage.main." + quote_duckdb_identifier(stage.second);
+        if (!keys.empty())
+        {
+          keys+= " UNION ALL ";
+          rows+= " UNION ALL ";
+        }
+        keys+= "SELECT " + target.pk_list + " FROM " + source;
+        rows+= "SELECT *, CAST(" + std::to_string(stage.first) +
+               " AS BIGINT) AS \"#mdb_batch_no\" FROM " + source;
+      }
+      auto removed= myduck::duckdb_query(
+          connection, "DELETE FROM " + name + " WHERE (" + target.pk_list +
+                          ") IN (SELECT " + target.pk_list + " FROM (" + keys +
+                          ") GROUP BY " + target.pk_list + ")");
+      if (removed->HasError())
+      {
+        error= removed->GetError();
+        return true;
+      }
+      auto added= myduck::duckdb_query(
+          connection,
+          "INSERT INTO " + name + " SELECT " + target.col_list + " FROM (" +
+              rows + ") QUALIFY ROW_NUMBER() OVER (PARTITION BY " +
+              target.pk_list +
+              " ORDER BY \"#mdb_batch_no\" DESC, \"#mdb_row_no\" DESC) = 1 AND NOT "
+              "\"#mdb_delete_flag\"");
+      if (added->HasError())
+      {
+        error= added->GetError();
+        return true;
+      }
+    }
+    return false;
+  }();
+  if (failed && side)
+    DropKeysTables(*side, plans);
+  return failed;
+}
+
+bool CdcStage::Merge(duckdb::Connection &connection, uint64_t first,
+                     uint64_t last, std::string &error)
+{
+  if (!MergeStage(connection, first, last, error))
+    return false;
+  sql_print_error("DuckDB CDC: merging staged rows failed: %s", error.c_str());
+  return true;
+}
+
+static bool RetentionWants(const std::pair<std::string, std::string> &target)
+{
+  std::lock_guard<std::mutex> guard(retain_mutex);
+  return retention.active && !retention.broken && SameName(target.first, retention.target.first) &&
+         SameName(target.second, retention.target.second);
+}
+
+bool CdcStage::Clear(uint64_t first, uint64_t last, std::string &error)
+{
+  std::vector<std::string> names;
+  std::map<std::pair<std::string, std::string>, StageTarget> cleared;
+  {
+    std::lock_guard<std::mutex> guard(stage_mutex);
+    auto found= stage_targets.lower_bound(first);
+    while (found != stage_targets.end() && found->first <= last)
+    {
+      for (const auto &entry : found->second)
+      {
+        auto &target= cleared[entry.first];
+        target.pk_list= entry.second.pk_list;
+        for (const auto &name : entry.second.tables)
+        {
+          names.push_back(name);
+          target.tables.push_back(name);
+        }
+        for (const auto &rows : entry.second.rows)
+          target.rows.push_back(rows);
+      }
+      found= stage_targets.erase(found);
+    }
+  }
+  bool retain= true;
+  for (auto &entry : cleared)
+  {
+    if (entry.second.rows.empty() || !RetentionWants(entry.first))
+      continue;
+    auto connection= DuckdbManager::CreateConnection();
+    std::string materialize_error;
+    bool failed= !connection;
+    if (failed)
+      materialize_error= "DuckDB connection unavailable";
+    for (const auto &rows : entry.second.rows)
+    {
+      if (failed)
+        break;
+      std::string materialized;
+      failed= MaterializeRows(*connection, entry.first.first, entry.first.second, *rows, materialized,
+                              materialize_error);
+      if (failed)
+        break;
+      names.push_back(materialized);
+      entry.second.tables.push_back(materialized);
+    }
+    if (failed)
+    {
+      std::lock_guard<std::mutex> guard(retain_mutex);
+      retention.broken= true;
+      retain= false;
+      sql_print_warning("DuckDB CDC: online compaction of %s.%s is abandoned, its changed keys could not be kept: %s",
+                        entry.first.first.c_str(), entry.first.second.c_str(), materialize_error.c_str());
+    }
+  }
+  if (names.empty())
+    return false;
+  if (retain)
+    for (const auto &entry : cleared)
+      RetainStageKeys(entry.first, entry.second.tables, entry.second.pk_list);
+  auto connection= DuckdbManager::CreateConnection();
+  if (!connection)
+  {
+    error= "DuckDB connection unavailable";
+    return true;
+  }
+  return DropStageTables(*connection, names, error);
+}
+
+bool CdcStage::ClearAll(std::string &error)
+{
+  {
+    std::lock_guard<std::mutex> guard(stage_mutex);
+    stage_targets.clear();
+  }
+  {
+    std::lock_guard<std::mutex> guard(retain_mutex);
+    if (retention.active)
+      retention.broken= true;
+  }
+  auto connection= DuckdbManager::CreateConnection();
+  if (!connection)
+  {
+    error= "DuckDB connection unavailable";
+    return true;
+  }
+  auto attached= myduck::duckdb_query(
+      *connection, "ATTACH IF NOT EXISTS ':memory:' AS cdc_stage");
+  if (attached->HasError())
+  {
+    error= attached->GetError();
+    return true;
+  }
+  auto listed= myduck::duckdb_query(
+      *connection, "SELECT table_name FROM duckdb_tables() WHERE "
+                   "database_name='cdc_stage'");
+  if (listed->HasError())
+  {
+    error= listed->GetError();
+    return true;
+  }
+  std::vector<std::string> names;
+  while (auto chunk= listed->Fetch())
+    for (size_t row= 0; row < chunk->size(); ++row)
+      names.push_back(chunk->GetValue(0, row).ToString());
+  return DropStageTables(*connection, names, error);
+}
+
+void CdcStage::RetainBegin(const std::string &schema, const std::string &table,
+                           const std::string &keys_table)
+{
+  RetainEnd();
+  std::lock_guard<std::mutex> guard(retain_mutex);
+  retention.active= true;
+  retention.target= {schema, table};
+  retention.keys_table= keys_table;
+}
+
+bool CdcStage::RetainRotate(const std::string &keys_table, std::string &previous,
+                            bool &filled, std::string &pk_list, uint64_t &rows)
+{
+  std::lock_guard<std::mutex> guard(retain_mutex);
+  previous= retention.keys_table;
+  filled= retention.filled;
+  pk_list= retention.pk_list;
+  rows= retention.rows;
+  retention.keys_table= keys_table;
+  retention.filled= false;
+  retention.rows= 0;
+  return retention.active && !retention.broken;
+}
+
+void CdcStage::RetainBreak(const std::string &schema, const std::string &table)
+{
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  sql_print_information("DuckDB CDC test: DDL hook for %s.%s", schema.c_str(), table.c_str());
+#endif
+  std::lock_guard<std::mutex> guard(retain_mutex);
+  if (!retention.active || retention.broken || !SameName(schema, retention.target.first) ||
+      !SameName(table, retention.target.second))
+    return;
+  retention.broken= true;
+  sql_print_information("DuckDB CDC: online compaction of %s.%s is abandoned, the table was changed by DDL",
+                        retention.target.first.c_str(), retention.target.second.c_str());
+}
+
+void CdcStage::RetainRelease(const std::string &keys_table, uint64_t rows)
+{
+  {
+    std::lock_guard<std::mutex> guard(retain_mutex);
+    auto found= std::find(retention.created.begin(), retention.created.end(), keys_table);
+    if (found == retention.created.end())
+      return;
+    retention.created.erase(found);
+    retention.held-= std::min(retention.held, rows);
+    auto sized= retention.table_bytes.find(keys_table);
+    if (sized != retention.table_bytes.end())
+    {
+      retention.held_bytes-= std::min(retention.held_bytes, sized->second);
+      retention.table_bytes.erase(sized);
+    }
+  }
+  auto connection= DuckdbManager::CreateConnection();
+  if (!connection)
+    return;
+  std::string ignored;
+  DropStageTables(*connection, {keys_table}, ignored);
+}
+
+bool CdcStage::RetainPeek(std::string &keys_table, bool &filled, std::string &pk_list,
+                          uint64_t &rows)
+{
+  std::lock_guard<std::mutex> guard(retain_mutex);
+  keys_table= retention.keys_table;
+  filled= retention.filled;
+  pk_list= retention.pk_list;
+  rows= retention.rows;
+  return retention.active && !retention.broken;
+}
+
+void CdcStage::RetainEnd()
+{
+  std::vector<std::string> names;
+  {
+    std::lock_guard<std::mutex> guard(retain_mutex);
+    names.swap(retention.created);
+    retention= Retention();
+  }
+  if (names.empty())
+    return;
+  auto connection= DuckdbManager::CreateConnection();
+  if (!connection)
+    return;
+  std::string ignored;
+  DropStageTables(*connection, names, ignored);
+}
+
 }

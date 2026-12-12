@@ -1,0 +1,246 @@
+DROP DATABASE IF EXISTS str_to_date_rand;
+CREATE DATABASE str_to_date_rand CHARACTER SET utf8mb4;
+USE str_to_date_rand;
+CREATE TABLE d (id INT PRIMARY KEY, s VARCHAR(40), f VARCHAR(40), ts TIMESTAMP NULL, dt DATE, dur INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, s VARCHAR(40), f VARCHAR(40), ts TIMESTAMP NULL, dt DATE, dur INT) ENGINE=InnoDB;
+INSERT INTO d VALUES
+(1, '2023-11-01', '%Y-%m-%d', '2023-11-15 10:00:00', '2023-10-01', 30),
+(2, '01/02/2024', '%d/%m/%Y', '2023-12-20 00:00:00', '2023-12-15', 20),
+(3, '2024-01-05 13:45:10', '%Y-%m-%d %H:%i:%s', '2024-02-01 00:00:00', '2023-01-01', 400),
+(4, 'garbage', '%Y-%m-%d', NULL, '2023-06-30', 1),
+(5, '15:30:00', '%H:%i:%s', '2023-11-01 00:00:00', '2024-01-01', 0);
+INSERT INTO i SELECT * FROM d;
+SET GLOBAL duckdb_log_options= 'DUCKDB_QUERY';
+#
+# str_to_date with a constant date-only format returns DATE
+#
+SELECT id, str_to_date(s, '%Y-%m-%d') FROM d ORDER BY id;
+id	str_to_date(s, '%Y-%m-%d')
+1	2023-11-01
+2	NULL
+3	2024-01-05
+4	NULL
+5	NULL
+SELECT id, str_to_date(s, '%Y-%m-%d') FROM i ORDER BY id;
+id	str_to_date(s, '%Y-%m-%d')
+1	2023-11-01
+2	NULL
+3	2024-01-05
+4	NULL
+5	NULL
+Warnings:
+Warning	1411	Incorrect datetime value: '01/02/2024' for function str_to_date
+Warning	1292	Truncated incorrect date value: '2024-01-05 13:45:10'
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+Warning	1411	Incorrect datetime value: '15:30:00' for function str_to_date
+FOUND 1 /DuckDB query: SELECT id, str_to_date\(s, '%Y-%m-%d'\) FROM d/ in mysqld.1.err
+#
+# Other formats, per-row formats and time-only formats
+#
+SELECT id, str_to_date(s, '%d/%m/%Y'), str_to_date(s, '%Y-%m-%d %H:%i:%s'), str_to_date(s, '%H:%i:%s') FROM d ORDER BY id;
+id	str_to_date(s, '%d/%m/%Y')	str_to_date(s, '%Y-%m-%d %H:%i:%s')	str_to_date(s, '%H:%i:%s')
+1	NULL	2023-11-01 00:00:00	NULL
+2	2024-02-01	NULL	NULL
+3	NULL	2024-01-05 13:45:10	NULL
+4	NULL	NULL	NULL
+5	NULL	NULL	15:30:00
+SELECT id, str_to_date(s, '%d/%m/%Y'), str_to_date(s, '%Y-%m-%d %H:%i:%s'), str_to_date(s, '%H:%i:%s') FROM i ORDER BY id;
+id	str_to_date(s, '%d/%m/%Y')	str_to_date(s, '%Y-%m-%d %H:%i:%s')	str_to_date(s, '%H:%i:%s')
+1	NULL	2023-11-01 00:00:00	NULL
+2	2024-02-01	NULL	NULL
+3	NULL	2024-01-05 13:45:10	NULL
+4	NULL	NULL	NULL
+5	NULL	NULL	15:30:00
+Warnings:
+Warning	1411	Incorrect datetime value: '2023-11-01' for function str_to_date
+Warning	1411	Incorrect datetime value: '2023-11-01' for function str_to_date
+Warning	1411	Incorrect datetime value: '01/02/2024' for function str_to_date
+Warning	1411	Incorrect datetime value: '01/02/2024' for function str_to_date
+Warning	1411	Incorrect datetime value: '2024-01-05 13:45:10' for function str_to_date
+Warning	1411	Incorrect datetime value: '2024-01-05 13:45:10' for function str_to_date
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+Warning	1411	Incorrect datetime value: '15:30:00' for function str_to_date
+Warning	1411	Incorrect datetime value: '15:30:00' for function str_to_date
+SELECT id, str_to_date(s, f) FROM d WHERE id <> 5 ORDER BY id;
+id	str_to_date(s, f)
+1	2023-11-01 00:00:00.000000
+2	2024-02-01 00:00:00.000000
+3	2024-01-05 13:45:10.000000
+4	NULL
+SELECT id, str_to_date(s, f) FROM i WHERE id <> 5 ORDER BY id;
+id	str_to_date(s, f)
+1	2023-11-01 00:00:00.000000
+2	2024-02-01 00:00:00.000000
+3	2024-01-05 13:45:10.000000
+4	NULL
+Warnings:
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+SELECT id, str_to_date(s, f) FROM d ORDER BY id;
+ERROR HY000: Got error 122 'Invalid Input Error: str_to_date: a time-only format must be a constant' from DuckDB
+SELECT id, str_to_date(s, '%Y-%m-%d %H:%i'), str_to_date(s, '%Y-%m-%d %H'), str_to_date(s, '%Y-%m-%d %T') FROM d ORDER BY id;
+id	str_to_date(s, '%Y-%m-%d %H:%i')	str_to_date(s, '%Y-%m-%d %H')	str_to_date(s, '%Y-%m-%d %T')
+1	2023-11-01 00:00:00	2023-11-01 00:00:00	2023-11-01 00:00:00
+2	NULL	NULL	NULL
+3	2024-01-05 13:45:00	2024-01-05 13:00:00	2024-01-05 13:45:10
+4	NULL	NULL	NULL
+5	NULL	NULL	NULL
+SELECT id, str_to_date(s, '%Y-%m-%d %H:%i'), str_to_date(s, '%Y-%m-%d %H'), str_to_date(s, '%Y-%m-%d %T') FROM i ORDER BY id;
+id	str_to_date(s, '%Y-%m-%d %H:%i')	str_to_date(s, '%Y-%m-%d %H')	str_to_date(s, '%Y-%m-%d %T')
+1	2023-11-01 00:00:00	2023-11-01 00:00:00	2023-11-01 00:00:00
+2	NULL	NULL	NULL
+3	2024-01-05 13:45:00	2024-01-05 13:00:00	2024-01-05 13:45:10
+4	NULL	NULL	NULL
+5	NULL	NULL	NULL
+Warnings:
+Warning	1411	Incorrect datetime value: '01/02/2024' for function str_to_date
+Warning	1411	Incorrect datetime value: '01/02/2024' for function str_to_date
+Warning	1411	Incorrect datetime value: '01/02/2024' for function str_to_date
+Warning	1292	Truncated incorrect datetime value: '2024-01-05 13:45:10'
+Warning	1292	Truncated incorrect datetime value: '2024-01-05 13:45:10'
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+Warning	1411	Incorrect datetime value: '15:30:00' for function str_to_date
+Warning	1411	Incorrect datetime value: '15:30:00' for function str_to_date
+Warning	1411	Incorrect datetime value: '15:30:00' for function str_to_date
+CREATE TABLE d2 (id INT PRIMARY KEY, s VARCHAR(40)) ENGINE=DuckDB;
+CREATE TABLE i2 (id INT PRIMARY KEY, s VARCHAR(40)) ENGINE=InnoDB;
+INSERT INTO d2 VALUES (1, '69-01-02'), (2, '70-01-02'), (3, '20-03-04'), (4, '10:11:12'), (5, '10:11:12 PM');
+INSERT INTO i2 SELECT * FROM d2;
+SELECT id, str_to_date(s, '%y-%m-%d'), str_to_date(s, '%Y-%m-%d') FROM d2 WHERE id <= 3 ORDER BY id;
+id	str_to_date(s, '%y-%m-%d')	str_to_date(s, '%Y-%m-%d')
+1	2069-01-02	2069-01-02
+2	1970-01-02	1970-01-02
+3	2020-03-04	2020-03-04
+SELECT id, str_to_date(s, '%y-%m-%d'), str_to_date(s, '%Y-%m-%d') FROM i2 WHERE id <= 3 ORDER BY id;
+id	str_to_date(s, '%y-%m-%d')	str_to_date(s, '%Y-%m-%d')
+1	2069-01-02	2069-01-02
+2	1970-01-02	1970-01-02
+3	2020-03-04	2020-03-04
+SELECT id, str_to_date(s, '%h:%i:%s %p') FROM d2 WHERE id >= 4 ORDER BY id;
+id	str_to_date(s, '%h:%i:%s %p')
+4	10:11:12
+5	22:11:12
+SELECT id, str_to_date(s, '%h:%i:%s %p') FROM i2 WHERE id >= 4 ORDER BY id;
+id	str_to_date(s, '%h:%i:%s %p')
+4	10:11:12
+5	22:11:12
+SELECT id, str_to_date(s, concat('%U', '')) FROM d2 ORDER BY id;
+ERROR HY000: Got error 122 'Invalid Input Error: str_to_date: unsupported format '%U'' from DuckDB
+#
+# Date plus a number is numeric as in MariaDB; comparing it with a date
+# is refused by DuckDB instead of returning different rows
+#
+SELECT count(*) FROM d WHERE ts BETWEEN str_to_date('2023-11-01','%Y-%m-%d') AND (str_to_date('2023-11-01','%Y-%m-%d') + 60);
+ERROR HY000: Got error 122 'Binder Error: Cannot mix values of type TIMESTAMP WITH TIME ZONE and BIGINT in BETWEEN clause - an explicit cast is required
+
+LINE 1: SELECT count(*) FROM d WHERE ts BETWEEN str_to_date('2023-11-01','' from DuckDB
+SELECT id FROM d WHERE date(ts) + dur < str_to_date('2024-01-01','%Y-%m-%d') ORDER BY id;
+ERROR HY000: Got error 122 'Binder Error: Cannot compare values of type BIGINT and type DATE - an explicit cast is required
+
+LINE 1: SELECT id FROM d WHERE date(ts) + dur < str_to_date('2024-01-01','%Y-%m-%d') ORDER...
+         ' from DuckDB
+SELECT count(*) FROM d WHERE ts BETWEEN str_to_date('2023-11-01','%Y-%m-%d') AND str_to_date('2023-12-31','%Y-%m-%d');
+count(*)
+3
+SELECT count(*) FROM i WHERE ts BETWEEN str_to_date('2023-11-01','%Y-%m-%d') AND str_to_date('2023-12-31','%Y-%m-%d');
+count(*)
+3
+SELECT id, dt + dur, dt - dur, 5 + dt, dt + 60 + 365, dt - date(ts) FROM d ORDER BY id;
+id	dt + dur	dt - dur	5 + dt	dt + 60 + 365	dt - date(ts)
+1	20231031	20230971	20231006	20231426	-114
+2	20231235	20231195	20231220	20231640	-5
+3	20230501	20229701	20230106	20230526	-10100
+4	20230631	20230629	20230635	20231055	NULL
+5	20240101	20240101	20240106	20240526	9000
+SELECT id, dt + dur, dt - dur, 5 + dt, dt + 60 + 365, dt - date(ts) FROM i ORDER BY id;
+id	dt + dur	dt - dur	5 + dt	dt + 60 + 365	dt - date(ts)
+1	20231031	20230971	20231006	20231426	-114
+2	20231235	20231195	20231220	20231640	-5
+3	20230501	20229701	20230106	20230526	-10100
+4	20230631	20230629	20230635	20231055	NULL
+5	20240101	20240101	20240106	20240526	9000
+SELECT id, dt + INTERVAL 60 DAY FROM d ORDER BY id;
+id	dt + INTERVAL 60 DAY
+1	2023-11-30
+2	2024-02-13
+3	2023-03-02
+4	2023-08-29
+5	2024-03-01
+SELECT id, dt + INTERVAL 60 DAY FROM i ORDER BY id;
+id	dt + INTERVAL 60 DAY
+1	2023-11-30
+2	2024-02-13
+3	2023-03-02
+4	2023-08-29
+5	2024-03-01
+#
+# rand() is pushed down and returns values in [0, 1)
+#
+SELECT count(*), min(r) >= 0, max(r) < 1 FROM (SELECT rand() AS r FROM d) x;
+count(*)	min(r) >= 0	max(r) < 1
+5	1	1
+FOUND 1 /DuckDB query: SELECT count\(\*\), min\(r\) >= 0, max\(r\) < 1 FROM \(SELECT rand\(\) AS r FROM d\) x/ in mysqld.1.err
+SELECT count(DISTINCT r) > 1 FROM (SELECT rand() AS r FROM d) x;
+count(DISTINCT r) > 1
+1
+SELECT count(*) FROM (SELECT id FROM d ORDER BY rand() LIMIT 1) x;
+count(*)
+1
+SELECT count(*) BETWEEN 0 AND 5 FROM d t1 WHERE t1.id >= (SELECT ROUND(RAND()*(SELECT MAX(id) FROM d)) AS id);
+count(*) BETWEEN 0 AND 5
+1
+#
+# 12-hour fields without AM/PM and %Y with up to two digits, as in MariaDB
+#
+CREATE TABLE d3 (id INT PRIMARY KEY, s VARCHAR(40)) ENGINE=DuckDB;
+CREATE TABLE i3 (id INT PRIMARY KEY, s VARCHAR(40)) ENGINE=InnoDB;
+INSERT INTO d3 VALUES (1, '12:30:00'), (2, '12:30:00 AM'), (3, '12:30:00 PM'), (4, '11:30:00'), (5, '12:30');
+INSERT INTO i3 SELECT * FROM d3;
+SELECT id, str_to_date(s, '%h:%i:%s'), str_to_date(s, '%h:%i:%s %p'), str_to_date(s, '%l:%i'), str_to_date(s, '%r') FROM d3 ORDER BY id;
+id	str_to_date(s, '%h:%i:%s')	str_to_date(s, '%h:%i:%s %p')	str_to_date(s, '%l:%i')	str_to_date(s, '%r')
+1	00:30:00	00:30:00	00:30:00	00:30:00
+2	00:30:00	00:30:00	00:30:00	00:30:00
+3	00:30:00	12:30:00	00:30:00	12:30:00
+4	11:30:00	11:30:00	11:30:00	11:30:00
+5	00:30:00	00:30:00	00:30:00	00:30:00
+SELECT id, str_to_date(s, '%h:%i:%s'), str_to_date(s, '%h:%i:%s %p'), str_to_date(s, '%l:%i'), str_to_date(s, '%r') FROM i3 ORDER BY id;
+id	str_to_date(s, '%h:%i:%s')	str_to_date(s, '%h:%i:%s %p')	str_to_date(s, '%l:%i')	str_to_date(s, '%r')
+1	00:30:00	00:30:00	00:30:00	00:30:00
+2	00:30:00	00:30:00	00:30:00	00:30:00
+3	00:30:00	12:30:00	00:30:00	12:30:00
+4	11:30:00	11:30:00	11:30:00	11:30:00
+5	00:30:00	00:30:00	00:30:00	00:30:00
+Warnings:
+Warning	1292	Truncated incorrect time value: '12:30:00'
+Warning	1292	Truncated incorrect time value: '12:30:00 AM'
+Warning	1292	Truncated incorrect time value: '12:30:00 AM'
+Warning	1292	Truncated incorrect time value: '12:30:00 PM'
+Warning	1292	Truncated incorrect time value: '12:30:00 PM'
+Warning	1292	Truncated incorrect time value: '11:30:00'
+CREATE TABLE d4 (id INT PRIMARY KEY, s VARCHAR(40)) ENGINE=DuckDB;
+CREATE TABLE i4 (id INT PRIMARY KEY, s VARCHAR(40)) ENGINE=InnoDB;
+INSERT INTO d4 VALUES (1, '0024-01-01'), (2, '024-01-01'), (3, '24-01-01'), (4, '5-01-01'), (5, '0099-12-31'), (6, '99-12-31'), (7, '2024-01-01');
+INSERT INTO i4 SELECT * FROM d4;
+SELECT id, str_to_date(s, '%Y-%m-%d'), str_to_date(concat(s, ' 12:00'), '%Y-%m-%d %h:%i') FROM d4 ORDER BY id;
+id	str_to_date(s, '%Y-%m-%d')	str_to_date(concat(s, ' 12:00'), '%Y-%m-%d %h:%i')
+1	0024-01-01	0024-01-01 00:00:00
+2	0024-01-01	0024-01-01 00:00:00
+3	2024-01-01	2024-01-01 00:00:00
+4	2005-01-01	2005-01-01 00:00:00
+5	0099-12-31	0099-12-31 00:00:00
+6	1999-12-31	1999-12-31 00:00:00
+7	2024-01-01	2024-01-01 00:00:00
+SELECT id, str_to_date(s, '%Y-%m-%d'), str_to_date(concat(s, ' 12:00'), '%Y-%m-%d %h:%i') FROM i4 ORDER BY id;
+id	str_to_date(s, '%Y-%m-%d')	str_to_date(concat(s, ' 12:00'), '%Y-%m-%d %h:%i')
+1	0024-01-01	0024-01-01 00:00:00
+2	0024-01-01	0024-01-01 00:00:00
+3	2024-01-01	2024-01-01 00:00:00
+4	2005-01-01	2005-01-01 00:00:00
+5	0099-12-31	0099-12-31 00:00:00
+6	1999-12-31	1999-12-31 00:00:00
+7	2024-01-01	2024-01-01 00:00:00
+SET GLOBAL duckdb_log_options= DEFAULT;
+DROP DATABASE str_to_date_rand;

@@ -37,6 +37,7 @@ extern ulonglong global_max_threads;
 extern ulonglong global_async_threads;
 extern ulonglong appender_allocator_flush_threshold;
 extern ulonglong checkpoint_threshold;
+extern char *disabled_compression_methods;
 extern my_bool global_use_dio;
 extern my_bool global_scheduler_process_partial;
 extern my_bool use_double_for_decimal;

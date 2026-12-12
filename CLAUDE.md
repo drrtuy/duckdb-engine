@@ -119,3 +119,26 @@ DuckDB source is at `third_parties/duckdb/`, pinned to `8d78114e90a53823803660bf
 ### Configuration
 
 `duckdb.cnf` — MariaDB config snippet that loads `ha_duckdb.so`. Installed to `/etc/my.cnf.d/`.
+
+## Engine/CDC repository boundary
+
+`foundry` includes the engine-owned CDC staging/native/checkpointer implementation,
+not the daemon sources, reader, spool or Connector/C linkage. The daemon is a
+separate repository. Do not merge its private ancestry into public engine refs.
+The local extracted repository is `/git/duckdb-cdc`; the integration archive is
+`/git/duckdb-engine-integration-private`. Neither is a build dependency.
+
+The release in `VERSIONS` is `2.0.1-2`; engine and daemon maturity remain STABLE.
+MariaDB SDK passes its numeric plugin VERSION to CMake `project()`, so root CMake
+passes `2.0.1` there and `cmake/duckdb-release.cmake` restores the full release in
+plugin metadata and package versions (RPM release 2). DuckDB's upstream version
+remains v2.0.1. The C ABI is 9; require the exact engine/daemon release and server
+SDK match. Contract/ownership details are in `docs/architecture.md`.
+
+Configure normally, then stage only the SDK without a host install:
+`cmake --install build --prefix "$PWD/build/sdk" --component duckdb-sdk`.
+The consumer uses `-Dduckdb-engine_DIR=$PWD/build/sdk/share/cmake/duckdb-engine`.
+API fixtures now live in `common/plugin_api_{probe,fake_engine,test}.cc`; build
+`duckdb_plugin_api_test`, `cdc_api_probe`, `cdc_api_legacy_engine` and
+`cdc_api_bad_engine` explicitly. The standalone validation executable is
+`build/duckdb_plugin_api_test`. Public builds never require a sibling `cdc/`.

@@ -19,6 +19,8 @@
 
 #include "ha_duckdb_quack.h"
 
+void duckdb_stop_cdc();
+
 #include <my_global.h>
 #include "sql_class.h"
 #include "mysqld.h"
@@ -175,7 +177,11 @@ void quack_stop()
 }
 
 /* After client connections are closed, before plugins go down */
-static void quack_pre_shutdown(void) { quack_stop(); }
+static void quack_pre_shutdown(void)
+{
+  quack_stop();
+  duckdb_stop_cdc();
+}
 
 void quack_init(handlerton *hton)
 {

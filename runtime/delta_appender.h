@@ -76,6 +76,8 @@ private:
   std::string m_col_list{""};
 
   uint64_t m_row_count{0};
+  bool m_stage{false};
+  uint64_t m_stage_generation{0};
   bool m_has_insert{false};
   bool m_has_update{false};
   bool m_has_delete{false};

@@ -281,6 +281,9 @@ construct_cmake_flags() {
         deb) MDB_CMAKE_FLAGS+=(-DDEB=1) ;;
     esac
 
+    if command -v ccache > /dev/null 2>&1; then
+        MDB_CMAKE_FLAGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    fi
     if [[ -n "$DUCKDB_PLATFORM" ]]; then
         MDB_CMAKE_FLAGS+=("-DDUCKDB_EXPLICIT_PLATFORM=$DUCKDB_PLATFORM")
     fi

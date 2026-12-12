@@ -1,0 +1,20 @@
+MACRO(duckdb_apply_release_version target)
+  GET_TARGET_PROPERTY(_duckdb_definitions ${target} COMPILE_DEFINITIONS)
+  LIST(FILTER _duckdb_definitions EXCLUDE REGEX "^PLUGIN_VERSION=")
+  SET_PROPERTY(TARGET ${target} PROPERTY COMPILE_DEFINITIONS ${_duckdb_definitions})
+  TARGET_COMPILE_DEFINITIONS(${target} PRIVATE PLUGIN_VERSION="${DUCKDB_PLUGIN_VERSION}")
+  SET_PLUGIN_DEB_VERSION(${target} "${SERVER_VERSION}-${DUCKDB_PLUGIN_VERSION}")
+  STRING(REGEX MATCH "[0-9]+$" _duckdb_release "${DUCKDB_PLUGIN_VERSION}")
+  SET(CPACK_RPM_PACKAGE_VERSION "${SERVER_VERSION}_${DUCKDB_PLUGIN_CMAKE_VERSION}")
+  SET(CPACK_RPM_PACKAGE_RELEASE "${_duckdb_release}%{?dist}")
+  SET(_duckdb_package_name "${CPACK_PACKAGE_NAME}-${SERVER_VERSION}-${DUCKDB_PLUGIN_VERSION}-${SYSTEM_NAME_AND_PROCESSOR}")
+  IF(NOT RPM AND NOT DEB)
+    FILE(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/${CPACK_PACKAGE_FILE_NAME}.yml"
+      "- name: ${target}\n  filename: ${_duckdb_package_name}\n"
+      "  version: ${DUCKDB_PLUGIN_VERSION}\n  server: ${SERVER_VERSION}\n"
+      "  platform: ${SYSTEM_NAME_AND_PROCESSOR}\n  author: ${ARG_AUTHOR}\n"
+      "  description: ${ARG_DESCRIPTION}\n  license: ${CPACK_RPM_PACKAGE_LICENSE}\n")
+  ENDIF()
+  SET(CPACK_PACKAGE_FILE_NAME "${_duckdb_package_name}")
+  SET(CPACK_PACKAGE_VERSION "${DUCKDB_PLUGIN_VERSION}")
+ENDMACRO()
