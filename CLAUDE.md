@@ -142,3 +142,9 @@ API fixtures now live in `common/plugin_api_{probe,fake_engine,test}.cc`; build
 `duckdb_plugin_api_test`, `cdc_api_probe`, `cdc_api_legacy_engine` and
 `cdc_api_bad_engine` explicitly. The standalone validation executable is
 `build/duckdb_plugin_api_test`. Public builds never require a sibling `cdc/`.
+Run `python3 -B common/plugin_release_test.py` for the standalone release adapter
+regressions, including preservation of the SDK's server RPM release independently
+of plugin revision 2. A local MTR run must not force `utf8mb4_general_ci`: current
+suite expectations use the installed server's default utf8mb4 collation.
+MariaDB views are structurally refused by both pushdown factories and stay in
+MariaDB; `pushdown_paren` covers this without generating CTE text.
