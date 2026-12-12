@@ -61,6 +61,10 @@
 
 #include "duckdb/common/types/string_type.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/scalar/strftime_format.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include <random>
 #include "duckdb/function/scalar/regexp.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "re2/re2.h"
@@ -1475,6 +1479,428 @@ static void register_mariadb_datetime_function(
 
 }
 
+struct StrToDateFormat
+{
+  std::vector<duckdb::StrpTimeFormat> formats;
+  std::vector<duckdb::StrpTimeFormat> short_year_formats;
+  std::vector<bool> has_ampm;
+  bool twelve_hour= false;
+  bool has_date= false;
+  bool has_time= false;
+  bool two_digit_year= false;
+  bool four_digit_year= false;
+};
+
+static bool str_to_date_prepare(const std::string &mysql,
+                                StrToDateFormat &result)
+{
+  std::string duck;
+  std::vector<size_t> time_cuts;
+  size_t last_specifier_end= 0;
+  bool date_after_time= false;
+  result= StrToDateFormat();
+  for (size_t i= 0; i < mysql.size(); i++)
+  {
+    char c= mysql[i];
+    if (c != '%')
+    {
+      duck+= c;
+      continue;
+    }
+    if (++i == mysql.size())
+      return false;
+    const char *date_part= nullptr;
+    const char *time_part= nullptr;
+    auto add_time= [&](const char *part) {
+      if (last_specifier_end > 0)
+        time_cuts.push_back(last_specifier_end);
+      duck+= part;
+      result.has_time= true;
+      last_specifier_end= duck.size();
+    };
+    switch (mysql[i])
+    {
+    case 'Y': date_part= "%Y"; result.four_digit_year= true; break;
+    case 'y': date_part= "%y"; result.two_digit_year= true; break;
+    case 'm': date_part= "%m"; break;
+    case 'c': date_part= "%-m"; break;
+    case 'd': date_part= "%d"; break;
+    case 'e': date_part= "%-d"; break;
+    case 'M': date_part= "%B"; break;
+    case 'b': date_part= "%b"; break;
+    case 'j': date_part= "%j"; break;
+    case 'a': date_part= "%a"; break;
+    case 'W': date_part= "%A"; break;
+    case 'w': date_part= "%w"; break;
+    case 'H': time_part= "%H"; break;
+    case 'k': time_part= "%-H"; break;
+    case 'h':
+    case 'I': time_part= "%I"; result.twelve_hour= true; break;
+    case 'l': time_part= "%-I"; result.twelve_hour= true; break;
+    case 'i': time_part= "%M"; break;
+    case 'S':
+    case 's': time_part= "%S"; break;
+    case 'f': time_part= "%f"; break;
+    case 'p': time_part= "%p"; break;
+    case 'T': time_part= "%H:%M:%S"; break;
+    case 'r':
+      add_time("%I");
+      add_time(":%M");
+      add_time(":%S");
+      add_time(" %p");
+      result.twelve_hour= true;
+      break;
+    case '%': duck+= "%%"; break;
+    case 'D': case 'U': case 'u': case 'V': case 'v': case 'X': case 'x':
+      return false;
+    default:
+      duck+= mysql[i];
+      break;
+    }
+    if (date_part)
+    {
+      date_after_time= date_after_time || result.has_time;
+      duck+= date_part;
+      result.has_date= true;
+      last_specifier_end= duck.size();
+    }
+    if (time_part)
+      add_time(time_part);
+  }
+  if (!result.has_date && !result.has_time)
+    return false;
+  std::vector<std::string> candidates{duck};
+  if (!date_after_time)
+    for (auto cut= time_cuts.rbegin(); cut != time_cuts.rend(); ++cut)
+      candidates.push_back(duck.substr(0, *cut));
+  for (auto &candidate : candidates)
+  {
+    std::string short_year;
+    bool ampm= false;
+    for (size_t i= 0; i < candidate.size(); i++)
+    {
+      short_year+= candidate[i];
+      if (candidate[i] != '%' || i + 1 == candidate.size())
+        continue;
+      char spec= candidate[++i];
+      ampm= ampm || spec == 'p';
+      short_year+= spec == 'Y' ? 'y' : spec;
+    }
+    duckdb::StrpTimeFormat format;
+    format.format_specifier= candidate;
+    if (!duckdb::StrTimeFormat::ParseFormatSpecifier(candidate, format).empty())
+      return false;
+    result.formats.push_back(std::move(format));
+    duckdb::StrpTimeFormat short_format;
+    short_format.format_specifier= short_year;
+    if (!duckdb::StrTimeFormat::ParseFormatSpecifier(short_year, short_format).empty())
+      return false;
+    result.short_year_formats.push_back(std::move(short_format));
+    result.has_ampm.push_back(ampm);
+  }
+  return true;
+}
+
+static bool str_to_date_parse_one(const duckdb::StrpTimeFormat &format,
+                                  const char *data, size_t size,
+                                  duckdb::StrpTimeFormat::ParseResult &parsed,
+                                  bool allow_trailing)
+{
+  size_t leading= 0;
+  while (leading < size && duckdb::StringUtil::CharacterIsSpace(data[leading]))
+    leading++;
+  if (format.Parse(data, size, parsed))
+    return !parsed.is_special;
+  if (!allow_trailing || !parsed.error_position.IsValid() ||
+      parsed.error_message.find("trailing characters") == std::string::npos)
+    return false;
+  auto consumed= leading + parsed.error_position.GetIndex();
+  parsed= duckdb::StrpTimeFormat::ParseResult();
+  return consumed < size && format.Parse(data, consumed, parsed) &&
+         !parsed.is_special;
+}
+
+static bool str_to_date_parse(const StrToDateFormat &format,
+                              duckdb::string_t input,
+                              duckdb::StrpTimeFormat::ParseResult &parsed)
+{
+  const char *data= input.GetData();
+  size_t size= input.GetSize();
+  size_t used= 0;
+  bool ok= str_to_date_parse_one(format.formats[0], data, size, parsed, true);
+  for (size_t i= 1; !ok && i < format.formats.size(); i++)
+  {
+    parsed= duckdb::StrpTimeFormat::ParseResult();
+    ok= str_to_date_parse_one(format.formats[i], data, size, parsed, false);
+    used= i;
+  }
+  if (!ok)
+    return false;
+  if (format.twelve_hour && !format.has_ampm[used])
+    parsed.data[3]%= 12;
+  auto &year= parsed.data[0];
+  if (format.two_digit_year && year == 1969)
+    year= 2069;
+  else if (format.four_digit_year && year >= 0 && year < 100)
+  {
+    duckdb::StrpTimeFormat::ParseResult short_parsed;
+    if (str_to_date_parse_one(format.short_year_formats[used], data, size,
+                              short_parsed, used == 0))
+      year+= year < 70 ? 2000 : 1900;
+  }
+  return true;
+}
+
+struct StrToDateBindData : public duckdb::FunctionData
+{
+  StrToDateBindData(bool constant_p, const StrToDateFormat &format_p,
+                    const std::string &format_string_p)
+      : constant(constant_p), format(format_p), format_string(format_string_p)
+  {
+  }
+
+  bool constant;
+  StrToDateFormat format;
+  std::string format_string;
+
+  duckdb::unique_ptr<duckdb::FunctionData> Copy() const override
+  {
+    return duckdb::make_uniq<StrToDateBindData>(constant, format,
+                                                format_string);
+  }
+
+  bool Equals(const duckdb::FunctionData &other_p) const override
+  {
+    auto &other= other_p.Cast<StrToDateBindData>();
+    return constant == other.constant && format_string == other.format_string;
+  }
+};
+
+template <class T>
+static bool str_to_date_convert(duckdb::StrpTimeFormat::ParseResult &parsed,
+                                T &out);
+
+template <>
+bool str_to_date_convert(duckdb::StrpTimeFormat::ParseResult &parsed,
+                         duckdb::date_t &out)
+{
+  return parsed.TryToDate(out);
+}
+
+template <>
+bool str_to_date_convert(duckdb::StrpTimeFormat::ParseResult &parsed,
+                         duckdb::dtime_t &out)
+{
+  return parsed.TryToTime(out);
+}
+
+template <>
+bool str_to_date_convert(duckdb::StrpTimeFormat::ParseResult &parsed,
+                         duckdb::timestamp_t &out)
+{
+  return parsed.TryToTimestamp(out);
+}
+
+template <class T>
+static void str_to_date_func(duckdb::DataChunk &args,
+                             duckdb::ExpressionState &state,
+                             duckdb::Vector &result)
+{
+  auto &func_expr= state.expr.Cast<duckdb::BoundFunctionExpression>();
+  auto &info= func_expr.BindInfo()->Cast<StrToDateBindData>();
+  if (info.constant)
+  {
+    duckdb::UnaryExecutor::Execute<duckdb::string_t, T>(
+        args.data[0], result, args.size(),
+        [&](duckdb::string_t input) -> duckdb::optional<T> {
+          duckdb::StrpTimeFormat::ParseResult parsed;
+          T out;
+          if (!str_to_date_parse(info.format, input, parsed) ||
+              !str_to_date_convert(parsed, out))
+            return duckdb::nullopt;
+          return out;
+        });
+    return;
+  }
+  duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t, T>(
+      args.data[0], args.data[1], result, args.size(),
+      [&](duckdb::string_t input,
+          duckdb::string_t mysql_format) -> duckdb::optional<T> {
+        StrToDateFormat format;
+        duckdb::StrpTimeFormat::ParseResult parsed;
+        T out;
+        if (!str_to_date_prepare(mysql_format.GetString(), format))
+          throw duckdb::InvalidInputException(
+              "str_to_date: unsupported format '%s'", mysql_format.GetString());
+        if (!format.has_date)
+          throw duckdb::InvalidInputException(
+              "str_to_date: a time-only format must be a constant");
+        if (!str_to_date_parse(format, input, parsed) ||
+            !str_to_date_convert(parsed, out))
+          return duckdb::nullopt;
+        return out;
+      });
+}
+
+static duckdb::unique_ptr<duckdb::FunctionData>
+str_to_date_bind(duckdb::BindScalarFunctionInput &input)
+{
+  auto &bound_function= input.GetBoundFunction();
+  auto constant= input.TryGetConstant(1);
+  StrToDateFormat format;
+  if (!constant || constant->IsNull() ||
+      constant->type().id() != duckdb::LogicalTypeId::VARCHAR)
+    return duckdb::make_uniq<StrToDateBindData>(false, format, std::string());
+  std::string format_string= constant->ToString();
+  if (!str_to_date_prepare(format_string, format))
+    throw duckdb::InvalidInputException(
+        "str_to_date: unsupported format '%s'", format_string);
+  if (format.has_date && !format.has_time)
+  {
+    bound_function.SetReturnType(duckdb::LogicalType::DATE);
+    bound_function.SetFunctionCallback(str_to_date_func<duckdb::date_t>);
+  }
+  else if (format.has_time && !format.has_date)
+  {
+    bound_function.SetReturnType(duckdb::LogicalType::TIME);
+    bound_function.SetFunctionCallback(str_to_date_func<duckdb::dtime_t>);
+  }
+  return duckdb::make_uniq<StrToDateBindData>(true, format, format_string);
+}
+
+static void mariadb_rand_func(duckdb::DataChunk &args,
+                              duckdb::ExpressionState &,
+                              duckdb::Vector &result)
+{
+  thread_local std::mt19937_64 engine(std::random_device{}());
+  std::uniform_real_distribution<double> dist(0.0, 1.0);
+  result.SetVectorType(duckdb::VectorType::FLAT_VECTOR);
+  auto writer= duckdb::FlatVector::Writer<double>(result, args.size());
+  for (duckdb::idx_t i= 0; i < args.size(); i++)
+    writer.WriteValue(dist(engine));
+}
+
+static void register_str_to_date_rand_functions(
+    duckdb::Catalog &catalog, duckdb::CatalogTransaction transaction)
+{
+  {
+    duckdb::ScalarFunctionSet set("str_to_date");
+    duckdb::ScalarFunction str_to_date_function(
+        {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
+        duckdb::LogicalType::TIMESTAMP,
+        str_to_date_func<duckdb::timestamp_t>, str_to_date_bind);
+    str_to_date_function.SetFallible();
+    set.AddFunction(std::move(str_to_date_function));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+  {
+    duckdb::ScalarFunctionSet set("rand");
+    duckdb::ScalarFunction rand_function({}, duckdb::LogicalType::DOUBLE,
+                                         mariadb_rand_func);
+    rand_function.SetVolatile();
+    set.AddFunction(std::move(rand_function));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+}
+
+static int64_t mariadb_date_number(duckdb::date_t d)
+{
+  int32_t year, month, day;
+  duckdb::Date::Convert(d, year, month, day);
+  return int64_t(year) * 10000 + month * 100 + day;
+}
+
+template <class T, bool SUBTRACT>
+static void mariadb_date_plus_number_func(duckdb::DataChunk &args,
+                                          duckdb::ExpressionState &,
+                                          duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::Execute<duckdb::date_t, T, int64_t>(
+      args.data[0], args.data[1], result, args.size(),
+      [](duckdb::date_t d, T n) -> int64_t {
+        return SUBTRACT ? mariadb_date_number(d) - int64_t(n)
+                        : mariadb_date_number(d) + int64_t(n);
+      });
+}
+
+template <class T>
+static void mariadb_number_plus_date_func(duckdb::DataChunk &args,
+                                          duckdb::ExpressionState &,
+                                          duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::Execute<T, duckdb::date_t, int64_t>(
+      args.data[0], args.data[1], result, args.size(),
+      [](T n, duckdb::date_t d) -> int64_t {
+        return int64_t(n) + mariadb_date_number(d);
+      });
+}
+
+static void mariadb_date_minus_date_func(duckdb::DataChunk &args,
+                                         duckdb::ExpressionState &,
+                                         duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::Execute<duckdb::date_t, duckdb::date_t, int64_t>(
+      args.data[0], args.data[1], result, args.size(),
+      [](duckdb::date_t a, duckdb::date_t b) -> int64_t {
+        return mariadb_date_number(a) - mariadb_date_number(b);
+      });
+}
+
+static void copy_scalar_function_set(duckdb::Catalog &catalog,
+                                     duckdb::CatalogTransaction transaction,
+                                     const char *from, const char *to)
+{
+  auto &schema= catalog.GetSchema(transaction, duckdb::Identifier(DEFAULT_SCHEMA));
+  auto entry= schema.GetEntry(transaction,
+                              duckdb::CatalogType::SCALAR_FUNCTION_ENTRY,
+                              duckdb::Identifier(from));
+  if (!entry)
+    throw duckdb::InternalException("function %s is missing", from);
+  duckdb::ScalarFunctionSet set(to);
+  for (auto &function :
+       entry->Cast<duckdb::ScalarFunctionCatalogEntry>().functions.functions)
+    set.AddFunction(function);
+  duckdb::CreateScalarFunctionInfo info(std::move(set));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
+static void register_date_number_arith_functions(
+    duckdb::Catalog &catalog, duckdb::CatalogTransaction transaction)
+{
+  using duckdb::LogicalType;
+  copy_scalar_function_set(catalog, transaction, "+", "duckdb_native_add");
+  copy_scalar_function_set(catalog, transaction, "-", "duckdb_native_subtract");
+  {
+    duckdb::ScalarFunctionSet set("+");
+    set.AddFunction(duckdb::ScalarFunction(
+        {LogicalType::DATE, LogicalType::INTEGER}, LogicalType::BIGINT,
+        mariadb_date_plus_number_func<int32_t, false>));
+    set.AddFunction(duckdb::ScalarFunction(
+        {LogicalType::INTEGER, LogicalType::DATE}, LogicalType::BIGINT,
+        mariadb_number_plus_date_func<int32_t>));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+  {
+    duckdb::ScalarFunctionSet set("-");
+    set.AddFunction(duckdb::ScalarFunction(
+        {LogicalType::DATE, LogicalType::INTEGER}, LogicalType::BIGINT,
+        mariadb_date_plus_number_func<int32_t, true>));
+    set.AddFunction(duckdb::ScalarFunction(
+        {LogicalType::DATE, LogicalType::DATE}, LogicalType::BIGINT,
+        mariadb_date_minus_date_func));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+}
+
 /* ================================================================
    Registration
    ================================================================ */
@@ -2077,13 +2503,15 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_week_functions(catalog, transaction);
   register_dow_functions(catalog, transaction);
   register_mariadb_datetime_function(catalog, transaction);
+  register_str_to_date_rand_functions(catalog, transaction);
+  register_date_number_arith_functions(catalog, transaction);
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "
       "(concat, octet_length, length, ascii, ord, hex, oct, bin, locate, mid, "
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
-      "weekday, mariadb_datetime)");
+      "weekday, mariadb_datetime, str_to_date, rand, date +/- number)");
 }
 
 } /* namespace myduck */

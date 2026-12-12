@@ -35,6 +35,7 @@
 #include "sql_table.h"
 
 #include "duckdb_manager.h"
+#include "cdc_stage.h"
 #include "duckdb_context.h"
 #include "duckdb_query.h"
 #include "duckdb_config.h"
@@ -45,6 +46,11 @@
 #include "row_helpers.h"
 #include "ha_duckdb_pushdown.h"
 #include "ha_duckdb_quack.h"
+#include "duckdb_plugin_api.h"
+
+extern duckdb_engine_api_v1 duckdb_engine_api;
+int duckdb_plugin_api_init();
+void duckdb_stop_cdc();
 #include "duckdb_log.h"
 
 /* Global status counters */
@@ -281,10 +287,16 @@ static int duckdb_init_func(void *p)
 {
   DBUG_ENTER("duckdb_init_func");
 
+  if (duckdb_plugin_api_init())
+    DBUG_RETURN(1);
+
   duckdb_hton= (handlerton *) p;
   duckdb_hton->db_type= DB_TYPE_AUTOASSIGN;
   duckdb_hton->create= duckdb_create_handler;
   duckdb_hton->flags= HTON_TEMPORARY_NOT_SUPPORTED | HTON_NO_PARTITION;
+#ifdef HTON_REQUIRES_RPL_GROUP_COMMIT_BARRIER
+  duckdb_hton->flags|= HTON_REQUIRES_RPL_GROUP_COMMIT_BARRIER;
+#endif
   duckdb_hton->prepare= duckdb_prepare;
   duckdb_hton->commit= duckdb_commit;
   duckdb_hton->rollback= duckdb_rollback;
@@ -313,6 +325,7 @@ static int duckdb_init_func(void *p)
 static int duckdb_deinit_func(void *p)
 {
   DBUG_ENTER("duckdb_deinit_func");
+  duckdb_stop_cdc();
   quack_stop();
   myduck::DuckdbManager::Cleanup();
   DBUG_RETURN(0);
@@ -504,7 +517,7 @@ static int get_batch_state(THD *thd, bool insert_only,
 
   if (*batch_state == myduck::BatchState::UNDEFINED)
   {
-    if (!dml_in_batch)
+    if (!dml_in_batch && !myduck::CdcStage::Active())
       *batch_state= myduck::BatchState::NOT_IN_BATCH;
     else if (insert_only)
       *batch_state= myduck::BatchState::IN_INSERT_ONLY_BATCH;
@@ -592,7 +605,7 @@ int ha_duckdb::write_row(const uchar *buf)
     ret= ctx->append_row_insert(table, &m_blob_map);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_insert_in_batch++;
-    else
+    else if (!myduck::CdcStage::Active())
     {
       /* Appender failed (e.g. table not yet created during ALTER TABLE).
          Fall back to non-batch SQL insert. */
@@ -790,7 +803,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     ret= ctx->append_row_update(table, old_row);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_update_in_batch++;
-    else
+    else if (!myduck::CdcStage::Active())
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       UpdateConvertor update_convertor(table, old_row);
@@ -831,7 +844,7 @@ int ha_duckdb::delete_row(const uchar *)
     ret= ctx->append_row_delete(table);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_delete_in_batch++;
-    else
+    else if (!myduck::CdcStage::Active())
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       DeleteConvertor convertor(table);
@@ -1006,7 +1019,9 @@ int ha_duckdb::rnd_pos(uchar *, uchar *)
 int ha_duckdb::rnd_pos_by_record(uchar *)
 {
   DBUG_ENTER("ha_duckdb::rnd_pos_by_record");
-  if (!myduck::thd_is_replication_applier(ha_thd()))
+  THD *thd= ha_thd();
+  if (!myduck::thd_is_replication_applier(thd) &&
+      !myduck::thd_is_binlog_row_injection(thd))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   DBUG_RETURN(0);
 }
@@ -1081,6 +1096,7 @@ int ha_duckdb::delete_all_rows()
 
   /* Discard any pending batch rows for this table */
   DatabaseTableNames dt(table->s->normalized_path.str);
+  myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
   ctx->delete_appender(dt.db_name, dt.table_name);
 
   /* Execute DELETE FROM "schema"."table" */
@@ -1273,6 +1289,7 @@ int ha_duckdb::create(const char *name, TABLE *form,
     DBUG_RETURN(ret);
 
   DatabaseTableNames dt(name);
+  myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
   CreateTableConvertor convertor(thd, form, create_info, dt.db_name,
                                  dt.table_name);
 
@@ -1303,6 +1320,7 @@ int ha_duckdb::delete_table(const char *name)
     DBUG_RETURN(ret);
 
   DatabaseTableNames dt(name);
+  myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
 
   std::string query= "DROP TABLE IF EXISTS " +
                      quote_duckdb_identifier(dt.db_name) + "." +
@@ -1343,6 +1361,8 @@ int ha_duckdb::rename_table(const char *from, const char *to)
 
   DatabaseTableNames old_t(from);
   DatabaseTableNames new_t(to);
+  myduck::CdcStage::RetainBreak(old_t.db_name, old_t.table_name);
+  myduck::CdcStage::RetainBreak(new_t.db_name, new_t.table_name);
 
   auto convertor= std::make_unique<RenameTableConvertor>(
       old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
@@ -1378,6 +1398,7 @@ int ha_duckdb::truncate()
   std::string schema_name(table->s->db.str, table->s->db.length);
   std::string table_name(table->s->table_name.str,
                          table->s->table_name.length);
+  myduck::CdcStage::RetainBreak(schema_name, table_name);
 
   std::ostringstream query;
   query << "USE " << quote_duckdb_identifier(schema_name) << ";";
@@ -1453,6 +1474,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
   std::string schema_name(table->s->db.str, table->s->db.length);
   std::string table_name(table->s->table_name.str,
                          table->s->table_name.length);
+  myduck::CdcStage::RetainBreak(schema_name, table_name);
 
   if (handler_flags & ALTER_ADD_COLUMN)
   {
@@ -1739,6 +1761,12 @@ static MYSQL_SYSVAR_ULONGLONG(checkpoint_threshold,
                               myduck::update_checkpoint_threshold_cb,
                               268435456, 0, ULONGLONG_MAX, 1024);
 
+static MYSQL_SYSVAR_STR(disabled_compression_methods,
+                        myduck::disabled_compression_methods,
+                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_MEMALLOC,
+                        "Comma-separated DuckDB compression methods to disable for new row groups, e.g. dict_fsst,fsst",
+                        NULL, NULL, "");
+
 static MYSQL_SYSVAR_BOOL(use_double_for_decimal,
                          myduck::use_double_for_decimal, PLUGIN_VAR_RQCMDARG,
                          "Use DOUBLE for DECIMAL precision > 38", NULL, NULL,
@@ -1836,7 +1864,8 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(max_temp_directory_size), MYSQL_SYSVAR(max_threads),
     MYSQL_SYSVAR(async_threads),
     MYSQL_SYSVAR(use_direct_io), MYSQL_SYSVAR(scheduler_process_partial),
-    MYSQL_SYSVAR(checkpoint_threshold), MYSQL_SYSVAR(use_double_for_decimal),
+    MYSQL_SYSVAR(checkpoint_threshold), MYSQL_SYSVAR(disabled_compression_methods),
+    MYSQL_SYSVAR(use_double_for_decimal),
     MYSQL_SYSVAR(require_primary_key),
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
@@ -1873,9 +1902,6 @@ static struct st_mysql_show_var duckdb_status_variables[]= {
     {"Duckdb_rollback", (char *) &srv_duckdb_status.duckdb_rollback,
      SHOW_LONGLONG},
     {NullS, NullS, SHOW_LONG}};
-
-static struct st_mysql_storage_engine duckdb_storage_engine= {
-    MYSQL_HANDLERTON_INTERFACE_VERSION};
 
 extern Plugin_function plugin_descriptor_function_run_in_duckdb;
 extern Plugin_function plugin_descriptor_function_quack_bridge_test;
@@ -1926,7 +1952,7 @@ DUCKDB_WRAPPER_FUNCTIONS(DUCKDB_DECLARE_FN)
 maria_declare_plugin(duckdb)
 {
     MYSQL_STORAGE_ENGINE_PLUGIN,
-    &duckdb_storage_engine,
+    &duckdb_engine_api,
     "DUCKDB",
     "drrtuy,lfedorov",
     "DuckDB storage engine",
@@ -1936,7 +1962,7 @@ maria_declare_plugin(duckdb)
     PLUGIN_HEX_VERSION,            /* version number (2.0) */
     duckdb_status_variables,       /* status variables */
     duckdb_system_variables,       /* system variables */
-    PLUGIN_VERSION,                /* string version */
+    PLUGIN_VERSION DUCKDB_PLUGIN_API_TAG, /* string version */
     MariaDB_PLUGIN_MATURITY_STABLE /* maturity */
 },
 {

@@ -1,0 +1,50 @@
+DROP DATABASE IF EXISTS pushdown_paren;
+CREATE DATABASE pushdown_paren CHARACTER SET utf8mb4;
+USE pushdown_paren;
+CREATE TABLE t1 (id INT PRIMARY KEY, grp INT, amount DECIMAL(10,2)) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, 1, 10.00), (2, 1, 20.00), (3, 2, 5.00), (4, 3, 7.50);
+CREATE TABLE t2 (id INT PRIMARY KEY, name VARCHAR(20)) ENGINE=DuckDB;
+INSERT INTO t2 VALUES (1, 'one'), (2, 'two'), (3, 'three');
+CREATE VIEW v_cols (g, total) AS SELECT grp, SUM(amount) FROM t1 GROUP BY grp;
+SET GLOBAL duckdb_log_options= 'DUCKDB_QUERY';
+#
+# A UNION of parenthesized SELECTs is pushed down
+#
+(SELECT t2.name, t1.amount FROM t1, t2 WHERE t1.id = t2.id AND t1.grp = 1) UNION (SELECT t2.name, t1.amount FROM t1, t2 WHERE t1.id = t2.id AND t1.grp = 2) ORDER BY 1;
+name	amount
+one	10.00
+three	5.00
+two	20.00
+FOUND 1 /DuckDB query: \(SELECT t2\.name, t1\.amount FROM t1, t2 WHERE t1\.id = t2\.id AND t1\.grp = 1\) UNION/ in mysqld.1.err
+#
+# A single parenthesized SELECT and nested parentheses
+#
+(SELECT id FROM t1 WHERE grp = 1) ORDER BY id;
+id
+1
+2
+FOUND 1 /DuckDB query: \(SELECT id FROM t1 WHERE grp = 1\) ORDER BY id/ in mysqld.1.err
+((SELECT id FROM t1 WHERE grp = 3)) UNION ALL (SELECT id FROM t2 WHERE name = 'two') ORDER BY 1;
+id
+2
+4
+FOUND 1 /DuckDB query: \(\(SELECT id FROM t1 WHERE grp = 3\)\) UNION ALL/ in mysqld.1.err
+#
+# Parenthesized SELECT on a view, inlined as a CTE
+#
+(SELECT g, total FROM v_cols WHERE g < 3) UNION (SELECT id, amount FROM t1 WHERE id = 4) ORDER BY 1, 2;
+g	total
+1	30.00
+2	5.00
+4	7.50
+FOUND 1 /DuckDB query: WITH "v_cols"\("g", "total"\) AS \(SELECT grp, SUM\(amount\) FROM t1 GROUP BY grp\) \(SELECT g, total FROM v_cols/ in mysqld.1.err
+#
+# A parenthesized query that is not a SELECT is not pushed down
+#
+(VALUES (1), (2));
+1
+1
+2
+NOT FOUND /DuckDB query: \(VALUES/ in mysqld.1.err
+SET GLOBAL duckdb_log_options= DEFAULT;
+DROP DATABASE pushdown_paren;

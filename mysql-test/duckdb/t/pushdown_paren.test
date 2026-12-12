@@ -1,0 +1,50 @@
+--source ../include/have_duckdb.inc
+
+--disable_warnings
+DROP DATABASE IF EXISTS pushdown_paren;
+--enable_warnings
+CREATE DATABASE pushdown_paren CHARACTER SET utf8mb4;
+USE pushdown_paren;
+
+CREATE TABLE t1 (id INT PRIMARY KEY, grp INT, amount DECIMAL(10,2)) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, 1, 10.00), (2, 1, 20.00), (3, 2, 5.00), (4, 3, 7.50);
+CREATE TABLE t2 (id INT PRIMARY KEY, name VARCHAR(20)) ENGINE=DuckDB;
+INSERT INTO t2 VALUES (1, 'one'), (2, 'two'), (3, 'three');
+CREATE VIEW v_cols (g, total) AS SELECT grp, SUM(amount) FROM t1 GROUP BY grp;
+
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err
+SET GLOBAL duckdb_log_options= 'DUCKDB_QUERY';
+
+--echo #
+--echo # A UNION of parenthesized SELECTs is pushed down
+--echo #
+(SELECT t2.name, t1.amount FROM t1, t2 WHERE t1.id = t2.id AND t1.grp = 1) UNION (SELECT t2.name, t1.amount FROM t1, t2 WHERE t1.id = t2.id AND t1.grp = 2) ORDER BY 1;
+--let SEARCH_PATTERN= DuckDB query: \(SELECT t2\.name, t1\.amount FROM t1, t2 WHERE t1\.id = t2\.id AND t1\.grp = 1\) UNION
+--source include/search_pattern_in_file.inc
+
+--echo #
+--echo # A single parenthesized SELECT and nested parentheses
+--echo #
+(SELECT id FROM t1 WHERE grp = 1) ORDER BY id;
+--let SEARCH_PATTERN= DuckDB query: \(SELECT id FROM t1 WHERE grp = 1\) ORDER BY id
+--source include/search_pattern_in_file.inc
+((SELECT id FROM t1 WHERE grp = 3)) UNION ALL (SELECT id FROM t2 WHERE name = 'two') ORDER BY 1;
+--let SEARCH_PATTERN= DuckDB query: \(\(SELECT id FROM t1 WHERE grp = 3\)\) UNION ALL
+--source include/search_pattern_in_file.inc
+
+--echo #
+--echo # Parenthesized SELECT on a view, inlined as a CTE
+--echo #
+(SELECT g, total FROM v_cols WHERE g < 3) UNION (SELECT id, amount FROM t1 WHERE id = 4) ORDER BY 1, 2;
+--let SEARCH_PATTERN= DuckDB query: WITH "v_cols"\("g", "total"\) AS \(SELECT grp, SUM\(amount\) FROM t1 GROUP BY grp\) \(SELECT g, total FROM v_cols
+--source include/search_pattern_in_file.inc
+
+--echo #
+--echo # A parenthesized query that is not a SELECT is not pushed down
+--echo #
+(VALUES (1), (2));
+--let SEARCH_PATTERN= DuckDB query: \(VALUES
+--source include/search_pattern_in_file.inc
+
+SET GLOBAL duckdb_log_options= DEFAULT;
+DROP DATABASE pushdown_paren;

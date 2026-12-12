@@ -258,8 +258,18 @@ SET @saved_run= @@GLOBAL.duckdb_allow_run_in_duckdb;
 SET GLOBAL duckdb_allow_run_in_duckdb= ON;
 CREATE TABLE big (id BIGINT PRIMARY KEY, s VARCHAR(40)) ENGINE=DuckDB CHARSET=utf8mb4;
 --let $big= $MYSQLTEST_VARDIR/tmp/wrappers_big.parquet
+--exec df -B1 "$MYSQLTEST_VARDIR" > "$MYSQLTEST_VARDIR/log/duckdb_function_wrappers-disk-before.log"
 --replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
---eval SELECT run_in_duckdb("COPY (SELECT i AS id, i::VARCHAR AS s FROM range(20000000) t(i)) TO '$big' (FORMAT PARQUET)") IS NOT NULL AS generated
+--eval SELECT (@duckdb_wrappers_copy := run_in_duckdb("COPY (SELECT i AS id, i::VARCHAR AS s FROM range(20000000) t(i)) TO '$big' (FORMAT PARQUET)")) IS NOT NULL AS generated
+--exec df -B1 "$MYSQLTEST_VARDIR" > "$MYSQLTEST_VARDIR/log/duckdb_function_wrappers-disk-after.log"
+if (`SELECT @duckdb_wrappers_copy LIKE '%Error%'`)
+{
+  --replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+  SELECT @duckdb_wrappers_copy AS copy_error;
+  --die Failed to generate wrappers_big.parquet; see COPY error above
+}
+--file_exists $big
+--exec stat -c 'file=%n bytes=%s blocks=%b block_size=%B' "$big" > "$MYSQLTEST_VARDIR/log/duckdb_function_wrappers-fixture-size.log"
 
 --echo # max_statement_time (its message differs between server versions)
 --disable_result_log

@@ -14,7 +14,25 @@ permissions:
   contents: write
 
 jobs:
+  api-contract:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate standalone C ABI and stage names
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^SET(DUCKDB_PLUGIN_VERSION "\(.*\)")$/\1/p' VERSIONS)
+          test -n "$version"
+          c++ -std=c++17 -DPLUGIN_VERSION=\""$version"\" common/plugin_api_test.cc -o "$RUNNER_TEMP/plugin_api_test"
+          "$RUNNER_TEMP/plugin_api_test"
+          c++ -std=c++17 runtime/cdc_stage_name_test.cc -o "$RUNNER_TEMP/cdc_stage_name_test"
+          "$RUNNER_TEMP/cdc_stage_name_test"
+          printf '#include "duckdb_plugin_api.h"\n' | cc -std=c11 -Wall -Werror -I . -x c -fsyntax-only -
+
   build:
+    needs: api-contract
     uses: lefred/mariadb-plugin-ci/.github/workflows/build-plugin-new.yml@v1
     with:
       # Stable series resolved via mirror/archive.mariadb.org
