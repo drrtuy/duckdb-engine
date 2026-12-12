@@ -41,6 +41,11 @@ usage() {
     echo "  -u          Build unit tests"
     echo "  -a          Enable ASAN/UBSAN (the server must be built the same way)"
     echo "  -p <fmt>    Build a package: ${PKG_FORMAT_OPTIONS[*]}"
+    echo "  --stage-sdk             Install the duckdb-sdk component (headers + CMake"
+    echo "                          package) for out-of-tree consumers such as the CDC"
+    echo "                          plugin (default prefix: <build-dir>/sdk)"
+    echo "  --sdk-prefix <dir>      Stage the duckdb-sdk component to <dir> (implies"
+    echo "                          --stage-sdk)"
     echo "  --duckdb-platform <str>  Override the DuckDB platform string (default: auto-detect)"
     echo "                          One of: ${DUCKDB_PLATFORM_OPTIONS[*]}"
     echo ""
@@ -62,6 +67,8 @@ INSTALL_DEPS=false
 GCC_TOOLSET=false
 UNIT_TESTS=false
 WITH_ASAN=false
+STAGE_SDK=false
+SDK_PREFIX=""
 OS=""
 
 while [[ $# -gt 0 ]]; do
@@ -76,6 +83,9 @@ while [[ $# -gt 0 ]]; do
         --layout=*) LAYOUT="${1#*=}" ;;
         --duckdb-platform) DUCKDB_PLATFORM="$2"; shift ;;
         --duckdb-platform=*) DUCKDB_PLATFORM="${1#*=}" ;;
+        --stage-sdk) STAGE_SDK=true ;;
+        --sdk-prefix) SDK_PREFIX=$(realpath -m "$2"); STAGE_SDK=true; shift ;;
+        --sdk-prefix=*) SDK_PREFIX=$(realpath -m "${1#*=}"); STAGE_SDK=true ;;
         -t) BUILD_TYPE="$2"; shift ;;
         -j) CPUS="$2"; shift ;;
         -p) PKG_FORMAT="$2"; shift ;;
@@ -95,6 +105,12 @@ done
 if [[ ! " ${BUILD_TYPE_OPTIONS[*]} " =~ " ${BUILD_TYPE} " ]]; then
     menu_choice "Select build type:" BUILD_TYPE_OPTIONS
     BUILD_TYPE="$MENU_RESULT"
+fi
+
+# The SDK component is consumed out of tree (e.g. by the CDC plugin), so it
+# stages next to the build tree unless the caller picks another prefix.
+if [[ $STAGE_SDK = true && -z "$SDK_PREFIX" ]]; then
+    SDK_PREFIX="$BUILD_PATH/sdk"
 fi
 
 if [[ -n "$PKG_FORMAT" && ! " ${PKG_FORMAT_OPTIONS[*]} " =~ " ${PKG_FORMAT} " ]]; then
@@ -159,6 +175,9 @@ if [[ -n "$PKG_FORMAT" ]]; then
 fi
 if [[ -n "$DUCKDB_PLATFORM" ]]; then
     info "Platform:   ${_CLR_YELLOW}$DUCKDB_PLATFORM"
+fi
+if [[ $STAGE_SDK = true ]]; then
+    info "SDK prefix: ${_CLR_YELLOW}$SDK_PREFIX"
 fi
 echo ""
 
@@ -409,6 +428,18 @@ build_binary() {
     ln -sf "$BUILD_PATH/compile_commands.json" "$DUCKDB_SOURCE_PATH"
 }
 
+stage_sdk() {
+    separator
+    info "Staging duckdb-sdk component to ${_CLR_YELLOW}$SDK_PREFIX"
+    set +e
+    "$(command -v cmake)" --install "$BUILD_PATH" --prefix "$SDK_PREFIX" \
+        --component duckdb-sdk | one_liner
+    local rc=${PIPESTATUS[0]}
+    set -e
+    [[ $rc -ne 0 ]] && fail "SDK STAGE FAILED (exit code $rc)"
+    success "SDK staged at $SDK_PREFIX/share/cmake/duckdb-engine"
+}
+
 build_package() {
     separator
     info "Building ${_CLR_YELLOW}$PKG_FORMAT${_CLR_CYAN} package"
@@ -421,6 +452,10 @@ build_package() {
 }
 
 build_binary
+
+if [[ $STAGE_SDK = true ]]; then
+    stage_sdk
+fi
 
 if [[ -n "$PKG_FORMAT" ]]; then
     build_package

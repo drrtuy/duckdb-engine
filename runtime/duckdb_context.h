@@ -19,7 +19,7 @@
 
 #pragma once
 
-#include "cdc_stage.h"
+#include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
 #include "delta_appender.h"

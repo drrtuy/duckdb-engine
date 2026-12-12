@@ -5,9 +5,9 @@
 
 #include "duckdb_plugin_api.h"
 #include "duckdb_manager.h"
-#include "cdc_checkpointer.h"
-#include "cdc_stage.h"
-#include "cdc_native_stage.h"
+#include "dt_checkpointer.h"
+#include "dt_stage.h"
+#include "dt_native_stage.h"
 
 #include <algorithm>
 #include <atomic>

@@ -35,7 +35,7 @@
 #include "sql_table.h"
 
 #include "duckdb_manager.h"
-#include "cdc_stage.h"
+#include "dt_stage.h"
 #include "duckdb_context.h"
 #include "duckdb_query.h"
 #include "duckdb_config.h"
