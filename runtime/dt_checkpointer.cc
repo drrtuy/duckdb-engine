@@ -1,7 +1,7 @@
 #include <my_global.h>
 #include "log.h"
-#include "cdc_checkpointer.h"
-#include "cdc_stage.h"
+#include "dt_checkpointer.h"
+#include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/query_result_stream.hpp"

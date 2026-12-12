@@ -148,3 +148,9 @@ of plugin revision 2. A local MTR run must not force `utf8mb4_general_ci`: curre
 suite expectations use the installed server's default utf8mb4 collation.
 MariaDB views are structurally refused by both pushdown factories and stay in
 MariaDB; `pushdown_paren` covers this without generating CTE text.
+
+On the local x86_64/GCC build, the additional `fiber_context_test` has a pre-existing
+failure at `runtime/fiber_context_test.cc:184` (`continue_after_done`, 50/51 checks).
+An independent compile of those files from original foundry `67bf88f31e8` reproduces
+it; the migration does not modify them. The ASM continuation path has no inactive
+context guard like the ucontext implementation. Do not report this unit as passing.

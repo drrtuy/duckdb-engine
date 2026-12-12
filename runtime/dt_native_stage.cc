@@ -1,8 +1,8 @@
-#include "cdc_native_stage.h"
+#include "dt_native_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_types.h"
-#include "cdc_stage.h"
-#include "cdc_stage_rows.h"
+#include "dt_stage.h"
+#include "dt_stage_rows.h"
 
 #include <cstring>
 #include <limits>

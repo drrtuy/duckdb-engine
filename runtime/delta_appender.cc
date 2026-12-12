@@ -25,8 +25,8 @@
 #undef UNKNOWN
 
 #include "delta_appender.h"
-#include "cdc_stage.h"
-#include "cdc_stage_rows.h"
+#include "dt_stage.h"
+#include "dt_stage_rows.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
