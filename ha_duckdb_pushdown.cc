@@ -136,6 +136,14 @@ static bool query_has_explicit_system_time(THD *thd)
   return false;
 }
 
+static bool query_has_views(THD *thd)
+{
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+    if (tbl->is_view())
+      return true;
+  return false;
+}
+
 static bool has_supported_field_layout(TABLE *table,
                                        bool allow_trailing_invisible)
 {
@@ -353,6 +361,7 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
   if (!sel_lex || has_duckdb_insert_target(thd) ||
       has_unsupported_insert_select_clauses(thd) ||
       query_has_explicit_system_time(thd) ||
+      query_has_views(thd) ||
       query_references_invisible_fields(thd))
     return nullptr;
 
@@ -396,6 +405,7 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       has_duckdb_insert_target(thd) ||
       has_unsupported_insert_select_clauses(thd) ||
       query_has_explicit_system_time(thd) ||
+      query_has_views(thd) ||
       query_references_invisible_fields(thd))
     return nullptr;
 

@@ -125,6 +125,8 @@ decline pushdown for:
 
 - statement kinds other than SELECT or INSERT ... SELECT, no participating DuckDB table, or an INSERT ... SELECT with a DuckDB target, ON DUPLICATE KEY UPDATE, or RETURNING;
 - a source that fails lexical preflight or cannot be retained as a SELECT/WITH source tail;
+- any MariaDB view in the statement's resolved table list; views stay in MariaDB
+  rather than being expanded into generated CTE text;
 - an explicit `FOR SYSTEM_TIME` clause, because DuckDB does not implement
   MariaDB system-versioning syntax;
 - an explicit reference to an invisible column, including references in the
