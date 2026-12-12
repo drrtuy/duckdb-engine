@@ -33,10 +33,12 @@ SET GLOBAL duckdb_log_options= 'DUCKDB_QUERY';
 --source include/search_pattern_in_file.inc
 
 --echo #
---echo # Parenthesized SELECT on a view, inlined as a CTE
+--echo # Views stay in MariaDB without SQL text rewriting
 --echo #
-(SELECT g, total FROM v_cols WHERE g < 3) UNION (SELECT id, amount FROM t1 WHERE id = 4) ORDER BY 1, 2;
---let SEARCH_PATTERN= DuckDB query: WITH "v_cols"\("g", "total"\) AS \(SELECT grp, SUM\(amount\) FROM t1 GROUP BY grp\) \(SELECT g, total FROM v_cols
+SELECT g, total FROM v_cols ORDER BY g;
+--let SEARCH_PATTERN= DuckDB query: .*v_cols
+--source include/search_pattern_in_file.inc
+(SELECT g, total FROM v_cols WHERE g < 3) UNION ALL (SELECT 4, 7.50) ORDER BY 1, 2;
 --source include/search_pattern_in_file.inc
 
 --echo #
