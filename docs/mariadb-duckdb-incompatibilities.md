@@ -111,7 +111,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 
 A factory refusal permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. Once `init_scan()` starts dialect parsing, parse/bind/execute failures are reported without retrying either the old text executor or MariaDB execution. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
 
-Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora. See [mariadb-peg-dialect-migration-design.md](mariadb-peg-dialect-migration-design.md) for scope, parser-count evidence, measurements, and open release gates.
+Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora. The migration design page that earlier text linked to is not in this repository; the scope, parser-count evidence, measurements and open release gates are therefore not written up here.
 
 ---
 
