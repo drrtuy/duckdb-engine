@@ -5,8 +5,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define DUCKDB_PLUGIN_API_VERSION 9U
-#define DUCKDB_PLUGIN_API_TAG ";duckdb-api=9"
+#define DUCKDB_PLUGIN_API_VERSION 10U
+#define DUCKDB_PLUGIN_API_TAG ";duckdb-api=10"
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,6 +59,30 @@ struct duckdb_native_column
   int primary;
 };
 
+/*
+  Cumulative figures of the CDC stage path. A COMMIT the CDC plugin issues runs both halves of the
+  stage work inside the engine, so the plugin cannot time or count them itself; it reads this block
+  with one call, under its own status lock, and publishes the fields as its counters.
+
+  Every field is monotone except the two gauges of the last merge, which are overwritten when that
+  merge finishes. Rows are counted where the engine writes or deletes them: the native inject and
+  the stage tables of the fallback path both end up here.
+*/
+struct duckdb_cdc_stage_report
+{
+  uint64_t flush_only_us;     /* DeltaAppenders::flush_all, all connections */
+  uint64_t merge_us;          /* CdcStage::Merge, all connections */
+  uint64_t last_flush_only_us; /* the same for the last call only (gauge) */
+  uint64_t last_merge_us;      /* the same for the last call only (gauge) */
+  uint64_t stage_rows;        /* rows written into stage tables, both paths */
+  uint64_t rows_deleted;      /* target rows the merges deleted */
+  uint64_t rows_inserted;     /* target rows the merges inserted */
+  uint64_t rows_deleted_unknown; /* merges whose DELETE reported no row count */
+  uint64_t flush_keys;        /* distinct keys of the last merge (gauge) */
+  uint64_t flush_keys_total;  /* sum of the distinct keys of every merge */
+  uint64_t flush_stage_rows;  /* stage rows the last merge consumed (gauge) */
+};
+
 struct duckdb_engine_api_v1
 {
   int interface_version;
@@ -89,6 +113,12 @@ struct duckdb_engine_api_v1
   void *(*checkpointer_start_online)(uint64_t, duckdb_checkpoint_report_fn, uint32_t,
                                      duckdb_checkpoint_report_fn, const char *, uint32_t, uint64_t,
                                      uint64_t, duckdb_compaction_report_fn, uint64_t, void *);
+  /*
+    Last field on purpose: an engine that does not implement it leaves the pointer NULL, and the
+    plugin then publishes none of the stage counters instead of failing to load. The plugin zeroes
+    the block before the call, so a field the engine does not know stays zero.
+  */
+  void (*stage_report)(struct duckdb_cdc_stage_report *, size_t);
 };
 
 struct duckdb_cdc_api_v1

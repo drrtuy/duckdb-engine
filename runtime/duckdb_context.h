@@ -27,6 +27,10 @@
 #include <my_global.h>
 #include <my_bitmap.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <map>
 #include <mutex>
 
 class THD;
@@ -34,6 +38,74 @@ struct TABLE;
 
 namespace myduck
 {
+
+/*
+  What the engine knows about the CDC stage path and the plugin cannot see.
+
+  A COMMIT that the CDC plugin hands to the engine runs flush_appenders() inside it, and that
+  function does two separate pieces of work: DeltaAppenders::flush_all() writes the batches the
+  engine queued itself, and CdcStage::Merge() applies the staged rows. The plugin issues one
+  COMMIT and cannot tell the two apart, so the split is measured here, where both calls are made,
+  and handed over as one block.
+
+  The totals are cumulative and monotone, except the gauges of the last merge, which are
+  overwritten when that merge ends: flush_keys and flush_stage_rows describe one flush, not the
+  lifetime of the process. Every field is written by whichever thread did the work and read
+  through the plugin's status lock with a single call, so a reader never pairs a figure from
+  before a flush with one from after it.
+
+  Cost: one steady_clock reading pair per flush_all and per Merge, one atomic addition per stage
+  row and one map update per stage table, and nothing else on the row path.
+*/
+struct CdcStageCounters
+{
+  std::atomic<uint64_t> flush_only_us{0};  // DeltaAppenders::flush_all, all connections
+  std::atomic<uint64_t> merge_us{0};       // CdcStage::Merge, all connections
+  std::atomic<uint64_t> last_flush_only_us{0};   // one call of it (gauge)
+  std::atomic<uint64_t> last_merge_us{0};        // one call of it (gauge)
+  std::atomic<uint64_t> stage_rows{0};     // rows written into stage tables, both paths
+  std::atomic<uint64_t> rows_deleted{0};   // target rows the merges deleted
+  std::atomic<uint64_t> rows_inserted{0};  // target rows the merges inserted
+  std::atomic<uint64_t> rows_deleted_unknown{0};  // merges whose DELETE count was not available
+  std::atomic<uint64_t> flush_keys_total{0};      // sum of the distinct keys of every merge
+  std::atomic<uint64_t> flush_keys{0};            // distinct keys of the last merge (gauge)
+  std::atomic<uint64_t> flush_stage_rows{0};      // stage rows the last merge consumed (gauge)
+  // Rows staged for each merge generation. A merge consumes the generations it was asked for and
+  // forgets them here; only a merge and one registration per stage table touch the map.
+  std::mutex stage_rows_mutex;
+  std::map<uint64_t, uint64_t> stage_rows_by_generation;
+
+  void StageRows(uint64_t generation, uint64_t rows)
+  {
+    if (!rows)
+      return;
+    stage_rows.fetch_add(rows, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> guard(stage_rows_mutex);
+    stage_rows_by_generation[generation]+= rows;
+  }
+  // Rows staged for generations [first, last], removed from the map: what the merge about to run
+  // will consume, not what a later generation has staged meanwhile.
+  uint64_t TakeStageRows(uint64_t first, uint64_t last)
+  {
+    uint64_t rows= 0;
+    std::lock_guard<std::mutex> guard(stage_rows_mutex);
+    for (auto found= stage_rows_by_generation.lower_bound(first);
+         found != stage_rows_by_generation.end() && found->first <= last;)
+    {
+      rows+= found->second;
+      found= stage_rows_by_generation.erase(found);
+    }
+    return rows;
+  }
+};
+
+inline CdcStageCounters cdc_stage_counters;
+
+inline uint64_t ElapsedUs(std::chrono::steady_clock::time_point since)
+{
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - since).count());
+}
 
 enum class BatchState
 {
@@ -144,13 +216,27 @@ public:
   {
     if (m_appenders && !m_appenders->is_empty())
     {
-      if (m_appenders->flush_all(false, error_msg))
+      // The two halves are timed apart: a reader can subtract them from the plugin's COMMIT only
+      // when it knows which part of that COMMIT each one is.
+      const auto started= std::chrono::steady_clock::now();
+      const bool failed= m_appenders->flush_all(false, error_msg);
+      const uint64_t elapsed= ElapsedUs(started);
+      cdc_stage_counters.flush_only_us.fetch_add(elapsed, std::memory_order_relaxed);
+      cdc_stage_counters.last_flush_only_us.store(elapsed, std::memory_order_relaxed);
+      if (failed)
         return true;
     }
     uint64_t stage_first= 0, stage_last= 0;
-    if (CdcStage::TakeMerge(stage_first, stage_last) &&
-        CdcStage::Merge(*m_con, stage_first, stage_last, error_msg))
-      return true;
+    if (CdcStage::TakeMerge(stage_first, stage_last))
+    {
+      const auto started= std::chrono::steady_clock::now();
+      const bool failed= CdcStage::Merge(*m_con, stage_first, stage_last, error_msg);
+      const uint64_t elapsed= ElapsedUs(started);
+      cdc_stage_counters.merge_us.fetch_add(elapsed, std::memory_order_relaxed);
+      cdc_stage_counters.last_merge_us.store(elapsed, std::memory_order_relaxed);
+      if (failed)
+        return true;
+    }
     set_batch_state(BatchState::UNDEFINED);
     return false;
   }

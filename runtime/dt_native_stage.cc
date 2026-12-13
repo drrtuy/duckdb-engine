@@ -1,4 +1,7 @@
 #include "dt_native_stage.h"
+// The stage counters live next to the two halves of a commit's stage work; this file adds the rows
+// it puts into the stage.
+#include "duckdb_context.h"
 #include "duckdb_manager.h"
 #include "duckdb_types.h"
 #include "dt_stage.h"
@@ -346,6 +349,7 @@ struct Sink
   std::shared_ptr<StageRows> out;
   std::unique_ptr<duckdb::DataChunk> chunk;
   duckdb::idx_t rows = 0, capacity = 0;
+  uint64_t emitted = 0;
 
   void NewChunk()
   {
@@ -449,6 +453,7 @@ struct Sink
     duckdb::FlatVector::GetDataMutable<bool>(chunk->data[n])[r] = marker;
     duckdb::FlatVector::GetDataMutable<int64_t>(chunk->data[n + 1])[r] = int64_t(row_no);
     duckdb::FlatVector::GetDataMutable<int64_t>(chunk->data[n + 2])[r] = 0;
+    ++emitted;
     if (++rows == chunk->GetCapacity()) Flush();
   }
 };
@@ -574,6 +579,9 @@ void NativeBatch::Inject(const duckdb_cdc_effect *effects, size_t first, size_t 
   {
     auto &sink = entry.second;
     sink.Flush();
+    // One addition per stage row: the counter the CDC plugin publishes as its stage rows, kept
+    // here because this is the only place where a stage row of the native path exists.
+    cdc_stage_counters.StageRows(generation, sink.emitted);
     myduck::CdcStage::RegisterRows(generation, sink.plan->database, sink.plan->table, sink.plan->pk_list,
                                    sink.plan->col_list, sink.out);
   }
