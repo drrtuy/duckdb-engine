@@ -418,7 +418,100 @@ void Checkpointer::NoteSwapFailure(const std::string &table)
   failed.second = swap_rounds_ + (uint64_t(1) << failed.first);
 }
 
-bool Checkpointer::TableBytes(const std::string &table, uint64_t stored, uint64_t &bytes, std::string &error)
+VacuumStats Checkpointer::ObserveVacuum()
+{
+  std::lock_guard<std::mutex> guard(mutex_);
+  return vacuum_stats_;
+}
+
+void Checkpointer::CountSkip(VacuumSkip skip, const std::string &table)
+{
+  if (skip == VacuumSkip::None) return;
+  std::lock_guard<std::mutex> guard(mutex_);
+  switch (skip)
+  {
+  case VacuumSkip::NotACandidate:
+    ++vacuum_stats_.skipped.not_a_candidate;
+    break;
+  case VacuumSkip::AboveMaxRows:
+    ++vacuum_stats_.skipped.above_max_rows;
+    break;
+  case VacuumSkip::BelowDeadPercent:
+    ++vacuum_stats_.skipped.below_dead_percent;
+    break;
+  case VacuumSkip::SizeError:
+    ++vacuum_stats_.skipped.size_error;
+    break;
+  case VacuumSkip::NoFreeSpace:
+    ++vacuum_stats_.skipped.no_free_space;
+    break;
+  case VacuumSkip::None:
+    return;
+  }
+  vacuum_stats_.last_reason[table] = VacuumSkipName(skip);
+}
+
+void Checkpointer::CountEstimate(CopyBasis basis)
+{
+  std::lock_guard<std::mutex> guard(mutex_);
+  switch (basis)
+  {
+  case CopyBasis::EmptyFile:
+    ++vacuum_stats_.estimates_empty_file;
+    break;
+  case CopyBasis::MeasuredSplit:
+    ++vacuum_stats_.estimates_measured_split;
+    break;
+  case CopyBasis::BoundedSplit:
+    ++vacuum_stats_.estimates_bounded_split;
+    break;
+  }
+}
+
+bool Checkpointer::DeclaredRowWidth(const std::string &table, uint64_t &width, std::string &error)
+{
+  auto connection = DuckdbManager::CreateConnection();
+  // Fixed-width types contribute their storage size; anything that can hold an arbitrary
+  // amount of data contributes one block-sized guess, because nothing in the catalog says how
+  // much a given row holds.
+  const std::string query =
+      "SELECT sum(CASE "
+      "WHEN data_type IN ('BOOLEAN','TINYINT','UTINYINT') THEN 1 "
+      "WHEN data_type IN ('SMALLINT','USMALLINT') THEN 2 "
+      "WHEN data_type IN ('INTEGER','UINTEGER','FLOAT','DATE') THEN 4 "
+      "WHEN data_type IN ('BIGINT','UBIGINT','DOUBLE','TIME','TIMESTAMP','TIMESTAMP WITH TIME ZONE') THEN 8 "
+      "WHEN data_type IN ('INTERVAL') THEN 16 "
+      "WHEN data_type LIKE 'DECIMAL%' OR data_type LIKE 'HUGEINT%' OR data_type LIKE 'UUID%' THEN 16 "
+      "WHEN data_type LIKE 'TIME%' OR data_type LIKE 'TIMESTAMP%' THEN 8 "
+      "WHEN data_type LIKE 'VARCHAR%' OR data_type LIKE 'BLOB%' OR data_type LIKE 'VARINT%' OR data_type LIKE 'BIT%' THEN 64 "
+      "ELSE 256 END) FROM duckdb_columns() "
+      "WHERE database_name = current_database() AND schema_name = " + QuoteText(swap_schema_) +
+      " AND table_name = " + QuoteText(table);
+  auto sized = connection->Query(query);
+  if (sized->HasError())
+  {
+    error = table + ": " + sized->GetError();
+    return false;
+  }
+  auto chunk = sized->Fetch();
+  if (!chunk || chunk->size() != 1)
+  {
+    error = table + ": no column widths";
+    return false;
+  }
+  // sum() over no rows is NULL, and COALESCE would turn that into a row of zero, which the
+  // caller reads as a 64-byte row: a table whose columns cannot be listed must not look cheap.
+  const auto value = chunk->GetValue(0, 0);
+  if (value.IsNull() || value.GetValue<int64_t>() <= 0)
+  {
+    error = table + ": no column widths";
+    return false;
+  }
+  width = uint64_t(value.GetValue<int64_t>());
+  return true;
+}
+
+bool Checkpointer::TableBytes(const std::string &table, uint64_t live, uint64_t &bytes, std::string &error)
 {
   auto connection = DuckdbManager::CreateConnection();
   const std::string info = "pragma_storage_info(" + QuoteText(QuoteName(swap_schema_) + "." + QuoteName(table)) + ")";
@@ -427,7 +520,9 @@ bool Checkpointer::TableBytes(const std::string &table, uint64_t stored, uint64_
       " WHERE persistent AND block_id >= 0 UNION ALL SELECT unnest(additional_block_ids) FROM " + info +
       " WHERE persistent)), (SELECT sum(\"count\") FROM " + info +
       " WHERE persistent AND column_id = 0 AND segment_type <> 'VALIDITY'), "
-      "(SELECT block_size FROM pragma_database_size() WHERE database_name = current_database())");
+      "(SELECT block_size FROM pragma_database_size() WHERE database_name = current_database()), "
+      "(SELECT sum(\"count\") FROM " + info +
+      " WHERE NOT persistent AND column_id = 0 AND segment_type <> 'VALIDITY')");
   if (sized->HasError())
   {
     error = table + ": " + sized->GetError();
@@ -439,15 +534,40 @@ bool Checkpointer::TableBytes(const std::string &table, uint64_t stored, uint64_
     error = table + ": no table size";
     return false;
   }
-  const auto blocks = chunk->GetValue(0, 0), rows = chunk->GetValue(1, 0), block_size = chunk->GetValue(2, 0);
-  const double persisted_rows = rows.IsNull() ? 0 : double(rows.GetValue<int64_t>());
-  if (persisted_rows < 1 || blocks.IsNull() || block_size.IsNull())
+  const auto blocks = chunk->GetValue(0, 0), rows = chunk->GetValue(1, 0), block_size = chunk->GetValue(2, 0),
+             in_memory = chunk->GetValue(3, 0);
+  // A database that cannot report its block size cannot size a table, and the declared width is no
+  // replacement: falling through to it would turn an unreadable measurement into a cheap estimate
+  // of a table that may hold gigabytes.
+  if (blocks.IsNull() || block_size.IsNull() || block_size.GetValue<int64_t>() < 1)
   {
-    bytes = wal_bytes_;
-    return true;
+    error = table + ": no block size";
+    return false;
   }
-  const double persisted_bytes = double(blocks.GetValue<int64_t>()) * double(block_size.GetValue<int64_t>());
-  bytes = uint64_t(persisted_bytes * std::max(1.0, double(stored) / persisted_rows));
+  CopyFacts facts;
+  facts.live_rows = live;
+  // pragma_storage_info counts, per segment, the rows stored there and whether the segment has a
+  // block. Deleted rows are still counted; the rows of a partially filled row group that has no
+  // block yet are counted in the fourth figure instead. Measured on the engine's DuckDB: rows
+  // appended in whole row groups are written to blocks at commit, rows that fit in a row group still
+  // in memory are not, and a checkpoint moves the second kind to the first. sum() over a table with
+  // no segment of the kind is NULL, which is not an error; the estimate handles both cases.
+  facts.persisted_rows = rows.IsNull() ? 0.0 : double(rows.GetValue<int64_t>());
+  facts.persisted_bytes = uint64_t(blocks.GetValue<int64_t>()) * uint64_t(block_size.GetValue<int64_t>());
+  // Rows committed into row groups that have no block yet: they are the largest number of live rows
+  // the measured bytes above cannot cover.
+  facts.not_persisted_rows = in_memory.IsNull() ? 0 : uint64_t(in_memory.GetValue<int64_t>());
+  // The width is charged to every live row the measured blocks do not cover, and it is what a table
+  // with no block at all is estimated from. A width that cannot be read is an error rather than a
+  // guess of 64 bytes: the free-space gate must not open on a missing measurement.
+  uint64_t width = 0;
+  if (!DeclaredRowWidth(table, width, error))
+    return false;
+  facts.width = width;
+  const CopyEstimate estimate = EstimateCopy(facts);
+  CountEstimate(estimate.basis);
+  // Zero means the copy holds no rows at all; one byte keeps the free-space check meaningful.
+  bytes = std::max<uint64_t>(1, estimate.bytes);
   return true;
 }
 
@@ -478,25 +598,45 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
   {
     double dead;
     std::string name, body, sql;
-    uint64_t stored, oid;
+    uint64_t stored, live, oid;
   };
   std::vector<Candidate> candidates;
   std::string first_error;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    ++vacuum_stats_.rounds;
+    vacuum_stats_.last_reason.clear();
+  }
   for (const auto &table : tables)
   {
     const std::string &table_name = std::get<0>(table);
-    const uint64_t stored = std::get<2>(table);
-    if (!stored || (max_table_rows_ && stored > max_table_rows_)) continue;
-    if (table_name.size() >= kSuffix.size() &&
-        table_name.compare(table_name.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0)
-      continue;
-    if (present.count(table_name + kSuffix)) continue;
-    auto failed = swap_failures_.find(table_name);
-    if (failed != swap_failures_.end() && failed->second.second > swap_rounds_) continue;
-    const std::string prefix = "CREATE TABLE " + schema + "." + duckdb::SQLIdentifier::ToString(table_name);
     const std::string &sql = std::get<1>(table);
-    if (sql.compare(0, prefix.size(), prefix) != 0 || sql.size() <= prefix.size() || sql[prefix.size()] != '(')
+    const uint64_t stored = std::get<2>(table);
+    const std::string prefix = "CREATE TABLE " + schema + "." + duckdb::SQLIdentifier::ToString(table_name);
+    VacuumCandidate candidate;
+    candidate.stored_rows = stored;
+    candidate.max_table_rows = max_table_rows_;
+    candidate.min_dead_percent = min_dead_percent_;
+    // The structural checks need no query, so they come first and they are the difference between
+    // "this table is not ours to copy" and "this table was measured and rejected".
+    candidate.eligible = stored > 0;
+    if (candidate.eligible && table_name.size() >= kSuffix.size() &&
+        table_name.compare(table_name.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0)
+      candidate.eligible = false;
+    if (candidate.eligible && present.count(table_name + kSuffix)) candidate.eligible = false;
+    if (candidate.eligible)
+    {
+      auto failed = swap_failures_.find(table_name);
+      if (failed != swap_failures_.end() && failed->second.second > swap_rounds_) candidate.eligible = false;
+    }
+    if (candidate.eligible &&
+        (sql.compare(0, prefix.size(), prefix) != 0 || sql.size() <= prefix.size() || sql[prefix.size()] != '('))
+      candidate.eligible = false;
+    if (!candidate.eligible)
+    {
+      CountSkip(VacuumSkip::NotACandidate, table_name);
       continue;
+    }
     auto counted = connection->Query("SELECT count(*) FROM " + QuoteName(swap_schema_) + "." + QuoteName(table_name));
     auto counted_chunk = counted->HasError() ? nullptr : counted->Fetch();
     if (!counted_chunk || counted_chunk->size() != 1)
@@ -504,30 +644,45 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
       if (first_error.empty())
         first_error = table_name + ": " + (counted->HasError() ? counted->GetError() : std::string("no row count"));
       NoteSwapFailure(table_name);
+      CountSkip(VacuumSkip::SizeError, table_name);
       continue;
     }
-    const uint64_t live = counted_chunk->GetValue(0, 0).GetValue<int64_t>();
-    if (live >= stored) continue;
-    const double dead = double(stored - live) / double(stored);
-    if (dead * 100 < min_dead_percent_) continue;
-    candidates.push_back({dead, table_name, sql.substr(prefix.size()), sql, stored, std::get<3>(table)});
+    candidate.live_rows = counted_chunk->GetValue(0, 0).GetValue<int64_t>();
+    const VacuumSkip skip = DecideVacuumCandidate(candidate);
+    if (skip != VacuumSkip::None)
+    {
+      CountSkip(skip, table_name);
+      continue;
+    }
+    const double dead = double(stored - candidate.live_rows) / double(stored);
+    candidates.push_back({dead, table_name, sql.substr(prefix.size()), sql, stored, candidate.live_rows,
+                          std::get<3>(table)});
   }
   std::stable_sort(candidates.begin(), candidates.end(),
                    [](const Candidate &a, const Candidate &b) { return a.dead > b.dead; });
-  const double free_bytes = double(FreeBytes());
+  const uint64_t free_bytes = FreeBytes();
   for (const auto &candidate : candidates)
   {
     uint64_t bytes = 0;
     std::string size_error;
-    if (!TableBytes(candidate.name, candidate.stored, bytes, size_error))
+    // The copy holds the live rows, not the stored ones: with a deep dead history the stored count
+    // is far larger and would refuse the most profitable candidate.
+    const bool sized = TableBytes(candidate.name, candidate.live, bytes, size_error);
+    if (!sized)
     {
       if (first_error.empty()) first_error = size_error;
       NoteSwapFailure(candidate.name);
-      continue;
+      if (size_warned_.insert(candidate.name).second)
+        sql_print_warning("DuckDB CDC: table %s is not compacted, the size of its copy cannot be estimated: %s",
+                          candidate.name.c_str(), size_error.c_str());
     }
-    if (free_bytes < 2.0 * double(bytes))
+    else
+      size_warned_.erase(candidate.name);
+    const VacuumSkip affordable = DecideVacuumAffordable(sized, sized ? bytes : 0, free_bytes);
+    if (affordable != VacuumSkip::None)
     {
-      if (space_warned_.insert(candidate.name).second)
+      CountSkip(affordable, candidate.name);
+      if (affordable == VacuumSkip::NoFreeSpace && space_warned_.insert(candidate.name).second)
         sql_print_warning("DuckDB CDC: table %s is not compacted, it needs twice %llu bytes of free disk space "
                           "and only %llu are free",
                           candidate.name.c_str(), static_cast<unsigned long long>(bytes),
@@ -540,6 +695,11 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
     oid = candidate.oid;
     sql_text = candidate.sql;
     break;
+  }
+  if (!name.empty())
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    ++vacuum_stats_.picked;
   }
   if (name.empty()) error = first_error;
   return true;
@@ -912,7 +1072,9 @@ void Checkpointer::CompactOnce(std::unique_lock<std::mutex> &guard)
   }
   if (!picked || table.empty())
   {
-    if (!picked) fail(error);
+    // PickTable() reports "nothing to do" and "no table could be estimated" the same way, with an
+    // empty name; the second one carries the reason in error.
+    if (!picked || !error.empty()) fail(error);
     guard.lock();
     return;
   }
