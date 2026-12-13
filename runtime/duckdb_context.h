@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <sys/resource.h>
 #include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
@@ -63,12 +64,22 @@ struct CdcStageCounters
   std::atomic<uint64_t> merge_us{0};       // CdcStage::Merge, all connections
   std::atomic<uint64_t> last_flush_only_us{0};   // one call of it (gauge)
   std::atomic<uint64_t> last_merge_us{0};        // one call of it (gauge)
+  // Processor time, not elapsed: the merge is the largest thing the committer thread does, and the
+  // gap between the two says whether it is computing or waiting for something else.
+  std::atomic<uint64_t> merge_cpu_us{0};
+  std::atomic<uint64_t> last_merge_cpu_us{0};
   std::atomic<uint64_t> stage_rows{0};     // rows written into stage tables, both paths
   std::atomic<uint64_t> rows_deleted{0};   // target rows the merges deleted
   std::atomic<uint64_t> rows_inserted{0};  // target rows the merges inserted
   std::atomic<uint64_t> rows_deleted_unknown{0};  // merges whose DELETE count was not available
   std::atomic<uint64_t> flush_keys_total{0};      // sum of the distinct keys of every merge
   std::atomic<uint64_t> flush_keys{0};            // distinct keys of the last merge (gauge)
+  // Which merge path a flush takes, and whether the parallel dispatch ran. Two rounds were lost
+  // to guessing this; a counter answers it in one drain.
+  std::atomic<uint64_t> merge_rows_targets{0};
+  std::atomic<uint64_t> merge_table_targets{0};
+  std::atomic<uint64_t> merge_parallel_runs{0};
+  std::atomic<uint64_t> merge_parallel_tables{0};
   std::atomic<uint64_t> flush_stage_rows{0};      // stage rows the last merge consumed (gauge)
   // Rows staged for each merge generation. A merge consumes the generations it was asked for and
   // forgets them here; only a merge and one registration per stage table touch the map.
@@ -100,6 +111,17 @@ struct CdcStageCounters
 };
 
 inline CdcStageCounters cdc_stage_counters;
+
+inline uint64_t ThreadCpuUs()
+{
+  struct rusage usage;
+  if (getrusage(RUSAGE_THREAD, &usage) != 0)
+    return 0;
+  return static_cast<uint64_t>(usage.ru_utime.tv_sec) * 1000000u +
+         static_cast<uint64_t>(usage.ru_utime.tv_usec) +
+         static_cast<uint64_t>(usage.ru_stime.tv_sec) * 1000000u +
+         static_cast<uint64_t>(usage.ru_stime.tv_usec);
+}
 
 inline uint64_t ElapsedUs(std::chrono::steady_clock::time_point since)
 {
@@ -229,11 +251,15 @@ public:
     uint64_t stage_first= 0, stage_last= 0;
     if (CdcStage::TakeMerge(stage_first, stage_last))
     {
+      const uint64_t cpu_before= ThreadCpuUs();
       const auto started= std::chrono::steady_clock::now();
       const bool failed= CdcStage::Merge(*m_con, stage_first, stage_last, error_msg);
       const uint64_t elapsed= ElapsedUs(started);
       cdc_stage_counters.merge_us.fetch_add(elapsed, std::memory_order_relaxed);
       cdc_stage_counters.last_merge_us.store(elapsed, std::memory_order_relaxed);
+      const uint64_t cpu_used= ThreadCpuUs() - cpu_before;
+      cdc_stage_counters.merge_cpu_us.fetch_add(cpu_used, std::memory_order_relaxed);
+      cdc_stage_counters.last_merge_cpu_us.store(cpu_used, std::memory_order_relaxed);
       if (failed)
         return true;
     }

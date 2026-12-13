@@ -81,6 +81,12 @@ struct duckdb_cdc_stage_report
   uint64_t flush_keys;        /* distinct keys of the last merge (gauge) */
   uint64_t flush_keys_total;  /* sum of the distinct keys of every merge */
   uint64_t flush_stage_rows;  /* stage rows the last merge consumed (gauge) */
+  uint64_t merge_rows_targets;   /* tables merged through the statement path */
+  uint64_t merge_table_targets;  /* tables merged through materialised stage tables */
+  uint64_t merge_parallel_runs;  /* flushes whose tables were spread over connections */
+  uint64_t merge_parallel_tables;/* tables that went through that dispatch */
+  uint64_t merge_cpu_us;         /* processor time of the merge calls */
+  uint64_t last_merge_cpu_us;    /* the same for the last call (gauge) */
 };
 
 struct duckdb_engine_api_v1
