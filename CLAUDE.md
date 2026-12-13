@@ -128,7 +128,7 @@ separate repository. Do not merge its private ancestry into public engine refs.
 The local extracted repository is `/git/duckdb-cdc`; the integration archive is
 `/git/duckdb-engine-integration-private`. Neither is a build dependency.
 
-The release in `VERSIONS` is `2.0.1-2`; engine and daemon maturity remain STABLE.
+The release in `VERSIONS` is `2.0.1-3` (plugin API 10); engine and daemon maturity remain STABLE.
 MariaDB SDK passes its numeric plugin VERSION to CMake `project()`, so root CMake
 passes `2.0.1` there and `cmake/duckdb-release.cmake` restores the full release in
 plugin metadata and package versions (RPM release 2). DuckDB's upstream version
