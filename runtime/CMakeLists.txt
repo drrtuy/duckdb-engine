@@ -39,6 +39,11 @@ TARGET_LINK_LIBRARIES(mariadb_dialect_test PRIVATE duckdb_runtime ${DUCKDB_LIBRA
   -Wl,--wrap=_ZN6duckdb21PEGTransformerFactory26TransformTopLevelStatementERNS_13TokenIteratorERNS_13ParserOptionsERKNS_15CompiledGrammarE)
 
 IF(DUCKDB_UNIT_TESTS)
+  ADD_EXECUTABLE(dt_checkpointer_test dt_checkpointer_test.cc)
+  SET_TARGET_PROPERTIES(dt_checkpointer_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
+  TARGET_INCLUDE_DIRECTORIES(dt_checkpointer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   ADD_EXECUTABLE(dt_stage_name_test dt_stage_name_test.cc)
   SET_TARGET_PROPERTIES(dt_stage_name_test PROPERTIES
     CXX_STANDARD 17
