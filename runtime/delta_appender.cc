@@ -1165,6 +1165,72 @@ static void DropKeysTables(duckdb::Connection &side, const std::map<std::pair<st
       myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.second.keys_table);
 }
 
+// How many connections the merge spreads its tables over. Set from the environment because the
+// plugin cannot reach this module without an ABI change, and one is the behaviour the engine has
+// always had.
+static unsigned MergeWorkers()
+{
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  static const unsigned value= [] {
+    const char *text= std::getenv("DUCKDB_CDC_MERGE_WORKERS");
+    int n= text ? std::atoi(text) : 1;
+    if (n < 1) n= 1;
+    if (n > 8) n= 8;
+    return static_cast<unsigned>(n);
+  }();
+  return value;
+#else
+  return 1;
+#endif
+}
+
+static bool ApplyMaterialized(duckdb::Connection &connection, const std::string &schema,
+                              const std::string &table, const MergeTarget &target, std::string &error)
+{
+  const std::string name= quote_duckdb_identifier(schema) + "." + quote_duckdb_identifier(table);
+    std::string keys, rows;
+    for (const auto &stage : target.tables)
+    {
+      const std::string source=
+          "cdc_stage.main." + quote_duckdb_identifier(stage.second);
+      if (!keys.empty())
+      {
+        keys+= " UNION ALL ";
+        rows+= " UNION ALL ";
+      }
+      keys+= "SELECT " + target.pk_list + " FROM " + source;
+      rows+= "SELECT *, CAST(" + std::to_string(stage.first) +
+             " AS BIGINT) AS \"#mdb_batch_no\" FROM " + source;
+    }
+    auto removed= myduck::duckdb_query(
+        connection, "DELETE FROM " + name + " WHERE (" + target.pk_list +
+                        ") IN (SELECT " + target.pk_list + " FROM (" + keys +
+                        ") GROUP BY " + target.pk_list + ")");
+    if (removed->HasError())
+    {
+      error= removed->GetError();
+      return true;
+    }
+    auto added= myduck::duckdb_query(
+        connection,
+        "INSERT INTO " + name + " SELECT " + target.col_list + " FROM (" +
+            rows + ") QUALIFY ROW_NUMBER() OVER (PARTITION BY " +
+            target.pk_list +
+            " ORDER BY \"#mdb_batch_no\" DESC, \"#mdb_row_no\" DESC) = 1 AND NOT "
+            "\"#mdb_delete_flag\"");
+    if (added->HasError())
+    {
+      error= added->GetError();
+      return true;
+    }
+    // Both statements report the rows they touched. The row count is not the key count: the
+    // INSERT keeps the winners and the DELETE removes the target rows those keys name.
+    AccountStatementRows(*removed, cdc_stage_counters.rows_deleted,
+                         &cdc_stage_counters.rows_deleted_unknown);
+    AccountStatementRows(*added, cdc_stage_counters.rows_inserted, nullptr);
+  return false;
+}
+
 static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t last, std::string &error)
 {
   std::map<std::pair<std::string, std::string>, MergeTarget> targets;
@@ -1226,59 +1292,104 @@ static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t 
         }
       }
     }
+    // One work item per table, whichever way that table's rows arrived. The tables are
+    // independent of each other, so their statements need not run in turn: on eight tables of
+    // 200,000 rows the same deletes took 58.30 ms on one connection and 18.27 ms across four,
+    // with the duckdb thread count pinned to one on every connection so that the number of
+    // connections is the only difference.
+    struct Item
+    {
+      RowsPlan *plan= nullptr;
+      std::pair<std::string, std::string> key;
+      MergeTarget *target= nullptr;
+    };
+    std::vector<Item> items;
     for (auto &entry : targets)
     {
       auto &target= entry.second;
       auto planned= plans.find(entry.first);
+      Item item;
+      item.key= entry.first;
       if (planned != plans.end())
       {
-        if (ApplyRows(connection, *side, planned->second, error))
-          return true;
-        continue;
+        cdc_stage_counters.merge_rows_targets.fetch_add(1, std::memory_order_relaxed);
+        item.plan= &planned->second;
       }
-      const std::string name= quote_duckdb_identifier(entry.first.first) + "." +
-                              quote_duckdb_identifier(entry.first.second);
-      std::string keys, rows;
-      for (const auto &stage : target.tables)
+      else
       {
-        const std::string source=
-            "cdc_stage.main." + quote_duckdb_identifier(stage.second);
-        if (!keys.empty())
-        {
-          keys+= " UNION ALL ";
-          rows+= " UNION ALL ";
-        }
-        keys+= "SELECT " + target.pk_list + " FROM " + source;
-        rows+= "SELECT *, CAST(" + std::to_string(stage.first) +
-               " AS BIGINT) AS \"#mdb_batch_no\" FROM " + source;
+        cdc_stage_counters.merge_table_targets.fetch_add(1, std::memory_order_relaxed);
+        item.target= &target;
       }
-      auto removed= myduck::duckdb_query(
-          connection, "DELETE FROM " + name + " WHERE (" + target.pk_list +
-                          ") IN (SELECT " + target.pk_list + " FROM (" + keys +
-                          ") GROUP BY " + target.pk_list + ")");
-      if (removed->HasError())
-      {
-        error= removed->GetError();
-        return true;
-      }
-      auto added= myduck::duckdb_query(
-          connection,
-          "INSERT INTO " + name + " SELECT " + target.col_list + " FROM (" +
-              rows + ") QUALIFY ROW_NUMBER() OVER (PARTITION BY " +
-              target.pk_list +
-              " ORDER BY \"#mdb_batch_no\" DESC, \"#mdb_row_no\" DESC) = 1 AND NOT "
-              "\"#mdb_delete_flag\"");
-      if (added->HasError())
-      {
-        error= added->GetError();
-        return true;
-      }
-      // Both statements report the rows they touched. The row count is not the key count: the
-      // INSERT keeps the winners and the DELETE removes the target rows those keys name.
-      AccountStatementRows(*removed, cdc_stage_counters.rows_deleted,
-                           &cdc_stage_counters.rows_deleted_unknown);
-      AccountStatementRows(*added, cdc_stage_counters.rows_inserted, nullptr);
+      items.push_back(std::move(item));
     }
+    // Serially, and measured to stay that way: spreading these over four connections with
+    // DUCKDB_CDC_MERGE_WORKERS made the merge 3.6 times slower, 191.6 ms per flush against 53.1,
+    // over three interleaved pairs. The microbenchmark that promised otherwise ran bare DELETEs
+    // with one duckdb thread each; here every connection brings its own pool and the writes
+    // contend. What the counters still say is worth keeping: which path a table takes.
+    const unsigned workers= MergeWorkers();
+    if (workers <= 1 || items.size() < 2)
+    {
+      for (auto &item : items)
+      {
+        if (item.plan)
+        {
+          if (ApplyRows(connection, *side, *item.plan, error))
+            return true;
+        }
+        else if (ApplyMaterialized(connection, item.key.first, item.key.second, *item.target, error))
+          return true;
+      }
+    }
+#ifdef DUCKDB_CDC_TEST_HOOKS
+    else
+    {
+      // The thread count is a database setting, not a connection one, so the stand pins it for the
+      // whole run; what this spreads is the tables, one connection each.
+      std::atomic<size_t> next(0);
+      std::mutex first_mutex;
+      std::string first_error;
+      std::atomic<bool> bad(false);
+      const unsigned count= std::min<unsigned>(workers, static_cast<unsigned>(items.size()));
+      std::vector<std::thread> pool;
+      pool.reserve(count);
+      for (unsigned w= 0; w < count; ++w)
+        pool.emplace_back([&] {
+          auto worker= DuckdbManager::CreateConnection();
+          auto own_side= DuckdbManager::CreateConnection();
+          if (!worker || !own_side)
+          {
+            std::lock_guard<std::mutex> guard(first_mutex);
+            if (!bad.exchange(true)) first_error= "DuckDB connection unavailable";
+            return;
+          }
+          for (;;)
+          {
+            const size_t index= next.fetch_add(1);
+            if (index >= items.size() || bad.load()) return;
+            auto &item= items[index];
+            std::string local_error;
+            const bool failed= item.plan ? ApplyRows(*worker, *own_side, *item.plan, local_error)
+                                         : ApplyMaterialized(*worker, item.key.first, item.key.second,
+                                                             *item.target, local_error);
+            if (failed)
+            {
+              std::lock_guard<std::mutex> guard(first_mutex);
+              if (!bad.exchange(true)) first_error= local_error;
+              return;
+            }
+          }
+        });
+      for (auto &worker : pool) worker.join();
+      if (bad.load())
+      {
+        error= first_error;
+        return true;
+      }
+      cdc_stage_counters.merge_parallel_runs.fetch_add(1, std::memory_order_relaxed);
+      cdc_stage_counters.merge_parallel_tables.store(items.size(), std::memory_order_relaxed);
+    }
+#endif
     return false;
   }();
   if (failed && side)

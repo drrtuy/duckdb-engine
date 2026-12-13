@@ -193,6 +193,12 @@ static void FillStageReport(duckdb_cdc_stage_report *report)
   report->flush_keys= counters.flush_keys.load(std::memory_order_relaxed);
   report->flush_keys_total= counters.flush_keys_total.load(std::memory_order_relaxed);
   report->flush_stage_rows= counters.flush_stage_rows.load(std::memory_order_relaxed);
+  report->merge_rows_targets= counters.merge_rows_targets.load(std::memory_order_relaxed);
+  report->merge_table_targets= counters.merge_table_targets.load(std::memory_order_relaxed);
+  report->merge_parallel_runs= counters.merge_parallel_runs.load(std::memory_order_relaxed);
+  report->merge_parallel_tables= counters.merge_parallel_tables.load(std::memory_order_relaxed);
+  report->merge_cpu_us= counters.merge_cpu_us.load(std::memory_order_relaxed);
+  report->last_merge_cpu_us= counters.last_merge_cpu_us.load(std::memory_order_relaxed);
 }
 
 void StageReport(duckdb_cdc_stage_report *report, size_t size)
