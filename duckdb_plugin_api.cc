@@ -5,6 +5,7 @@
 
 #include "duckdb_plugin_api.h"
 #include "duckdb_manager.h"
+#include "duckdb_context.h"
 #include "dt_checkpointer.h"
 #include "dt_stage.h"
 #include "dt_native_stage.h"
@@ -178,6 +179,31 @@ int StageClear(uint64_t first, uint64_t last, char *error, size_t capacity)
   }
 }
 
+static void FillStageReport(duckdb_cdc_stage_report *report)
+{
+  const auto &counters= myduck::cdc_stage_counters;
+  report->flush_only_us= counters.flush_only_us.load(std::memory_order_relaxed);
+  report->merge_us= counters.merge_us.load(std::memory_order_relaxed);
+  report->last_flush_only_us= counters.last_flush_only_us.load(std::memory_order_relaxed);
+  report->last_merge_us= counters.last_merge_us.load(std::memory_order_relaxed);
+  report->stage_rows= counters.stage_rows.load(std::memory_order_relaxed);
+  report->rows_deleted= counters.rows_deleted.load(std::memory_order_relaxed);
+  report->rows_inserted= counters.rows_inserted.load(std::memory_order_relaxed);
+  report->rows_deleted_unknown= counters.rows_deleted_unknown.load(std::memory_order_relaxed);
+  report->flush_keys= counters.flush_keys.load(std::memory_order_relaxed);
+  report->flush_keys_total= counters.flush_keys_total.load(std::memory_order_relaxed);
+  report->flush_stage_rows= counters.flush_stage_rows.load(std::memory_order_relaxed);
+}
+
+void StageReport(duckdb_cdc_stage_report *report, size_t size)
+{
+  if (!report)
+    return;
+  duckdb_cdc_stage_report full{};
+  FillStageReport(&full);
+  memcpy(report, &full, size < sizeof(full) ? size : sizeof(full));
+}
+
 int StageClearAll(char *error, size_t capacity)
 {
   try
@@ -318,7 +344,7 @@ duckdb_engine_api_v1 duckdb_engine_api = {
     CheckpointerVacuumDue, CheckpointerRunVacuum,
     StageSetWorker, StageRequestMerge, StageTakeMerge, StageClear, StageClearAll,
     NativeCreate, NativeDestroy, NativeKnown, NativeDescribe, NativeForget, NativePrepare,
-    NativeInject, CompactAlone, CheckpointerStartOnline};
+    NativeInject, CompactAlone, CheckpointerStartOnline, StageReport};
 
 int duckdb_plugin_api_init()
 {

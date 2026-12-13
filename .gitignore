@@ -6,3 +6,4 @@
 /.claude/
 # Written to the source dir by the MariaDB plugin SDK on configure
 /mariadb-plugin-*.yml
+build-hooks/

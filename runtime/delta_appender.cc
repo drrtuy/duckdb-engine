@@ -25,6 +25,9 @@
 #undef UNKNOWN
 
 #include "delta_appender.h"
+// The stage counters live with the two halves of a commit's stage work; this file only adds to
+// them, at the places where a stage row or a target row actually moves.
+#include "duckdb_context.h"
 #include "dt_stage.h"
 #include "dt_stage_rows.h"
 #include <algorithm>
@@ -711,6 +714,10 @@ struct MergeTarget
 };
 using StageTargets= std::map<std::pair<std::string, std::string>, StageTarget>;
 thread_local bool stage_active= false;
+// Stage rows already reported to the stage counter by this worker. The counter is per merge
+// generation, and a worker stages its rows table by table, so what a registration adds is what
+// this worker staged since the previous one.
+thread_local uint64_t stage_rows_reported= 0;
 thread_local unsigned stage_worker= 0;
 thread_local uint64_t stage_generation= 0;
 thread_local uint64_t stage_row= 0;
@@ -861,6 +868,7 @@ void CdcStage::SetWorker(bool active, unsigned worker, uint64_t base,
   stage_worker= worker;
   stage_generation= generation;
   stage_row= base;
+  stage_rows_reported= 0;
 }
 
 bool CdcStage::Active() { return stage_active; }
@@ -898,6 +906,13 @@ void CdcStage::Register(uint64_t generation, const std::string &schema,
     if (present == stage_table)
       return;
   target.tables.push_back(stage_table);
+  // The rows this worker wrote into the stage since its previous registration. stage_row is the
+  // number of the last stage row this worker took, and the base is where it started, so the
+  // difference is the row count without a counter on the row path.
+  const uint64_t base= (uint64_t(stage_worker) + 1) << 40;
+  const uint64_t staged= stage_row > base + stage_rows_reported ? stage_row - base - stage_rows_reported : 0;
+  stage_rows_reported+= staged;
+  cdc_stage_counters.StageRows(generation, staged);
 }
 
 void CdcStage::RegisterRows(uint64_t generation, const std::string &schema,
@@ -964,6 +979,9 @@ struct RowsPlan
   std::string schema, table, pk_list, target, keys_name, keys_table, match;
   std::vector<std::shared_ptr<StageRows>> rows;
   std::map<RowGroup, std::vector<duckdb::sel_t>> inserts;
+  // Distinct keys the winner selection kept, filled by PrepareRows: the batch collapse factor of
+  // this table, which no other figure of the merge carries.
+  uint64_t keys= 0;
 };
 
 static bool PrepareRows(duckdb::Connection &side, const std::string &schema, const std::string &table,
@@ -1008,6 +1026,7 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
     if (!winner.erase)
       plan.inserts[{winner.rows, winner.chunk}].push_back(static_cast<duckdb::sel_t>(winner.row));
   }
+  plan.keys= winners.size();
   plan.schema= schema;
   plan.table= table;
   plan.pk_list= pk_list;
@@ -1059,12 +1078,37 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
   return false;
 }
 
+// Rows a DML statement reported. DuckDB answers a DELETE or an INSERT ... SELECT with one row of
+// one column holding the number of rows it touched. A result without that row leaves the figure
+// unknown rather than guessed from the number of keys, which is a different quantity.
+static int64_t StatementRows(duckdb::QueryResult &result)
+{
+  if (result.HasError())
+    return -1;
+  auto chunk= result.Fetch();
+  if (!chunk || chunk->size() == 0)
+    return -1;
+  return chunk->GetValue(0, 0).GetValue<int64_t>();
+}
+
+static void AccountStatementRows(duckdb::QueryResult &result, std::atomic<uint64_t> &rows,
+                                 std::atomic<uint64_t> *unknown)
+{
+  const int64_t counted= StatementRows(result);
+  if (counted >= 0)
+    rows.fetch_add(uint64_t(counted), std::memory_order_relaxed);
+  else if (unknown)
+    unknown->fetch_add(1, std::memory_order_relaxed);
+}
+
 static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, RowsPlan &plan, std::string &error)
 {
   if (!plan.keys_table.empty())
   {
     auto removed= myduck::duckdb_query(connection, "DELETE FROM " + plan.target + " AS t WHERE EXISTS (SELECT 1 FROM " +
                                                        plan.keys_table + " AS k WHERE " + plan.match + ")");
+    AccountStatementRows(*removed, cdc_stage_counters.rows_deleted,
+                         &cdc_stage_counters.rows_deleted_unknown);
     auto dropped= myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.keys_table);
     if (removed->HasError())
     {
@@ -1083,6 +1127,10 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
 #ifdef DUCKDB_CDC_TEST_HOOKS
   sql_print_information("DuckDB CDC test: inserting winners of %s.%s", plan.schema.c_str(), plan.table.c_str());
 #endif
+  // The appender reports no row count, but the groups it is fed are the rows themselves.
+  uint64_t inserted= 0;
+  for (const auto &group : plan.inserts)
+    inserted+= group.second.size();
   try
   {
     duckdb::Appender appender(connection, duckdb::Identifier(plan.schema), duckdb::Identifier(plan.table));
@@ -1106,6 +1154,7 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
     error= std::string("inserts: ") + e.what();
     return true;
   }
+  cdc_stage_counters.rows_inserted.fetch_add(inserted, std::memory_order_relaxed);
   return false;
 }
 
@@ -1134,6 +1183,9 @@ static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t 
           target.rows.push_back(rows);
       }
   }
+  // The stage rows this merge is about to consume, taken by generation so that rows staged for a
+  // later batch cannot be counted into this flush.
+  const uint64_t staged= cdc_stage_counters.TakeStageRows(first, last);
   std::shared_ptr<duckdb::Connection> side;
   std::map<std::pair<std::string, std::string>, RowsPlan> plans;
   const bool failed= [&] {
@@ -1221,11 +1273,28 @@ static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t 
         error= added->GetError();
         return true;
       }
+      // Both statements report the rows they touched. The row count is not the key count: the
+      // INSERT keeps the winners and the DELETE removes the target rows those keys name.
+      AccountStatementRows(*removed, cdc_stage_counters.rows_deleted,
+                           &cdc_stage_counters.rows_deleted_unknown);
+      AccountStatementRows(*added, cdc_stage_counters.rows_inserted, nullptr);
     }
     return false;
   }();
   if (failed && side)
     DropKeysTables(*side, plans);
+  // The figures of this flush: the rows it consumed, the keys the in-memory selection kept and the
+  // rows it touched. A merge of materialised stage tables selects its winners in SQL, so it has no
+  // key count to report; the gauges keep the last figure a selection did produce.
+  cdc_stage_counters.flush_stage_rows.store(staged, std::memory_order_relaxed);
+  uint64_t keys= 0;
+  for (const auto &plan : plans)
+    keys+= plan.second.keys;
+  if (!plans.empty())
+  {
+    cdc_stage_counters.flush_keys.store(keys, std::memory_order_relaxed);
+    cdc_stage_counters.flush_keys_total.fetch_add(keys, std::memory_order_relaxed);
+  }
   return failed;
 }
 
