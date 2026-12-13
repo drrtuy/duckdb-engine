@@ -10,6 +10,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_context.cc
   dt_checkpointer.cc
   dt_native_stage.cc
+  dt_experiments.cc
   delta_appender.cc
   cross_engine_scan.cc
   duckdb_mysql_compat.cc

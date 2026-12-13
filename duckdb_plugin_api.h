@@ -87,6 +87,37 @@ struct duckdb_cdc_stage_report
   uint64_t merge_parallel_tables;/* tables that went through that dispatch */
   uint64_t merge_cpu_us;         /* processor time of the merge calls */
   uint64_t last_merge_cpu_us;    /* the same for the last call (gauge) */
+  uint64_t selection_us;         /* winner selection over the staged rows */
+  uint64_t keys_create_us;       /* CREATE TABLE of the key table of one merge */
+  uint64_t keys_shape_us;        /* DESCRIBE of the key projection of the target */
+  uint64_t keys_drop_us;         /* DROP TABLE of the key table of one merge */
+  uint64_t keys_fill_us;         /* appending the deleted keys into it */
+  uint64_t materialize_us;       /* materialising in-memory stage rows */
+  uint64_t retention_materialize_us; /* materialising rows for the retention copy */
+  uint64_t delete_us;            /* the DELETE statements of the merges */
+  uint64_t insert_us;            /* the inserts of the winners */
+  uint64_t stage_rows_in;        /* rows the winner selection considered */
+  uint64_t dedup_cross_hits;     /* staged rows that repeated a key of an earlier row */
+  uint64_t stage_chunk_allocs;   /* chunk allocations on the native staging path */
+  uint64_t stage_chunk_rows;     /* rows those chunks held */
+  uint64_t key_table_reuse_runs;    /* merges that reused a cached key table */
+  uint64_t key_table_reuse_creates; /* cached key tables the merges had to create */
+  uint64_t keys_clear_us;           /* clearing a reused key table before appending */
+  uint64_t keys_release_us;         /* clearing a reused key table after the merge */
+  uint64_t key_table_releases;      /* merges that released a reused key table */
+  uint64_t sort_keys_runs;          /* merges whose deleted keys were appended in key order */
+  uint64_t sort_keys_us;            /* time spent ordering the deleted keys */
+  uint64_t dedup_map_runs;          /* merges whose winner map was reserved and reused */
+  uint64_t key_arena_runs;          /* stage tables whose keys went into an arena */
+  uint64_t key_arena_bytes;         /* bytes those arenas held */
+  uint64_t int_key_runs;            /* stage tables whose single integer key skipped the generic encoding */
+  uint64_t dedup_batch_runs;        /* stage tables whose rows were collapsed against earlier rows of the batch */
+  uint64_t dedup_batch_rows;        /* rows that were folded into an earlier row instead of stored */
+  uint64_t chunk_rows_runs;         /* stage chunks that started from the configured row capacity */
+  uint64_t stage_clear_batch_runs;  /* flushes whose stage tables were dropped in one statement */
+  uint64_t stage_clear_batch_tables; /* tables dropped by those statements */
+  uint64_t stage_clear_calls;        /* calls that had stage tables to drop */
+  uint64_t stage_clear_tables_seen;  /* tables those calls named */
 };
 
 struct duckdb_engine_api_v1
