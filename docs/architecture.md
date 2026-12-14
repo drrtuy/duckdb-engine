@@ -60,10 +60,12 @@ compaction. The optional daemon is built and released from a separate repository
 
 The installed SDK contains `include/duckdb-engine/duckdb_plugin_api.h` and a
 relocatable `duckdb-engine` CMake package exporting `duckdb-engine::sdk`,
-`DUCKDB_ENGINE_PLUGIN_VERSION` and `DUCKDB_ENGINE_SERVER_VERSION`. The current
-release is `2.0.1-2`, with ABI 9 (`;duckdb-api=9`). The `cdc-apply-speed` branch raises
-the ABI to 10 (`;duckdb-api=10`, adding `stage_report`), so it needs a new release
-version before it ships; both plugin descriptors remain STABLE. Consumers must match the full plugin release, server SDK and ABI, and
+`DUCKDB_ENGINE_PLUGIN_VERSION` and `DUCKDB_ENGINE_SERVER_VERSION`. This release is
+`2.0.1-3`, with plugin API 10 (`;duckdb-api=10`), which adds `stage_report` to the
+plugin `info` structure. The previous release, `2.0.1-2`, carried `;duckdb-api=9`, and
+no `2.0.1-2` package was published outside the build foundry, so consumers see the
+9 to 10 step only as an upgrade note: engine, server SDK and CDC plugin must come from
+the same release. Both plugin descriptors remain STABLE. Consumers must match the full plugin release, server SDK and ABI, and
 validate metadata before reading the extended plugin `info` structure. The
 `duckdb_engine_api_v1` name is historical, not ABI version 1.
 

@@ -132,8 +132,9 @@ The release in `VERSIONS` is `2.0.1-3` (plugin API 10); engine and daemon maturi
 MariaDB SDK passes its numeric plugin VERSION to CMake `project()`, so root CMake
 passes `2.0.1` there and `cmake/duckdb-release.cmake` restores the full release in
 plugin metadata and package versions (RPM release 2). DuckDB's upstream version
-remains v2.0.1. The C ABI is 9; require the exact engine/daemon release and server
-SDK match. Contract/ownership details are in `docs/architecture.md`.
+remains v2.0.1. The plugin API is 10 (the previous foundry build, 2.0.1-2, carried
+9 and was never released); require the exact engine/daemon release and server SDK
+match. Contract/ownership details are in `docs/architecture.md`.
 
 Configure normally, then stage only the SDK without a host install:
 `cmake --install build --prefix "$PWD/build/sdk" --component duckdb-sdk`.
