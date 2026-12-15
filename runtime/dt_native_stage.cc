@@ -1,5 +1,3 @@
-// <my_global.h> must come first: on MariaDB 11.4 field.h -> mysqld.h pulls
-// sql_basic_types.h, which uses ulonglong/int64 before my_global.h defines them.
 #include <my_global.h>
 
 #include "dt_native_stage.h"
