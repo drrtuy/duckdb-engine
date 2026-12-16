@@ -1072,6 +1072,18 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
   }
   if (deletes.empty())
     return false;
+  int encoding= -1;
+  for (const auto &stage : plan.rows)
+  {
+    const int current= stage->int_encoded ? 1 : 0;
+    if (encoding < 0)
+      encoding= current;
+    else if (encoding != current)
+    {
+      error= "key encoding changed inside a batch";
+      return true;
+    }
+  }
   plan.keys_name= "k_" + std::to_string(++stage_keys_counter);
   plan.keys_table= "cdc_stage.main." + quote_duckdb_identifier(plan.keys_name);
   PhaseTimer keys_create(cdc_stage_counters.keys_create_us);

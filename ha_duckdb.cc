@@ -1798,6 +1798,12 @@ static void update_cdc_exp_key_arena_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr
 static MYSQL_SYSVAR_BOOL(cdc_exp_key_arena, myduck::cdc_exp_key_arena_setting, PLUGIN_VAR_RQCMDARG,
                          "CDC experiment: store the staged keys in one arena instead of a string per row", nullptr,
                          update_cdc_exp_key_arena_cb, FALSE);
+// The key of a stage table is encoded with the setting the table was written under, and the merge
+// refuses a batch that carries two encodings. A value that can change while a batch is open would
+// turn that refusal into a failed flush, so this switch is settled at startup.
+static MYSQL_SYSVAR_BOOL(cdc_exp_int_key, myduck::cdc_exp_int_key_setting, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+                         "CDC experiment: keep single integer primary keys in their numeric form through the staging and the winner selection (startup only)", nullptr,
+                         nullptr, FALSE);
 static void update_cdc_exp_dedup_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const my_bool value= *static_cast<const my_bool *>(save);
@@ -1898,6 +1904,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
     MYSQL_SYSVAR(cdc_exp_key_arena),
+    MYSQL_SYSVAR(cdc_exp_int_key),
     MYSQL_SYSVAR(cdc_exp_dedup_batch),
     MYSQL_SYSVAR(cdc_exp_chunk_rows),
     /* Session proxy */
@@ -1917,8 +1924,9 @@ static int show_cdc_stage_experiments(MYSQL_THD, struct st_mysql_show_var *var,
                                       void *buf, system_status_var *, enum_var_type)
 {
   std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
-                "key_arena=%s,dedup_batch=%s,chunk_rows=%llu",
+                "key_arena=%s,int_key=%s,dedup_batch=%s,chunk_rows=%llu",
                 myduck::CdcExpKeyArena() ? "ON" : "OFF",
+                myduck::CdcExpIntKey() ? "ON" : "OFF",
                 myduck::CdcExpDedupBatch() ? "ON" : "OFF",
                 static_cast<unsigned long long>(std::min<uint64_t>(myduck::CdcExpChunkRows(),
                                                                    STANDARD_VECTOR_SIZE)));
