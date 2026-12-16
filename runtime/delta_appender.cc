@@ -1049,127 +1049,6 @@ static std::string KeysTableName(const std::string &schema, const std::string &t
   return "cdc_keys_" + std::to_string(hash);
 }
 
-static bool SortableCell(const duckdb::LogicalType &type)
-{
-  switch (type.id())
-  {
-  case duckdb::LogicalTypeId::TINYINT:
-  case duckdb::LogicalTypeId::SMALLINT:
-  case duckdb::LogicalTypeId::INTEGER:
-  case duckdb::LogicalTypeId::BIGINT:
-  case duckdb::LogicalTypeId::UTINYINT:
-  case duckdb::LogicalTypeId::USMALLINT:
-  case duckdb::LogicalTypeId::UINTEGER:
-  case duckdb::LogicalTypeId::UBIGINT:
-  case duckdb::LogicalTypeId::FLOAT:
-  case duckdb::LogicalTypeId::DOUBLE:
-  case duckdb::LogicalTypeId::VARCHAR:
-  case duckdb::LogicalTypeId::BLOB:
-    return true;
-  default:
-    return false;
-  }
-}
-
-// The staging key is a marker, a length and the little-endian bytes of each key column, so the byte
-// order of the encoded keys is not the order of the columns. A sort of the delete side has to use
-// the values themselves, and only these column types can be read without a conversion.
-static bool SortableCells(const StageRows &stage)
-{
-  if (stage.pk_columns.empty())
-    return false;
-  for (auto column : stage.pk_columns)
-    if (!SortableCell(stage.types[column]))
-      return false;
-  return true;
-}
-
-template <typename T>
-static int CompareNumbers(const duckdb::Vector &left, duckdb::idx_t l, const duckdb::Vector &right,
-                          duckdb::idx_t r)
-{
-  const T a= duckdb::FlatVector::GetData<T>(left)[l];
-  const T b= duckdb::FlatVector::GetData<T>(right)[r];
-  return a < b ? -1 : (b < a ? 1 : 0);
-}
-
-static int CompareCells(const duckdb::Vector &left, duckdb::idx_t l, const duckdb::Vector &right,
-                        duckdb::idx_t r)
-{
-  const duckdb::string_t a= duckdb::FlatVector::GetData<duckdb::string_t>(left)[l];
-  const duckdb::string_t b= duckdb::FlatVector::GetData<duckdb::string_t>(right)[r];
-  const std::string_view sa(a.GetData(), a.GetSize()), sb(b.GetData(), b.GetSize());
-  return sa < sb ? -1 : (sb < sa ? 1 : 0);
-}
-
-static int CompareCell(const StageRows &left, duckdb::idx_t column, uint32_t chunk, duckdb::idx_t row,
-                       const StageRows &right, uint32_t right_chunk, duckdb::idx_t right_row)
-{
-  auto &lv= left.chunks[chunk]->data[column];
-  auto &rv= right.chunks[right_chunk]->data[column];
-  const bool null_left= duckdb::FlatVector::IsNull(lv, row);
-  const bool null_right= duckdb::FlatVector::IsNull(rv, right_row);
-  if (null_left || null_right)
-    return null_left == null_right ? 0 : (null_left ? -1 : 1);
-  switch (left.types[column].id())
-  {
-  case duckdb::LogicalTypeId::TINYINT: return CompareNumbers<int8_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::SMALLINT: return CompareNumbers<int16_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::INTEGER: return CompareNumbers<int32_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::BIGINT: return CompareNumbers<int64_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::UTINYINT: return CompareNumbers<uint8_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::USMALLINT: return CompareNumbers<uint16_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::UINTEGER: return CompareNumbers<uint32_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::UBIGINT: return CompareNumbers<uint64_t>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::FLOAT: return CompareNumbers<float>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::DOUBLE: return CompareNumbers<double>(lv, row, rv, right_row);
-  case duckdb::LogicalTypeId::VARCHAR:
-  case duckdb::LogicalTypeId::BLOB: return CompareCells(lv, row, rv, right_row);
-  default: return 0;
-  }
-}
-
-template <typename T>
-static void CopyNumber(duckdb::Vector &target, duckdb::idx_t to, const duckdb::Vector &source,
-                       duckdb::idx_t from)
-{
-  duckdb::FlatVector::GetDataMutable<T>(target)[to]= duckdb::FlatVector::GetData<T>(source)[from];
-}
-
-static void CopyCell(duckdb::Vector &target, duckdb::idx_t to, const StageRows &stage,
-                     duckdb::idx_t column, uint32_t chunk, duckdb::idx_t row)
-{
-  auto &source= stage.chunks[chunk]->data[column];
-  if (duckdb::FlatVector::IsNull(source, row))
-  {
-    duckdb::FlatVector::SetNull(target, to, true);
-    return;
-  }
-  duckdb::FlatVector::SetNull(target, to, false);
-  switch (stage.types[column].id())
-  {
-  case duckdb::LogicalTypeId::TINYINT: CopyNumber<int8_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::SMALLINT: CopyNumber<int16_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::INTEGER: CopyNumber<int32_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::BIGINT: CopyNumber<int64_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::UTINYINT: CopyNumber<uint8_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::USMALLINT: CopyNumber<uint16_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::UINTEGER: CopyNumber<uint32_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::UBIGINT: CopyNumber<uint64_t>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::FLOAT: CopyNumber<float>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::DOUBLE: CopyNumber<double>(target, to, source, row); break;
-  case duckdb::LogicalTypeId::VARCHAR:
-  case duckdb::LogicalTypeId::BLOB:
-  {
-    const duckdb::string_t value= duckdb::FlatVector::GetData<duckdb::string_t>(source)[row];
-    duckdb::FlatVector::GetDataMutable<duckdb::string_t>(target)[to]=
-        duckdb::StringVector::AddString(target, value.GetData(), value.GetSize());
-    break;
-  }
-  default: break;
-  }
-}
-
 static bool AcquireKeysTable(duckdb::Connection &side, const std::string &schema,
                              const std::string &table, const std::string &pk_list,
                              const std::string &target, std::string &name, bool &created,
@@ -1314,43 +1193,10 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
   if (cross_hits)
     cdc_stage_counters.dedup_cross_hits.fetch_add(cross_hits, std::memory_order_relaxed);
   std::map<RowGroup, std::vector<duckdb::sel_t>> deletes;
-  std::vector<std::pair<std::string_view, const Winner *>> ordered;
-  const bool sorted= myduck::CdcExpSortKeys();
-  if (sorted)
-  {
-    PhaseTimer sorted_keys(cdc_stage_counters.sort_keys_us);
-    ordered.reserve(winners.size());
-    for (const auto &entry : winners)
-      ordered.emplace_back(entry.first, &entry.second);
-    // The key table has to receive the keys in the order of the key columns; a sort of the encoded
-    // keys is not that order, and rows grouped by stage chunk would turn the table into a
-    // concatenation of sorted runs. The appended chunk keeps the order of this vector.
-    const bool typed= !rows.empty() && SortableCells(*rows.front());
-    if (typed)
-      std::sort(ordered.begin(), ordered.end(), [](const auto &left, const auto &right) {
-        const auto &a= *left.second, &b= *right.second;
-        for (auto column : a.rows->pk_columns)
-        {
-          const int order= CompareCell(*a.rows, column, a.chunk, a.row, *b.rows, b.chunk, b.row);
-          if (order)
-            return order < 0;
-        }
-        return false;
-      });
-    else
-      std::sort(ordered.begin(), ordered.end(),
-                [](const auto &left, const auto &right) { return left.first < right.first; });
-    cdc_stage_counters.sort_keys_runs.fetch_add(1, std::memory_order_relaxed);
-  }
-  else
-  {
-    for (const auto &entry : winners)
-      deletes[{entry.second.rows, entry.second.chunk}].push_back(
-          static_cast<duckdb::sel_t>(entry.second.row));
-  }
   for (const auto &entry : winners)
   {
     const auto &winner= entry.second;
+    deletes[{winner.rows, winner.chunk}].push_back(static_cast<duckdb::sel_t>(winner.row));
     if (!winner.erase)
       plan.inserts[{winner.rows, winner.chunk}].push_back(static_cast<duckdb::sel_t>(winner.row));
   }
@@ -1370,7 +1216,7 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
     else
       plan.match+= "t." + names[j] + " = k." + names[j];
   }
-  if (winners.empty())
+  if (deletes.empty())
     return false;
   int encoding= -1;
   for (const auto &stage : rows)
@@ -1431,42 +1277,16 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
   {
     duckdb::Appender appender(side, duckdb::Identifier("cdc_stage"), duckdb::Identifier("main"),
                               duckdb::Identifier(plan.keys_name));
-    if (sorted)
+    for (auto &group : deletes)
     {
-      // One append per vector, from the ordered winners: the key table receives the keys of the
-      // whole flush in the order of the key columns instead of one sorted run per stage chunk.
-      const StageRows &first= *plan.rows.front();
+      const StageRows &stage= *group.first.first;
+      auto &chunk= *stage.chunks[group.first.second];
       duckdb::vector<duckdb::LogicalType> key_types;
-      for (auto column : first.pk_columns)
-        key_types.push_back(first.types[column]);
-      for (size_t start= 0; start < ordered.size(); start+= STANDARD_VECTOR_SIZE)
-      {
-        const size_t count= std::min<size_t>(STANDARD_VECTOR_SIZE, ordered.size() - start);
-        duckdb::DataChunk keys;
-        keys.Initialize(duckdb::Allocator::DefaultAllocator(), key_types, count);
-        for (size_t c= 0; c < first.pk_columns.size(); ++c)
-          for (size_t i= 0; i < count; ++i)
-          {
-            const auto &winner= *ordered[start + i].second;
-            CopyCell(keys.data[c], i, *winner.rows, first.pk_columns[c], winner.chunk, winner.row);
-          }
-        keys.SetChildCardinality(count);
-        appender.AppendDataChunk(keys);
-      }
-    }
-    else
-    {
-      for (auto &group : deletes)
-      {
-        const StageRows &stage= *group.first.first;
-        auto &chunk= *stage.chunks[group.first.second];
-        duckdb::vector<duckdb::LogicalType> key_types;
-        for (auto column : stage.pk_columns)
-          key_types.push_back(stage.types[column]);
-        duckdb::DataChunk keys;
-        GatherRows(keys, chunk, stage.pk_columns, key_types, group.second);
-        appender.AppendDataChunk(keys);
-      }
+      for (auto column : stage.pk_columns)
+        key_types.push_back(stage.types[column]);
+      duckdb::DataChunk keys;
+      GatherRows(keys, chunk, stage.pk_columns, key_types, group.second);
+      appender.AppendDataChunk(keys);
     }
     appender.Close();
   }

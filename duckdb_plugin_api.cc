@@ -217,8 +217,6 @@ static void FillStageReport(duckdb_cdc_stage_report *report)
   report->keys_clear_us= counters.keys_clear_us.load(std::memory_order_relaxed);
   report->keys_release_us= counters.keys_release_us.load(std::memory_order_relaxed);
   report->key_table_releases= counters.key_table_releases.load(std::memory_order_relaxed);
-  report->sort_keys_runs= counters.sort_keys_runs.load(std::memory_order_relaxed);
-  report->sort_keys_us= counters.sort_keys_us.load(std::memory_order_relaxed);
   report->dedup_map_runs= counters.dedup_map_runs.load(std::memory_order_relaxed);
   report->key_arena_runs= counters.key_arena_runs.load(std::memory_order_relaxed);
   report->key_arena_bytes= counters.key_arena_bytes.load(std::memory_order_relaxed);
