@@ -82,8 +82,6 @@ struct NativePlan
   std::vector<bool> pk_text;
   duckdb::vector<duckdb::LogicalType> types;
   bool supported = false;
-  bool single_int = false;
-  size_t int_slot = 0;
   std::string reason;
 };
 
@@ -210,15 +208,6 @@ struct NativeBatch::Impl
       }
     }
     if (plan->pk_list.empty()) { plan->reason = "no primary key"; return plan; }
-    size_t primary_count= 0, primary_slot= 0;
-    for (size_t c= 0; c < plan->slots.size(); ++c)
-      if (plan->slots[c].primary)
-      {
-        ++primary_count;
-        primary_slot= c;
-      }
-    plan->single_int= primary_count == 1 && plan->slots[primary_slot].kind == Kind::Integer;
-    plan->int_slot= primary_slot;
     plan->types.push_back(duckdb::LogicalType::BOOLEAN);
     plan->types.push_back(duckdb::LogicalType::BIGINT);
     plan->types.push_back(duckdb::LogicalType::BIGINT);
@@ -366,7 +355,6 @@ struct Sink
   duckdb::idx_t rows = 0, capacity = 0;
   uint64_t emitted = 0;
   bool arena = false;
-  bool int_key = false;
   bool dedup_counted = false;
   bool dedup = false;
   std::deque<std::string> key_store;
@@ -399,14 +387,6 @@ struct Sink
   {
     std::string &key= key_buffer;
     key.clear();
-    if (int_key)
-    {
-      const auto &ref = refs[plan->int_slot];
-      key.push_back(ref.null ? '\0' : '\1');
-      if (!ref.null)
-        key.append(reinterpret_cast<const char *>(ref.data), ref.size);
-      return;
-    }
     const auto &slots = plan->slots;
     for (size_t c = 0; c < slots.size(); ++c)
     {
@@ -643,13 +623,8 @@ void NativeBatch::Inject(const duckdb_cdc_effect *effects, size_t first, size_t 
             fresh.out->pk_names = fresh.plan->pk_names;
             fresh.out->pk_text = fresh.plan->pk_text;
             fresh.arena = myduck::CdcExpKeyArena();
-            fresh.int_key = fresh.plan->single_int &&
-                            myduck::CdcExpIntKey();
             fresh.dedup = myduck::CdcExpDedupBatch();
             fresh.out->keys_in_arena = fresh.arena;
-            fresh.out->int_encoded = fresh.int_key;
-            if (fresh.int_key)
-              cdc_stage_counters.int_key_runs.fetch_add(1, std::memory_order_relaxed);
             if (fresh.arena)
             {
               cdc_stage_counters.key_arena_runs.fetch_add(1, std::memory_order_relaxed);

@@ -213,7 +213,6 @@ static void FillStageReport(duckdb_cdc_stage_report *report)
   report->stage_chunk_rows= counters.stage_chunk_rows.load(std::memory_order_relaxed);
   report->key_arena_runs= counters.key_arena_runs.load(std::memory_order_relaxed);
   report->key_arena_bytes= counters.key_arena_bytes.load(std::memory_order_relaxed);
-  report->int_key_runs= counters.int_key_runs.load(std::memory_order_relaxed);
   report->dedup_batch_runs= counters.dedup_batch_runs.load(std::memory_order_relaxed);
   report->dedup_batch_rows= counters.dedup_batch_rows.load(std::memory_order_relaxed);
   report->chunk_rows_runs= counters.chunk_rows_runs.load(std::memory_order_relaxed);

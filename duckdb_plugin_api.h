@@ -101,7 +101,6 @@ struct duckdb_cdc_stage_report
   uint64_t stage_chunk_rows;     /* rows those chunks held */
   uint64_t key_arena_runs;          /* stage tables whose keys went into an arena */
   uint64_t key_arena_bytes;         /* bytes those arenas held */
-  uint64_t int_key_runs;            /* stage tables whose single integer key skipped the generic encoding */
   uint64_t dedup_batch_runs;        /* stage tables whose rows were collapsed against earlier rows of the batch */
   uint64_t dedup_batch_rows;        /* rows that were folded into an earlier row instead of stored */
   uint64_t chunk_rows_runs;         /* stage chunks that started from the configured row capacity */

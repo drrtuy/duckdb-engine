@@ -24,7 +24,6 @@ struct StageRows
   std::string key_arena;
   std::vector<std::pair<uint64_t, uint32_t>> key_index;
   bool keys_in_arena= false;
-  bool int_encoded= false;
 
   size_t KeyCount() const { return keys_in_arena ? key_index.size() : keys.size(); }
 
