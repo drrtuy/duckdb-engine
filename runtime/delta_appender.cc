@@ -852,21 +852,21 @@ bool DropStageTables(duckdb::Connection &connection,
     cdc_stage_counters.stage_clear_calls.fetch_add(1, std::memory_order_relaxed);
     cdc_stage_counters.stage_clear_tables_seen.fetch_add(names.size(), std::memory_order_relaxed);
   }
-  if (myduck::CdcExpStageClearBatch() && names.size() > 1)
+  if (myduck::CdcExpStageClearBatch() && names.size() > 1 && !connection.HasActiveTransaction())
   {
-    cdc_stage_counters.stage_clear_batch_runs.fetch_add(1, std::memory_order_relaxed);
-    cdc_stage_counters.stage_clear_batch_tables.fetch_add(names.size(), std::memory_order_relaxed);
     std::string script= "BEGIN;";
     for (const auto &name : names)
       script+= " DROP TABLE IF EXISTS cdc_stage.main." + quote_duckdb_identifier(name) + ";";
     script+= " COMMIT;";
     auto dropped= myduck::duckdb_query(connection, script);
-    if (dropped->HasError())
+    if (!dropped->HasError())
     {
-      error= dropped->GetError();
-      return true;
+      cdc_stage_counters.stage_clear_batch_runs.fetch_add(1, std::memory_order_relaxed);
+      cdc_stage_counters.stage_clear_batch_tables.fetch_add(names.size(), std::memory_order_relaxed);
+      return false;
     }
-    return false;
+    if (connection.HasActiveTransaction())
+      myduck::duckdb_query(connection, "ROLLBACK");
   }
   bool failed= false;
   for (const auto &name : names)
