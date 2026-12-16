@@ -1804,7 +1804,7 @@ static void update_cdc_exp_dedup_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *p
   *static_cast<my_bool *>(ptr)= value;
 }
 static MYSQL_SYSVAR_BOOL(cdc_exp_dedup_batch, myduck::cdc_exp_dedup_batch_setting, PLUGIN_VAR_RQCMDARG,
-                         "CDC experiment: collapse repeated images of one key before the rows are staged", nullptr,
+                         "CDC experiment: fold a staged row into the row staged just before it when both carry the same key", nullptr,
                          update_cdc_exp_dedup_batch_cb, FALSE);
 static void update_cdc_exp_stage_clear_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {

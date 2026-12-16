@@ -355,10 +355,10 @@ struct Sink
   duckdb::idx_t rows = 0, capacity = 0;
   uint64_t emitted = 0;
   bool arena = false;
-  bool dedup_counted = false;
   bool dedup = false;
-  std::deque<std::string> key_store;
-  std::unordered_map<std::string_view, std::pair<uint32_t, uint32_t>> seen;
+  uint64_t folded = 0;
+  uint32_t last_chunk = 0;
+  uint32_t last_row = 0;
 
   void NewChunk()
   {
@@ -433,52 +433,19 @@ struct Sink
       key_buffer.clear();
     }
   }
-  // The collapse of a batch keeps a copy of every key in key_store, because the map that finds the
-  // repeats holds views into it and a vector of strings moves them on growth. That copy is the one
-  // the map reads, so the stored key is appended from it and never moved out.
-  void StoreKeyCopy(const std::string &key)
-  {
-    if (out->keys_in_arena)
-    {
-      const uint64_t offset= out->key_arena.size();
-      out->key_arena.append(key);
-      out->key_index.emplace_back(offset, static_cast<uint32_t>(key.size()));
-    }
-    else
-      out->keys.push_back(key);
-  }
   void Emit(const std::vector<Ref> &refs, bool marker, uint64_t row_no)
   {
-    const auto &slots = plan->slots;
-    if (!chunk) NewChunk();
-    const duckdb::idx_t r = rows;
     AddKey(refs);
-    if (dedup)
+    if (dedup && emitted && out->Key(out->KeyCount() - 1) == std::string_view(key_buffer))
     {
-      auto found = seen.find(std::string_view(key_buffer));
-      if (found != seen.end())
-      {
-        if (!dedup_counted)
-        {
-          cdc_stage_counters.dedup_batch_runs.fetch_add(1, std::memory_order_relaxed);
-          dedup_counted= true;
-        }
-        auto &target = found->second.first < out->chunks.size() ? *out->chunks[found->second.first]
-                                                                : *chunk;
-        WriteRow(target, found->second.second, refs, marker, row_no, true);
-        cdc_stage_counters.dedup_batch_rows.fetch_add(1, std::memory_order_relaxed);
-        return;
-      }
-      key_store.emplace_back(key_buffer);
-      seen.emplace(std::string_view(key_store.back()),
-                   std::make_pair(static_cast<uint32_t>(out->chunks.size()),
-                                  static_cast<uint32_t>(rows)));
-      StoreKeyCopy(key_store.back());
-      WriteRow(*chunk, rows, refs, marker, row_no, false);
-      ++emitted;
-      if (++rows == chunk->GetCapacity()) Flush();
+      auto &target = last_chunk < out->chunks.size() ? *out->chunks[last_chunk] : *chunk;
+      WriteRow(target, last_row, refs, marker, row_no, true);
+      ++folded;
       return;
     }
+    if (!chunk) NewChunk();
+    last_chunk = static_cast<uint32_t>(out->chunks.size());
+    last_row = static_cast<uint32_t>(rows);
     StoreKey();
     WriteRow(*chunk, rows, refs, marker, row_no, false);
     ++emitted;
@@ -667,6 +634,11 @@ void NativeBatch::Inject(const duckdb_cdc_effect *effects, size_t first, size_t 
   {
     auto &sink = entry.second;
     sink.Flush();
+    if (sink.folded)
+    {
+      cdc_stage_counters.dedup_batch_runs.fetch_add(1, std::memory_order_relaxed);
+      cdc_stage_counters.dedup_batch_rows.fetch_add(sink.folded, std::memory_order_relaxed);
+    }
     if (sink.arena)
       cdc_stage_counters.key_arena_bytes.fetch_add(
           sink.out->key_arena.size() +
