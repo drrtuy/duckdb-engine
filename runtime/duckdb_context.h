@@ -99,6 +99,8 @@ struct CdcStageCounters
   std::atomic<uint64_t> keys_clear_us{0};
   std::atomic<uint64_t> keys_release_us{0};
   std::atomic<uint64_t> key_table_releases{0};
+  std::atomic<uint64_t> sort_keys_runs{0};
+  std::atomic<uint64_t> sort_keys_us{0};
   std::atomic<uint64_t> dedup_map_runs{0};
   std::atomic<uint64_t> key_arena_runs{0};
   std::atomic<uint64_t> key_arena_bytes{0};

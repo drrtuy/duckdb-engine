@@ -1798,6 +1798,14 @@ static void update_cdc_exp_key_table_reuse_cb(MYSQL_THD, st_mysql_sys_var *, voi
 static MYSQL_SYSVAR_BOOL(cdc_exp_key_table_reuse, myduck::cdc_exp_key_table_reuse_setting, PLUGIN_VAR_RQCMDARG,
                          "CDC experiment: reuse the key table of a target table across flushes instead of creating and dropping it every time", nullptr,
                          update_cdc_exp_key_table_reuse_cb, FALSE);
+static void update_cdc_exp_sort_keys_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const my_bool value= *static_cast<const my_bool *>(save);
+  *static_cast<my_bool *>(ptr)= value;
+}
+static MYSQL_SYSVAR_BOOL(cdc_exp_sort_keys, myduck::cdc_exp_sort_keys_setting, PLUGIN_VAR_RQCMDARG,
+                         "CDC experiment: append the deleted keys of a table in key order", nullptr,
+                         update_cdc_exp_sort_keys_cb, FALSE);
 static void update_cdc_exp_key_arena_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const my_bool value= *static_cast<const my_bool *>(save);
@@ -1928,6 +1936,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
     MYSQL_SYSVAR(cdc_exp_key_table_reuse),
+    MYSQL_SYSVAR(cdc_exp_sort_keys),
     MYSQL_SYSVAR(cdc_exp_key_arena),
     MYSQL_SYSVAR(cdc_exp_int_key),
     MYSQL_SYSVAR(cdc_exp_dedup_batch),
@@ -1951,9 +1960,10 @@ static int show_cdc_stage_experiments(MYSQL_THD, struct st_mysql_show_var *var,
                                       void *buf, system_status_var *, enum_var_type)
 {
   std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
-                "key_table_reuse=%s,key_arena=%s,int_key=%s,dedup_batch=%s,"
+                "key_table_reuse=%s,sort_keys=%s,key_arena=%s,int_key=%s,dedup_batch=%s,"
                 "dedup_map=%s,chunk_rows=%llu,key_table_reuse_limit=%llu",
                 myduck::CdcExpKeyTableReuse() ? "ON" : "OFF",
+                myduck::CdcExpSortKeys() ? "ON" : "OFF",
                 myduck::CdcExpKeyArena() ? "ON" : "OFF",
                 myduck::CdcExpIntKey() ? "ON" : "OFF",
                 myduck::CdcExpDedupBatch() ? "ON" : "OFF",

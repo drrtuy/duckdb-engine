@@ -105,6 +105,8 @@ struct duckdb_cdc_stage_report
   uint64_t keys_clear_us;           /* clearing a reused key table before appending */
   uint64_t keys_release_us;         /* clearing a reused key table after the merge */
   uint64_t key_table_releases;      /* merges that released a reused key table */
+  uint64_t sort_keys_runs;          /* merges whose deleted keys were appended in key order */
+  uint64_t sort_keys_us;            /* time spent ordering the deleted keys */
   uint64_t dedup_map_runs;          /* merges whose winner map was reserved and reused */
   uint64_t key_arena_runs;          /* stage tables whose keys went into an arena */
   uint64_t key_arena_bytes;         /* bytes those arenas held */
