@@ -93,6 +93,7 @@ struct CdcStageCounters
   std::atomic<uint64_t> dedup_cross_hits{0};
   std::atomic<uint64_t> stage_chunk_allocs{0};
   std::atomic<uint64_t> stage_chunk_rows{0};
+  std::atomic<uint64_t> dedup_map_runs{0};
   std::atomic<uint64_t> key_arena_runs{0};
   std::atomic<uint64_t> key_arena_bytes{0};
   std::atomic<uint64_t> int_key_runs{0};

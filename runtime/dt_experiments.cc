@@ -7,11 +7,13 @@ namespace myduck
 my_bool cdc_exp_key_arena_setting= FALSE;
 my_bool cdc_exp_int_key_setting= FALSE;
 my_bool cdc_exp_dedup_batch_setting= FALSE;
+my_bool cdc_exp_dedup_map_setting= FALSE;
 ulonglong cdc_exp_chunk_rows_setting= 0;
 
 bool CdcExpKeyArena() { return cdc_exp_key_arena_setting != FALSE; }
 bool CdcExpIntKey() { return cdc_exp_int_key_setting != FALSE; }
 bool CdcExpDedupBatch() { return cdc_exp_dedup_batch_setting != FALSE; }
+bool CdcExpDedupMap() { return cdc_exp_dedup_map_setting != FALSE; }
 uint64_t CdcExpChunkRows() { return cdc_exp_chunk_rows_setting; }
 
 }
