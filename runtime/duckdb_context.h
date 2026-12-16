@@ -83,7 +83,6 @@ struct CdcStageCounters
   std::atomic<uint64_t> flush_stage_rows{0};      // stage rows the last merge consumed (gauge)
   std::atomic<uint64_t> selection_us{0};
   std::atomic<uint64_t> keys_create_us{0};
-  std::atomic<uint64_t> keys_shape_us{0};
   std::atomic<uint64_t> keys_drop_us{0};
   std::atomic<uint64_t> keys_fill_us{0};
   std::atomic<uint64_t> materialize_us{0};
@@ -94,11 +93,6 @@ struct CdcStageCounters
   std::atomic<uint64_t> dedup_cross_hits{0};
   std::atomic<uint64_t> stage_chunk_allocs{0};
   std::atomic<uint64_t> stage_chunk_rows{0};
-  std::atomic<uint64_t> key_table_reuse_runs{0};
-  std::atomic<uint64_t> key_table_reuse_creates{0};
-  std::atomic<uint64_t> keys_clear_us{0};
-  std::atomic<uint64_t> keys_release_us{0};
-  std::atomic<uint64_t> key_table_releases{0};
   std::atomic<uint64_t> dedup_map_runs{0};
   std::atomic<uint64_t> key_arena_runs{0};
   std::atomic<uint64_t> key_arena_bytes{0};

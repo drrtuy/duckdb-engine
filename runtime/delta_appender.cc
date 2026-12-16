@@ -728,13 +728,6 @@ thread_local uint64_t stage_merge_first= 0;
 thread_local uint64_t stage_merge_last= 0;
 std::mutex stage_mutex;
 std::map<uint64_t, StageTargets> stage_targets;
-std::mutex keys_table_mutex;
-struct KeysCacheEntry
-{
-  std::string name;
-  uint32_t uses= 0;
-};
-std::map<std::string, KeysCacheEntry> keys_table_cache;
 struct Retention
 {
   bool active= false;
@@ -1023,100 +1016,12 @@ using RowGroup= std::pair<const StageRows *, uint32_t>;
 struct RowsPlan
 {
   std::string schema, table, pk_list, target, keys_name, keys_table, match;
-  std::string keys_key;
   std::vector<std::shared_ptr<StageRows>> rows;
   std::map<RowGroup, std::vector<duckdb::sel_t>> inserts;
   // Distinct keys the winner selection kept, filled by PrepareRows: the batch collapse factor of
   // this table, which no other figure of the merge carries.
   uint64_t keys= 0;
-  bool keys_reused= false;
 };
-
-static std::string KeysCacheKey(const std::string &schema, const std::string &table,
-                                const std::string &pk_list)
-{
-  return schema + '\x1f' + table + '\x1f' + pk_list;
-}
-
-static std::string KeysTableName(const std::string &schema, const std::string &table)
-{
-  uint64_t hash= 1469598103934665603ULL;
-  for (const char c : schema + '\x1f' + table)
-  {
-    hash^= static_cast<unsigned char>(c);
-    hash*= 1099511628211ULL;
-  }
-  return "cdc_keys_" + std::to_string(hash);
-}
-
-static bool AcquireKeysTable(duckdb::Connection &side, const std::string &schema,
-                             const std::string &table, const std::string &pk_list,
-                             const std::string &target, std::string &name, bool &created,
-                             std::string &error, std::string &cache_key)
-{
-  PhaseTimer shape_timer(cdc_stage_counters.keys_shape_us);
-  std::string shape;
-  auto described= myduck::duckdb_query(side, "DESCRIBE SELECT " + pk_list + " FROM " + target);
-  if (described->HasError())
-  {
-    error= "keys shape: " + described->GetError();
-    return true;
-  }
-  for (;;)
-  {
-    auto chunk= described->Fetch();
-    if (!chunk)
-      break;
-    for (duckdb::idx_t r= 0; r < chunk->size(); ++r)
-      shape+= chunk->GetValue(0, r).ToString() + ':' + chunk->GetValue(1, r).ToString() + ';';
-  }
-  shape_timer.Stop();
-  cache_key= KeysCacheKey(schema, table, pk_list) + '' + shape;
-  {
-    std::lock_guard<std::mutex> guard(keys_table_mutex);
-    auto found= keys_table_cache.find(cache_key);
-    if (found != keys_table_cache.end())
-    {
-      const uint64_t limit= myduck::CdcExpKeyTableReuseLimit();
-      if (limit == 0 || found->second.uses < limit)
-      {
-        name= found->second.name;
-        created= false;
-        return false;
-      }
-    }
-  }
-  name= KeysTableName(schema, table);
-  const std::string qualified= "cdc_stage.main." + quote_duckdb_identifier(name);
-  {
-    std::lock_guard<std::mutex> guard(keys_table_mutex);
-    for (auto entry= keys_table_cache.begin(); entry != keys_table_cache.end();)
-      entry= entry->second.name == name ? keys_table_cache.erase(entry) : std::next(entry);
-  }
-  auto dropped= myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + qualified);
-  if (dropped->HasError())
-  {
-    error= "drop keys: " + dropped->GetError();
-    return true;
-  }
-  // The DESCRIBE is not part of the create: it is published as keys_shape_us, and folding it into
-  // keys_create_us would compare a shape read on one side with a create on the other.
-  PhaseTimer created_timer(cdc_stage_counters.keys_create_us);
-  auto statement= myduck::duckdb_query(side, "CREATE TABLE " + qualified + " AS SELECT " +
-                                              pk_list + " FROM " + target + " LIMIT 0");
-  if (statement->HasError())
-  {
-    error= "create keys: " + statement->GetError();
-    return true;
-  }
-  created_timer.Stop();
-  {
-    std::lock_guard<std::mutex> guard(keys_table_mutex);
-    keys_table_cache[cache_key]= {name, 0};
-  }
-  created= true;
-  return false;
-}
 
 static bool PrepareRows(duckdb::Connection &side, const std::string &schema, const std::string &table,
                         const std::string &pk_list, std::vector<std::shared_ptr<StageRows>> rows,
@@ -1230,47 +1135,16 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
       return true;
     }
   }
-  if (myduck::CdcExpKeyTableReuse())
+  plan.keys_name= "k_" + std::to_string(++stage_keys_counter);
+  plan.keys_table= "cdc_stage.main." + quote_duckdb_identifier(plan.keys_name);
+  PhaseTimer keys_create(cdc_stage_counters.keys_create_us);
+  auto created= myduck::duckdb_query(side, "CREATE TABLE " + plan.keys_table + " AS SELECT " + pk_list +
+                                               " FROM " + plan.target + " LIMIT 0");
+  keys_create.Stop();
+  if (created->HasError())
   {
-    bool created= false;
-    std::string reuse_error;
-    const bool failed= AcquireKeysTable(side, schema, table, pk_list, plan.target,
-                                        plan.keys_name, created, reuse_error, plan.keys_key);
-    if (failed)
-    {
-      error= reuse_error;
-      return true;
-    }
-    plan.keys_table= "cdc_stage.main." + quote_duckdb_identifier(plan.keys_name);
-    plan.keys_reused= true;
-    if (created)
-      cdc_stage_counters.key_table_reuse_creates.fetch_add(1, std::memory_order_relaxed);
-    else
-    {
-      cdc_stage_counters.key_table_reuse_runs.fetch_add(1, std::memory_order_relaxed);
-      PhaseTimer cleared(cdc_stage_counters.keys_clear_us);
-      auto statement= myduck::duckdb_query(side, "DELETE FROM " + plan.keys_table);
-      cleared.Stop();
-      if (statement->HasError())
-      {
-        error= "clear keys: " + statement->GetError();
-        return true;
-      }
-    }
-  }
-  else
-  {
-    plan.keys_name= "k_" + std::to_string(++stage_keys_counter);
-    plan.keys_table= "cdc_stage.main." + quote_duckdb_identifier(plan.keys_name);
-    PhaseTimer keys_create(cdc_stage_counters.keys_create_us);
-    auto created= myduck::duckdb_query(side, "CREATE TABLE " + plan.keys_table + " AS SELECT " + pk_list +
-                                                 " FROM " + plan.target + " LIMIT 0");
-    keys_create.Stop();
-    if (created->HasError())
-    {
-      error= "create keys: " + created->GetError();
-      return true;
-    }
+    error= "create keys: " + created->GetError();
+    return true;
   }
   PhaseTimer keys_fill(cdc_stage_counters.keys_fill_us);
   try
@@ -1332,42 +1206,18 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
     deleted.Stop();
     AccountStatementRows(*removed, cdc_stage_counters.rows_deleted,
                          &cdc_stage_counters.rows_deleted_unknown);
-    if (!plan.keys_reused)
-    {
-      PhaseTimer dropped_timer(cdc_stage_counters.keys_drop_us);
-      auto dropped= myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.keys_table);
-      dropped_timer.Stop();
-      if (dropped->HasError())
-      {
-        if (removed->HasError())
-        {
-          error= "delete: " + removed->GetError();
-          return true;
-        }
-        error= "drop keys: " + dropped->GetError();
-        return true;
-      }
-    }
+    PhaseTimer dropped_timer(cdc_stage_counters.keys_drop_us);
+    auto dropped= myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.keys_table);
+    dropped_timer.Stop();
     if (removed->HasError())
     {
       error= "delete: " + removed->GetError();
       return true;
     }
-    if (plan.keys_reused)
+    if (dropped->HasError())
     {
-      PhaseTimer released(cdc_stage_counters.keys_release_us);
-      auto cleared= myduck::duckdb_query(side, "DELETE FROM " + plan.keys_table);
-      released.Stop();
-      if (cleared->HasError())
-      {
-        error= "release keys: " + cleared->GetError();
-        return true;
-      }
-      cdc_stage_counters.key_table_releases.fetch_add(1, std::memory_order_relaxed);
-      std::lock_guard<std::mutex> guard(keys_table_mutex);
-      auto found= keys_table_cache.find(plan.keys_key);
-      if (found != keys_table_cache.end())
-        ++found->second.uses;
+      error= "drop keys: " + dropped->GetError();
+      return true;
     }
     plan.keys_table.clear();
   }
@@ -1413,14 +1263,7 @@ static void DropKeysTables(duckdb::Connection &side, const std::map<std::pair<st
 {
   for (const auto &plan : plans)
     if (!plan.second.keys_table.empty())
-    {
       myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.second.keys_table);
-      std::lock_guard<std::mutex> guard(keys_table_mutex);
-      for (auto entry= keys_table_cache.begin(); entry != keys_table_cache.end();)
-        entry= "cdc_stage.main." + quote_duckdb_identifier(entry->second.name) == plan.second.keys_table
-                   ? keys_table_cache.erase(entry)
-                   : std::next(entry);
-    }
 }
 
 // How many connections the merge spreads its tables over. Set from the environment because the
@@ -1767,10 +1610,6 @@ bool CdcStage::ClearAll(std::string &error)
   {
     std::lock_guard<std::mutex> guard(stage_mutex);
     stage_targets.clear();
-  }
-  {
-    std::lock_guard<std::mutex> guard(keys_table_mutex);
-    keys_table_cache.clear();
   }
   {
     std::lock_guard<std::mutex> guard(retain_mutex);
