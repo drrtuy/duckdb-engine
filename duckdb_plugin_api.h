@@ -89,6 +89,7 @@ struct duckdb_cdc_stage_report
   uint64_t last_merge_cpu_us;    /* the same for the last call (gauge) */
   uint64_t selection_us;         /* winner selection over the staged rows */
   uint64_t keys_create_us;       /* CREATE TABLE of the key table of one merge */
+  uint64_t keys_shape_us;        /* DESCRIBE of the key projection of the target */
   uint64_t keys_drop_us;         /* DROP TABLE of the key table of one merge */
   uint64_t keys_fill_us;         /* appending the deleted keys into it */
   uint64_t materialize_us;       /* materialising in-memory stage rows */
@@ -99,6 +100,11 @@ struct duckdb_cdc_stage_report
   uint64_t dedup_cross_hits;     /* staged rows that repeated a key of an earlier row */
   uint64_t stage_chunk_allocs;   /* chunk allocations on the native staging path */
   uint64_t stage_chunk_rows;     /* rows those chunks held */
+  uint64_t key_table_reuse_runs;    /* merges that reused a cached key table */
+  uint64_t key_table_reuse_creates; /* cached key tables the merges had to create */
+  uint64_t keys_clear_us;           /* clearing a reused key table before appending */
+  uint64_t keys_release_us;         /* clearing a reused key table after the merge */
+  uint64_t key_table_releases;      /* merges that released a reused key table */
   uint64_t dedup_map_runs;          /* merges whose winner map was reserved and reused */
   uint64_t key_arena_runs;          /* stage tables whose keys went into an arena */
   uint64_t key_arena_bytes;         /* bytes those arenas held */

@@ -1790,6 +1790,14 @@ static MYSQL_SYSVAR_SET(log_options, myduck::duckdb_log_options,
                         PLUGIN_VAR_RQCMDARG, "DuckDB operation types to log",
                         NULL, NULL, 0, &myduck::log_options_typelib);
 
+static void update_cdc_exp_key_table_reuse_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const my_bool value= *static_cast<const my_bool *>(save);
+  *static_cast<my_bool *>(ptr)= value;
+}
+static MYSQL_SYSVAR_BOOL(cdc_exp_key_table_reuse, myduck::cdc_exp_key_table_reuse_setting, PLUGIN_VAR_RQCMDARG,
+                         "CDC experiment: reuse the key table of a target table across flushes instead of creating and dropping it every time", nullptr,
+                         update_cdc_exp_key_table_reuse_cb, FALSE);
 static void update_cdc_exp_key_arena_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const my_bool value= *static_cast<const my_bool *>(save);
@@ -1828,6 +1836,14 @@ static void update_cdc_exp_chunk_rows_cb(MYSQL_THD, st_mysql_sys_var *, void *pt
 static MYSQL_SYSVAR_ULONGLONG(cdc_exp_chunk_rows, myduck::cdc_exp_chunk_rows_setting, PLUGIN_VAR_RQCMDARG,
                                "CDC experiment: initial row capacity of a stage chunk (0 keeps the growth from 128)", nullptr,
                                update_cdc_exp_chunk_rows_cb, 0, 0, 65536, 0);
+static void update_cdc_exp_key_table_reuse_limit_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const ulonglong value= *static_cast<const ulonglong *>(save);
+  *static_cast<ulonglong *>(ptr)= value;
+}
+static MYSQL_SYSVAR_ULONGLONG(cdc_exp_key_table_reuse_limit, myduck::cdc_exp_key_table_reuse_limit_setting, PLUGIN_VAR_RQCMDARG,
+                               "CDC experiment: merges a reused key table serves before it is recreated; the deleted rows of every flush stay in it until then, so 0 keeps them for the life of the process", nullptr,
+                               update_cdc_exp_key_table_reuse_limit_cb, 32, 0, 100000, 0);
 
 
 
@@ -1911,11 +1927,13 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(require_primary_key),
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
+    MYSQL_SYSVAR(cdc_exp_key_table_reuse),
     MYSQL_SYSVAR(cdc_exp_key_arena),
     MYSQL_SYSVAR(cdc_exp_int_key),
     MYSQL_SYSVAR(cdc_exp_dedup_batch),
     MYSQL_SYSVAR(cdc_exp_dedup_map),
     MYSQL_SYSVAR(cdc_exp_chunk_rows),
+    MYSQL_SYSVAR(cdc_exp_key_table_reuse_limit),
     /* Session proxy */
     MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),
@@ -1933,13 +1951,16 @@ static int show_cdc_stage_experiments(MYSQL_THD, struct st_mysql_show_var *var,
                                       void *buf, system_status_var *, enum_var_type)
 {
   std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
-                "key_arena=%s,int_key=%s,dedup_batch=%s,dedup_map=%s,chunk_rows=%llu",
+                "key_table_reuse=%s,key_arena=%s,int_key=%s,dedup_batch=%s,"
+                "dedup_map=%s,chunk_rows=%llu,key_table_reuse_limit=%llu",
+                myduck::CdcExpKeyTableReuse() ? "ON" : "OFF",
                 myduck::CdcExpKeyArena() ? "ON" : "OFF",
                 myduck::CdcExpIntKey() ? "ON" : "OFF",
                 myduck::CdcExpDedupBatch() ? "ON" : "OFF",
                 myduck::CdcExpDedupMap() ? "ON" : "OFF",
                 static_cast<unsigned long long>(std::min<uint64_t>(myduck::CdcExpChunkRows(),
-                                                                   STANDARD_VECTOR_SIZE)));
+                                                                   STANDARD_VECTOR_SIZE)),
+                static_cast<unsigned long long>(myduck::CdcExpKeyTableReuseLimit()));
   var->type= SHOW_CHAR;
   var->value= static_cast<char *>(buf);
   return 0;
