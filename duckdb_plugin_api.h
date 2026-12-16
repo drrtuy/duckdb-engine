@@ -99,7 +99,6 @@ struct duckdb_cdc_stage_report
   uint64_t dedup_cross_hits;     /* staged rows that repeated a key of an earlier row */
   uint64_t stage_chunk_allocs;   /* chunk allocations on the native staging path */
   uint64_t stage_chunk_rows;     /* rows those chunks held */
-  uint64_t dedup_map_runs;          /* merges whose winner map was reserved and reused */
   uint64_t key_arena_runs;          /* stage tables whose keys went into an arena */
   uint64_t key_arena_bytes;         /* bytes those arenas held */
   uint64_t int_key_runs;            /* stage tables whose single integer key skipped the generic encoding */

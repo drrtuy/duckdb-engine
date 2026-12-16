@@ -1037,37 +1037,7 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
     uint32_t row;
     bool erase;
   };
-  struct KeyHash
-  {
-    bool fnv= false;
-    size_t operator()(std::string_view value) const
-    {
-      if (!fnv)
-        return std::hash<std::string_view>()(value);
-      uint64_t hash= 1469598103934665603ULL;
-      for (const unsigned char c : value)
-      {
-        hash^= c;
-        hash*= 1099511628211ULL;
-      }
-      return static_cast<size_t>(hash);
-    }
-  };
-  using WinnerMap= std::unordered_map<std::string_view, Winner, KeyHash>;
-  static thread_local WinnerMap reused_winners(0, KeyHash{true});
-  const bool dedup_tuned= myduck::CdcExpDedupMap();
-  size_t planned= 0;
-  WinnerMap plain_winners(0, KeyHash{false});
-  WinnerMap &winners= dedup_tuned ? reused_winners : plain_winners;
-  winners.clear();
-  if (dedup_tuned)
-  {
-    for (const auto &stage : rows)
-      for (const auto &chunk : stage->chunks)
-        planned+= chunk->size();
-    winners.reserve(planned);
-    cdc_stage_counters.dedup_map_runs.fetch_add(1, std::memory_order_relaxed);
-  }
+  std::unordered_map<std::string_view, Winner> winners;
   PhaseTimer selection(cdc_stage_counters.selection_us);
   uint64_t input_rows= 0;
   uint64_t cross_hits= 0;
