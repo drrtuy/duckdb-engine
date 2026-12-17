@@ -1836,6 +1836,14 @@ static void update_cdc_exp_dedup_map_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr
 static MYSQL_SYSVAR_BOOL(cdc_exp_dedup_map, myduck::cdc_exp_dedup_map_setting, PLUGIN_VAR_RQCMDARG,
                          "CDC experiment: reserve and hash the winner map for the staged rows", nullptr,
                          update_cdc_exp_dedup_map_cb, FALSE);
+static void update_cdc_exp_stage_clear_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const my_bool value= *static_cast<const my_bool *>(save);
+  *static_cast<my_bool *>(ptr)= value;
+}
+static MYSQL_SYSVAR_BOOL(cdc_exp_stage_clear_batch, myduck::cdc_exp_stage_clear_batch_setting, PLUGIN_VAR_RQCMDARG,
+                         "CDC experiment: drop the stage tables of a finished flush in one statement instead of one per table", nullptr,
+                         update_cdc_exp_stage_clear_batch_cb, FALSE);
 static void update_cdc_exp_chunk_rows_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const ulonglong value= *static_cast<const ulonglong *>(save);
@@ -1943,6 +1951,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(cdc_exp_dedup_map),
     MYSQL_SYSVAR(cdc_exp_chunk_rows),
     MYSQL_SYSVAR(cdc_exp_key_table_reuse_limit),
+    MYSQL_SYSVAR(cdc_exp_stage_clear_batch),
     /* Session proxy */
     MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),
@@ -1961,13 +1970,14 @@ static int show_cdc_stage_experiments(MYSQL_THD, struct st_mysql_show_var *var,
 {
   std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
                 "key_table_reuse=%s,sort_keys=%s,key_arena=%s,int_key=%s,dedup_batch=%s,"
-                "dedup_map=%s,chunk_rows=%llu,key_table_reuse_limit=%llu",
+                "dedup_map=%s,stage_clear_batch=%s,chunk_rows=%llu,key_table_reuse_limit=%llu",
                 myduck::CdcExpKeyTableReuse() ? "ON" : "OFF",
                 myduck::CdcExpSortKeys() ? "ON" : "OFF",
                 myduck::CdcExpKeyArena() ? "ON" : "OFF",
                 myduck::CdcExpIntKey() ? "ON" : "OFF",
                 myduck::CdcExpDedupBatch() ? "ON" : "OFF",
                 myduck::CdcExpDedupMap() ? "ON" : "OFF",
+                myduck::CdcExpStageClearBatch() ? "ON" : "OFF",
                 static_cast<unsigned long long>(std::min<uint64_t>(myduck::CdcExpChunkRows(),
                                                                    STANDARD_VECTOR_SIZE)),
                 static_cast<unsigned long long>(myduck::CdcExpKeyTableReuseLimit()));

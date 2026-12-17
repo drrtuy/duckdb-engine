@@ -226,6 +226,10 @@ static void FillStageReport(duckdb_cdc_stage_report *report)
   report->dedup_batch_runs= counters.dedup_batch_runs.load(std::memory_order_relaxed);
   report->dedup_batch_rows= counters.dedup_batch_rows.load(std::memory_order_relaxed);
   report->chunk_rows_runs= counters.chunk_rows_runs.load(std::memory_order_relaxed);
+  report->stage_clear_batch_runs= counters.stage_clear_batch_runs.load(std::memory_order_relaxed);
+  report->stage_clear_batch_tables= counters.stage_clear_batch_tables.load(std::memory_order_relaxed);
+  report->stage_clear_calls= counters.stage_clear_calls.load(std::memory_order_relaxed);
+  report->stage_clear_tables_seen= counters.stage_clear_tables_seen.load(std::memory_order_relaxed);
 }
 
 void StageReport(duckdb_cdc_stage_report *report, size_t size)
