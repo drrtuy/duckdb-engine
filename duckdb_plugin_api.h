@@ -104,10 +104,6 @@ struct duckdb_cdc_stage_report
   uint64_t dedup_batch_runs;        /* stage tables whose rows were collapsed against earlier rows of the batch */
   uint64_t dedup_batch_rows;        /* rows that were folded into an earlier row instead of stored */
   uint64_t chunk_rows_runs;         /* stage chunks that started from the configured row capacity */
-  uint64_t stage_clear_batch_runs;  /* flushes whose stage tables were dropped in one statement */
-  uint64_t stage_clear_batch_tables; /* tables dropped by those statements */
-  uint64_t stage_clear_calls;        /* calls that had stage tables to drop */
-  uint64_t stage_clear_tables_seen;  /* tables those calls named */
 };
 
 struct duckdb_engine_api_v1

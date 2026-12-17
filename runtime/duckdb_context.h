@@ -98,10 +98,6 @@ struct CdcStageCounters
   std::atomic<uint64_t> dedup_batch_runs{0};
   std::atomic<uint64_t> dedup_batch_rows{0};
   std::atomic<uint64_t> chunk_rows_runs{0};
-  std::atomic<uint64_t> stage_clear_batch_runs{0};
-  std::atomic<uint64_t> stage_clear_batch_tables{0};
-  std::atomic<uint64_t> stage_clear_calls{0};
-  std::atomic<uint64_t> stage_clear_tables_seen{0};
   // Rows staged for each merge generation. A merge consumes the generations it was asked for and
   // forgets them here; only a merge and one registration per stage table touch the map.
   std::mutex stage_rows_mutex;

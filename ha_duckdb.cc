@@ -1806,14 +1806,6 @@ static void update_cdc_exp_dedup_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *p
 static MYSQL_SYSVAR_BOOL(cdc_exp_dedup_batch, myduck::cdc_exp_dedup_batch_setting, PLUGIN_VAR_RQCMDARG,
                          "CDC experiment: fold a staged row into the row staged just before it when both carry the same key", nullptr,
                          update_cdc_exp_dedup_batch_cb, FALSE);
-static void update_cdc_exp_stage_clear_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
-{
-  const my_bool value= *static_cast<const my_bool *>(save);
-  *static_cast<my_bool *>(ptr)= value;
-}
-static MYSQL_SYSVAR_BOOL(cdc_exp_stage_clear_batch, myduck::cdc_exp_stage_clear_batch_setting, PLUGIN_VAR_RQCMDARG,
-                         "CDC experiment: drop the stage tables of a finished flush in one statement instead of one per table", nullptr,
-                         update_cdc_exp_stage_clear_batch_cb, FALSE);
 static void update_cdc_exp_chunk_rows_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const ulonglong value= *static_cast<const ulonglong *>(save);
@@ -1908,7 +1900,6 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(cdc_exp_key_arena),
     MYSQL_SYSVAR(cdc_exp_dedup_batch),
     MYSQL_SYSVAR(cdc_exp_chunk_rows),
-    MYSQL_SYSVAR(cdc_exp_stage_clear_batch),
     /* Session proxy */
     MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),
@@ -1926,11 +1917,9 @@ static int show_cdc_stage_experiments(MYSQL_THD, struct st_mysql_show_var *var,
                                       void *buf, system_status_var *, enum_var_type)
 {
   std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
-                "key_arena=%s,dedup_batch=%s,"
-                "stage_clear_batch=%s,chunk_rows=%llu",
+                "key_arena=%s,dedup_batch=%s,chunk_rows=%llu",
                 myduck::CdcExpKeyArena() ? "ON" : "OFF",
                 myduck::CdcExpDedupBatch() ? "ON" : "OFF",
-                myduck::CdcExpStageClearBatch() ? "ON" : "OFF",
                 static_cast<unsigned long long>(std::min<uint64_t>(myduck::CdcExpChunkRows(),
                                                                    STANDARD_VECTOR_SIZE)));
   var->type= SHOW_CHAR;
