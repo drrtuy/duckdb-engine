@@ -1797,7 +1797,7 @@ static void update_cdc_exp_key_arena_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr
 }
 static MYSQL_SYSVAR_BOOL(cdc_exp_key_arena, myduck::cdc_exp_key_arena_setting, PLUGIN_VAR_RQCMDARG,
                          "CDC experiment: store the staged keys in one arena instead of a string per row", nullptr,
-                         update_cdc_exp_key_arena_cb, FALSE);
+                         update_cdc_exp_key_arena_cb, TRUE);
 static void update_cdc_exp_dedup_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const my_bool value= *static_cast<const my_bool *>(save);
@@ -1805,7 +1805,7 @@ static void update_cdc_exp_dedup_batch_cb(MYSQL_THD, st_mysql_sys_var *, void *p
 }
 static MYSQL_SYSVAR_BOOL(cdc_exp_dedup_batch, myduck::cdc_exp_dedup_batch_setting, PLUGIN_VAR_RQCMDARG,
                          "CDC experiment: fold a staged row into the row staged just before it when both carry the same key", nullptr,
-                         update_cdc_exp_dedup_batch_cb, FALSE);
+                         update_cdc_exp_dedup_batch_cb, TRUE);
 static void update_cdc_exp_chunk_rows_cb(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const ulonglong value= *static_cast<const ulonglong *>(save);

@@ -345,6 +345,7 @@ void FoldIntoFlushedChunk(myduck::NativeBatch &native)
 
 void TextKeys(myduck::NativeBatch &native, bool arena)
 {
+  const my_bool previous= myduck::cdc_exp_key_arena_setting;
   myduck::cdc_exp_key_arena_setting= arena ? TRUE : FALSE;
   const std::string label= arena ? "text key, arena: " : "text key: ";
   const std::string long_key= "a key longer than the inline buffer";
@@ -352,7 +353,7 @@ void TextKeys(myduck::NativeBatch &native, bool arena)
   batch.Add(words, {Write(words, {{Text("abc"), Int(1)}, {Text("abc"), Int(2)}, {Text(long_key), Int(3)},
                                   {Text(long_key), Int(4)}, {Text("abd"), Int(5)}})});
   Run(native, batch);
-  myduck::cdc_exp_key_arena_setting= FALSE;
+  myduck::cdc_exp_key_arena_setting= previous;
   const auto *stage= Staged("words");
   const auto rows= stage ? Read(*stage) : std::vector<Row>();
   Check(rows.size() == 3 && stage->KeyCount() == 3, label + "three staged rows");

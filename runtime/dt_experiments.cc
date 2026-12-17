@@ -4,8 +4,8 @@
 namespace myduck
 {
 
-my_bool cdc_exp_key_arena_setting= FALSE;
-my_bool cdc_exp_dedup_batch_setting= FALSE;
+my_bool cdc_exp_key_arena_setting= TRUE;
+my_bool cdc_exp_dedup_batch_setting= TRUE;
 ulonglong cdc_exp_chunk_rows_setting= 0;
 
 bool CdcExpKeyArena() { return cdc_exp_key_arena_setting != FALSE; }
