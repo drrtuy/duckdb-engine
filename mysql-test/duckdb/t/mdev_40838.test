@@ -1,6 +1,6 @@
 --source ../include/have_duckdb.inc
 
-CREATE TABLE t (c SET('a','b') KEY) ENGINE=DuckDB;
+CREATE TABLE t (c SET('a','b') KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO t SET c=1;
 --error ER_GET_ERRMSG
 ALTER TABLE t CHANGE IF EXISTS c c FLOAT(2,2);
