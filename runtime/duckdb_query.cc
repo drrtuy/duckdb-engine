@@ -20,6 +20,7 @@
 #define MYSQL_SERVER 1
 #include <my_global.h>
 #include "sql_class.h"
+#include "sql_lex.h"
 #include "log.h"
 
 #undef UNKNOWN
@@ -102,9 +103,12 @@ bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query, size_t leng
     for (unsigned char c : sql)
       if (c >= 0x80)
         return true;
+  auto command= thd->lex->sql_command;
+  bool reject_bitwise_xor= command == SQLCOM_UPDATE || command == SQLCOM_UPDATE_MULTI ||
+                           command == SQLCOM_DELETE || command == SQLCOM_DELETE_MULTI;
   return mariadb_query_has_lexical_mismatch(
       sql, thd->backslash_escapes(),
-      thd->variables.sql_mode & MODE_ANSI_QUOTES);
+      thd->variables.sql_mode & MODE_ANSI_QUOTES, reject_bitwise_xor);
 }
 
 /*
