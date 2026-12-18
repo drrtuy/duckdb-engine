@@ -70,6 +70,215 @@ void test_base_expression_forms(duckdb::Connection &connection)
   }
 }
 
+void test_mariadb_xor_expressions(duckdb::Connection &connection)
+{
+  const char *pairs[][2]= {
+      {"SELECT 2 ^ 64 AS value",
+       "SELECT system.main.__mariadb_bit_xor(2, 64) AS value"},
+      {"SELECT -1 ^ 0 AS value",
+       "SELECT system.main.__mariadb_bit_xor(-1, 0) AS value"},
+      {"SELECT 2 ^ 3 ^ 4 AS value",
+       "SELECT system.main.__mariadb_bit_xor(system.main.__mariadb_bit_xor(2, 3), 4) AS value"},
+      {"SELECT 2 ^ (3 ^ 4) AS value",
+       "SELECT system.main.__mariadb_bit_xor(2, system.main.__mariadb_bit_xor(3, 4)) AS value"},
+      {"SELECT 2 * 3 ^ 4 + 1 AS value",
+       "SELECT 2 * system.main.__mariadb_bit_xor(3, 4) + 1 AS value"},
+      {"SELECT 1 + 2 ^ 3 * 4 AS value",
+       "SELECT 1 + system.main.__mariadb_bit_xor(2, 3) * 4 AS value"},
+      {"SELECT -2 ^ +3 AS value",
+       "SELECT system.main.__mariadb_bit_xor(-2, +3) AS value"},
+      {"SELECT CAST(-1 AS BIGINT) ^ CAST(1 AS UBIGINT) AS value",
+       "SELECT system.main.__mariadb_bit_xor(CAST(-1 AS BIGINT), CAST(1 AS UBIGINT)) AS value"},
+      {"SELECT CAST(1 AS UBIGINT) ^ CAST(-1 AS BIGINT) AS value",
+       "SELECT system.main.__mariadb_bit_xor(CAST(1 AS UBIGINT), CAST(-1 AS BIGINT)) AS value"},
+      {"SELECT NULL ^ NULL AS value",
+       "SELECT system.main.__mariadb_bit_xor(NULL, NULL) AS value"},
+      {"SELECT 2 ** 3 AS value", "SELECT 2 ** 3 AS value"},
+      {"SELECT 2 ** 3 ** 2 AS value", "SELECT 2 ** 3 ** 2 AS value"},
+      {"SELECT -2 ** 2 + 3 * 4 AS value", "SELECT -2 ** 2 + 3 * 4 AS value"},
+      {"SELECT 2 ** (3 ** 2) AS value", "SELECT 2 ** (3 ** 2) AS value"}};
+  for (const auto &pair : pairs)
+    require_mariadb_query_parity(connection, pair[0], pair[1]);
+
+  require_expression(!connection.Query("CREATE MACRO __mariadb_bit_xor(a, b) AS 0")->HasError(),
+                     "Could not create the XOR shadow macro");
+  require_mariadb_query_parity(connection, pairs[0][0], pairs[0][1]);
+  require_expression(!connection.Query("DROP MACRO __mariadb_bit_xor")->HasError(),
+                     "Could not drop the XOR shadow macro");
+
+  require_expression_ast_parity(
+      connection, "SELECT -(2 ^ 3) AS value",
+      "SELECT -(system.main.__mariadb_bit_xor(2, 3)) AS value");
+  require_expression_ast_parity(
+      connection, "SELECT ? ^ ? ^ ? AS value",
+      "SELECT system.main.__mariadb_bit_xor(system.main.__mariadb_bit_xor(?, ?), ?) AS value");
+
+  auto prepared= connection.Prepare(myduck::parse_mariadb_statement(
+      connection, "SELECT ? ^ ? AS value"));
+  require_expression(!prepared->HasError(), "Could not prepare the XOR parameter AST");
+  const auto unsigned_max= duckdb::Value::UBIGINT(std::stoull("18446744073709551615"));
+  const duckdb::Value parameters[][2]= {
+      {duckdb::Value::BIGINT(-1), duckdb::Value::UBIGINT(0)},
+      {unsigned_max, duckdb::Value::BIGINT(0)},
+      {duckdb::Value::BIGINT(0), unsigned_max}};
+  for (const auto &parameter : parameters)
+  {
+    auto result= prepared->Execute(parameter[0], parameter[1]);
+    result->Complete();
+    require_expression(!result->HasError() &&
+                           result->GetTypes()[0] == duckdb::LogicalType::UBIGINT,
+                       "Prepared XOR must return UBIGINT for mixed integer parameters");
+    auto chunk= result->Fetch();
+    require_expression(chunk && chunk->size() == 1 && chunk->GetValue(0, 0) == unsigned_max,
+                       "Prepared XOR returned an unexpected mixed-sign value");
+    require_expression(!result->Fetch() && !result->HasError(),
+                       "Prepared XOR result did not finish cleanly");
+  }
+  auto invalid_parameter= prepared->Execute(duckdb::Value::DOUBLE(1.5), duckdb::Value::BIGINT(0));
+  invalid_parameter->Complete();
+  require_expression(invalid_parameter->HasError(),
+                     "Prepared XOR accepted a noninteger parameter");
+
+  const struct
+  {
+    const char *expression;
+    const char *expected;
+  } cases[]= {
+      {"2 ^ 64", "66"},
+      {"-1 ^ 0", "18446744073709551615"},
+      {"TRUE ^ FALSE", "1"},
+      {"FALSE ^ TRUE", "1"},
+      {"CAST('-9223372036854775808' AS BIGINT) ^ CAST('9223372036854775807' AS BIGINT)",
+       "18446744073709551615"},
+      {"CAST('18446744073709551615' AS UBIGINT) ^ 0", "18446744073709551615"},
+      {"18446744073709551615 ^ 0", "18446744073709551615"},
+      {"CAST('9223372036854775808' AS UBIGINT) ^ CAST('18446744073709551615' AS UBIGINT)",
+       "9223372036854775807"},
+      {"CAST(-1 AS BIGINT) ^ CAST(1 AS UBIGINT)", "18446744073709551614"},
+      {"CAST(1 AS UBIGINT) ^ CAST(-1 AS BIGINT)", "18446744073709551614"},
+      {"CAST('-9223372036854775808' AS HUGEINT) ^ 0", "9223372036854775808"},
+      {"CAST('18446744073709551615' AS HUGEINT) ^ 0", "18446744073709551615"},
+      {"0 ^ CAST('18446744073709551615' AS HUGEINT)", "18446744073709551615"},
+      {"2 ^ 3 ^ 4", "5"},
+      {"(2 ^ 3) ^ 4", "5"},
+      {"2 ^ (3 ^ 4)", "5"},
+      {"2 * 3 ^ 4 + 1", "15"},
+      {"1 + 2 ^ 3 * 4", "5"},
+      {"(1 + 2) ^ (3 * 4)", "15"},
+      {"-2 ^ +3", "18446744073709551613"},
+      {"CAST(-128 AS TINYINT) ^ CAST(255 AS UTINYINT)", "18446744073709551487"},
+      {"CAST(255 AS UTINYINT) ^ CAST(-128 AS TINYINT)", "18446744073709551487"},
+      {"CAST(-1 AS SMALLINT) ^ CAST(65535 AS USMALLINT)", "18446744073709486080"},
+      {"CAST(65535 AS USMALLINT) ^ CAST(-1 AS SMALLINT)", "18446744073709486080"},
+      {"CAST(-1 AS INTEGER) ^ CAST(4294967295 AS UINTEGER)", "18446744069414584320"},
+      {"CAST(4294967295 AS UINTEGER) ^ CAST(-1 AS INTEGER)", "18446744069414584320"},
+      {"NULL ^ 1", nullptr},
+      {"1 ^ NULL", nullptr},
+      {"NULL ^ NULL", nullptr},
+      {"CAST(NULL AS BIGINT) ^ CAST(1 AS UBIGINT)", nullptr},
+      {"CAST(1 AS UBIGINT) ^ CAST(NULL AS BIGINT)", nullptr}};
+  for (const auto &test : cases)
+  {
+    std::string sql= std::string("SELECT ") + test.expression + " AS value";
+    auto result= connection.Submit(myduck::parse_mariadb_statement(connection, sql));
+    result->Complete();
+    if (result->HasError())
+      throw std::runtime_error(sql + ": " + result->GetError());
+    require_expression(result->ColumnCount() == 1 &&
+                           result->GetTypes()[0] == duckdb::LogicalType::UBIGINT,
+                       "MariaDB XOR must return UBIGINT");
+    auto chunk= result->Fetch();
+    require_expression(chunk && chunk->size() == 1, "Expected one XOR result row");
+    auto actual= chunk->GetValue(0, 0);
+    if (test.expected ? actual != duckdb::Value::UBIGINT(std::stoull(test.expected))
+                      : !actual.IsNull())
+      throw std::runtime_error(sql + ": unexpected XOR value " + actual.ToString());
+    require_expression(!result->Fetch() && !result->HasError(),
+                       "XOR result did not finish cleanly");
+  }
+
+  auto vectors= connection.Submit(myduck::parse_mariadb_statement(
+      connection,
+      "SELECT value, reverse_value, value IS NOT DISTINCT FROM expected AND "
+      "reverse_value IS NOT DISTINCT FROM expected AS valid FROM ("
+      "SELECT lhs ^ rhs AS value, rhs ^ lhs AS reverse_value, "
+      "CAST(((CAST(lhs AS HUGEINT) | CAST(rhs AS HUGEINT)) & "
+      "CAST('18446744073709551615' AS HUGEINT)) - "
+      "((CAST(lhs AS HUGEINT) & CAST(rhs AS HUGEINT)) & "
+      "CAST('18446744073709551615' AS HUGEINT)) AS UBIGINT) AS expected "
+      "FROM (SELECT CASE WHEN i % 7 = 0 THEN NULL WHEN i % 2 = 0 THEN -i ELSE i END AS lhs, "
+      "CASE WHEN i % 11 = 0 THEN NULL ELSE "
+      "CAST(18446744073709551615 - i AS UBIGINT) END AS rhs "
+      "FROM range(8197) t(i)) inputs) results"));
+  vectors->Complete();
+  if (vectors->HasError())
+    throw std::runtime_error(vectors->GetError());
+  require_expression(vectors->GetTypes()[0] == duckdb::LogicalType::UBIGINT &&
+                         vectors->GetTypes()[1] == duckdb::LogicalType::UBIGINT,
+                     "Mixed-sign vector XOR must return UBIGINT in both orders");
+  duckdb::idx_t rows= 0;
+  while (auto chunk= vectors->Fetch())
+  {
+    rows+= chunk->size();
+    for (duckdb::idx_t row= 0; row < chunk->size(); row++)
+      require_expression(chunk->GetValue(2, row) == duckdb::Value::BOOLEAN(true),
+                         "Vector XOR disagrees with the independent HUGEINT mask oracle");
+  }
+  require_expression(rows == 8197 && !vectors->HasError(),
+                     "Vector XOR did not return all input rows");
+
+  for (const char *operand : {"CAST(1 AS FLOAT)", "CAST(1 AS DOUBLE)",
+                              "CAST(1 AS DECIMAL(4,1))", "'1'", "CAST('1' AS BIT)",
+                              "CAST(1 AS UHUGEINT)"})
+  {
+    for (bool reverse : {false, true})
+    {
+      std::string sql= "SELECT ";
+      sql+= reverse ? std::string("1 ^ ") + operand : std::string(operand) + " ^ 1";
+      sql+= " AS value";
+      auto result= connection.Submit(myduck::parse_mariadb_statement(connection, sql));
+      result->Complete();
+      require_expression(result->HasError() && result->GetErrorType() == duckdb::ExceptionType::BINDER,
+                         "Noninteger XOR operands must fail binding");
+      auto recovery= connection.Query("SELECT 7 AS value");
+      require_expression(!recovery->HasError(),
+                         "Connection became unusable after XOR binding failure");
+      auto recovered= recovery->Fetch();
+      require_expression(recovered && recovered->size() == 1 &&
+                             recovered->GetValue(0, 0) == duckdb::Value::INTEGER(7),
+                         "Connection returned an unexpected value after XOR binding failure");
+    }
+  }
+
+  for (const char *operand : {"CAST('-9223372036854775809' AS HUGEINT)",
+                              "CAST('18446744073709551616' AS HUGEINT)"})
+  {
+    std::string sql= std::string("SELECT ") + operand + " ^ 0 AS value";
+    auto result= connection.Submit(myduck::parse_mariadb_statement(connection, sql));
+    result->Complete();
+    require_expression(result->HasError() && result->GetErrorType() == duckdb::ExceptionType::OUT_OF_RANGE,
+                       "Out-of-range HUGEINT XOR operand must report OUT_OF_RANGE");
+    require_expression(!connection.Query("SELECT 1 AS value")->HasError(),
+                       "Connection became unusable after XOR range failure");
+  }
+
+  auto fallible= connection.Query(
+      "SELECT TRY(system.main.__mariadb_bit_xor("
+      "CAST('18446744073709551616' AS HUGEINT), 0)) AS value");
+  require_expression(!fallible->HasError(), "TRY must catch out-of-range HUGEINT XOR errors");
+  auto null_chunk= fallible->Fetch();
+  require_expression(null_chunk && null_chunk->size() == 1 && null_chunk->GetValue(0, 0).IsNull(),
+                     "TRY must return NULL for out-of-range HUGEINT XOR");
+
+  auto base= connection.Query("SELECT 2 ^ 3 AS value");
+  require_expression(!base->HasError() && base->GetTypes()[0] == duckdb::LogicalType::DOUBLE,
+                     "MariaDB XOR changed the base DuckDB exponentiation type");
+  auto base_chunk= base->Fetch();
+  require_expression(base_chunk && base_chunk->size() == 1 &&
+                         base_chunk->GetValue(0, 0) == duckdb::Value::DOUBLE(8),
+                     "MariaDB XOR changed base DuckDB exponentiation");
+}
+
 void test_convert_expressions(duckdb::Connection &connection)
 {
   const char *pairs[][2]= {
@@ -313,6 +522,7 @@ void test_invalid_expressions(duckdb::Connection &connection)
 void test_mariadb_expression_grammar(duckdb::Connection &connection)
 {
   test_base_expression_forms(connection);
+  test_mariadb_xor_expressions(connection);
   test_convert_expressions(connection);
   test_regex_expressions(connection);
   test_current_time_expressions(connection);

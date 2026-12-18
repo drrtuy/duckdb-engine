@@ -33,6 +33,7 @@
 #undef UNKNOWN
 
 #include "duckdb_mysql_compat.h"
+#include "mariadb_dialect.h"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -2505,6 +2506,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_mariadb_datetime_function(catalog, transaction);
   register_str_to_date_rand_functions(catalog, transaction);
   register_date_number_arith_functions(catalog, transaction);
+  register_mariadb_xor_function(db);
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "
