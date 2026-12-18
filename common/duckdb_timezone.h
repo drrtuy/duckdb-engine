@@ -88,6 +88,10 @@ long long get_timestamp_epoch_us(Field *field);
   get the wall-clock time in the THD's time_zone.
 */
 void store_epoch_us(THD *thd, Field *field, long long epoch_us);
+long get_date_days(const Field *field);
+long long get_datetime_micros(const Field *field);
+void store_date_days(THD *thd, Field *field, long days);
+void store_datetime_micros(THD *thd, Field *field, long long micros);
 
 } // namespace myduck
 
