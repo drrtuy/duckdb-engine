@@ -15,6 +15,7 @@ namespace myduck
   it without a convertor->runtime reverse dependency.
 */
 bool mariadb_query_has_lexical_mismatch(std::string_view query,
-                                        bool backslash_escapes, bool ansi_quotes);
+                                        bool backslash_escapes, bool ansi_quotes,
+                                        bool reject_bitwise_xor= false);
 
 }

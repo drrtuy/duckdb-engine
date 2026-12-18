@@ -451,6 +451,26 @@ static void test_lexical_preflight()
       {"SELECT 1 --\x7f ignored", true},
       {"SELECT N'abc', X'61', B'01'", false},
       {"SELECT enum_value, e FROM t", false}};
+  const Case xor_cases[]= {
+      {"UPDATE t SET v = c ^ 3", true},
+      {"UPDATE t SET v = 7 WHERE (c ^ 1) = 2", true},
+      {"DELETE FROM t WHERE (c ^ 1) = 2", true},
+      {"/* leading ^ */ uPdAtE t SET v = c^3", true},
+      {"DELETE FROM t WHERE c IN (SELECT c^1 FROM other)", true},
+      {"UPDATE t SET v = '^' WHERE c^1 = 2", true},
+      {"UPDATE t SET v = c /* ^ ignored */ ^ 3", true},
+      {"SELECT c^64 FROM t", true},
+      {"INSERT INTO other SELECT c^64 FROM t", true},
+      {"UPDATE t SET v = 'a^b'", false},
+      {"UPDATE t SET v = 'a''^b'", false},
+      {"UPDATE `t^` SET `a^b` = 1", false},
+      {"UPDATE t SET `a``^b` = 1", false},
+      {"DELETE FROM t WHERE v = '^'", false},
+      {"UPDATE /* ^ */ t SET v = 1", false},
+      {"UPDATE t SET v = 1 -- ^ ignored\n WHERE c = 2", false},
+      {"DELETE FROM t WHERE c = 2 -- ^ at EOF", false},
+      {"UPDATE t SET \"a^b\" = 1", false, true},
+      {"DELETE FROM t WHERE \"a\"\"^b\" = 1", false, true}};
   auto before= parser_entries.load();
   for (bool escapes : {false, true})
     for (bool ansi : {false, true})
@@ -461,6 +481,19 @@ static void test_lexical_preflight()
         if (unsafe != (entry.unsafe || (entry.needs_ansi && !ansi)))
           throw std::runtime_error(std::string("Lexical preflight mismatch: ") + entry.sql);
       }
+      for (const auto &entry : xor_cases)
+      {
+        bool quotes_unsafe= entry.needs_ansi && !ansi;
+        require(myduck::mariadb_query_has_lexical_mismatch(
+                    entry.sql, escapes, ansi) == quotes_unsafe,
+                "Default preflight rejected an eligible XOR expression");
+        require(myduck::mariadb_query_has_lexical_mismatch(
+                    entry.sql, escapes, ansi, true) == (entry.unsafe || quotes_unsafe),
+                "Forwarded DML XOR preflight did not respect SQL regions");
+      }
+      require(!myduck::mariadb_query_has_lexical_mismatch(
+                  std::string_view("UPDATE t SET v=1^0", 16), escapes, ansi, true),
+              "XOR preflight read past the bounded query");
       require(myduck::mariadb_query_has_lexical_mismatch(
                   "SELECT 'a\\' OR true -- '", escapes, ansi) == escapes,
               "Single-quoted escape mode was not respected");
