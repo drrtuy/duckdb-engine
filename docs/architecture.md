@@ -406,7 +406,8 @@ Requirements and limitations:
   a row is a no-op without batching and inserts the after-image with batching
   (the flush deletes by key, then inserts). An UPDATE that changes the primary
   key to an existing key replaces that row with batching and leaves a duplicate
-  key without batching (DuckDB tables carry no primary key constraint).
+  key without batching (DuckDB tables carry no primary key constraint, except
+  FOREIGN KEY parents).
   `slave_exec_mode=STRICT` is therefore not enforced for DuckDB tables.
 - **Not crash-safe.** The replica position (`mysql.gtid_slave_pos`) and the
   DuckDB data are committed separately.
@@ -567,6 +568,27 @@ INSERT/UPDATE/DELETE within a transaction:
 4. For each primary key, selects the temporary row with the greatest `#mdb_row_no` and inserts it unless that latest row is a delete marker.
 5. The temp table lives in the connection-local temporary catalog — invisible to other sessions.
 
+## FOREIGN KEY constraints
+
+DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
+
+- **Parent key.** Creating a child runs `ALTER TABLE parent ADD PRIMARY KEY`
+  when the parent has no key on the referenced columns, and warns. The
+  parent then rejects duplicates and NULLs there, for every `INSERT` and
+  load. The key stays when the child is dropped. It needs the `ALTER`
+  privilege on the parent, which is locked until the transaction ends.
+- **Refused** (`ER_ALTER_OPERATION_NOT_SUPPORTED`): actions other than
+  RESTRICT / NO ACTION, MATCH FULL / PARTIAL, self-references, parents in
+  another database or not in DuckDB, `ADD FOREIGN KEY`, copy-ALTER and
+  engine switch of a child or parent, renaming either, and a multi-table
+  `DROP TABLE` that drops a parent before its child or without it.
+- **Limitation.** Deleting a child row and then its parent row in one
+  transaction fails; commit between the two deletes.
+- **Batching.** Tables in an FK are never batched, so a violation is
+  reported by its own statement.
+- **Metadata.** `SHOW CREATE TABLE`, `information_schema` and `mysqldump`
+  do not show FKs; `duckdb_constraints()` does.
+
 ---
 
 ## SQL Translation Layer
@@ -575,7 +597,8 @@ INSERT/UPDATE/DELETE within a transaction:
 Translate MariaDB DDL → DuckDB DDL:
 - Data type mapping (MariaDB types → DuckDB types)
 - Expression defaults (read from `TABLE_SHARE::vcol_defs` binary blob, since the Item tree is invalid at `ha_duckdb::create()` time)
-- PRIMARY KEY → NOT NULL constraints (DuckDB has no indexes)
+- PRIMARY KEY → NOT NULL constraints (DuckDB has no indexes); a FOREIGN KEY
+  parent gets a real one, see [FOREIGN KEY constraints](#foreign-key-constraints)
 - ADD/DROP/CHANGE COLUMN, RENAME TABLE
 
 ### DML Convertors (`convertor/dml_convertor.cc`)

@@ -372,7 +372,8 @@ exist only in DuckDB, without MariaDB table definitions.
   (replicas do not receive the rows) and do not update the engine's
   AUTO_INCREMENT bookkeeping.
 - Loads do not check primary-key uniqueness. Neither does `INSERT` into a
-  DuckDB table, since DuckDB tables carry no key constraints.
+  DuckDB table, except into the parent of a FOREIGN KEY, which has a real
+  PRIMARY KEY ([details](architecture.md#foreign-key-constraints)).
 - With `duckdb_log_options` query logging enabled, statements are written to
   the error log in full, including presigned URLs, which carry credentials.
 - `duckdb_checkpoint(1)` runs `FORCE CHECKPOINT`, which aborts every running
