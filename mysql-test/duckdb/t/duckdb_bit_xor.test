@@ -1,0 +1,80 @@
+--source ../include/have_duckdb.inc
+
+CREATE TABLE t1 (c1 INT KEY) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (2);
+SELECT c1^64 FROM t1;
+CREATE TABLE t1_ref (c1 INT KEY) ENGINE=InnoDB;
+INSERT INTO t1_ref VALUES (2);
+SELECT c1^64 FROM t1_ref;
+SELECT c1^3^1 AS chain, c1^1+2 AS precedence_add, c1^1*2 AS precedence_mul,
+(c1+1)^3 AS grouped_left, c1^(1+2) AS grouped_right FROM t1;
+SELECT c1^3^1 AS chain, c1^1+2 AS precedence_add, c1^1*2 AS precedence_mul,
+(c1+1)^3 AS grouped_left, c1^(1+2) AS grouped_right FROM t1_ref;
+
+CREATE TABLE xor_d (id INT PRIMARY KEY, s BIGINT, u BIGINT UNSIGNED,
+a TINYINT, b TINYINT UNSIGNED, c SMALLINT, d SMALLINT UNSIGNED,
+e MEDIUMINT, f MEDIUMINT UNSIGNED, g INT, h INT UNSIGNED) ENGINE=DuckDB;
+CREATE TABLE xor_i (id INT PRIMARY KEY, s BIGINT, u BIGINT UNSIGNED,
+a TINYINT, b TINYINT UNSIGNED, c SMALLINT, d SMALLINT UNSIGNED,
+e MEDIUMINT, f MEDIUMINT UNSIGNED, g INT, h INT UNSIGNED) ENGINE=InnoDB;
+INSERT INTO xor_d VALUES
+(1,-1,18446744073709551615,-128,255,-32768,65535,-8388608,16777215,-2147483648,4294967295),
+(2,-9223372036854775808,9223372036854775808,0,0,0,0,0,0,0,0),
+(3,9223372036854775807,0,1,1,1,1,1,1,1,1),
+(4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO xor_i SELECT * FROM xor_d;
+SELECT id, s^0 AS signed_bits, u^64 AS unsigned_bits, s^u AS mixed_su, u^s AS mixed_us FROM xor_d ORDER BY id;
+SELECT id, s^0 AS signed_bits, u^64 AS unsigned_bits, s^u AS mixed_su, u^s AS mixed_us FROM xor_i ORDER BY id;
+SELECT id, a^b AS tiny_bits, c^d AS small_bits, e^f AS medium_bits, g^h AS int_bits FROM xor_d ORDER BY id;
+SELECT id, a^b AS tiny_bits, c^d AS small_bits, e^f AS medium_bits, g^h AS int_bits FROM xor_i ORDER BY id;
+SELECT id, NULL^s AS null_left, u^NULL AS null_right FROM xor_d ORDER BY id;
+SELECT id, NULL^s AS null_left, u^NULL AS null_right FROM xor_i ORDER BY id;
+SELECT id FROM xor_d WHERE (s^u)=0 ORDER BY id;
+SELECT id FROM xor_i WHERE (s^u)=0 ORDER BY id;
+SELECT COUNT(s^u) AS n, MIN(s^u) AS lo, MAX(s^u) AS hi FROM xor_d;
+SELECT COUNT(s^u) AS n, MIN(s^u) AS lo, MAX(s^u) AS hi FROM xor_i;
+SELECT DISTINCT s^u AS bits FROM xor_d WHERE s IS NOT NULL ORDER BY bits;
+SELECT DISTINCT s^u AS bits FROM xor_i WHERE s IS NOT NULL ORDER BY bits;
+SELECT id^64 AS bits FROM xor_d WHERE id<=2
+UNION ALL SELECT id^64 FROM xor_i WHERE id<=2 ORDER BY bits;
+
+CREATE TABLE xor_dest (id INT, bits BIGINT UNSIGNED) ENGINE=InnoDB;
+INSERT INTO xor_dest SELECT id, s^0 FROM xor_d;
+SELECT * FROM xor_dest ORDER BY id;
+
+CREATE TABLE xor_bad (id INT PRIMARY KEY, f DOUBLE, d DECIMAL(10,2), v VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO xor_bad VALUES (1,1.5,1.5,'1');
+--disable_result_log
+--error ER_GET_ERRMSG
+SELECT f^1 FROM xor_bad;
+--enable_result_log
+SELECT c1^64 AS recovered FROM t1;
+--disable_result_log
+--error ER_GET_ERRMSG
+SELECT 1^d FROM xor_bad;
+--enable_result_log
+SELECT c1^64 AS recovered FROM t1;
+--disable_result_log
+--error ER_GET_ERRMSG
+SELECT v^1 FROM xor_bad;
+--enable_result_log
+SELECT c1^64 AS recovered FROM t1;
+--disable_result_log
+--error ER_GET_ERRMSG
+SELECT 1^v FROM xor_bad;
+--enable_result_log
+SELECT c1^64 AS recovered FROM t1;
+
+CREATE USER xor_column_user@localhost;
+GRANT SELECT(id) ON test.xor_d TO xor_column_user@localhost;
+connect (xor_acl, localhost, xor_column_user,,test);
+SELECT id^64 AS s FROM xor_d ORDER BY id;
+--error ER_COLUMNACCESS_DENIED_ERROR
+SELECT s^64 FROM xor_d;
+--error ER_COLUMNACCESS_DENIED_ERROR
+SELECT 64^u FROM xor_d;
+SELECT id^64 AS recovered FROM xor_d WHERE id=1;
+disconnect xor_acl;
+connection default;
+DROP USER xor_column_user@localhost;
+DROP TABLE xor_bad, xor_dest, xor_i, xor_d, t1_ref, t1;
