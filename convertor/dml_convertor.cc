@@ -117,9 +117,38 @@ void append_field_value_to_sql(String &target_str, Field *field)
     break;
   }
   case MYSQL_TYPE_DATE:
-  case MYSQL_TYPE_NEWDATE:
+  case MYSQL_TYPE_NEWDATE: {
+    long days= myduck::get_date_days(field);
+    if (days <= -myduck::days_at_timestart)
+    {
+      char buf[64];
+      int len= snprintf(buf, sizeof(buf),
+                        "duckdb_native_add(DATE '1970-01-01', %ld)", days);
+      target_str.append(buf, len);
+      break;
+    }
+    target_str.append(STRING_WITH_LEN("'"));
+    field->val_str(&field_value);
+    target_str.append(field_value);
+    target_str.append(STRING_WITH_LEN("'"));
+    break;
+  }
   case MYSQL_TYPE_DATETIME:
-  case MYSQL_TYPE_DATETIME2:
+  case MYSQL_TYPE_DATETIME2: {
+    long long micros= myduck::get_datetime_micros(field);
+    if (micros < (-myduck::days_at_timestart + 1) * 86400LL * 1000000LL)
+    {
+      char buf[64];
+      int len= snprintf(buf, sizeof(buf), "make_timestamp(%lld)", micros);
+      target_str.append(buf, len);
+      break;
+    }
+    target_str.append(STRING_WITH_LEN("'"));
+    field->val_str(&field_value);
+    target_str.append(field_value);
+    target_str.append(STRING_WITH_LEN("'"));
+    break;
+  }
   case MYSQL_TYPE_YEAR: {
     target_str.append(STRING_WITH_LEN("'"));
     field->val_str(&field_value);

@@ -437,24 +437,16 @@ int DeltaAppender::append_mysql_field(const Field *field_arg,
   }
   case MYSQL_TYPE_DATE:
   case MYSQL_TYPE_NEWDATE: {
-    MYSQL_TIME tm;
-    field->get_date(&tm, date_mode_t(0));
-    long date=
-        calc_daynr(tm.year, tm.month, tm.day) - myduck::days_at_timestart;
-    appender->Append<duckdb::date_t>(static_cast<duckdb::date_t>(date));
+    appender->Append<duckdb::date_t>(
+        static_cast<duckdb::date_t>(myduck::get_date_days(field)));
     break;
   }
   case MYSQL_TYPE_DATETIME:
   case MYSQL_TYPE_DATETIME2: {
-    MYSQL_TIME tm;
-    field->get_date(&tm, date_mode_t(0));
     /* Compute microseconds since Unix epoch directly, supporting
        dates before 1970 (which TIME_to_gmt_sec cannot handle). */
-    long days= calc_daynr(tm.year, tm.month, tm.day) - calc_daynr(1970, 1, 1);
-    longlong secs=
-        days * 86400LL + tm.hour * 3600LL + tm.minute * 60LL + tm.second;
     appender->Append<duckdb::timestamp_t>(
-        static_cast<duckdb::timestamp_t>(secs * 1000000LL + tm.second_part));
+        static_cast<duckdb::timestamp_t>(myduck::get_datetime_micros(field)));
     break;
   }
   case MYSQL_TYPE_YEAR: {
