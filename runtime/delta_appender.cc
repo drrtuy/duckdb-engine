@@ -979,38 +979,24 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
     uint32_t chunk;
     uint32_t row;
     bool erase;
-    uint64_t generation;
-    int64_t row_no;
   };
   std::unordered_map<std::string_view, Winner> winners;
   for (const auto &stage : rows)
   {
-    // Trailing stage columns are [#mdb_delete_flag, #mdb_row_no, #mdb_trx_no].
     const size_t flag_column= stage->types.size() - 3;
-    const size_t row_no_column= stage->types.size() - 2;
     size_t cursor= 0;
     for (size_t c= 0; c < stage->chunks.size(); ++c)
     {
       auto &chunk= *stage->chunks[c];
       const auto *erased= duckdb::FlatVector::GetData<bool>(chunk.data[flag_column]);
-      const auto *row_no= duckdb::FlatVector::GetData<int64_t>(chunk.data[row_no_column]);
       for (duckdb::idx_t i= 0; i < chunk.size(); ++i)
       {
         auto placed= winners.try_emplace(std::string_view(stage->keys[cursor++]));
         auto &winner= placed.first->second;
-        // Keep the newest image per key, matching the SQL merge ordering
-        // (#mdb_batch_no=generation DESC, #mdb_row_no DESC). #mdb_row_no is a
-        // per-worker counter, so generation must break ties across workers.
-        if (!placed.second &&
-            (stage->generation < winner.generation ||
-             (stage->generation == winner.generation && row_no[i] <= winner.row_no)))
-          continue;
         winner.rows= stage.get();
         winner.chunk= static_cast<uint32_t>(c);
         winner.row= static_cast<uint32_t>(i);
         winner.erase= erased[i];
-        winner.generation= stage->generation;
-        winner.row_no= row_no[i];
       }
     }
   }
