@@ -297,9 +297,9 @@ table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_
 VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	
 [ Rows: 4]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
-db_alter_col	t	a1	NULL	YES	INTEGER	NULL
-db_alter_col	t	b1	'100'	YES	INTEGER	NULL
-db_alter_col	t	c1	'100'	NO	INTEGER	NULL
+db_alter_col	t	a1	NULL	YES	BIGINT	NULL
+db_alter_col	t	b1	'100'	YES	BIGINT	NULL
+db_alter_col	t	c1	'100'	NO	BIGINT	NULL
 
 
 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_NAME = 't';
@@ -371,8 +371,8 @@ VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR
 [ Rows: 4]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
 db_alter_col	t	a1	NULL	YES	INTEGER	NULL
-db_alter_col	t	b	'10000'	YES	INTEGER	NULL
-db_alter_col	t	c1	'10000'	NO	INTEGER	NULL
+db_alter_col	t	b	'10000'	YES	BIGINT	NULL
+db_alter_col	t	c1	'10000'	NO	BIGINT	NULL
 
 
 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_NAME = 't';
@@ -467,10 +467,10 @@ table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_
 VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	
 [ Rows: 5]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
-db_alter_col	t	a	NULL	YES	INTEGER	NULL
-db_alter_col	t	b	NULL	YES	INTEGER	NULL
-db_alter_col	t	c	NULL	YES	INTEGER	NULL
-db_alter_col	t	d	NULL	YES	INTEGER	NULL
+db_alter_col	t	a	NULL	YES	BIGINT	NULL
+db_alter_col	t	b	NULL	YES	BIGINT	NULL
+db_alter_col	t	c	NULL	YES	BIGINT	NULL
+db_alter_col	t	d	NULL	YES	BIGINT	NULL
 
 
 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_NAME = 't';
@@ -688,8 +688,8 @@ VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR
 [ Rows: 8]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
 db_alter_col	t	a1	'1'	YES	INTEGER	NULL
-db_alter_col	t	b	'2'	YES	INTEGER	NULL
-db_alter_col	t	c1	'2'	NO	INTEGER	NULL
+db_alter_col	t	b	'2'	YES	BIGINT	NULL
+db_alter_col	t	c1	'2'	NO	BIGINT	NULL
 db_alter_col	t	d	NULL	YES	INTEGER	NULL
 db_alter_col	t	e	NULL	YES	INTEGER	NULL
 db_alter_col	t	f	'2'	YES	INTEGER	NULL
@@ -863,7 +863,7 @@ run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_
 table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_COMMENT	
 VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	
 [ Rows: 2]
-db_alter_col	t	a	NULL	NO	INTEGER	NULL
+db_alter_col	t	a	NULL	NO	VARCHAR	NULL
 db_alter_col	t	b	NULL	YES	INTEGER	NULL
 
 
@@ -1175,9 +1175,9 @@ table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_
 VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	
 [ Rows: 4]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
-db_alter_col	t	a1	NULL	YES	INTEGER	NULL
-db_alter_col	t	b1	'100'	YES	INTEGER	NULL
-db_alter_col	t	c1	'100'	NO	INTEGER	NULL
+db_alter_col	t	a1	NULL	YES	BIGINT	NULL
+db_alter_col	t	b1	'100'	YES	BIGINT	NULL
+db_alter_col	t	c1	'100'	NO	BIGINT	NULL
 
 
 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_NAME = 't';
@@ -1249,8 +1249,8 @@ VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR
 [ Rows: 4]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
 db_alter_col	t	a1	NULL	YES	INTEGER	NULL
-db_alter_col	t	b	'10000'	YES	INTEGER	NULL
-db_alter_col	t	c1	'10000'	NO	INTEGER	NULL
+db_alter_col	t	b	'10000'	YES	BIGINT	NULL
+db_alter_col	t	c1	'10000'	NO	BIGINT	NULL
 
 
 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_NAME = 't';
@@ -1345,10 +1345,10 @@ table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_
 VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	
 [ Rows: 5]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
-db_alter_col	t	a	NULL	YES	INTEGER	NULL
-db_alter_col	t	b	NULL	YES	INTEGER	NULL
-db_alter_col	t	c	NULL	YES	INTEGER	NULL
-db_alter_col	t	d	NULL	YES	INTEGER	NULL
+db_alter_col	t	a	NULL	YES	BIGINT	NULL
+db_alter_col	t	b	NULL	YES	BIGINT	NULL
+db_alter_col	t	c	NULL	YES	BIGINT	NULL
+db_alter_col	t	d	NULL	YES	BIGINT	NULL
 
 
 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_NAME = 't';
@@ -1566,8 +1566,8 @@ VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR
 [ Rows: 8]
 db_alter_col	t	id	NULL	NO	INTEGER	NULL
 db_alter_col	t	a1	'1'	YES	INTEGER	NULL
-db_alter_col	t	b	'2'	YES	INTEGER	NULL
-db_alter_col	t	c1	'2'	NO	INTEGER	NULL
+db_alter_col	t	b	'2'	YES	BIGINT	NULL
+db_alter_col	t	c1	'2'	NO	BIGINT	NULL
 db_alter_col	t	d	NULL	YES	INTEGER	NULL
 db_alter_col	t	e	NULL	YES	INTEGER	NULL
 db_alter_col	t	f	'2'	YES	INTEGER	NULL
@@ -1741,7 +1741,7 @@ run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_
 table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_COMMENT	
 VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	VARCHAR	
 [ Rows: 2]
-db_alter_col	t	a	NULL	NO	INTEGER	NULL
+db_alter_col	t	a	NULL	NO	VARCHAR	NULL
 db_alter_col	t	b	NULL	YES	INTEGER	NULL
 
 

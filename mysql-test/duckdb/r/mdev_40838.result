@@ -1,4 +1,4 @@
-CREATE TABLE t (c SET('a','b') KEY) ENGINE=DuckDB;
+CREATE TABLE t (c SET('a','b') KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO t SET c=1;
 ALTER TABLE t CHANGE IF EXISTS c c FLOAT(2,2);
 ERROR HY000: Got error 168 'Conversion Error: Could not convert string 'a' to FLOAT' from DuckDB
