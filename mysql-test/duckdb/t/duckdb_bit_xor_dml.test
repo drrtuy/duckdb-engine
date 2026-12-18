@@ -4,7 +4,7 @@ SET @saved_sql_mode = @@SESSION.sql_mode;
 SET SESSION sql_mode = '';
 --enable_query_log
 
-CREATE TABLE xor_dml (c INT, v VARCHAR(20), `a^b` INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE xor_dml (c INT, v VARCHAR(20), `a^b` INT PRIMARY KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 SELECT c FROM xor_dml ORDER BY c;
 --error ER_GET_ERRMSG
