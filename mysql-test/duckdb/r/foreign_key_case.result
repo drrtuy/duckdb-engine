@@ -1,0 +1,28 @@
+#
+# MDEV-40752 FOREIGN KEY parent is the exact table the user names
+#
+CREATE DATABASE duckdb_foreign_key_case;
+CREATE TABLE duckdb_foreign_key_case.parent (id INT PRIMARY KEY, v INT)
+ENGINE=DuckDB;
+CREATE TABLE duckdb_foreign_key_case.PARENT (id INT PRIMARY KEY, v INT)
+ENGINE=InnoDB;
+INSERT INTO duckdb_foreign_key_case.parent VALUES (1, 10);
+CREATE USER fk_case@localhost;
+GRANT CREATE ON duckdb_foreign_key_case.* TO fk_case@localhost;
+GRANT SELECT, ALTER ON duckdb_foreign_key_case.PARENT TO fk_case@localhost;
+# PARENT is an InnoDB table: the DuckDB table parent is not its parent
+connect  con_fk_case,localhost,fk_case,,duckdb_foreign_key_case;
+CREATE TABLE child (id INT PRIMARY KEY, v INT,
+FOREIGN KEY (v) REFERENCES PARENT(v)) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'child' references 'duckdb_foreign_key_case.PARENT', which does not exist or is not a DuckDB table
+disconnect con_fk_case;
+connection default;
+# parent was not changed: it still accepts a duplicate of v
+INSERT INTO duckdb_foreign_key_case.parent VALUES (2, 10);
+SELECT id, v FROM duckdb_foreign_key_case.parent ORDER BY id;
+id	v
+1	10
+2	10
+DROP USER fk_case@localhost;
+DROP DATABASE duckdb_foreign_key_case;
+# End of 13.3 tests
