@@ -872,6 +872,7 @@ void CdcStage::SetWorker(bool active, unsigned worker, uint64_t base,
 }
 
 bool CdcStage::Active() { return stage_active; }
+bool CdcStage::MergeRequested() { return stage_merge; }
 uint64_t CdcStage::NextRow() { return ++stage_row; }
 unsigned CdcStage::Worker() { return stage_worker; }
 uint64_t CdcStage::Generation() { return stage_generation; }
@@ -902,10 +903,6 @@ void CdcStage::Register(uint64_t generation, const std::string &schema,
   auto &target= stage_targets[generation][{schema, table}];
   target.pk_list= pk_list;
   target.col_list= col_list;
-  for (const auto &present : target.tables)
-    if (present == stage_table)
-      return;
-  target.tables.push_back(stage_table);
   // The rows this worker wrote into the stage since its previous registration. stage_row is the
   // number of the last stage row this worker took, and the base is where it started, so the
   // difference is the row count without a counter on the row path.
@@ -913,6 +910,10 @@ void CdcStage::Register(uint64_t generation, const std::string &schema,
   const uint64_t staged= stage_row > base + stage_rows_reported ? stage_row - base - stage_rows_reported : 0;
   stage_rows_reported+= staged;
   cdc_stage_counters.StageRows(generation, staged);
+  for (const auto &present : target.tables)
+    if (present == stage_table)
+      return;
+  target.tables.push_back(stage_table);
 }
 
 void CdcStage::RegisterRows(uint64_t generation, const std::string &schema,
@@ -1427,6 +1428,7 @@ static bool RetentionWants(const std::pair<std::string, std::string> &target)
 
 bool CdcStage::Clear(uint64_t first, uint64_t last, std::string &error)
 {
+  cdc_stage_counters.TakeStageRows(first, last);
   std::vector<std::string> names;
   std::map<std::pair<std::string, std::string>, StageTarget> cleared;
   {
@@ -1496,6 +1498,7 @@ bool CdcStage::Clear(uint64_t first, uint64_t last, std::string &error)
 
 bool CdcStage::ClearAll(std::string &error)
 {
+  cdc_stage_counters.TakeStageRows(0, UINT64_MAX);
   {
     std::lock_guard<std::mutex> guard(stage_mutex);
     stage_targets.clear();

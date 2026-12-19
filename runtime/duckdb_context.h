@@ -243,8 +243,11 @@ public:
       const auto started= std::chrono::steady_clock::now();
       const bool failed= m_appenders->flush_all(false, error_msg);
       const uint64_t elapsed= ElapsedUs(started);
-      cdc_stage_counters.flush_only_us.fetch_add(elapsed, std::memory_order_relaxed);
-      cdc_stage_counters.last_flush_only_us.store(elapsed, std::memory_order_relaxed);
+      if (CdcStage::Active() || CdcStage::MergeRequested())
+      {
+        cdc_stage_counters.flush_only_us.fetch_add(elapsed, std::memory_order_relaxed);
+        cdc_stage_counters.last_flush_only_us.store(elapsed, std::memory_order_relaxed);
+      }
       if (failed)
         return true;
     }
