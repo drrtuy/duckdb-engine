@@ -132,6 +132,9 @@ public:
    */
   void config_duckdb_session(THD *thd);
 
+  void record_select_pushdown_rejection(THD *thd, const char *reason);
+  void warn_select_fallback(THD *thd);
+
   void delete_appender(const std::string &schema, const std::string &table)
   {
     if (!m_appenders || m_appenders->is_empty())
@@ -194,6 +197,10 @@ private:
   bool in_copy_ddl= false;
   BatchState batch_state;
   std::unique_ptr<DeltaAppenders> m_appenders;
+  ulonglong m_select_rejection_query_id= 0;
+  std::string m_select_rejection_reason;
+  ulonglong m_select_fallback_warning_query_id= 0;
+  bool m_select_fallback_warned= false;
 
   /* Cached session variable values — propagated to DuckDB on change */
   ulonglong m_merge_join_threshold= 4611686018427387904ULL;

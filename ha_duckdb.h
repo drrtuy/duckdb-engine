@@ -194,7 +194,8 @@ public:
                                   bool commit) override;
 
 private:
-  std::unique_ptr<duckdb::QueryResult> query_result;
+  struct NativeScan;
+  std::unique_ptr<NativeScan> scan_state;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;
   MY_BITMAP m_blob_map;

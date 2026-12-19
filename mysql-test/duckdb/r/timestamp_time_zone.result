@@ -43,6 +43,8 @@ id	ts	np
 3	2023-12-31 17:00:00.000000	1
 4	2024-07-01 05:34:56.789000	1
 5	NULL	1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
 SELECT id, ts FROM ref ORDER BY id;
 id	ts
 1	2023-12-31 17:00:00.000000
