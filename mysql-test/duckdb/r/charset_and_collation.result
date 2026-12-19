@@ -375,11 +375,9 @@ a
 a
 SELECT a FROM t_duckdb where a = 'A';
 a
-a
 SELECT a FROM t_innodb where a = 'A';
 a
 SELECT a FROM t_duckdb where a = 'á';
-a
 a
 SELECT a FROM t_innodb where a = 'á';
 a

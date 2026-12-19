@@ -70,7 +70,7 @@ static bool is_type_changed(const Create_field *new_field,
     /* new_field->field points to the original old field for CHANGE COLUMN */
     /* The actual new type comes from the altered_table's field */
   }
-  return false; /* Will be refined once we have the new table's field */
+  return !old_field->is_equal(*new_field); /* Will be refined once we have the new table's field */
 }
 
 /** Check if nullable changed */

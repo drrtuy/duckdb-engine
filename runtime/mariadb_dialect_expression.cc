@@ -1,4 +1,12 @@
+#include "mariadb_dialect.h"
+
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/function/function_set.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/peg/parsed_grammar.hpp"
@@ -8,6 +16,140 @@ namespace myduck
 {
 namespace
 {
+
+template <class T>
+uint64_t xor_unsigned(T value)
+{
+  return static_cast<uint64_t>(value);
+}
+
+uint64_t xor_unsigned(duckdb::hugeint_t value)
+{
+  if (value < duckdb::hugeint_t(INT64_MIN) ||
+      value > duckdb::hugeint_t(0, UINT64_MAX))
+    throw duckdb::OutOfRangeException("MariaDB XOR requires 64-bit integer operands");
+  return value.lower;
+}
+
+template <class L, class R>
+void xor_values(duckdb::DataChunk &args, duckdb::ExpressionState &,
+                duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::Execute<L, R, uint64_t>(
+      args.data[0], args.data[1], result,
+      [](L left, R right) { return xor_unsigned(left) ^ xor_unsigned(right); });
+}
+
+template <class L>
+duckdb::scalar_function_t xor_right_function(const duckdb::LogicalType &type)
+{
+  switch (type.id())
+  {
+  case duckdb::LogicalTypeId::BIGINT:
+    return xor_values<L, int64_t>;
+  case duckdb::LogicalTypeId::UBIGINT:
+    return xor_values<L, uint64_t>;
+  default:
+    return xor_values<L, duckdb::hugeint_t>;
+  }
+}
+
+void resolve_xor(duckdb::ResolveScalarFunctionTypesInput &input)
+{
+  auto &function= input.GetBoundFunction();
+  auto &arguments= function.GetArguments();
+  for (duckdb::idx_t i= 0; i < arguments.size(); i++)
+  {
+    switch (input.GetArgumentType(i).id())
+    {
+    case duckdb::LogicalTypeId::SQLNULL:
+    case duckdb::LogicalTypeId::UNKNOWN:
+    case duckdb::LogicalTypeId::BOOLEAN:
+    case duckdb::LogicalTypeId::TINYINT:
+    case duckdb::LogicalTypeId::SMALLINT:
+    case duckdb::LogicalTypeId::INTEGER:
+    case duckdb::LogicalTypeId::BIGINT:
+      arguments[i]= duckdb::LogicalType::BIGINT;
+      break;
+    case duckdb::LogicalTypeId::UTINYINT:
+    case duckdb::LogicalTypeId::USMALLINT:
+    case duckdb::LogicalTypeId::UINTEGER:
+    case duckdb::LogicalTypeId::UBIGINT:
+      arguments[i]= duckdb::LogicalType::UBIGINT;
+      break;
+    case duckdb::LogicalTypeId::HUGEINT:
+      arguments[i]= duckdb::LogicalType::HUGEINT;
+      break;
+    default:
+      throw duckdb::BinderException("MariaDB XOR currently supports only integer operands");
+    }
+  }
+  if (arguments[0].id() == duckdb::LogicalTypeId::HUGEINT ||
+      arguments[1].id() == duckdb::LogicalTypeId::HUGEINT)
+    function.SetFallible();
+  switch (arguments[0].id())
+  {
+  case duckdb::LogicalTypeId::BIGINT:
+    function.SetFunctionCallback(xor_right_function<int64_t>(arguments[1]));
+    break;
+  case duckdb::LogicalTypeId::UBIGINT:
+    function.SetFunctionCallback(xor_right_function<uint64_t>(arguments[1]));
+    break;
+  default:
+    function.SetFunctionCallback(xor_right_function<duckdb::hugeint_t>(arguments[1]));
+    break;
+  }
+}
+
+void initialize_xor(duckdb::PEGTransformer &transformer,
+                    duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  auto &optional= list.Child<duckdb::OptionalParseResult>(1);
+  if (optional.HasResult())
+  {
+    auto tails= optional.GetResult().Cast<duckdb::RepeatParseResult>().GetChildren();
+    process.ReserveChildSlots(1 + tails.size());
+    for (duckdb::idx_t i= tails.size(); i > 0; i--)
+      process.PushChild({transformer.GetRule("ExponentiationExpressionTail"),
+                         tails[i - 1].get()}, i);
+  }
+  else
+    process.ReserveChildSlots(1);
+  process.PushChild({transformer.GetRule("CollateExpression"), list.GetChild(0)}, 0);
+}
+
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_xor(
+    duckdb::PEGTransformer &transformer, duckdb::GeneratedTransformProcess &process)
+{
+  auto expression=
+      process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0);
+  for (duckdb::idx_t i= 1; i < process.child_results.size(); i++)
+  {
+    auto tail= process.TakeResult<duckdb::BinaryExpressionTail>(i);
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    children.push_back(std::move(expression));
+    children.push_back(std::move(tail.expression));
+    bool is_xor= tail.op == "^";
+    auto name= is_xor
+        ? duckdb::QualifiedName("system", "main", "__mariadb_bit_xor")
+        : duckdb::QualifiedName(duckdb::Identifier(tail.op));
+    auto result= duckdb::make_uniq<duckdb::FunctionExpression>(name, std::move(children));
+    result->IsOperatorMutable()= !is_xor;
+    expression= std::move(result);
+  }
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      std::move(expression));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_xor(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      "ExponentiationExpression", initialize_xor, finalize_xor, nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
 
 void initialize_convert(duckdb::PEGTransformer &,
                         duckdb::GeneratedTransformProcess &process)
@@ -129,8 +271,24 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_current_time(
 
 }
 
+void register_mariadb_xor_function(duckdb::DatabaseInstance &db)
+{
+  duckdb::ScalarFunction function(
+      duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::ANY, duckdb::LogicalType::ANY},
+      duckdb::LogicalType::UBIGINT, nullptr);
+  function.SetResolveTypesCallback(resolve_xor);
+  duckdb::ScalarFunctionSet functions("__mariadb_bit_xor");
+  functions.AddFunction(std::move(function));
+  duckdb::CreateScalarFunctionInfo info(std::move(functions));
+  auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
+  catalog.CreateFunction(duckdb::CatalogTransaction::GetSystemTransaction(db), info);
+}
+
 void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
 {
+  const auto &exponent= *grammar.GetRule("ExponentiationExpression");
+  grammar.SetTransformProcess("ExponentiationExpression", start_xor,
+                              exponent.collapsible, exponent.suppress_suggestions);
   grammar.AddRule(
       "MariadbInvalidConvertExpression <- 'CONVERT' FunctionExpressionArguments",
       start_invalid_convert);

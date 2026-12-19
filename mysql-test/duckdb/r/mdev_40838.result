@@ -1,0 +1,42 @@
+CREATE TABLE t (c SET('a','b') KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t SET c=1;
+ALTER TABLE t CHANGE IF EXISTS c c FLOAT(2,2);
+ERROR HY000: Got error 168 'Conversion Error: Could not convert string 'a' to FLOAT' from DuckDB
+SELECT * FROM t;
+c
+a
+SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 't' AND COLUMN_NAME = 'c';
+DATA_TYPE
+set
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, c INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 42);
+ALTER TABLE t MODIFY c BIGINT, ALGORITHM=INPLACE;
+SELECT run_in_duckdb('SELECT typeof(c) FROM test.t');
+run_in_duckdb('SELECT typeof(c) FROM test.t')
+typeof(c)	
+VARCHAR	
+[ Rows: 1]
+BIGINT
+
+
+INSERT INTO t VALUES (2, 2147483648);
+SELECT * FROM t ORDER BY id;
+id	c
+1	42
+2	2147483648
+ALTER TABLE t CHANGE c renamed DOUBLE, ALGORITHM=INPLACE;
+SELECT run_in_duckdb('SELECT typeof(renamed) FROM test.t LIMIT 1');
+run_in_duckdb('SELECT typeof(renamed) FROM test.t LIMIT 1')
+typeof(renamed)	
+VARCHAR	
+[ Rows: 1]
+DOUBLE
+
+
+SELECT * FROM t ORDER BY id;
+id	renamed
+1	42
+2	2147483648
+DROP TABLE t;

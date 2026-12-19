@@ -9,7 +9,8 @@ namespace myduck
 {
 
 bool mariadb_query_has_lexical_mismatch(std::string_view query,
-                                      bool backslash_escapes, bool ansi_quotes)
+                                      bool backslash_escapes, bool ansi_quotes,
+                                      bool reject_bitwise_xor)
 {
   bool non_ascii= false;
   for (unsigned char c : query)
@@ -42,7 +43,7 @@ bool mariadb_query_has_lexical_mismatch(std::string_view query,
   {
     unsigned char c= query[i];
     if (c == '#' || c == '$' || c == '\\' || c >= 0x80 ||
-        (c == '"' && !ansi_quotes))
+        (c == '"' && !ansi_quotes) || (c == '^' && reject_bitwise_xor))
       return true;
     if (c == '\'' || c == '"' || c == '`')
     {

@@ -230,7 +230,13 @@ static bool FullImage(const uint8_t *event, size_t size, unsigned type)
     if (extra < 2 || size_t(stop - p) < extra) throw std::runtime_error("CDC native: invalid row event header");
     p += extra;
   }
-  const size_t count = Packed(p, stop), bitmap = (count + 7) / 8;
+  const size_t count = Packed(p, stop);
+  // A present-column bitmap needs ceil(count/8) bytes per image, which can never
+  // exceed the bytes left in the event. Reject before computing the bitmap so an
+  // attacker-controlled count near 2^64 cannot overflow (count + 7) / 8 to 0 and
+  // walk the present-bitmap loop off the end of the buffer.
+  if (count > size_t(stop - p) * 8) throw std::runtime_error("CDC native: truncated row event");
+  const size_t bitmap = (count + 7) / 8;
   const bool update = type == 24 || type == 31;
   if (size_t(stop - p) < bitmap * (update ? 2 : 1)) throw std::runtime_error("CDC native: truncated row event");
   for (unsigned map = 0; map < (update ? 2U : 1U); ++map, p += bitmap)

@@ -1,0 +1,75 @@
+--source ../include/have_duckdb.inc
+
+#
+# MDEV-43212 DuckDB stores another date: INSERT of 0000-00-00, 2001-02-00
+# or 2001-00-05 into a DATE column stores 0001-01-01, 2001-01-31 or
+# 2000-12-05, with no warning
+#
+
+SET @b= @@global.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= DEFAULT;
+CREATE TABLE t1 (a INT PRIMARY KEY, b DATE) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, '0000-00-00'), (2, '2001-02-00');
+--let $d1= query_get_value(SELECT b FROM t1 WHERE a = 1, b, 1)
+--let $d2= query_get_value(SELECT b FROM t1 WHERE a = 2, b, 1)
+DROP TABLE t1;
+SET GLOBAL duckdb_dml_in_batch= @b;
+--let $ok= query_get_value(SELECT '$d1' = '0000-00-00' AND '$d2' = '2001-02-00' AS ok, ok, 1)
+if (!$ok)
+{
+--die A DuckDB table stores the DATEs 0000-00-00 and 2001-02-00 as $d1 and $d2, where the dates as given are right
+}
+
+--echo # Batch and non-batch DATE and DATETIME with zero and partial dates
+CREATE TABLE t1 (
+  a INT PRIMARY KEY,
+  d DATE,
+  dt DATETIME(6)
+) ENGINE=DuckDB;
+
+SET GLOBAL duckdb_dml_in_batch= ON;
+INSERT INTO t1 VALUES
+  (1, '0000-00-00', '0000-00-00 00:00:00.000000'),
+  (2, '2001-02-00', '2001-02-00 12:34:56.789012'),
+  (3, '2001-00-05', '2001-00-05 23:59:59.999999'),
+  (4, '0001-01-01', '0001-01-01 00:00:00.000000'),
+  (5, '2001-01-31', '2001-01-31 12:34:56.789012'),
+  (6, '2000-12-05', '2000-12-05 23:59:59.999999');
+
+SET GLOBAL duckdb_dml_in_batch= OFF;
+INSERT INTO t1 VALUES
+  (7, '0000-00-00', '0000-00-00 00:00:00.000000'),
+  (8, '2001-02-00', '2001-02-00 12:34:56.789012'),
+  (9, '2001-00-05', '2001-00-05 23:59:59.999999');
+
+SELECT a, d, dt FROM t1 ORDER BY a;
+
+--echo # Row-based UPDATE and DELETE (via trigger) with zero and partial date PK
+CREATE TABLE t2 (
+  d DATE PRIMARY KEY,
+  dt DATETIME(6),
+  v INT
+) ENGINE=DuckDB;
+CREATE TRIGGER tr_u BEFORE UPDATE ON t2 FOR EACH ROW SET @tr= 1;
+CREATE TRIGGER tr_d BEFORE DELETE ON t2 FOR EACH ROW SET @tr= 1;
+
+SET GLOBAL duckdb_dml_in_batch= ON;
+INSERT INTO t2 VALUES
+  ('0000-00-00', '0000-00-00 00:00:00.000000', 1),
+  ('2001-02-00', '2001-02-00 12:34:56.789012', 2),
+  ('2001-00-05', '2001-00-05 23:59:59.999999', 3);
+UPDATE t2 SET dt = '2001-00-05 01:02:03.000004', v = 10 WHERE v = 1;
+DELETE FROM t2 WHERE v = 3;
+SELECT d, dt, v FROM t2 ORDER BY v;
+
+SET GLOBAL duckdb_dml_in_batch= OFF;
+INSERT INTO t2 VALUES
+  ('2001-00-05', '2001-00-05 23:59:59.999999', 30);
+UPDATE t2 SET dt = '0000-00-00 00:00:00.000000', v = 20 WHERE v = 2;
+DELETE FROM t2 WHERE v = 10;
+SELECT d, dt, v FROM t2 ORDER BY v;
+
+DROP TABLE t1, t2;
+SET GLOBAL duckdb_dml_in_batch= @b;
+
+--source ../include/cleanup_duckdb.inc

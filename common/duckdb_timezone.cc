@@ -22,6 +22,7 @@
 #include "sql_class.h"
 #include "tztime.h"
 #include "my_time.h"
+#include "sql_time.h"
 #include "log.h"
 
 #include "duckdb_timezone.h"
@@ -266,6 +267,112 @@ void store_epoch_us(THD *thd, Field *field, long long epoch_us)
     tm.time_type= MYSQL_TIMESTAMP_DATE;
   }
   field->store_time(&tm);
+}
+
+static bool is_valid_calendar_date(const MYSQL_TIME &tm)
+{
+  if (tm.year < 1 || tm.year > 9999 || tm.month < 1 || tm.month > 12 ||
+      tm.day < 1)
+    return false;
+  uint max_day= days_in_month[tm.month - 1];
+  if (tm.month == 2 && calc_days_in_year(tm.year) == 366)
+    max_day= 29;
+  return tm.day <= max_day;
+}
+
+static long encode_date_days(const MYSQL_TIME &tm)
+{
+  if (is_valid_calendar_date(tm))
+    return calc_daynr(tm.year, tm.month, tm.day) - days_at_timestart;
+  long packed=
+      ((long) tm.year << 9) | ((long) tm.month << 5) | (long) tm.day;
+  return -days_at_timestart - packed;
+}
+
+static bool decode_date_days(long days, MYSQL_TIME *tm)
+{
+  if (days <= -days_at_timestart)
+  {
+    long packed= -days_at_timestart - days;
+    tm->day= (uint) (packed & 31);
+    tm->month= (uint) ((packed >> 5) & 15);
+    tm->year= (uint) (packed >> 9);
+    return false;
+  }
+  return get_date_from_daynr(days + days_at_timestart, &tm->year, &tm->month,
+                             &tm->day);
+}
+
+static void store_decoded_time(THD *thd, Field *field, MYSQL_TIME *tm)
+{
+  if (!thd)
+  {
+    field->store_time(tm);
+    return;
+  }
+  sql_mode_t saved_mode= thd->variables.sql_mode;
+  thd->variables.sql_mode=
+      (saved_mode & ~(MODE_NO_ZERO_DATE | MODE_NO_ZERO_IN_DATE)) |
+      MODE_INVALID_DATES;
+  field->store_time(tm);
+  thd->variables.sql_mode= saved_mode;
+}
+
+long get_date_days(const Field *field)
+{
+  MYSQL_TIME tm;
+  const_cast<Field *>(field)->get_date(&tm, date_mode_t(0));
+  return encode_date_days(tm);
+}
+
+long long get_datetime_micros(const Field *field)
+{
+  MYSQL_TIME tm;
+  const_cast<Field *>(field)->get_date(&tm, date_mode_t(0));
+  long days= encode_date_days(tm);
+  long long secs= (long long) days * 86400LL + tm.hour * 3600LL +
+                  tm.minute * 60LL + tm.second;
+  return secs * 1000000LL + tm.second_part;
+}
+
+void store_date_days(THD *thd, Field *field, long days)
+{
+  MYSQL_TIME tm;
+  set_zero_time(&tm, (field->type() == MYSQL_TYPE_DATETIME ||
+                      field->type() == MYSQL_TYPE_DATETIME2)
+                         ? MYSQL_TIMESTAMP_DATETIME
+                         : MYSQL_TIMESTAMP_DATE);
+  decode_date_days(days, &tm);
+  store_decoded_time(thd, field, &tm);
+}
+
+void store_datetime_micros(THD *thd, Field *field, long long micros)
+{
+  constexpr long long usecs_per_day= 86400LL * 1000000LL;
+  long long days= micros / usecs_per_day;
+  long long rem= micros % usecs_per_day;
+  if (rem < 0)
+  {
+    days--;
+    rem+= usecs_per_day;
+  }
+  MYSQL_TIME tm;
+  set_zero_time(&tm, MYSQL_TIMESTAMP_DATETIME);
+  if (!decode_date_days((long) days, &tm))
+  {
+    ulong secs= (ulong) (rem / 1000000LL);
+    tm.hour= secs / 3600U;
+    tm.minute= (secs % 3600U) / 60U;
+    tm.second= secs % 60U;
+    tm.second_part= (ulong) (rem % 1000000LL);
+  }
+  if (field->type() == MYSQL_TYPE_DATE || field->type() == MYSQL_TYPE_NEWDATE)
+  {
+    tm.hour= tm.minute= tm.second= 0;
+    tm.second_part= 0;
+    tm.time_type= MYSQL_TIMESTAMP_DATE;
+  }
+  store_decoded_time(thd, field, &tm);
 }
 
 } // namespace myduck

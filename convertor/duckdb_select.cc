@@ -203,6 +203,18 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
     }
     case MYSQL_TYPE_DATE:
     case MYSQL_TYPE_NEWDATE: {
+      if (value.type().id() == duckdb::LogicalTypeId::DATE)
+      {
+        myduck::store_date_days(
+            thd, field, value.GetValueUnsafe<duckdb::date_t>().days);
+        break;
+      }
+      if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP)
+      {
+        myduck::store_datetime_micros(
+            thd, field, value.GetValueUnsafe<duckdb::timestamp_t>().value);
+        break;
+      }
       if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ)
       {
         myduck::store_epoch_us(
@@ -223,6 +235,18 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
     }
     case MYSQL_TYPE_DATETIME:
     case MYSQL_TYPE_DATETIME2: {
+      if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP)
+      {
+        myduck::store_datetime_micros(
+            thd, field, value.GetValueUnsafe<duckdb::timestamp_t>().value);
+        break;
+      }
+      if (value.type().id() == duckdb::LogicalTypeId::DATE)
+      {
+        myduck::store_date_days(
+            thd, field, value.GetValueUnsafe<duckdb::date_t>().days);
+        break;
+      }
       if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ)
       {
         myduck::store_epoch_us(
