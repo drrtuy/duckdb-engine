@@ -1,6 +1,7 @@
 /build/
 /build-sdk/
 /build-package/
+/build-variants/
 /compile_commands.json
 /.cache/
 /.claude/
