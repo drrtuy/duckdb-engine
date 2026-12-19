@@ -60,12 +60,20 @@ compaction. The optional daemon is built and released from a separate repository
 
 The installed SDK contains `include/duckdb-engine/duckdb_plugin_api.h` and a
 relocatable `duckdb-engine` CMake package exporting `duckdb-engine::sdk`,
-`DUCKDB_ENGINE_PLUGIN_VERSION` and `DUCKDB_ENGINE_SERVER_VERSION`. The current
-release is `2.0.1-2`, with ABI 9 (`;duckdb-api=9`). The `cdc-apply-speed` branch raises
-the ABI to 10 (`;duckdb-api=10`, adding `stage_report`), so it needs a new release
-version before it ships; both plugin descriptors remain STABLE. Consumers must match the full plugin release, server SDK and ABI, and
+`DUCKDB_ENGINE_PLUGIN_VERSION` and `DUCKDB_ENGINE_SERVER_VERSION`. This release is
+`2.0.1-3`, with plugin API 10 (`;duckdb-api=10`), which adds `stage_report` to the
+plugin `info` structure. The previous release, `2.0.1-2`, carried `;duckdb-api=9`, and
+no `2.0.1-2` release or tag was published. Both plugin descriptors remain STABLE. Consumers must match the full plugin release, server SDK and ABI, and
 validate metadata before reading the extended plugin `info` structure. The
 `duckdb_engine_api_v1` name is historical, not ABI version 1.
+
+Upgrade note for 2.0.1-3: the plugin API moved from 9 to 10 and the engine compares
+the full string `2.0.1-3;duckdb-api=10` of an installed `DUCKDB_CDC` plugin. Next to
+a CDC plugin built for 2.0.1-2 or an older engine it does not load: it logs
+`DuckDB: incompatible CDC plugin API; install matching engine and CDC packages` and
+the engine plugin fails to initialize. Install the engine, the SDK it ships and the CDC
+plugin from the same release and the same MariaDB server version, and upgrade them
+together.
 
 The SDK's `duckdb_apply_release_version(target)` packaging adapter is called after
 `MARIADB_ADD_PLUGIN` in the consumer's MariaDB SDK project. The consumer supplies
