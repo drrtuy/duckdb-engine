@@ -25,6 +25,7 @@
 #include <my_global.h>
 #include <mysql/plugin.h>
 #include <mysql/plugin_function.h>
+#include <mysql/service_kill_statement.h>
 #include "bridge/bridge.h"
 #include "duckdb_manager.h"
 
@@ -47,6 +48,12 @@
 #include "ha_duckdb_pushdown.h"
 #include "ha_duckdb_quack.h"
 #include "duckdb_plugin_api.h"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 
 extern duckdb_engine_api_v1 duckdb_engine_api;
 int duckdb_plugin_api_init();
@@ -366,6 +373,13 @@ static handler *duckdb_create_handler(handlerton *hton, TABLE_SHARE *table,
   return new (mem_root) ha_duckdb(hton, table);
 }
 
+struct ha_duckdb::NativeScan
+{
+  duckdb::shared_ptr<duckdb::DataTable> storage;
+  duckdb::TableScanState cursor;
+  std::vector<Field *> fields;
+};
+
 ha_duckdb::ha_duckdb(handlerton *hton, TABLE_SHARE *table_arg)
     : handler(hton, table_arg)
 {
@@ -390,6 +404,7 @@ int ha_duckdb::open(const char *, int, uint)
 int ha_duckdb::close(void)
 {
   DBUG_ENTER("ha_duckdb::close");
+  rnd_end();
   DBUG_RETURN(0);
 }
 
@@ -895,6 +910,7 @@ int ha_duckdb::index_last(uchar *)
 int ha_duckdb::rnd_init(bool)
 {
   DBUG_ENTER("ha_duckdb::rnd_init");
+  rnd_end();
   THD *thd= ha_thd();
   std::string schema_name;
   std::string table_name;
@@ -907,6 +923,10 @@ int ha_duckdb::rnd_init(bool)
   else
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
 
+  int ret= duckdb_register_trx(thd);
+  if (ret)
+    DBUG_RETURN(ret);
+
   auto *ctx= get_duckdb_context(thd);
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
@@ -916,17 +936,46 @@ int ha_duckdb::rnd_init(bool)
     DBUG_RETURN(HA_DUCKDB_APPEND_ERROR);
   }
 
-  std::string query= "SELECT * FROM " + quote_duckdb_identifier(schema_name) +
-                     "." + quote_duckdb_identifier(table_name);
-  query_result= myduck::duckdb_query(ctx->get_connection(), query);
-  if (query_result->HasError())
+  try
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR, query_result->GetError().c_str(), "DuckDB");
+    auto &context= *ctx->get_connection().context;
+    context.RunFunctionInTransaction([&]() {
+      auto &entry= duckdb::Catalog::GetEntry<duckdb::TableCatalogEntry>(
+          context, duckdb::QualifiedName(duckdb::Identifier::InvalidCatalog(),
+                                         duckdb::Identifier(schema_name),
+                                         duckdb::Identifier(table_name)));
+      auto scan= std::make_unique<NativeScan>();
+      scan->storage= entry.GetStorage().shared_from_this();
+      auto &transaction= duckdb::DuckTransaction::Get(
+          context, scan->storage->GetAttached());
+      scan->cursor.checkpoint_lock=
+          transaction.SharedLockTable(*scan->storage->GetDataTableInfo());
+      duckdb::vector<duckdb::StorageIndex> columns;
+      duckdb::vector<duckdb::LogicalType> types;
+      for (Field **field= table->field; *field; ++field)
+      {
+        if ((*field)->invisible >= INVISIBLE_SYSTEM)
+          continue;
+        auto &column= entry.GetColumn(duckdb::Identifier(std::string(
+            (*field)->field_name.str, (*field)->field_name.length)));
+        columns.emplace_back(column.StorageOid());
+        types.push_back(column.Type());
+        scan->fields.push_back(*field);
+      }
+      auto chunk= std::make_unique<duckdb::DataChunk>();
+      chunk->Initialize(context, types);
+      scan->storage->InitializeScan(context, transaction, scan->cursor, columns);
+      current_chunk= std::move(chunk);
+      scan_state= std::move(scan);
+    });
+  }
+  catch (std::exception &e)
+  {
+    rnd_end();
+    report_duckdb_error(thd, duckdb::ErrorData(e).Message());
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
-
-  current_chunk.reset();
-  current_row_index= 0;
+  ctx->warn_select_fallback(thd);
 
   for (auto *field= table->field; *field; ++field)
     bitmap_set_bit(table->write_set, (*field)->field_index);
@@ -937,8 +986,9 @@ int ha_duckdb::rnd_init(bool)
 int ha_duckdb::rnd_end()
 {
   DBUG_ENTER("ha_duckdb::rnd_end");
-  query_result.reset();
   current_chunk.reset();
+  scan_state.reset();
+  current_row_index= 0;
   DBUG_RETURN(0);
 }
 
@@ -947,35 +997,47 @@ int ha_duckdb::rnd_next(uchar *buf)
   DBUG_ENTER("ha_duckdb::rnd_next");
   THD *thd= ha_thd();
 
-  if (!query_result)
+  if (!scan_state)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+
+  if (thd_killed(thd))
+  {
+    rnd_end();
+    report_duckdb_error(thd, "Query interrupted");
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
 
   memset(buf, 0, table->s->reclength);
 
   /* fetch new chunk when current chunk is empty */
-  if (!current_chunk || current_row_index >= current_chunk->size())
+  if (current_row_index >= current_chunk->size())
   {
-    current_chunk.reset();
-    current_chunk= query_result->Fetch();
-
-    if (!current_chunk)
+    try
     {
-      if (query_result->HasError())
-      {
-        my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR,
-                 query_result->GetError().c_str(), "DuckDB");
-        DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
-      }
-      DBUG_RETURN(HA_ERR_END_OF_FILE);
+      auto &context= *get_duckdb_context(thd)->get_connection().context;
+      context.RunFunctionInTransaction([&]() {
+        current_chunk->Reset();
+        auto &transaction= duckdb::DuckTransaction::Get(
+            context, scan_state->storage->GetAttached());
+        scan_state->storage->Scan(transaction, *current_chunk, scan_state->cursor);
+      });
+    }
+    catch (std::exception &e)
+    {
+      rnd_end();
+      report_duckdb_error(thd, duckdb::ErrorData(e).Message());
+      DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
     }
     current_row_index= 0;
+    if (current_chunk->size() == 0)
+      DBUG_RETURN(HA_ERR_END_OF_FILE);
   }
 
   /* store the fields of a tuple */
   for (size_t col_idx= 0; col_idx < current_chunk->ColumnCount(); ++col_idx)
   {
     duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
-    Field *field= table->field[col_idx];
+    Field *field= scan_state->fields[col_idx];
     store_duckdb_field_in_mysql_format(field, value, thd);
   }
 

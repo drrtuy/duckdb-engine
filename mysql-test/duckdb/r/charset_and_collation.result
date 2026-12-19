@@ -154,6 +154,8 @@ SET NAMES 'latin1' COLLATE 'latin1_general_ci';
 SELECT 'a'='á' AS ai, 'a'='A' AS ci, 'A'='á' AS ai_ci FROM t_duckdb;
 ai	ci	ai_ci
 0	1	0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT 'a'='á' AS ai, 'a'='A' AS ci, 'A'='á' AS ai_ci FROM t_innodb;
 ai	ci	ai_ci
 0	1	0

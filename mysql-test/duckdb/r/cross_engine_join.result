@@ -148,11 +148,15 @@ SELECT d.id, i.hidden
 FROM t_duck d JOIN t_trailing_invisible i ON d.id=i.id;
 id	hidden
 1	10
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references invisible fields)
 SELECT d.id, i.hidden
 FROM t_duck AS d FORCE INDEX(PRIMARY)
 JOIN t_trailing_invisible i ON d.id=i.id;
 id	hidden
 1	10
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references invisible fields)
 
 # (11) Non-trailing invisible column uses MariaDB fallback
 
@@ -166,6 +170,8 @@ SELECT d.id, i.val
 FROM t_duck d JOIN t_nontrailing_invisible i ON d.id=i.id;
 id	val
 1	100
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 
 # (12) Explicit FOR SYSTEM_TIME uses MariaDB fallback
 
@@ -180,10 +186,14 @@ SELECT ROW_NUMBER() OVER (PARTITION BY i.hidden)
 FROM t_duck d JOIN t_trailing_invisible i ON d.id=i.id;
 ROW_NUMBER() OVER (PARTITION BY i.hidden)
 1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references invisible fields)
 SELECT ROW_NUMBER() OVER (ORDER BY i.hidden)
 FROM t_duck d JOIN t_trailing_invisible i ON d.id=i.id;
 ROW_NUMBER() OVER (ORDER BY i.hidden)
 1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references invisible fields)
 
 # Cleanup
 

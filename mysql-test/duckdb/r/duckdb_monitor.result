@@ -43,6 +43,8 @@ SHOW STATUS LIKE 'Duckdb_rows_insert';
 Variable_name	Value
 Duckdb_rows_insert	10
 INSERT INTO t1 SELECT * FROM t2;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
 SHOW STATUS LIKE 'Duckdb_rows_insert';
 Variable_name	Value
 Duckdb_rows_insert	15
