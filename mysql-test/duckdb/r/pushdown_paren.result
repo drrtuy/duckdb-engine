@@ -37,12 +37,16 @@ g	total
 1	30.00
 2	5.00
 3	7.50
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references a view)
 NOT FOUND /DuckDB query: .*v_cols/ in mysqld.1.err
 (SELECT g, total FROM v_cols WHERE g < 3) UNION ALL (SELECT 4, 7.50) ORDER BY 1, 2;
 g	total
 1	30.00
 2	5.00
 4	7.50
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references a view)
 NOT FOUND /DuckDB query: .*v_cols/ in mysqld.1.err
 #
 # A parenthesized query that is not a SELECT is not pushed down

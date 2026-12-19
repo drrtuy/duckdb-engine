@@ -72,6 +72,8 @@ All engine code is in the `myduck` namespace (except `ha_duckdb` which is in glo
 
 - **`ha_duckdb`** (`ha_duckdb.cc/h`) — MariaDB `handler` subclass. Entry point for all storage engine operations (open, close, read, write, DDL). Implements row-at-a-time interface for MariaDB, translating to DuckDB batch operations.
 
+Handler fallback in `ha_duckdb.cc` uses `DataTable::InitializeScan()` / `DataTable::Scan()` with an independent `NativeScan` per handler, not a materialized `SELECT *` result or a SQL result stream. `rnd_init()` registers the THD transaction before opening the cursor; the cursor retains the storage and shared checkpoint lock. `rnd_end()` / `close()` release it. Memory includes the current chunk's variable-width payload and storage pins, so this is not a fixed byte limit or a guarantee against all OOMs. SELECT/source fallback emits one warning per query ID on actual `rnd_init()`, using reasons recorded by the pushdown factories. `warn_select_fallback()` in `runtime/duckdb_context.cc` temporarily disables warning escalation only for that diagnostic, so strict INSERT ... SELECT does not fail because of the warning. Regression coverage is in `streaming_select.test`.
+
 - **`DuckdbManager`** (`duckdb_manager.cc/h`) — Singleton owning the `duckdb::DuckDB` instance. Created once at plugin init, creates connections for each thread. Database file stored as `duckdb.db` in MariaDB data directory.
 
 - **`DuckdbThdContext`** (`duckdb_context.cc/h`) — Per-thread context holding a `duckdb::Connection`, transaction state, and appenders. Attached to MariaDB's THD. Manages BEGIN/COMMIT/ROLLBACK lifecycle and session variable propagation (timezone, optimizer flags, collation).

@@ -4,21 +4,33 @@ SELECT REPEAT('a',5) AS $$ FROM lexical_guard_phase1 # $$ WHERE 0 UNION ALL SELE
 ;
 $$
 aaaaa
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id FROM lexical_guard_phase1 UNION ALL SELECT id FROM lexical_guard_phase1 # ignored
 ;
 id
 1
 1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT 10--1 AS value FROM lexical_guard_phase1;
 value
 11
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT 10 /* outer /* inner */ + 1 AS value FROM lexical_guard_phase1;
 value
 11
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id FROM lexical_guard_phase1 /*! WHERE v = 'missing' */;
 id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id FROM lexical_guard_phase1 /*M! WHERE v = 'missing' */;
 id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id FROM lexical_guard_phase1 /*!999999 WHERE v = 'missing' */;
 id
 1
@@ -37,6 +49,8 @@ café
 SELECT id AS café FROM lexical_guard_phase1;
 café
 1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id -- ignored 'quoted' # $$
 FROM lexical_guard_phase1;
 id
@@ -44,6 +58,8 @@ id
 CREATE TABLE lexical_guard_dest (id INT) ENGINE=InnoDB;
 INSERT INTO lexical_guard_dest SELECT id FROM lexical_guard_phase1 # ignored $$
 ;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT * FROM lexical_guard_dest;
 id
 1
@@ -64,11 +80,17 @@ SELECT REPEAT('a',5) AS $$ FROM lexical_guard_phase1 # $$ WHERE 0 UNION ALL SELE
 ;
 $$
 aaaaa
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT 10--1 AS value FROM lexical_guard_phase1;
 value
 11
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id FROM lexical_guard_phase1 /*! WHERE v = 'missing' */;
 id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id AS `quoted#$$` FROM lexical_guard_phase1;
 quoted#$$
 1
@@ -77,6 +99,8 @@ SELECT REPEAT('a',5) AS $$ FROM lexical_guard_phase1 # $$ WHERE 0 UNION ALL SELE
 ;
 $$
 aaaaa
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id AS "quoted#$$" FROM lexical_guard_phase1;
 quoted#$$
 1
@@ -85,8 +109,12 @@ SELECT REPEAT('a',5) AS $$ FROM lexical_guard_phase1 # $$ WHERE 0 UNION ALL SELE
 ;
 $$
 aaaaa
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id FROM lexical_guard_phase1 /*M! WHERE v = 'missing' */;
 id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT id AS "quoted#$$" FROM lexical_guard_phase1;
 quoted#$$
 1
@@ -94,6 +122,8 @@ SET NAMES latin1;
 SELECT HEX(CONVERT('é' USING utf8mb4)) AS converted FROM lexical_guard_phase1;
 converted
 C383C2A9
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SET NAMES utf8mb4;
 DROP TABLE lexical_guard_dest;
 DROP TABLE lexical_guard_phase1;

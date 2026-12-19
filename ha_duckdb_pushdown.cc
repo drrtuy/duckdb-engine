@@ -348,6 +348,12 @@ static bool has_unsupported_insert_select_clauses(THD *thd)
          (thd->lex->duplicates == DUP_UPDATE || thd->lex->has_returning());
 }
 
+static select_handler *reject_select_pushdown(THD *thd, const char *reason)
+{
+  myduck::get_thd_context(thd)->record_select_pushdown_rejection(thd, reason);
+  return nullptr;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -358,31 +364,40 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       thd->lex->sql_command != SQLCOM_INSERT_SELECT)
     return nullptr;
 
-  if (!sel_lex || has_duckdb_insert_target(thd) ||
-      has_unsupported_insert_select_clauses(thd) ||
-      query_has_explicit_system_time(thd) ||
-      query_has_views(thd) ||
-      query_references_invisible_fields(thd))
-    return nullptr;
+  if (!sel_lex)
+    return reject_select_pushdown(thd, "SELECT query block is unavailable");
+  if (has_duckdb_insert_target(thd))
+    return reject_select_pushdown(
+        thd, "INSERT ... SELECT target is not eligible for pushdown");
+  if (has_unsupported_insert_select_clauses(thd))
+    return reject_select_pushdown(
+        thd, "INSERT ... SELECT clauses are not supported for pushdown");
+  if (query_has_explicit_system_time(thd))
+    return reject_select_pushdown(thd, "explicit system-time clause");
+  if (query_has_views(thd))
+    return reject_select_pushdown(thd, "query references a view");
+  if (query_references_invisible_fields(thd))
+    return reject_select_pushdown(thd, "query references invisible fields");
 
   std::string query;
   if (!extract_source_query(thd, query))
-    return nullptr;
+    return reject_select_pushdown(
+        thd, "query source is not eligible for pushdown");
 
   std::vector<std::string> external_tables;
   bool has_duckdb_table= false;
 
   if (!can_pushdown_to_duckdb(sel_lex, external_tables, has_duckdb_table,
                               !myduck::get_thd_cross_engine_ryow(thd)))
-    return nullptr;
+    return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
   /* At least one DuckDB table must participate */
   if (!has_duckdb_table)
-    return nullptr;
+    return reject_select_pushdown(thd, "no participating DuckDB table");
 
   /* Do not push down queries with side-effects (e.g. user variables) */
   if (sel_lex->uncacheable & UNCACHEABLE_SIDEEFFECT)
-    return nullptr;
+    return reject_select_pushdown(thd, "user variables or side effects");
 
   auto *handler=
       new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
@@ -400,24 +415,32 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
 
 select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
 {
-  if ((thd->lex->sql_command != SQLCOM_SELECT &&
-       thd->lex->sql_command != SQLCOM_INSERT_SELECT) ||
-      has_duckdb_insert_target(thd) ||
-      has_unsupported_insert_select_clauses(thd) ||
-      query_has_explicit_system_time(thd) ||
-      query_has_views(thd) ||
-      query_references_invisible_fields(thd))
+  if (thd->lex->sql_command != SQLCOM_SELECT &&
+      thd->lex->sql_command != SQLCOM_INSERT_SELECT)
     return nullptr;
+  if (has_duckdb_insert_target(thd))
+    return reject_select_pushdown(
+        thd, "INSERT ... SELECT target is not eligible for pushdown");
+  if (has_unsupported_insert_select_clauses(thd))
+    return reject_select_pushdown(
+        thd, "INSERT ... SELECT clauses are not supported for pushdown");
+  if (query_has_explicit_system_time(thd))
+    return reject_select_pushdown(thd, "explicit system-time clause");
+  if (query_has_views(thd))
+    return reject_select_pushdown(thd, "query references a view");
+  if (query_references_invisible_fields(thd))
+    return reject_select_pushdown(thd, "query references invisible fields");
 
   if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
-    return nullptr;
+    return reject_select_pushdown(thd, "query unit is being prepared");
 
   if (!sel_unit)
-    return nullptr;
+    return reject_select_pushdown(thd, "query unit is unavailable");
 
   std::string query;
   if (!extract_source_query(thd, query))
-    return nullptr;
+    return reject_select_pushdown(
+        thd, "query source is not eligible for pushdown");
 
   std::vector<std::string> external_tables;
   bool has_duckdb_table= false;
@@ -425,10 +448,10 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
   if (!can_pushdown_unit_to_duckdb(
           sel_unit, external_tables, has_duckdb_table,
           !myduck::get_thd_cross_engine_ryow(thd)))
-    return nullptr;
+    return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
   if (!has_duckdb_table)
-    return nullptr;
+    return reject_select_pushdown(thd, "no participating DuckDB table");
 
   auto *handler=
       new ha_duckdb_select_handler(thd, sel_unit, std::move(query));

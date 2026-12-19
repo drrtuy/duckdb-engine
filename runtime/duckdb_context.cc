@@ -74,6 +74,42 @@ DuckdbThdContext *get_thd_context(THD *thd)
   return ctx;
 }
 
+void DuckdbThdContext::record_select_pushdown_rejection(THD *thd,
+                                                       const char *reason)
+{
+  if (thd->lex->sql_command != SQLCOM_SELECT &&
+      thd->lex->sql_command != SQLCOM_INSERT_SELECT)
+    return;
+
+  if (m_select_rejection_query_id != thd->query_id ||
+      m_select_rejection_reason.empty())
+  {
+    m_select_rejection_query_id= thd->query_id;
+    m_select_rejection_reason= reason;
+  }
+}
+
+void DuckdbThdContext::warn_select_fallback(THD *thd)
+{
+  if ((thd->lex->sql_command != SQLCOM_SELECT &&
+       thd->lex->sql_command != SQLCOM_INSERT_SELECT) ||
+      (m_select_fallback_warned &&
+       m_select_fallback_warning_query_id == thd->query_id))
+    return;
+
+  m_select_fallback_warned= true;
+  m_select_fallback_warning_query_id= thd->query_id;
+  const char *reason=
+      m_select_rejection_query_id == thd->query_id &&
+              !m_select_rejection_reason.empty()
+          ? m_select_rejection_reason.c_str()
+          : "query was not selected for pushdown";
+  Abort_on_warning_instant_set warning_scope(thd, false);
+  push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                      "DuckDB: falling back to MariaDB row-by-row execution "
+                      "(%s)", reason);
+}
+
 void DuckdbThdContext::begin_interruptible(duckdb::Connection *con)
 {
   std::lock_guard<std::mutex> guard(m_interrupt_mutex);

@@ -32,6 +32,8 @@ WITH selected_rows AS (
 SELECT id, value FROM source_table WHERE id > 1500
 )
 SELECT id, value FROM selected_rows;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 SELECT COUNT(*), MIN(id), MAX(id) FROM target_table;
 COUNT(*)	MIN(id)	MAX(id)
 1500	1501	3000
@@ -48,6 +50,8 @@ INSERT INTO target_table VALUES (1, 'old');
 INSERT INTO target_table (id, `select`)
 SELECT id, value FROM source_table WHERE id <= 2
 ON DUPLICATE KEY UPDATE `select`= CONCAT('updated-', source_table.value);
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
 SELECT * FROM target_table ORDER BY id;
 id	select
 1	updated-value-1
@@ -61,4 +65,112 @@ RETURNING id, `select`;
 id	select
 3	value-3
 4	value-4
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+SET @floor= 0;
+SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor;
+COUNT(*)	SUM(id)
+3000	4501500
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT id FROM source_table WHERE id > @floor LIMIT 1;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT COUNT(*) FROM source_table;
+COUNT(*)
+3000
+SHOW WARNINGS;
+Level	Code	Message
+CREATE TABLE join_table (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO join_table VALUES (1),(2),(3);
+SET @saved_join_cache_level= @@join_cache_level;
+SET join_cache_level= 0;
+SELECT COUNT(*), SUM(a.id + b.id)
+FROM join_table a JOIN join_table b ON b.id > @floor
+WHERE a.id > @floor;
+COUNT(*)	SUM(a.id + b.id)
+9	36
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET join_cache_level= @saved_join_cache_level;
+START TRANSACTION;
+INSERT INTO join_table VALUES (4);
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+COUNT(*)	SUM(id)
+4	10
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ROLLBACK;
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+COUNT(*)	SUM(id)
+3	6
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+START TRANSACTION;
+INSERT INTO join_table VALUES (4);
+INSERT INTO join_table SELECT id + 10 FROM join_table WHERE id > @floor;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+COUNT(*)	SUM(id)
+8	60
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ROLLBACK;
+CREATE TABLE copy_table (id INT PRIMARY KEY, value VARCHAR(32)) ENGINE=DuckDB;
+INSERT INTO copy_table SELECT id, value FROM source_table WHERE id > @floor;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+SELECT COUNT(*), SUM(id) FROM copy_table;
+COUNT(*)	SUM(id)
+3000	4501500
+SET @saved_binlog_format= @@session.binlog_format;
+SET SESSION binlog_format= ROW;
+UPDATE copy_table SET value= CONCAT('new-', id) WHERE id > @floor;
+SELECT COUNT(*), SUM(value = CONCAT('new-', id)) FROM copy_table WHERE id > @floor;
+COUNT(*)	SUM(value = CONCAT('new-', id))
+3000	3000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+DELETE FROM copy_table WHERE id > @floor;
+SELECT COUNT(*) FROM copy_table WHERE id > @floor;
+COUNT(*)
+0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET SESSION binlog_format= @saved_binlog_format;
+CREATE TABLE bulk_source (id INT PRIMARY KEY, payload TEXT) ENGINE=DuckDB;
+SELECT run_in_duckdb('INSERT INTO duckdb_streaming_select.bulk_source SELECT i, REPEAT(md5(i::VARCHAR),32) FROM range(210000) s(i)');
+SELECT COUNT(*), SUM(OCTET_LENGTH(payload)) FROM bulk_source WHERE id >= @floor;
+COUNT(*)	SUM(OCTET_LENGTH(payload))
+210000	215040000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT OCTET_LENGTH(payload) FROM bulk_source WHERE id >= @floor LIMIT 1;
+OCTET_LENGTH(payload)
+1024
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET STATEMENT max_statement_time=0.01 FOR
+SELECT SUM(SLEEP(0.001)) FROM source_table WHERE id > @floor;
+ERROR 70100: Query was interrupted: execution time limit 0.01 sec exceeded
+SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor;
+COUNT(*)	SUM(id)
+3000	4501500
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
 DROP DATABASE duckdb_streaming_select;

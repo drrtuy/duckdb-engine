@@ -62,6 +62,8 @@ UPDATE t_inno SET score=999 WHERE id=2;
 SELECT EXISTS (SELECT 1 FROM t_duck d JOIN t_inno i ON d.id = i.id WHERE i.score = 999) AS found;
 found
 1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query was not selected for pushdown)
 ROLLBACK;
 FLUSH TABLES;
 
