@@ -29,6 +29,8 @@ jobs:
           "$RUNNER_TEMP/plugin_api_test"
           c++ -std=c++17 runtime/dt_stage_name_test.cc -o "$RUNNER_TEMP/dt_stage_name_test"
           "$RUNNER_TEMP/dt_stage_name_test"
+          c++ -std=c++17 -I runtime runtime/dt_checkpointer_test.cc -o "$RUNNER_TEMP/dt_checkpointer_test"
+          "$RUNNER_TEMP/dt_checkpointer_test"
           python3 -B common/plugin_release_test.py
           printf '#include "duckdb_plugin_api.h"\n' | cc -std=c11 -Wall -Werror -I . -x c -fsyntax-only -
 
