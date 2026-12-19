@@ -271,8 +271,13 @@ void store_epoch_us(THD *thd, Field *field, long long epoch_us)
 
 static bool is_valid_calendar_date(const MYSQL_TIME &tm)
 {
-  return tm.year >= 1 && tm.year <= 9999 && tm.month >= 1 && tm.month <= 12 &&
-         tm.day >= 1 && tm.day <= calc_days_in_month(tm.year, tm.month);
+  if (tm.year < 1 || tm.year > 9999 || tm.month < 1 || tm.month > 12 ||
+      tm.day < 1)
+    return false;
+  uint max_day= days_in_month[tm.month - 1];
+  if (tm.month == 2 && calc_days_in_year(tm.year) == 366)
+    max_day= 29;
+  return tm.day <= max_day;
 }
 
 static long encode_date_days(const MYSQL_TIME &tm)
