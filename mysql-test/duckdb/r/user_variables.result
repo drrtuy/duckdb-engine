@@ -1,0 +1,314 @@
+SET NAMES utf8mb4 COLLATE utf8mb4_bin;
+CREATE TABLE user_variable_rows (
+id INT PRIMARY KEY,
+label VARCHAR(64),
+moment DATETIME
+) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO user_variable_rows VALUES
+(1, 'alpha', '2024-01-01 00:00:00'),
+(2, 'beta', '2024-01-02 00:00:00'),
+(3, 'gamma', '2024-01-03 00:00:00');
+SET @cut= 1;
+SELECT COUNT(*), SUM(id) FROM user_variable_rows WHERE id>@cut;
+COUNT(*)	SUM(id)
+2	5
+SHOW WARNINGS;
+Level	Code	Message
+SET @cut= 2;
+SELECT COUNT(*), SUM(id) FROM user_variable_rows WHERE id>@CUT;
+COUNT(*)	SUM(id)
+1	3
+SELECT @cut AS lower_case, @CUT AS upper_case, @'cUt' AS quoted_case
+FROM user_variable_rows WHERE id=1;
+lower_case	upper_case	quoted_case
+2	2	2
+SHOW WARNINGS;
+Level	Code	Message
+SET @'MiXéD'= 7;
+SELECT @'mixÉd' AS unicode_case, @'MiXéD' AS unicode_original
+FROM user_variable_rows WHERE id=1;
+unicode_case	unicode_original
+7	7
+SHOW WARNINGS;
+Level	Code	Message
+SET @'résumé'= 11, @resume= 12;
+SET @expected_accented= @'résumé', @expected_plain= @resume;
+SELECT @'résumé'=@expected_accented AS native_accented,
+@resume=@expected_plain AS native_plain
+FROM user_variable_rows WHERE id=1;
+native_accented	native_plain
+1	1
+SHOW WARNINGS;
+Level	Code	Message
+SET @integer= -9223372036854775808;
+SET @unsigned_integer= CAST(18446744073709551615 AS UNSIGNED);
+SET @real_number= 1.25E0;
+SET @decimal_number= 123456789012345678.1234567890;
+SELECT @integer AS signed_value, @unsigned_integer AS unsigned_value,
+@real_number AS real_value, @decimal_number AS decimal_value
+FROM user_variable_rows WHERE id=1;
+signed_value	unsigned_value	real_value	decimal_value
+-9223372036854775808	18446744073709551615	1.25	123456789012345678.12345678900000000000000000000000000000
+SHOW WARNINGS;
+Level	Code	Message
+SET @nil= NULL;
+SELECT @nil IS NULL AS null_value, @duckdb_unset_variable IS NULL AS missing_value
+FROM user_variable_rows WHERE id=1;
+null_value	missing_value
+1	1
+SHOW WARNINGS;
+Level	Code	Message
+SET @clean_moment= '2024-01-03 00:00:00';
+SELECT COUNT(*) FROM user_variable_rows WHERE moment<@clean_moment;
+COUNT(*)
+2
+SHOW WARNINGS;
+Level	Code	Message
+SET @invalid_moment= 'not-a-date';
+SELECT COUNT(*) FROM user_variable_rows WHERE moment<@invalid_moment;
+COUNT(*)
+0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warning	1292	Truncated incorrect datetime value: 'not-a-date'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warning	1292	Truncated incorrect datetime value: 'not-a-date'
+SET @invalid_moment= '2024-01-01 24:00:00';
+SELECT COUNT(*) FROM user_variable_rows WHERE moment<@invalid_moment;
+COUNT(*)
+0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warning	1292	Truncated incorrect datetime value: '2024-01-01 24:00:00'
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warning	1292	Truncated incorrect datetime value: '2024-01-01 24:00:00'
+SET @text= CONVERT(CONCAT(''' OR 1=1 -- ; /* */ # $$ ', CHAR(92), CHAR(0), ' end') USING utf8mb4) COLLATE utf8mb4_bin;
+SELECT HEX(@text) AS safe_value, @text=@text AS repeated_value
+FROM user_variable_rows WHERE id=1;
+safe_value	repeated_value
+27204F5220313D31202D2D203B202F2A202A2F2023202424205C0020656E64	1
+SELECT COUNT(*) FROM user_variable_rows WHERE label=@text;
+COUNT(*)
+0
+SHOW WARNINGS;
+Level	Code	Message
+SET @binary_value= X'00FF275C';
+SELECT HEX(@binary_value) AS binary_value FROM user_variable_rows WHERE id=1;
+binary_value
+00FF275C
+SHOW WARNINGS;
+Level	Code	Message
+SELECT COUNT(*) FROM user_variable_rows WHERE label=@binary_value;
+COUNT(*)
+0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET @'a.b'= 2;
+SET @'12'= 3;
+SET @'quoted name'= 4;
+SELECT @a.b AS dotted, @12 AS numbered, @`quoted name` AS quoted,
+@'quoted name' AS string_name
+FROM user_variable_rows WHERE id=1;
+dotted	numbered	quoted	string_name
+2	3	4	4
+SHOW WARNINGS;
+Level	Code	Message
+SET sql_mode= 'ANSI_QUOTES';
+SELECT @"quoted name" AS quoted FROM user_variable_rows WHERE id=1;
+quoted
+4
+SHOW WARNINGS;
+Level	Code	Message
+SET sql_mode= DEFAULT;
+SET @group_key= 1;
+SELECT COUNT(*) AS grouped_count FROM user_variable_rows GROUP BY @group_key;
+grouped_count
+3
+SELECT id FROM user_variable_rows ORDER BY @group_key, id;
+id
+1
+2
+3
+SHOW WARNINGS;
+Level	Code	Message
+SELECT id FROM user_variable_rows WHERE id=@cut
+UNION ALL
+SELECT id FROM user_variable_rows WHERE id=@cut+1
+ORDER BY id;
+id
+2
+3
+SHOW WARNINGS;
+Level	Code	Message
+CREATE TABLE user_variable_dest (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO user_variable_dest SELECT id FROM user_variable_rows WHERE id>@cut;
+SHOW WARNINGS;
+Level	Code	Message
+SELECT * FROM user_variable_dest;
+id
+3
+PREPARE variable_query FROM 'SELECT COUNT(*) AS n FROM user_variable_rows WHERE id>@cut';
+SET @cut= 1;
+EXECUTE variable_query;
+n
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET @cut= 2;
+EXECUTE variable_query;
+n
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+DEALLOCATE PREPARE variable_query;
+SET @assigned= 0;
+SELECT @assigned:=id AS assigned FROM user_variable_rows ORDER BY id;
+assigned
+1
+2
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT @assigned;
+@assigned
+3
+SELECT COUNT(*) FROM user_variable_rows WHERE id>@cut AND SLEEP(0)=0;
+COUNT(*)
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT COUNT(*) FROM user_variable_rows WHERE id>@cut AND BENCHMARK(1,1)=0;
+COUNT(*)
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT COUNT(*) AS native_function FROM user_variable_rows
+WHERE id>@cut AND LENGTH(run_in_duckdb('SELECT 1'))>0;
+native_function
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET @numeric_text= '1.5';
+SELECT @numeric_text+1 AS numeric_sum FROM user_variable_rows LIMIT 1;
+numeric_sum
+2.5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT id FROM user_variable_rows WHERE id>@numeric_text ORDER BY id;
+id
+2
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT SUM(@numeric_text), AVG(@numeric_text) FROM user_variable_rows;
+SUM(@numeric_text)	AVG(@numeric_text)
+4.5	1.5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT IF(@numeric_text,1,0) AS truth_value,
+COALESCE(@numeric_text,id) AS mixed_value
+FROM user_variable_rows LIMIT 1;
+truth_value	mixed_value
+1	1.5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT CASE WHEN @numeric_text THEN 1 ELSE 0 END AS case_truth
+FROM user_variable_rows LIMIT 1;
+case_truth
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT LOWER(@cut) AS numeric_lower, LENGTH(@cut) AS numeric_length
+FROM user_variable_rows LIMIT 1;
+numeric_lower	numeric_length
+2	1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+CREATE FUNCTION user_variable_side_effect() RETURNS INT DETERMINISTIC
+RETURN (@assigned:=@assigned+1);
+SET @assigned= 0;
+SELECT SUM(user_variable_side_effect()) FROM user_variable_rows WHERE id>@cut;
+SUM(user_variable_side_effect())
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT @assigned;
+@assigned
+1
+DROP FUNCTION user_variable_side_effect;
+SET @wide_decimal= 123456789012345678901234567890123456789.1;
+SELECT @wide_decimal AS wide_value FROM user_variable_rows LIMIT 1;
+wide_value
+123456789012345678901234567890123456789.1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET @different_collation= _utf8mb4'ALPHA' COLLATE utf8mb4_general_ci;
+SELECT id FROM user_variable_rows WHERE label=@different_collation;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET @bad_utf8= CAST(X'FF' AS CHAR CHARACTER SET utf8mb4);
+Warnings:
+Warning	1300	Invalid utf8mb4 character string: '\xFF'
+SELECT HEX(@bad_utf8) FROM user_variable_rows LIMIT 1;
+HEX(@bad_utf8)
+3F
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SET @unsigned_one= CAST(1 AS UNSIGNED), @signed_minus_two= -2;
+SELECT @unsigned_one+@signed_minus_two FROM user_variable_rows LIMIT 1;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '@`unsigned_one` + @`signed_minus_two`'
+SELECT COUNT(*) FROM user_variable_rows WHERE id>(@unsigned_one+@signed_minus_two);
+ERROR 22003: BIGINT UNSIGNED value is out of range in '@`unsigned_one` + @`signed_minus_two`'
+DROP TABLE user_variable_dest;
+DROP TABLE user_variable_rows;
+SET NAMES utf8mb4;

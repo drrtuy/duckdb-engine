@@ -99,22 +99,25 @@ MariaDB parse / resolution / authorization
   → hton->create_select / hton->create_unit
     → eligibility + lexical preflight in ha_duckdb_pushdown.cc
       → retain original SELECT/WITH text (or INSERT ... SELECT source tail)
-      → create ha_duckdb_select_handler
+      → for read-only @var candidates:
+           validate expressions and snapshot MariaDB values
+           parse once under mariadb into typed constants; restore base dialect
+           decline eligibility if the candidate cannot be represented safely
+      → create ha_duckdb_select_handler, retaining the AST if already parsed
         → init_scan():
            1. Register external tables and per-table WHERE fragments, if any
            2. Configure the per-THD connection under the base DuckDB dialect
            3. Open the interruptible window
-           4. Select the warmed mariadb dialect in process
-           5. ExtractStatements(source) once; require exactly one SELECT AST
-           6. Restore the base dialect, including on exceptions
-           7. Submit(move(AST)); bind / optimize / execute
+           4. If no AST was retained: parse the source once under mariadb,
+              require one SELECT AST, and restore base, including on exceptions
+           5. Submit(move(AST)); bind / optimize / execute
         → next_row(): Fetch() chunks, convert DuckDB Value → MariaDB Field
         → end_scan(): release stream, clear external registry and interrupt state
 ```
 
-`ha_duckdb_select_handler::init_scan()` calls `duckdb_stream_mariadb_query()` in `runtime/duckdb_query.cc`. That wrapper calls `parse_mariadb_statement()` in `runtime/mariadb_dialect.cc`; its `MariadbDialectScope` uses `CurrentDialectSetting::SetLocal/ResetLocal`, not SQL SET/RESET. The connection-level wrapper then calls `Connection::Submit(unique_ptr<SQLStatement>)` without rendering or reparsing the AST. The destructor also clears the registry and interrupt state if the MariaDB framework skips `end_scan()` after a metadata-send failure.
+`ha_duckdb_select_handler::init_scan()` calls `duckdb_stream_mariadb_query()` in `runtime/duckdb_query.cc`, passing any AST retained by the factory. The private `stream_mariadb_query()` helper in that file calls `parse_mariadb_statement()` (`runtime/mariadb_dialect.cc`) only when no AST was supplied, then calls `Connection::Submit(unique_ptr<SQLStatement>)` without rendering the AST. `MariadbDialectScope` in the parser helper uses `CurrentDialectSetting::SetLocal/ResetLocal`, not SQL SET/RESET, and restores the base dialect on success or failure. The handler destructor also clears the registry and interrupt state if the MariaDB framework skips `end_scan()` after a metadata-send failure.
 
-The fixed-profile dialect extends the base PEG grammar with `CONVERT`, REGEXP/RLIKE, parenthesized current-time forms, comma LIMIT, postfix ROLLUP, conditionless JOIN, and parsed-and-ignored SELECT/index hints. Its rules live in `runtime/mariadb_dialect_expression.cc` and `runtime/mariadb_dialect_select.cc`; no top-level text rewrites or identifier requoting remain in this path. Hint syntax acceptance does not imply enforcement of hints or STRAIGHT_JOIN ordering.
+The fixed-profile dialect extends the base PEG grammar with read-only `@var` references, `CONVERT`, REGEXP/RLIKE, parenthesized current-time forms, comma LIMIT, postfix ROLLUP, conditionless JOIN, and parsed-and-ignored SELECT/index hints. Its rules live in `runtime/mariadb_dialect_expression.cc` and `runtime/mariadb_dialect_select.cc`; no top-level text rewrites or identifier requoting remain in this path. Hint syntax acceptance does not imply enforcement of hints or STRAIGHT_JOIN ordering.
 
 An eligibility refusal returns `nullptr` from the factory and leaves execution to MariaDB. A later dialect parse, bind, or execution error is returned to the client: there is no retry with another SQL interpretation. "One parse" means one successful DuckDB parse of the forwarded top-level source; MariaDB parsing, generated internal SQL, and explicitly enabled debug reparse verification are separate.
 
@@ -149,23 +152,65 @@ Returning no select handler makes MariaDB use its regular execution path; that
 fallback can itself reject a mixed-engine plan if it requests an unsupported
 DuckDB handler operation.
 
-The single-SELECT factory additionally declines pushdown when MariaDB marks the
-top-level `SELECT_LEX` with `UNCACHEABLE_SIDEEFFECT`. MariaDB sets this flag for:
+Both factories call `prepare_user_variable_statement()` in
+`ha_duckdb_pushdown.cc`. MariaDB marks ordinary `@var` reads as well as genuine
+side effects with `UNCACHEABLE_SIDEEFFECT`; the helper distinguishes supported
+constant reads instead of clearing that flag. It rejects expression-form
+assignments through `LEX::set_var_list` and file-output statements through
+`LEX::exchange`. Candidates carrying the side-effect flag must contain fixed,
+query-constant `Item_func_get_user_var` reads and pass the conservative expression
+checks below. A flag with no supported reads is not permission to push down.
+Flagged system-variable reads (`@@...`), lock functions, `SLEEP()`,
+`BENCHMARK()`, and other unsupported side effects therefore remain on MariaDB's
+path. Variable-bearing candidates also refuse routines/UDFs. Unsupported source
+syntax, including output forms not represented by the dialect, can also make the
+variable-aware factory preparse decline eligibility.
 
-- reads and assignments of user variables (`@var`, `@var := expr`);
-- reads of session or global system variables (`@@session.var`, `@@global.var`);
-- `LAST_INSERT_ID()`, `BENCHMARK()`, `SLEEP()`, and `LOAD_FILE()`;
-- named-lock functions (`GET_LOCK()`, `IS_FREE_LOCK()`, `IS_USED_LOCK()`,
-  `RELEASE_LOCK()`, and `RELEASE_ALL_LOCKS()`);
-- `SELECT ... INTO OUTFILE`, `INTO DUMPFILE`, or `INTO` variables;
-- the `PROCEDURE` clause.
+`UNCACHEABLE_RAND` remains a separate flag: it is not by itself a blanket
+pushdown refusal for statements without user variables. A candidate using
+read-only variables must still pass the stricter expression validator. The
+whole-unit factory also declines at PREPARE time; variable-bearing statements
+in non-conventional statement arenas, including prepared execution, remain in
+handler fallback.
 
-`UNCACHEABLE_RAND` is a separate flag and does not by itself disable DuckDB
-pushdown. This eligibility check currently applies to the single-SELECT factory;
-the whole-unit `UNION`/`EXCEPT`/`INTERSECT` factory does not perform the same
-side-effect check. The whole-unit factory also declines at PREPARE time; this migration does not add new prepared-statement eligibility.
+#### Read-only user-variable snapshots
 
-Lexical preflight is `mariadb_query_has_lexical_mismatch()` (`runtime/mariadb_dialect.cc` with the THD/charset wrapper in `runtime/duckdb_query.cc`). It uses the actual ANSI_QUOTES/NO_BACKSLASH_ESCAPES flags without compiling per-mode grammars. Refusals include hash/dollar openers, executable/nested or boundary-mismatched comments, unsafe quote boundaries, malformed/NUL input, E-prefixed/charset-introduced literals, and unsupported encoding cases. Double-quoted code tokens require ANSI_QUOTES; eligible quoted UTF-8 text must remain byte-identical under DuckDB normalization. This is not another PEG parse. ASCII scanning is allocation-free; non-ASCII normalization uses an owned string. It does not correct remaining value-semantic differences such as boundary-preserving backslash escapes.
+`prepare_user_variable_statement()` inspects resolved items in SELECT clauses,
+predicates, grouping, ordering and join conditions. `User_variable_items` in
+`ha_duckdb_pushdown.cc` combines explicit supported item/function kinds with
+MariaDB's virtual-column and expensive-expression walk checks; it does not
+assume that `const_item()` alone proves absence of side effects. Unhandled item
+shapes, including subqueries and window-function items in variable-bearing
+candidates, are refused rather than evaluated speculatively.
+
+`user_variable_value()` in that file reads the fixed get-user-variable items,
+not a separate SQL lookup or a raw session-hash value. This retains the native
+preparation-time user-variable/binlog handling. In
+`prepare_user_variable_statement()`, names are matched with length-aware
+`my_strnncoll()` using `thd->user_vars.charset`, so equality follows the server's
+user-variable hash collation across SDK versions. Repeated references share
+a captured value. Supported values are signed/unsigned 64-bit integers, finite
+DOUBLE, exact DECIMAL fitting 38 digits, NULL, binary strings, and validated
+UTF-8/ASCII text whose collation matches the connection. Temporal user-variable
+values retain MariaDB's stored string representation; canonical temporal
+comparisons are validated before admission. Value conversion,
+expression shape and coercion checks may still decline the candidate; the
+[user-variable compatibility matrix](mariadb-duckdb-incompatibilities.md#user-variables)
+records the limits.
+
+The helper calls the explicit-lookup overload of `parse_mariadb_statement()` in
+`runtime/mariadb_dialect.cc` once. Its lookup is scoped and thread-local only
+during parsing. `finalize_user_variable()` in
+`runtime/mariadb_dialect_expression.cc` creates constants with typed scalar
+wrappers, so `GROUP BY @n` / `ORDER BY @n` cannot turn into column ordinals when
+`@n=1`. VARCHAR and SQLNULL use an intrinsic one-child COALESCE operator wrapper;
+VARCHAR keeps string-literal binding behavior needed for temporal comparisons.
+No variable content is interpolated into SQL, no SQL-callable resolver function
+is installed, and values are not copied into DuckDB's persistent session-variable
+namespace. The retained AST owns its values before the resolver scope ends.
+`init_scan()` subsequently submits that AST without another parse or lookup.
+
+Lexical preflight is `mariadb_query_has_lexical_mismatch()` (`common/mariadb_lexical_guard.cc` with the THD/charset wrapper in `runtime/duckdb_query.cc`). It uses the actual ANSI_QUOTES/NO_BACKSLASH_ESCAPES flags without compiling per-mode grammars. Refusals include hash/dollar openers, executable/nested or boundary-mismatched comments, unsafe quote boundaries, malformed/NUL SQL source, E-prefixed/charset-introduced literals, and unsupported encoding cases. Double-quoted code tokens require ANSI_QUOTES; eligible quoted UTF-8 source must remain byte-identical under DuckDB normalization. This is not another PEG parse. ASCII scanning is allocation-free; non-ASCII normalization uses an owned string. These source-text checks do not reinterpret bytes inside captured variable values, and do not correct remaining value-semantic differences such as boundary-preserving backslash escapes.
 
 Generated DDL/DML, configuration, appender flushes, internal scans, and `run_in_duckdb()` remain under the base DuckDB dialect. Direct whole-statement UPDATE/DELETE remain text paths with original-source lexical checks before transaction registration/appender flush. Their errors and text execution are not a fallback for SELECT parsing.
 
@@ -176,7 +221,8 @@ When a SELECT mixes tables from **different engines** (DuckDB + InnoDB, etc.):
 ```
 ha_duckdb_select_handler::init_scan()
   → registers non-DuckDB tables in a thread-local registry
-  → parses the source under mariadb, restores base dialect, submits the AST
+  → uses the factory-retained AST, or parses under mariadb and restores base
+  → submits the AST
     → DuckDB cannot find the table in its catalog
       → replacement scan callback redirects to _mdb_scan('table_name')
         → mdb_scan_function():
@@ -188,6 +234,24 @@ ha_duckdb_select_handler::init_scan()
 ```
 
 The fiber runs on the same OS thread as DuckDB. TLS (`current_thd`, `my_thread_var`) is swapped around fiber spawn/continue calls. The per-table condition is printed by `COND::print()` in `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`); `build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) build and execute the synthetic query through MariaDB. This fragment channel is distinct from the top-level DuckDB AST handoff.
+
+**Known user-variable defect in the default fiber path:** the AST snapshot does
+not replace `@var` references inside this separately printed WHERE text.
+`FiberScanState::init()` (`runtime/fiber_scan.cc`) creates a background THD and
+copies the parent time zone, but not its user-variable values. An external-table
+predicate such as `WHERE i.id > @cut` can therefore read NULL in the fiber and
+return incorrect rows even though the outer AST contains the correct constant.
+The factories currently can accept this query, so no handler-fallback warning
+is emitted. A local three-row join probe returned 2 for the literal predicate,
+0 for the variable predicate with RYOW OFF, and 2 with RYOW ON. This is a
+correctness gap, not a supported automatic fallback; see the
+[reproducer and scope](mariadb-duckdb-incompatibilities.md#cross-engine-predicate-caveat).
+Workaround when `duckdb_cross_engine_ryow=OFF`: set
+`SET SESSION duckdb_cross_engine_ryow=ON`, so the external table uses
+`_mdb_scan_direct` (`filter_pushdown=false`) and DuckDB applies the predicate
+using the AST snapshot instead of the synthetic fiber query, subject to the
+visibility and access-path tradeoffs below; the probe is not a full certification
+of cross-engine variable semantics.
 
 #### Pushdown modes: `duckdb_cross_engine_ryow`
 
@@ -360,14 +424,107 @@ ha_duckdb::direct_delete_rows() / direct_update_rows()
 
 ### Path 5: Table Scan Fallback (rnd_*)
 
-When `select_handler` is not applicable:
-```
-rnd_init() → SELECT * FROM "schema"."table" → sent to DuckDB
-rnd_next() → reads DataChunk chunk-by-chunk, converts values
-rnd_end()  → releases QueryResult
+When MariaDB reads a DuckDB table through the row interface, `ha_duckdb.cc`
+uses a native storage cursor rather than issuing a materialized `SELECT *`:
+
+```text
+rnd_init()
+  → end any previous scan; register the THD's DuckDB transaction
+  → flush pending appenders into that transaction
+  → resolve the table and retain its DataTable storage
+  → create per-handler NativeScan / TableScanState and shared checkpoint lock
+  → DataTable::InitializeScan() over mapped non-system-invisible columns
+rnd_next()
+  → check the THD kill state
+  → reset the exhausted DataChunk; DataTable::Scan() fetches the next chunk
+  → convert one row to MariaDB Field values; return EOF for an empty chunk
+rnd_end() / close()
+  → release the current chunk, cursor, storage reference and checkpoint lock
 ```
 
+`rnd_init()` and `rnd_next()` call the storage APIs under
+`ClientContext::RunFunctionInTransaction()` in `ha_duckdb.cc`. Transaction
+registration before initialization keeps the cursor in the THD transaction;
+flushing an appender does not commit it. Scans include transaction-local data,
+so the connection can read its own uncommitted writes. Reinitialization, scan
+errors and the explicit kill check also release scan state through `rnd_end()`.
+EOF cleanup is completed by the framework's end-of-scan call, not by retaining
+an entire result until then.
+
+Each open handler has an independent cursor, but uses the same per-THD
+connection/transaction. Unlike a `Connection::Submit()` SQL result stream, this
+cursor does not occupy `ClientContext::active_query`. MariaDB can interleave
+several handler cursors in a join and invoke writes on that connection without
+cancelling an open SQL result stream. A separate read connection would not
+preserve the parent's uncommitted-data visibility.
+
+The handler retains the current chunk and storage scan state, not a result
+collection proportional to the full table. Chunk row capacity is not a byte
+budget: variable-width payloads, pinned storage blocks and the number of open
+cursors still consume memory. DuckDB's shared buffer pool, MariaDB join/sort
+buffers and write buffers are additional consumers. This removes the known
+full-result materialization source of OOM, not every possible OOM. The path
+still scans and converts all mapped columns; MariaDB evaluates the remaining
+query logic. It does not add handler index access or analytical filter pushdown,
+and a fallback plan can still request an unsupported row-interface operation.
+
+#### Fallback warning
+
+The factories record a refusal reason through
+`DuckdbThdContext::record_select_pushdown_rejection()`; only a successful actual
+`ha_duckdb::rnd_init()` calls `warn_select_fallback()`
+(`runtime/duckdb_context.cc`). SELECT and INSERT ... SELECT fallback therefore
+emit at most one such warning per THD query ID, not per table, inner-loop rescan,
+or rejected factory attempt:
+
+```text
+Warning 1105 DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+```
+
+Read it with `SHOW WARNINGS` immediately after the statement. Reasons are
+fixed diagnostic text, not variable values, and can be generic when no specific
+refusal was recorded. There is no new warning-mode sysvar. The diagnostic alone
+must not fail strict INSERT ... SELECT: `warn_select_fallback()` uses a scoped
+`Abort_on_warning_instant_set`, leaving normal conversion/error handling intact.
+Other DML/DDL row scans do not produce this SELECT/source-fallback diagnostic.
+Queries such as EXPLAIN, LIMIT 0, or plans optimized away need not open a cursor,
+so absence of this warning is not by itself universal evidence of pushdown.
+
 ---
+
+## Verification Snapshot: Native Scans and User Variables
+
+Local verification on 2026-12-19 used MariaDB 13.2.2 with Debug plugin/DuckDB
+builds at DuckDB pin `8d78114e90a5` (v2.0.1):
+
+- The repeated full MTR run passed all 80 enabled runs with two workers and
+  `--check-testcases`; three server-debug-only tests were skipped and existing
+  disabled tests stayed excluded. No internal testcase-check failures were found.
+- Subsequent coercion/temporal edge guards passed the standalone
+  `mariadb_dialect_test` and a fresh targeted MTR run of `user_variables` and
+  `unix_timestamp_time_zone` against the rebuilt plugin.
+- `user_variables.test` covers numeric limits, exact decimal admission, NULL,
+  byte-safe text/BLOB values, quoted/dotted names, repeated references, grouping,
+  ordering, UNION, INSERT ... SELECT into InnoDB, prepared-execution fallback,
+  assignments, routines/native side effects and rejected coercions/collations.
+- `streaming_select.test` covers native handler joins, transaction-local reads,
+  writes while scanning, early LIMIT, timeout and recovery, warning deduplication
+  and strict INSERT ... SELECT. Its 210,000-row payload scan reads 215,040,000
+  bytes, but asserts results rather than a peak-RSS or hard-memory threshold.
+  The explicit `SLEEP(0)` conditions keep these probes in handler execution now
+  that a read-only `@floor` alone can be pushed down.
+
+An earlier four-worker full run failed the `< 5 seconds` `now_ok` comparison
+in `unix_timestamp_time_zone`; isolated reruns and the full repeated run passed
+without changing its expectation. This does not establish the cause of that
+failure or resolve the documented transaction-start versus statement-start
+`UNIX_TIMESTAMP()` difference.
+
+The cross-engine variable-predicate probe described above was run separately
+while updating documentation and exposed an untested wrong-result case. The
+80 passing runs are therefore regression evidence, not complete cross-engine
+variable coverage, a security/release gate, or proof that every large fallback
+query is safe from OOM.
 
 ## Transaction Coordination
 
@@ -379,6 +536,9 @@ MariaDB THD
   │         ├─ trans_register_ha(stmt)   // register with MariaDB TC
   │         ├─ trans_register_ha(all)    // if explicit transaction
   │         └─ DuckdbThdContext::duckdb_trans_begin()  // BEGIN in DuckDB
+  │
+  ├─ rnd_init()
+  │    └─ duckdb_register_trx() → flush_appenders() → native storage cursor
   │
   ├─ write_row / update_row / …
   │
@@ -448,7 +608,7 @@ storage/duckdb/
 │   ├── duckdb_manager.h/cc       — DuckdbManager singleton, DuckDB instance lifecycle
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
-│   ├── mariadb_dialect.h/cc      — registration, scope, preflight, SELECT AST extraction
+│   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers
 │   ├── mariadb_dialect_select.cc — SELECT grammar/transformers
 │   ├── mariadb_dialect*_test.cc  — standalone parser/lifecycle/parity tests
@@ -466,8 +626,9 @@ storage/duckdb/
 │   ├── duckdb_types.h/cc         — DatabaseTableNames, path parsing
 │   ├── duckdb_log.h/cc           — logging control
 │   ├── duckdb_handler_errors.h   — error code constants
+│   ├── mariadb_lexical_guard.h/cc — bounded source lexical preflight/normalization
 │   └── row_helpers.h             — byte-level row reading utilities
 │
 ├── cmake/                        — DuckDB build integration (ExternalProject_Add)
-└── third_parties/duckdb/         — upstream DuckDB submodule (v2.0.0)
+└── third_parties/duckdb/         — upstream DuckDB submodule (v2.0.1)
 ```

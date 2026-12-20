@@ -5,6 +5,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/peg/dialect_extension.hpp"
 #include "duckdb/parser/peg/matcher_factory.hpp"
+#include "duckdb/parser/peg/tokenizer/tokenizer.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
 namespace myduck
@@ -15,6 +16,67 @@ void add_mariadb_select_grammar(duckdb::ParsedGrammar &grammar);
 
 namespace
 {
+
+thread_local const MariadbUserVariableLookup *user_variable_lookup= nullptr;
+
+class MariadbTokenizer : public duckdb::Tokenizer
+{
+public:
+  explicit MariadbTokenizer(const duckdb::PEGKeywordHelper &helper)
+      : duckdb::Tokenizer(helper) {}
+
+  bool TokenizeInput(duckdb::TokenizerBehavior &behavior) const override
+  {
+    auto result= duckdb::Tokenizer::TokenizeInput(behavior);
+    auto &tokens= behavior.tokens;
+    for (duckdb::idx_t i= 0; i < tokens.size(); i++)
+    {
+      if (tokens[i].type != duckdb::TokenType::NUMBER_LITERAL)
+        continue;
+      auto sign= tokens[i].text.find_first_of("+-");
+      if (sign == std::string::npos)
+        continue;
+      auto start= tokens[i].offset;
+      while (start > 0 &&
+             (IsValidDollarTagCharacter(behavior.sql[start - 1]) ||
+              behavior.sql[start - 1] == '$' || behavior.sql[start - 1] == '.'))
+        start--;
+      if (start == 0 || behavior.sql[start - 1] != '@')
+        continue;
+      auto token= tokens[i];
+      tokens[i]= duckdb::MatcherToken(token.text.substr(0, sign), token.offset,
+                                      duckdb::TokenType::IDENTIFIER);
+      tokens.insert(tokens.begin() + i + 1, duckdb::MatcherToken(
+          token.text.substr(sign, 1), token.offset + sign,
+          duckdb::TokenType::OPERATOR));
+      if (sign + 1 < token.text.size())
+        tokens.insert(tokens.begin() + i + 2, duckdb::MatcherToken(
+            token.text.substr(sign + 1), token.offset + sign + 1,
+            duckdb::TokenType::NUMBER_LITERAL));
+    }
+    return result;
+  }
+
+protected:
+  void PushOperatorToken(duckdb::TokenizerBehavior &behavior,
+                         duckdb::idx_t start, duckdb::idx_t end) const override
+  {
+    for (auto pos= start; pos < end; pos++)
+    {
+      if (behavior.sql[pos] != '@')
+        continue;
+      if (pos + 1 < end && behavior.sql[pos + 1] == '@')
+        throw duckdb::ParserException(duckdb::QueryLocation(pos),
+                                      "MariaDB system variables are unsupported");
+      if (start < pos)
+        duckdb::Tokenizer::PushOperatorToken(behavior, start, pos);
+      behavior.PushToken(pos, pos + 1, duckdb::TokenType::OPERATOR);
+      start= pos + 1;
+    }
+    if (start < end)
+      duckdb::Tokenizer::PushOperatorToken(behavior, start, end);
+  }
+};
 
 class MariadbMatcherFactory : public duckdb::MatcherFactory
 {
@@ -43,6 +105,12 @@ public:
     add_mariadb_select_grammar(input.parsed_grammar);
   }
 
+  duckdb::unique_ptr<duckdb::Tokenizer> CreateTokenizer(
+      duckdb::CreateTokenizerInput &input) override
+  {
+    return duckdb::make_uniq<MariadbTokenizer>(input.keyword_helper);
+  }
+
   duckdb::unique_ptr<duckdb::MatcherFactory> CreateMatcherFactory(
       duckdb::CreateMatcherFactoryInput &input) override
   {
@@ -53,18 +121,21 @@ public:
 class MariadbDialectScope
 {
 public:
-  explicit MariadbDialectScope(duckdb::Connection &connection)
-      : context(*connection.context)
+  MariadbDialectScope(duckdb::Connection &connection,
+                       const MariadbUserVariableLookup &lookup)
+      : context(*connection.context), previous_lookup(user_variable_lookup)
   {
     auto &config= duckdb::ClientConfig::GetConfig(context);
     if (config.current_dialect || config.connected_grammar)
       throw duckdb::InvalidInputException(
           "MariaDB dialect parsing requires the base DuckDB dialect");
     duckdb::CurrentDialectSetting::SetLocal(context, duckdb::Value("mariadb"));
+    user_variable_lookup= &lookup;
   }
 
   ~MariadbDialectScope()
   {
+    user_variable_lookup= previous_lookup;
     duckdb::CurrentDialectSetting::ResetLocal(context);
   }
 
@@ -73,8 +144,17 @@ public:
 
 private:
   duckdb::ClientContext &context;
+  const MariadbUserVariableLookup *previous_lookup;
 };
 
+}
+
+duckdb::Value resolve_mariadb_user_variable(const std::string &name)
+{
+  if (!user_variable_lookup || !*user_variable_lookup)
+    throw duckdb::InvalidInputException(
+        "MariaDB user variables require an explicit lookup");
+  return (*user_variable_lookup)(name);
 }
 
 void register_mariadb_dialect(duckdb::DBConfig &config)
@@ -86,7 +166,14 @@ void register_mariadb_dialect(duckdb::DBConfig &config)
 duckdb::unique_ptr<duckdb::SQLStatement>
 parse_mariadb_statement(duckdb::Connection &connection, const std::string &query)
 {
-  MariadbDialectScope scope(connection);
+  return parse_mariadb_statement(connection, query, MariadbUserVariableLookup{});
+}
+
+duckdb::unique_ptr<duckdb::SQLStatement>
+parse_mariadb_statement(duckdb::Connection &connection, const std::string &query,
+                        const MariadbUserVariableLookup &lookup)
+{
+  MariadbDialectScope scope(connection, lookup);
   auto statements= connection.ExtractStatements(query);
   if (statements.size() != 1 ||
       statements[0]->type != duckdb::StatementType::SELECT_STATEMENT)

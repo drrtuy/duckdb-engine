@@ -76,6 +76,11 @@ duckdb::unique_ptr<DuckdbChunkStream>
 duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &error,
                             bool need_config= true);
 
+duckdb::unique_ptr<DuckdbChunkStream>
+duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &error,
+                            bool need_config,
+                            duckdb::unique_ptr<duckdb::SQLStatement> statement);
+
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(const std::string &query);
 

@@ -1,0 +1,145 @@
+SET NAMES utf8mb4 COLLATE utf8mb4_bin;
+CREATE TABLE user_variable_rows (
+  id INT PRIMARY KEY,
+  label VARCHAR(64),
+  moment DATETIME
+) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO user_variable_rows VALUES
+  (1, 'alpha', '2024-01-01 00:00:00'),
+  (2, 'beta', '2024-01-02 00:00:00'),
+  (3, 'gamma', '2024-01-03 00:00:00');
+
+SET @cut= 1;
+SELECT COUNT(*), SUM(id) FROM user_variable_rows WHERE id>@cut;
+SHOW WARNINGS;
+SET @cut= 2;
+SELECT COUNT(*), SUM(id) FROM user_variable_rows WHERE id>@CUT;
+SELECT @cut AS lower_case, @CUT AS upper_case, @'cUt' AS quoted_case
+FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SET @'MiXéD'= 7;
+SELECT @'mixÉd' AS unicode_case, @'MiXéD' AS unicode_original
+FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SET @'résumé'= 11, @resume= 12;
+SET @expected_accented= @'résumé', @expected_plain= @resume;
+SELECT @'résumé'=@expected_accented AS native_accented,
+       @resume=@expected_plain AS native_plain
+FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SET @integer= -9223372036854775808;
+SET @unsigned_integer= CAST(18446744073709551615 AS UNSIGNED);
+SET @real_number= 1.25E0;
+SET @decimal_number= 123456789012345678.1234567890;
+SELECT @integer AS signed_value, @unsigned_integer AS unsigned_value,
+       @real_number AS real_value, @decimal_number AS decimal_value
+FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SET @nil= NULL;
+SELECT @nil IS NULL AS null_value, @duckdb_unset_variable IS NULL AS missing_value
+FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SET @clean_moment= '2024-01-03 00:00:00';
+SELECT COUNT(*) FROM user_variable_rows WHERE moment<@clean_moment;
+SHOW WARNINGS;
+SET @invalid_moment= 'not-a-date';
+SELECT COUNT(*) FROM user_variable_rows WHERE moment<@invalid_moment;
+SHOW WARNINGS;
+SET @invalid_moment= '2024-01-01 24:00:00';
+SELECT COUNT(*) FROM user_variable_rows WHERE moment<@invalid_moment;
+SHOW WARNINGS;
+SET @text= CONVERT(CONCAT(''' OR 1=1 -- ; /* */ # $$ ', CHAR(92), CHAR(0), ' end') USING utf8mb4) COLLATE utf8mb4_bin;
+SELECT HEX(@text) AS safe_value, @text=@text AS repeated_value
+FROM user_variable_rows WHERE id=1;
+SELECT COUNT(*) FROM user_variable_rows WHERE label=@text;
+SHOW WARNINGS;
+SET @binary_value= X'00FF275C';
+SELECT HEX(@binary_value) AS binary_value FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SELECT COUNT(*) FROM user_variable_rows WHERE label=@binary_value;
+SHOW WARNINGS;
+SET @'a.b'= 2;
+SET @'12'= 3;
+SET @'quoted name'= 4;
+SELECT @a.b AS dotted, @12 AS numbered, @`quoted name` AS quoted,
+       @'quoted name' AS string_name
+FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SET sql_mode= 'ANSI_QUOTES';
+SELECT @"quoted name" AS quoted FROM user_variable_rows WHERE id=1;
+SHOW WARNINGS;
+SET sql_mode= DEFAULT;
+SET @group_key= 1;
+SELECT COUNT(*) AS grouped_count FROM user_variable_rows GROUP BY @group_key;
+SELECT id FROM user_variable_rows ORDER BY @group_key, id;
+SHOW WARNINGS;
+SELECT id FROM user_variable_rows WHERE id=@cut
+UNION ALL
+SELECT id FROM user_variable_rows WHERE id=@cut+1
+ORDER BY id;
+SHOW WARNINGS;
+
+CREATE TABLE user_variable_dest (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO user_variable_dest SELECT id FROM user_variable_rows WHERE id>@cut;
+SHOW WARNINGS;
+SELECT * FROM user_variable_dest;
+PREPARE variable_query FROM 'SELECT COUNT(*) AS n FROM user_variable_rows WHERE id>@cut';
+SET @cut= 1;
+EXECUTE variable_query;
+SET @cut= 2;
+EXECUTE variable_query;
+DEALLOCATE PREPARE variable_query;
+
+SET @assigned= 0;
+SELECT @assigned:=id AS assigned FROM user_variable_rows ORDER BY id;
+SHOW WARNINGS;
+SELECT @assigned;
+SELECT COUNT(*) FROM user_variable_rows WHERE id>@cut AND SLEEP(0)=0;
+SHOW WARNINGS;
+SELECT COUNT(*) FROM user_variable_rows WHERE id>@cut AND BENCHMARK(1,1)=0;
+SHOW WARNINGS;
+SELECT COUNT(*) AS native_function FROM user_variable_rows
+WHERE id>@cut AND LENGTH(run_in_duckdb('SELECT 1'))>0;
+SHOW WARNINGS;
+SET @numeric_text= '1.5';
+SELECT @numeric_text+1 AS numeric_sum FROM user_variable_rows LIMIT 1;
+SHOW WARNINGS;
+SELECT id FROM user_variable_rows WHERE id>@numeric_text ORDER BY id;
+SHOW WARNINGS;
+SELECT SUM(@numeric_text), AVG(@numeric_text) FROM user_variable_rows;
+SHOW WARNINGS;
+SELECT IF(@numeric_text,1,0) AS truth_value,
+       COALESCE(@numeric_text,id) AS mixed_value
+FROM user_variable_rows LIMIT 1;
+SHOW WARNINGS;
+SELECT CASE WHEN @numeric_text THEN 1 ELSE 0 END AS case_truth
+FROM user_variable_rows LIMIT 1;
+SHOW WARNINGS;
+SELECT LOWER(@cut) AS numeric_lower, LENGTH(@cut) AS numeric_length
+FROM user_variable_rows LIMIT 1;
+SHOW WARNINGS;
+CREATE FUNCTION user_variable_side_effect() RETURNS INT DETERMINISTIC
+RETURN (@assigned:=@assigned+1);
+SET @assigned= 0;
+SELECT SUM(user_variable_side_effect()) FROM user_variable_rows WHERE id>@cut;
+SHOW WARNINGS;
+SELECT @assigned;
+DROP FUNCTION user_variable_side_effect;
+SET @wide_decimal= 123456789012345678901234567890123456789.1;
+SELECT @wide_decimal AS wide_value FROM user_variable_rows LIMIT 1;
+SHOW WARNINGS;
+SET @different_collation= _utf8mb4'ALPHA' COLLATE utf8mb4_general_ci;
+SELECT id FROM user_variable_rows WHERE label=@different_collation;
+SHOW WARNINGS;
+SET @bad_utf8= CAST(X'FF' AS CHAR CHARACTER SET utf8mb4);
+SELECT HEX(@bad_utf8) FROM user_variable_rows LIMIT 1;
+SHOW WARNINGS;
+SET @unsigned_one= CAST(1 AS UNSIGNED), @signed_minus_two= -2;
+--error ER_DATA_OUT_OF_RANGE
+SELECT @unsigned_one+@signed_minus_two FROM user_variable_rows LIMIT 1;
+--error ER_DATA_OUT_OF_RANGE
+SELECT COUNT(*) FROM user_variable_rows WHERE id>(@unsigned_one+@signed_minus_two);
+
+DROP TABLE user_variable_dest;
+DROP TABLE user_variable_rows;
+SET NAMES utf8mb4;

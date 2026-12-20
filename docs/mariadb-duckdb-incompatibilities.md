@@ -10,7 +10,7 @@
 
 MariaDB uses backticks by default for quoting identifiers. DuckDB follows the SQL standard and uses double quotes.
 
-**Forwarded SELECT/source:** `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`) passes the original source to `duckdb_stream_mariadb_query()` (`runtime/duckdb_query.cc`). `parse_mariadb_statement()` (`runtime/mariadb_dialect.cc`) extracts one SELECT AST under the `mariadb` dialect, whose base tokenizer accepts backticks and double quotes as identifier delimiters. The base dialect is restored before AST submission. No top-level identifier requoting occurs.
+**Forwarded SELECT/source:** `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`) passes the original source and any factory-retained AST to `duckdb_stream_mariadb_query()` (`runtime/duckdb_query.cc`). `parse_mariadb_statement()` (`runtime/mariadb_dialect.cc`) extracts one SELECT AST under the `mariadb` dialect: in factory preflight for supported read-only variables, otherwise in the stream helper when no AST was supplied. The dialect tokenizer accepts backticks and double quotes as identifier delimiters, subject to the source guard below. The base dialect is restored before AST submission, and a retained AST is not reparsed. No top-level identifier requoting occurs.
 
 **Generated SQL and direct DML:** `backticks_to_double_quotes()` in `runtime/duckdb_query.cc` remains in generic text wrappers. It respects quoted/comment regions and doubles embedded double quotes in converted identifiers; it is not an unconditional character replacement. DDL/DML builders in `convertor/ddl_convertor.cc`, `convertor/dml_convertor.cc`, `ha_duckdb.cc`, and `runtime/delta_appender.cc` also construct quoted identifiers directly.
 
@@ -86,6 +86,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 
 | MariaDB syntax | AST / execution policy |
 |---|---|
+| Read-only `@var`, `@a.b`, `@123`, `@'quoted name'`, `` @`quoted name` `` | Typed AST constants from a factory-time snapshot of MariaDB values; admitted only for supported values and expression shapes. Names follow MariaDB's case-insensitive matching; this is not a DuckDB `getvariable()` call. |
 | `GROUP BY ... WITH ROLLUP` | Native grouping-set expansion, matching `GROUP BY ROLLUP(...)` |
 | `CONVERT(expr, TYPE)` | Native `CastExpression`; SIGNED remains INTEGER, unsupported UNSIGNED retains the baseline error; no added CONVERT USING support |
 | `CURRENT_TIME()` / `CURRENT_DATE()` / `CURRENT_TIMESTAMP()` | No-arg SQL-value function AST (`get_current_time` / `current_date` / `get_current_timestamp`), not shadowable by a same-named column; TIME/TIMESTAMP precision 0–6 accepted but ignored |
@@ -97,6 +98,94 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `HIGH_PRIORITY`, `SQL_NO_CACHE`, `SQL_CACHE`, `SQL_BUFFER_RESULT`, `SQL_SMALL_RESULT`, `SQL_BIG_RESULT`, `SQL_CALC_FOUND_ROWS` | Parsed and ignored; no new execution semantics |
 | `FORCE INDEX(...)`, `USE INDEX(...)`, `IGNORE INDEX(...)` | Parsed and ignored on base tables, including supported INDEX/KEY names and FOR JOIN/ORDER BY/GROUP BY scopes; not supported on derived tables/table functions |
 
+### User variables
+
+`prepare_user_variable_statement()` and `user_variable_value()` in
+`ha_duckdb_pushdown.cc` admit a conservative subset of read-only MariaDB session
+variables for single SELECTs, eligible whole set-operation units, and eligible
+INSERT ... SELECT sources. MariaDB resolves the items first; their current
+values are captured during factory-time parsing into an owned DuckDB AST.
+Values are never SQL text substitutions or deferred DuckDB session lookups.
+This support does not remove the compatibility limits of ordinary pushed SQL.
+
+| Value or use | Current behavior |
+|---|---|
+| Signed / unsigned integer | BIGINT / UBIGINT; signedness is retained, including 64-bit limits. |
+| Finite real value | DOUBLE; non-finite values decline pushdown. |
+| DECIMAL | Exact conversion when the value fits DuckDB's 38-digit limit; wider values fall back instead of losing precision. |
+| NULL / unset variable | SQL NULL; no invented empty string or zero. |
+| Binary string (`my_charset_bin`) | Raw BLOB bytes, not decoded text. A binary value compared with a text operand declines pushdown. A text collation such as `utf8mb4_bin` is not the binary-string charset. |
+| Text | Valid UTF-8 (`utf8mb3` / `utf8mb4`) or ASCII, with the variable collation equal to `collation_connection`; other charset/collation cases fall back, not silently transcode. Existing collation-mapping limitations still apply. |
+| Repeated references / names | MariaDB case-insensitive name matching; bare, dotted, numeric-looking and quoted names are supported. Double-quoted names require ANSI_QUOTES; whitespace-separated or backslash-containing name forms can fall back. |
+| `GROUP BY @n` / `ORDER BY @n` | Scalar constants, not column ordinals even when `@n=1`. DuckDB's existing strict GROUP BY rules still apply. |
+| Mixed coercions | Unsupported numeric/text comparisons or arithmetic, text SUM/AVG, string truth tests and mixed conditional-result families fall back. Admission of one operator/function does not mean every argument type is supported. |
+| Expression shape | Limited item/function kinds, not all built-ins. Assignments, routines/UDFs, subqueries, window-function items, CASE/LIKE and other unhandled shapes decline variable-bearing pushdown. |
+| Prepared / non-conventional execution | Variable-bearing statements stay in MariaDB handler execution; repeated EXECUTE reads the current value. No new prepared-statement pushdown guarantee. |
+| `@@session` / `@@global` and other side effects | Not user-variable constants; remain in MariaDB execution. |
+
+MariaDB stores date/time user-variable values as strings rather than a separate
+native temporal user-variable type. Comparisons with temporal operands admit
+only validated canonical strings: DATE uses `YYYY-MM-DD`; DATETIME/TIMESTAMP
+also allow `YYYY-MM-DD HH:MM:SS[.ffffff]`; TIME uses
+`HH:MM:SS[.ffffff]` with hours 00–23. Fractions, when present, have 1–6 digits.
+Zero/invalid dates, `24:00:00`, negative or long-duration TIME forms, and other
+spellings fall back to preserve native conversion behavior rather than raise a
+new DuckDB cast error. These are admission limits, not new parsing rules for
+MariaDB itself.
+
+The prepared-execution restriction avoids enabling a path with an unresolved
+crash: a pushdown probe crashed on its second EXECUTE in MariaDB's
+`Item_field::fix_fields()` (`sql/item.cc`). The root cause has not been
+established. Repeated execution through the handler was verified; this is not a
+claim that prepared pushdown or the underlying crash has been fixed.
+
+Read-only eligible variables do not themselves cause a fallback warning. A
+supported actual SELECT/source handler scan emits Warning 1105 once per query;
+`SHOW WARNINGS` shows the recorded reason. Missing warnings do not prove
+correctness or universal pushdown eligibility; in particular, the following
+cross-engine defect is currently accepted rather than refused.
+
+#### Cross-engine predicate caveat
+
+**Known wrong-result case with `duckdb_cross_engine_ryow=OFF` (the default):** an
+external-table WHERE fragment containing `@var` is printed separately in
+`ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`).
+`build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) execute
+it in a background THD. `FiberScanState::init()` in that file copies the time
+zone, not the parent user variables. The typed snapshot in the outer DuckDB AST
+does not populate that THD, so an otherwise valid variable predicate can see
+NULL and lose rows without a fallback warning.
+
+Reproduced locally in an isolated scratch database with committed rows:
+
+```sql
+CREATE TABLE uv_duck (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE uv_inno (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO uv_duck VALUES (1),(2),(3);
+INSERT INTO uv_inno VALUES (1),(2),(3);
+SET @cut=1;
+SET SESSION duckdb_cross_engine_ryow=OFF;
+SELECT COUNT(*) AS literal_count
+FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>1;
+SELECT COUNT(*) AS variable_fiber_count
+FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>@cut;
+SET SESSION duckdb_cross_engine_ryow=ON;
+SELECT COUNT(*) AS variable_direct_count
+FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>@cut;
+```
+
+Observed counts were **2, 0, 2**; the second must be 2 and is a defect. Do not
+rely on variable-bearing external predicates in the default fiber path
+(`duckdb_cross_engine_ryow=OFF`) until this is fixed. Workaround: set
+`SET SESSION duckdb_cross_engine_ryow=ON` so `_mdb_scan_direct`
+(`filter_pushdown=false`) is used and DuckDB evaluates the snapshot predicate
+directly instead of passing `@var` in the synthetic fiber query. This changes
+transaction visibility and loses external range/index access; it is not a
+transparent or universally certified workaround. See
+[the two scan modes](architecture.md#pushdown-modes-duckdb_cross_engine_ryow).
+The passing automated suite did not cover this case; the manual probe does not
+fix it or establish complete cross-engine variable compatibility.
+
 ### Deliberate refusals and remaining gaps
 
 | Input / feature | Current behavior |
@@ -104,12 +193,12 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | Double-quoted string with `ANSI_QUOTES` off, e.g. `WHERE product = "MariaDB mug"` | SELECT/source pushdown is declined before DuckDB parsing. MariaDB evaluates its string semantics; the dialect does not reinterpret the token. Direct UPDATE/DELETE reject the lexical mismatch. |
 | `#` comments, potential dollar-quote openers, mismatched `--` or nested comments | Pushdown declined; inert occurrences inside validated quoted regions and dollar signs within ordinary ASCII identifiers remain allowed. |
 | Executable/versioned comments (`/*!...*/`, `/*M!...*/`) | Pushdown declined, including version-gated forms. No silent treatment as an ordinary DuckDB block comment. |
-| Quote-boundary backslash mismatches, malformed regions, NUL, E-prefixed or charset-introduced literals | Pushdown declined according to the session's actual quote flags. `NO_BACKSLASH_ESCAPES` does not bypass the other safety checks. |
+| Quote-boundary backslash mismatches, malformed regions, NUL in SQL source, E-prefixed or charset-introduced literals | Pushdown declined according to the session's actual quote flags. `NO_BACKSLASH_ESCAPES` does not bypass the other safety checks. |
 | Non-ASCII text | Bare non-ASCII tokens and non-ASCII in non-UTF8 client charsets are declined. Quoted UTF-8 text must also survive DuckDB normalization byte-for-byte, so an authorized identifier cannot change during parsing. |
 | Reserved-word aliases | No blanket keyword unreservation or text-based alias repair; use an explicit backtick-quoted alias. A dialect parse failure is an error, not a late fallback. |
 | `sql_mode` operators, literal values, regex/coercion/collation semantics | Fixed-profile parity only; no general mode propagation. `\|\|` keeps the baseline DuckDB AST interpretation, not a new logical-OR transform. N/X/B literals and boundary-preserving backslashes retain existing value-semantic gaps. |
 
-A factory refusal permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. Once `init_scan()` starts dialect parsing, parse/bind/execute failures are reported without retrying either the old text executor or MariaDB execution. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
+A factory refusal, including failure of variable-aware preparsing before admission, permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. After pushdown acceptance, runtime parse/bind/execute failures are reported without retrying either the old text executor or MariaDB execution. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
 
 Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora. See [mariadb-peg-dialect-migration-design.md](mariadb-peg-dialect-migration-design.md) for scope, parser-count evidence, measurements, and open release gates.
 

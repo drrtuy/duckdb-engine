@@ -64,9 +64,9 @@ SELECT id, value FROM source_table WHERE value = 'value-4'
 RETURNING id, `select`;
 
 SET @floor= 0;
-SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor AND SLEEP(0)=0;
 SHOW WARNINGS;
-SELECT id FROM source_table WHERE id > @floor LIMIT 1;
+SELECT id FROM source_table WHERE id > @floor AND SLEEP(0)=0 LIMIT 1;
 SHOW WARNINGS;
 SELECT COUNT(*) FROM source_table;
 SHOW WARNINGS;
@@ -77,19 +77,19 @@ SET @saved_join_cache_level= @@join_cache_level;
 SET join_cache_level= 0;
 SELECT COUNT(*), SUM(a.id + b.id)
 FROM join_table a JOIN join_table b ON b.id > @floor
-WHERE a.id > @floor;
+WHERE a.id > @floor AND SLEEP(0)=0;
 SHOW WARNINGS;
 SET join_cache_level= @saved_join_cache_level;
 
 START TRANSACTION;
 INSERT INTO join_table VALUES (4);
-SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor AND SLEEP(0)=0;
 ROLLBACK;
-SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor AND SLEEP(0)=0;
 START TRANSACTION;
 INSERT INTO join_table VALUES (4);
 INSERT INTO join_table SELECT id + 10 FROM join_table WHERE id > @floor;
-SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor AND SLEEP(0)=0;
 ROLLBACK;
 
 CREATE TABLE copy_table (id INT PRIMARY KEY, value VARCHAR(32)) ENGINE=DuckDB;
@@ -99,21 +99,22 @@ SELECT COUNT(*), SUM(id) FROM copy_table;
 SET @saved_binlog_format= @@session.binlog_format;
 SET SESSION binlog_format= ROW;
 UPDATE copy_table SET value= CONCAT('new-', id) WHERE id > @floor;
-SELECT COUNT(*), SUM(value = CONCAT('new-', id)) FROM copy_table WHERE id > @floor;
+SELECT COUNT(*), SUM(value = CONCAT('new-', id)) FROM copy_table WHERE id > @floor AND SLEEP(0)=0;
 DELETE FROM copy_table WHERE id > @floor;
-SELECT COUNT(*) FROM copy_table WHERE id > @floor;
+SELECT COUNT(*) FROM copy_table WHERE id > @floor AND SLEEP(0)=0;
 SET SESSION binlog_format= @saved_binlog_format;
 
 CREATE TABLE bulk_source (id INT PRIMARY KEY, payload TEXT) ENGINE=DuckDB;
 --disable_result_log
 SELECT run_in_duckdb('INSERT INTO duckdb_streaming_select.bulk_source SELECT i, REPEAT(md5(i::VARCHAR),32) FROM range(210000) s(i)');
 --enable_result_log
-SELECT COUNT(*), SUM(OCTET_LENGTH(payload)) FROM bulk_source WHERE id >= @floor;
-SELECT OCTET_LENGTH(payload) FROM bulk_source WHERE id >= @floor LIMIT 1;
+SELECT COUNT(*), SUM(OCTET_LENGTH(payload)) FROM bulk_source WHERE id >= @floor AND SLEEP(0)=0;
+SELECT OCTET_LENGTH(payload) FROM bulk_source WHERE id >= @floor AND SLEEP(0)=0 LIMIT 1;
 
+--replace_regex /Query (execution )?was interrupted.*/Query execution was interrupted (max_statement_time exceeded)/
 --error ER_STATEMENT_TIMEOUT
 SET STATEMENT max_statement_time=0.01 FOR
 SELECT SUM(SLEEP(0.001)) FROM source_table WHERE id > @floor;
-SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor AND SLEEP(0)=0;
 
 DROP DATABASE duckdb_streaming_select;
