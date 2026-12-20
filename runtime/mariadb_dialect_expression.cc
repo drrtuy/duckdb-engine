@@ -2,20 +2,141 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
-#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
+#include "duckdb/parser/peg/matcher.hpp"
 #include "duckdb/parser/peg/parsed_grammar.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 
 namespace myduck
 {
+
+duckdb::Value resolve_mariadb_user_variable(const std::string &name);
+
 namespace
 {
+
+class MariadbUserVariableMatcher : public duckdb::AtomicMatcher
+{
+public:
+  MariadbUserVariableMatcher() : duckdb::AtomicMatcher(duckdb::MatcherType::CUSTOM) {}
+
+  duckdb::MatcherResult MatchAtomic(duckdb::MatchState &state) const override
+  {
+    auto &tokens= state.token_iterator;
+    auto token= tokens.Current();
+    if (!token || token->text != "@")
+      return duckdb::MatcherResult::Failure();
+    auto start= token->offset;
+    auto end= start + token->length;
+    tokens.Advance();
+    token= tokens.Current();
+    if (!token || token->offset != end || token->text.empty() ||
+        token->text == "@" || token->unterminated)
+      throw duckdb::ParserException(duckdb::QueryLocation(start),
+                                    "Expected a MariaDB user variable name");
+    std::string name;
+    auto quote= token->text[0];
+    if (quote == '\'' || quote == '`' || quote == '"')
+    {
+      auto &text= token->text;
+      if (text.size() < 2 || text.back() != quote)
+        throw duckdb::ParserException(duckdb::QueryLocation(start),
+                                      "Unterminated MariaDB user variable name");
+      for (size_t i= 1; i + 1 < text.size(); i++)
+      {
+        if (text[i] == '\\')
+          throw duckdb::ParserException(duckdb::QueryLocation(start),
+                                        "Unsupported user variable name escape");
+        if (text[i] == quote)
+        {
+          if (i + 2 >= text.size() || text[i + 1] != quote)
+            throw duckdb::ParserException(duckdb::QueryLocation(start),
+                                          "Invalid user variable name quote");
+          i++;
+        }
+        name+= text[i];
+      }
+      end= token->offset + token->length;
+      tokens.Advance();
+    }
+    else
+    {
+      while (token && token->offset == end && !token->text.empty())
+      {
+        bool valid= true;
+        for (unsigned char c : token->text)
+          if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '$' ||
+                c == '.' || c >= 128))
+          {
+            valid= false;
+            break;
+          }
+        if (!valid)
+          break;
+        name+= token->text;
+        end+= token->length;
+        tokens.Advance();
+        token= tokens.Current();
+      }
+      if (name.empty())
+        throw duckdb::ParserException(duckdb::QueryLocation(start),
+                                      "Invalid MariaDB user variable name");
+    }
+    token= tokens.Current();
+    if (token && token->text == ":=")
+      throw duckdb::ParserException(duckdb::QueryLocation(start),
+                                    "MariaDB user variable assignments are unsupported");
+    return state.AllocateParseResult<duckdb::IdentifierParseResult>(
+        std::move(name), start, end - start);
+  }
+
+  duckdb::SuggestionType AddSuggestionInternal(duckdb::MatchState &) const override
+  {
+    return duckdb::SuggestionType::MANDATORY;
+  }
+
+  duckdb::string ToString() const override
+  {
+    return "MariaDB user variable";
+  }
+};
+
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_user_variable(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  auto &name= parse_result.Cast<duckdb::IdentifierParseResult>()
+                  .identifier.GetIdentifierName();
+  auto value= resolve_mariadb_user_variable(name);
+  duckdb::unique_ptr<duckdb::ParsedExpression> result;
+  auto constant= duckdb::ConstantExpression::FromValue(value);
+  if (value.type().id() == duckdb::LogicalTypeId::SQLNULL ||
+      value.type().id() == duckdb::LogicalTypeId::VARCHAR)
+    result= duckdb::make_uniq<duckdb::OperatorExpression>(
+        duckdb::ExpressionType::OPERATOR_COALESCE, std::move(constant));
+  else
+    result= duckdb::make_uniq<duckdb::CastExpression>(
+        value.type(), std::move(constant));
+  result->SetAlias(duckdb::Identifier("@" + name));
+  result->SetQueryLocation(parse_result.GetLocation());
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      std::move(result));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_user_variable(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  return transformer.MakeProcess<duckdb::FinalizeTransformProcess>(
+      transformer, parse_result, finalize_user_variable);
+}
 
 template <class T>
 uint64_t xor_unsigned(T value)
@@ -289,6 +410,12 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   const auto &exponent= *grammar.GetRule("ExponentiationExpression");
   grammar.SetTransformProcess("ExponentiationExpression", start_xor,
                               exponent.collapsible, exponent.suppress_suggestions);
+  grammar.AddRule("MariadbUserVariable <- '@'", start_user_variable);
+  grammar.AddTerminalRuleOverride(
+      "MariadbUserVariable", [](const duckdb::PEGKeywordHelper &) {
+        return duckdb::make_uniq<MariadbUserVariableMatcher>();
+      });
+  grammar.PrependChoice("SingleExpression", "MariadbUserVariable");
   grammar.AddRule(
       "MariadbInvalidConvertExpression <- 'CONVERT' FunctionExpressionArguments",
       start_invalid_convert);

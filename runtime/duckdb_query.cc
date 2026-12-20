@@ -225,9 +225,10 @@ duckdb_query(duckdb::Connection &connection, const std::string &query)
   }
 }
 
-duckdb::unique_ptr<DuckdbChunkStream>
-duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
-                            std::string &error)
+static duckdb::unique_ptr<DuckdbChunkStream>
+stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
+                     std::string &error,
+                     duckdb::unique_ptr<duckdb::SQLStatement> statement)
 {
   if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
     sql_print_information("DuckDB query: %s", query.c_str());
@@ -239,7 +240,8 @@ duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &q
       produced as the caller fetches them. Connection::Query() would run the
       query to completion and retain the whole result first.
     */
-    auto statement= parse_mariadb_statement(connection, query);
+    if (!statement)
+      statement= parse_mariadb_statement(connection, query);
     auto res= connection.Submit(std::move(statement));
     if (res->HasError())
       error= res->GetError();
@@ -253,6 +255,13 @@ duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &q
 
   log_error(error);
   return nullptr;
+}
+
+duckdb::unique_ptr<DuckdbChunkStream>
+duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
+                            std::string &error)
+{
+  return stream_mariadb_query(connection, query, error, nullptr);
 }
 
 static std::string get_thd_schema(THD *thd)
@@ -291,11 +300,19 @@ duckdb::unique_ptr<DuckdbChunkStream>
 duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &error,
                             bool need_config)
 {
+  return duckdb_stream_mariadb_query(thd, query, error, need_config, nullptr);
+}
+
+duckdb::unique_ptr<DuckdbChunkStream>
+duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &error,
+                            bool need_config,
+                            duckdb::unique_ptr<duckdb::SQLStatement> statement)
+{
   auto &connection= prepare_thd_connection(thd, need_config);
   auto *ctx= get_thd_context(thd);
   /* Opened after the session setup so a kill cannot fail it. */
   ctx->begin_interruptible();
-  auto stream= duckdb_stream_mariadb_query(connection, query, error);
+  auto stream= stream_mariadb_query(connection, query, error, std::move(statement));
   ctx->interrupt_if_killed(thd);
   return stream;
 }

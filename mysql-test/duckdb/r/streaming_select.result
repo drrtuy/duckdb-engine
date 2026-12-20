@@ -68,7 +68,7 @@ id	select
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
 SET @floor= 0;
-SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(id)
 3000	4501500
 Warnings:
@@ -76,7 +76,7 @@ Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variable
 SHOW WARNINGS;
 Level	Code	Message
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
-SELECT id FROM source_table WHERE id > @floor LIMIT 1;
+SELECT id FROM source_table WHERE id > @floor AND SLEEP(0)=0 LIMIT 1;
 id
 1
 Warnings:
@@ -95,7 +95,7 @@ SET @saved_join_cache_level= @@join_cache_level;
 SET join_cache_level= 0;
 SELECT COUNT(*), SUM(a.id + b.id)
 FROM join_table a JOIN join_table b ON b.id > @floor
-WHERE a.id > @floor;
+WHERE a.id > @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(a.id + b.id)
 9	36
 Warnings:
@@ -106,13 +106,13 @@ Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variable
 SET join_cache_level= @saved_join_cache_level;
 START TRANSACTION;
 INSERT INTO join_table VALUES (4);
-SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(id)
 4	10
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
 ROLLBACK;
-SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(id)
 3	6
 Warnings:
@@ -122,7 +122,7 @@ INSERT INTO join_table VALUES (4);
 INSERT INTO join_table SELECT id + 10 FROM join_table WHERE id > @floor;
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
-SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor;
+SELECT COUNT(*), SUM(id) FROM join_table WHERE id > @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(id)
 8	60
 Warnings:
@@ -141,13 +141,13 @@ COUNT(*)	SUM(id)
 SET @saved_binlog_format= @@session.binlog_format;
 SET SESSION binlog_format= ROW;
 UPDATE copy_table SET value= CONCAT('new-', id) WHERE id > @floor;
-SELECT COUNT(*), SUM(value = CONCAT('new-', id)) FROM copy_table WHERE id > @floor;
+SELECT COUNT(*), SUM(value = CONCAT('new-', id)) FROM copy_table WHERE id > @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(value = CONCAT('new-', id))
 3000	3000
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
 DELETE FROM copy_table WHERE id > @floor;
-SELECT COUNT(*) FROM copy_table WHERE id > @floor;
+SELECT COUNT(*) FROM copy_table WHERE id > @floor AND SLEEP(0)=0;
 COUNT(*)
 0
 Warnings:
@@ -155,20 +155,20 @@ Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variable
 SET SESSION binlog_format= @saved_binlog_format;
 CREATE TABLE bulk_source (id INT PRIMARY KEY, payload TEXT) ENGINE=DuckDB;
 SELECT run_in_duckdb('INSERT INTO duckdb_streaming_select.bulk_source SELECT i, REPEAT(md5(i::VARCHAR),32) FROM range(210000) s(i)');
-SELECT COUNT(*), SUM(OCTET_LENGTH(payload)) FROM bulk_source WHERE id >= @floor;
+SELECT COUNT(*), SUM(OCTET_LENGTH(payload)) FROM bulk_source WHERE id >= @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(OCTET_LENGTH(payload))
 210000	215040000
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
-SELECT OCTET_LENGTH(payload) FROM bulk_source WHERE id >= @floor LIMIT 1;
+SELECT OCTET_LENGTH(payload) FROM bulk_source WHERE id >= @floor AND SLEEP(0)=0 LIMIT 1;
 OCTET_LENGTH(payload)
 1024
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
 SET STATEMENT max_statement_time=0.01 FOR
 SELECT SUM(SLEEP(0.001)) FROM source_table WHERE id > @floor;
-ERROR 70100: Query was interrupted: execution time limit 0.01 sec exceeded
-SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor;
+ERROR 70100: Query execution was interrupted (max_statement_time exceeded)
+SELECT COUNT(*), SUM(id) FROM source_table WHERE id > @floor AND SLEEP(0)=0;
 COUNT(*)	SUM(id)
 3000	4501500
 Warnings:

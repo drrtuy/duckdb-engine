@@ -1,15 +1,24 @@
 #include "mariadb_dialect.h"
 #include "mariadb_dialect_test_helpers.h"
 
-#include "duckdb.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 
+#include <atomic>
+#include <future>
+#include <limits>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -483,6 +492,195 @@ void test_expression_boundaries(duckdb::Connection &connection)
                      "CONVERT lost expression source locations");
 }
 
+void test_user_variables(duckdb::Connection &connection)
+{
+  std::string payload= "'\\\"\\\\; SELECT 999 --";
+  payload.push_back('\0');
+  payload+= "tail";
+  std::map<std::string, duckdb::Value> values{
+      {"x", duckdb::Value::BIGINT(2)},
+      {"negative", duckdb::Value::BIGINT(-42)},
+      {"unsigned", duckdb::Value::UBIGINT(std::numeric_limits<uint64_t>::max())},
+      {"decimal", duckdb::Value::DECIMAL(int64_t(12345), 12, 2)},
+      {"real", duckdb::Value::DOUBLE(1.25)},
+      {"text", duckdb::Value(payload)},
+      {"string", duckdb::Value("2")},
+      {"clean_date", duckdb::Value("2024-02-29")},
+      {"clean_moment", duckdb::Value("2024-02-29 00:00:00")},
+      {"typed_null", duckdb::Value(duckdb::LogicalType::VARCHAR)},
+      {"a.b", duckdb::Value::INTEGER(3)},
+      {"123", duckdb::Value::INTEGER(4)},
+      {"1e", duckdb::Value::BIGINT(10)},
+      {"$d", duckdb::Value::INTEGER(5)},
+      {"a$", duckdb::Value::INTEGER(6)},
+      {"mixed", duckdb::Value::INTEGER(7)},
+      {"a'b", duckdb::Value::INTEGER(8)},
+      {"a`b", duckdb::Value::INTEGER(9)}};
+  myduck::MariadbUserVariableLookup lookup= [&](const std::string &name) {
+    auto found= values.find(duckdb::StringUtil::Lower(name));
+    return found == values.end() ? duckdb::Value() : found->second;
+  };
+  auto check= [&](const char *sql, const std::vector<duckdb::Value> &expected) {
+    auto statement= myduck::parse_mariadb_statement(connection, sql, lookup);
+    duckdb::QueryResultStream<duckdb::ChunkFormat> stream(
+        connection.Submit(std::move(statement)));
+    auto chunk= stream.Fetch();
+    if (!chunk || chunk->size() != 1 || chunk->ColumnCount() != expected.size())
+      throw std::runtime_error(std::string("Unexpected user variable result: ") + sql);
+    for (duckdb::idx_t i= 0; i < expected.size(); i++)
+    {
+      auto actual= chunk->GetValue(i, 0);
+      require_expression(expected[i].IsNull() ? actual.IsNull() :
+                             !actual.IsNull() && actual == expected[i],
+                         "User variable value changed");
+      if (expected[i].type().id() != duckdb::LogicalTypeId::SQLNULL)
+        require_expression(actual.type() == expected[i].type(),
+                           "User variable type changed");
+    }
+    require_expression(!stream.Fetch() && !stream.HasError(),
+                       "User variable stream failed");
+  };
+  check("SELECT @x, @negative, @unsigned, @decimal, @real, @text, @typed_null, @missing",
+        {values.at("x"), values.at("negative"), values.at("unsigned"),
+         values.at("decimal"), values.at("real"), values.at("text"),
+         values.at("typed_null"), duckdb::Value()});
+  check("SELECT @a.b, @123, @$d, @a$, @MiXeD, @'a.b', @`123`, @\"mixed\", @'a''b', @`a``b`",
+        {values.at("a.b"), values.at("123"), values.at("$d"), values.at("a$"),
+         values.at("mixed"), values.at("a.b"), values.at("123"),
+         values.at("mixed"), values.at("a'b"), values.at("a`b")});
+  check("SELECT -@x, +@x, @x+@x, @x*@x, @x=@x, (@x), @x + 1",
+        {duckdb::Value::BIGINT(-2), values.at("x"), duckdb::Value::BIGINT(4),
+         duckdb::Value::BIGINT(4), duckdb::Value::BOOLEAN(true), values.at("x"),
+         duckdb::Value::BIGINT(3)});
+  check("SELECT @1e+2, @1e-2, @123+@x, 1e+2",
+        {duckdb::Value::BIGINT(12), duckdb::Value::BIGINT(8),
+         duckdb::Value::BIGINT(6), duckdb::Value::DOUBLE(100)});
+  check("SELECT id FROM (VALUES (2), (3)) t(id) WHERE id=@x",
+        {duckdb::Value::INTEGER(2)});
+  check("SELECT COUNT(*) FROM (VALUES (DATE '2024-02-28'), (DATE '2024-02-29')) "
+        "t(day) WHERE day<@clean_date", {duckdb::Value::BIGINT(1)});
+  check("SELECT COUNT(*) FROM (VALUES (TIMESTAMP '2024-02-28 12:00:00'), "
+        "(TIMESTAMP '2024-02-29 12:00:00')) t(moment) WHERE moment<@clean_moment",
+        {duckdb::Value::BIGINT(1)});
+  check("SELECT @clean_date > DATE '2024-02-28', "
+        "@clean_moment > TIMESTAMP '2024-02-28 12:00:00'",
+        {duckdb::Value::BOOLEAN(true), duckdb::Value::BOOLEAN(true)});
+  check("SELECT @string, @clean_date, @clean_moment",
+        {values.at("string"), values.at("clean_date"), values.at("clean_moment")});
+  check("SELECT count(*) FROM (VALUES (1), (2)) t(id) GROUP BY @text",
+        {duckdb::Value::BIGINT(2)});
+  check("SELECT count(*) FROM (VALUES (1), (2)) t(id) GROUP BY @string",
+        {duckdb::Value::BIGINT(2)});
+  check("SELECT 7 ORDER BY @text", {duckdb::Value::INTEGER(7)});
+  check("SELECT 7 ORDER BY @string", {duckdb::Value::INTEGER(7)});
+  check("SELECT count(*) FROM (VALUES (1), (2)) t(id) GROUP BY @x",
+        {duckdb::Value::BIGINT(2)});
+  check("SELECT count(*) FROM (VALUES (1), (2)) t(id) GROUP BY @missing",
+        {duckdb::Value::BIGINT(2)});
+  check("SELECT 7 ORDER BY @x", {duckdb::Value::INTEGER(7)});
+  check("SELECT 7 ORDER BY @missing", {duckdb::Value::INTEGER(7)});
+  auto ordinal= connection.Query("SELECT 7 ORDER BY 2");
+  require_expression(ordinal->HasError(), "Base ORDER BY ordinal unexpectedly changed");
+  auto grouped= connection.Query("SELECT count(*) FROM (VALUES (1), (2)) t(id) GROUP BY 1");
+  require_expression(grouped->HasError(), "Base GROUP BY ordinal unexpectedly changed");
+
+  auto located= myduck::parse_mariadb_statement(connection, "SELECT @a.b", lookup);
+  auto &expression= *select_node(*located).select_list[0];
+  require_expression(expression.GetExpressionClass() == duckdb::ExpressionClass::CAST &&
+                         expression.GetQueryLocation().Start() == 7 &&
+                         expression.GetQueryLocation().length == 4,
+                     "User variable AST lost its scalar wrapper or source location");
+  auto string_statement= myduck::parse_mariadb_statement(connection, "SELECT @text", lookup);
+  require_expression(select_node(*string_statement).select_list[0]->GetExpressionType() ==
+                         duckdb::ExpressionType::OPERATOR_COALESCE,
+                     "String user variable AST lost its literal-preserving scalar wrapper");
+
+  for (const char *sql : {"SELECT @@x", "SELECT 1 @@x", "SELECT @x:=1", "SELECT @x := @x + 1",
+                          "SET @x=1", "SELECT @", "SELECT @ x", "SELECT @'unterminated"})
+  {
+    bool rejected= false;
+    try
+    {
+      myduck::parse_mariadb_statement(connection, sql, lookup);
+    }
+    catch (const duckdb::Exception &)
+    {
+      rejected= true;
+    }
+    require_expression(rejected, "Invalid user variable syntax was accepted");
+  }
+  require_expression(!connection.Query("SET VARIABLE x=99")->HasError(),
+                     "Could not initialize base DuckDB variable");
+  require_mariadb_parse_error(connection, "SELECT @x");
+  require_expression(!connection.Query("SELECT getvariable('x')")->HasError(),
+                     "Base DuckDB variables were changed");
+  require_expression(!connection.Query("SELECT @(-3)")->HasError(),
+                     "MariaDB tokenizer affected the base absolute-value operator");
+
+  bool failed= false;
+  try
+  {
+    myduck::parse_mariadb_statement(connection, "SELECT @unknown",
+        [](const std::string &) -> duckdb::Value {
+          throw duckdb::InvalidInputException("Unknown variable");
+        });
+  }
+  catch (const duckdb::Exception &)
+  {
+    failed= true;
+  }
+  require_expression(failed, "User variable lookup errors were swallowed");
+  require_mariadb_parse_error(connection, "SELECT @x");
+  check("SELECT @x", {values.at("x")});
+
+  auto lifetime= std::make_shared<int>(42);
+  auto snapshot= myduck::parse_mariadb_statement(connection, "SELECT @x",
+      [lifetime](const std::string &) { return duckdb::Value::INTEGER(*lifetime); });
+  require_expression(lifetime.use_count() == 1, "Shared grammar retained the resolver");
+  lifetime.reset();
+  snapshot->query= "not SQL";
+  duckdb::QueryResultStream<duckdb::ChunkFormat> stream(
+      connection.Submit(std::move(snapshot)));
+  auto chunk= stream.Fetch();
+  require_expression(chunk && chunk->GetValue(0, 0) == duckdb::Value::INTEGER(42),
+                     "User variable AST retained a deferred lookup");
+  require_expression(!stream.Fetch() && !stream.HasError(),
+                     "User variable snapshot stream failed");
+  require_mariadb_parse_error(connection, "SELECT @x");
+}
+
+void test_user_variable_threads(duckdb::Connection &connection)
+{
+  std::atomic<unsigned> entered{0};
+  auto worker= [&](int value) {
+    duckdb::Connection local(*connection.context->db);
+    thread_local unsigned lookups= 0;
+    lookups= 0;
+    auto statement= myduck::parse_mariadb_statement(local, "SELECT @x, @y",
+        [&, value](const std::string &) {
+          auto target= ++lookups * 2;
+          entered.fetch_add(1);
+          while (entered.load() < target)
+            std::this_thread::yield();
+          return duckdb::Value::INTEGER(value);
+        });
+    duckdb::QueryResultStream<duckdb::ChunkFormat> stream(
+        local.Submit(std::move(statement)));
+    auto chunk= stream.Fetch();
+    require_expression(chunk && chunk->size() == 1 &&
+                           chunk->GetValue(0, 0) == duckdb::Value::INTEGER(value) &&
+                           chunk->GetValue(1, 0) == duckdb::Value::INTEGER(value),
+                       "Concurrent parser leaked another thread's resolver");
+    require_expression(!stream.Fetch() && !stream.HasError(),
+                       "Concurrent user variable stream failed");
+    require_mariadb_parse_error(local, "SELECT @x");
+  };
+  auto first= std::async(std::launch::async, worker, 11);
+  auto second= std::async(std::launch::async, worker, 22);
+  first.get();
+  second.get();
+}
+
 void test_invalid_expressions(duckdb::Connection &connection)
 {
   for (const char *sql : {
@@ -529,4 +727,6 @@ void test_mariadb_expression_grammar(duckdb::Connection &connection)
   test_expression_parameter_order(connection);
   test_expression_boundaries(connection);
   test_invalid_expressions(connection);
+  test_user_variables(connection);
+  test_user_variable_threads(connection);
 }

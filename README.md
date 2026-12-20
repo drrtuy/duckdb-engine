@@ -60,7 +60,7 @@ DuckDB is an in-process analytical database. Its performance rests on three pill
 
 Tables created with `ENGINE=DuckDB` store data in DuckDB's native format. InnoDB and DuckDB tables coexist in the same database.
 
-MariaDB still parses, resolves, and authorizes the client statement first. SELECT/source pushdown then uses DuckDB's `mariadb` PEG dialect and an AST handoff, not SQL text rewriting. "One parse" means one DuckDB parse of the forwarded source, not removal of MariaDB parsing or of generated internal SQL parsing. The select/unit factories in `ha_duckdb_pushdown.cc` guard the original source via `extract_source_query()`; `ha_duckdb_select_handler::init_scan()` then calls `duckdb_stream_mariadb_query()` in `runtime/duckdb_query.cc`. Its `parse_mariadb_statement()` helper (`runtime/mariadb_dialect.cc`) scopes `CurrentDialectSetting::SetLocal()` / `ResetLocal()`, calls `ExtractStatements()` once, and requires exactly one SELECT. The base dialect is restored before `Submit(AST)`: no top-level rewrites, requoting, or text retries. Dialect selection uses no SQL `SET`/`RESET` or per-query grammar compilation. The dialect is registered and warmed by `DuckdbManager::Initialize()` (`runtime/duckdb_manager.cc`).
+MariaDB still parses, resolves, and authorizes the client statement first. SELECT/source pushdown then uses DuckDB's `mariadb` PEG dialect and an AST handoff, not SQL text rewriting. "One parse" means one DuckDB parse of the forwarded source, not removal of MariaDB parsing or of generated internal SQL parsing. The select/unit factories in `ha_duckdb_pushdown.cc` guard the original source via `extract_source_query()`. For supported read-only user variables, `prepare_user_variable_statement()` in that file snapshots MariaDB values and calls `parse_mariadb_statement()` (`runtime/mariadb_dialect.cc`) in the factory; other eligible statements are parsed when `ha_duckdb_select_handler::init_scan()` calls `duckdb_stream_mariadb_query()` (`runtime/duckdb_query.cc`). The parser helper scopes `CurrentDialectSetting::SetLocal()` / `ResetLocal()`, calls `ExtractStatements()` once, and requires exactly one SELECT. A factory-retained AST is submitted without another parse. The base dialect is restored before `Submit(AST)`: no top-level rewrites, requoting, or text retries. Dialect selection uses no SQL `SET`/`RESET` or per-query grammar compilation. The dialect is registered and warmed by `DuckdbManager::Initialize()` (`runtime/duckdb_manager.cc`).
 
 ```text
 Original SELECT/source → lexical guard → DuckDB mariadb PEG → SELECT AST
@@ -71,9 +71,55 @@ Late parse/bind/execute error → error, no fallback
 
 This is a fixed-profile dialect, not full MariaDB `sql_mode` semantics. Direct UPDATE/DELETE still use guarded, requoted text; generated DDL/DML and `run_in_duckdb()` remain on the base DuckDB dialect. See [`docs/security-model.md`](docs/security-model.md) for the forwarding boundary and remaining external-access gap.
 
+### User variables and handler fallback
+
+Eligible SELECTs can use read-only session variables, including a canonical
+calendar string compared with a temporal column. For example, for an
+`ENGINE=DuckDB` table `analytics.events` with a `DATETIME` column `moment` in an
+eligible UTF-8 session:
+
+```sql
+SET @clean_moment = '2024-01-03 00:00:00';
+SELECT COUNT(*) FROM analytics.events WHERE moment < @clean_moment;
+SHOW WARNINGS;
+```
+
+Values become typed AST constants, not interpolated SQL text. Signed/unsigned
+integers, finite DOUBLE, DECIMAL fitting 38 digits, NULL, binary values, and
+supported UTF-8/ASCII text are admitted only when the surrounding expression is
+also supported. This is not unrestricted support for every use of `@var`.
+Assignments (`@x := expr`), routines/UDFs, prepared execution and unsupported
+value/collation/coercion cases remain on MariaDB's row interface. See the
+[compatibility matrix](docs/mariadb-duckdb-incompatibilities.md#user-variables)
+for exact limits. **Known correctness gap:** in the default fiber-based
+cross-engine mode (`duckdb_cross_engine_ryow=OFF`), an `@var` predicate on an
+external table can be accepted but return incorrect rows without a warning.
+That case is not automatically refused; setting
+`SET SESSION duckdb_cross_engine_ryow=ON` works around the fiber `WHERE`
+channel by evaluating the snapshot filter in DuckDB over `_mdb_scan_direct`
+(with the RYOW visibility and full-scan tradeoffs), and the matrix includes a
+reproducer.
+
+Actual SELECT/source handler fallback emits one Warning 1105 per query, e.g.:
+
+```text
+DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+```
+
+Inspect `SHOW WARNINGS` immediately after the statement. A factory refusal that
+does not result in a table scan need not emit a warning. Handler scans now use
+independent native DuckDB storage cursors in the THD transaction, rather than
+materializing a full `SELECT *` result. This supports interleaved handler scans
+and writes without competing SQL result streams, but can still be much slower
+than analytical pushdown. Chunk payloads, storage pins, other sessions and
+MariaDB's own buffers still consume memory: neither this change nor
+`duckdb_memory_limit` is a hard cap on the whole server's RSS, and fallback does
+not add support for every row-interface plan. See
+[architecture](docs/architecture.md#path-5-table-scan-fallback-rnd_).
+
 ## Building
 
-The engine is built outside the MariaDB server tree against an installed MariaDB plugin SDK (`find_package(mariadb-plugin)`, MDEV-40608). DuckDB is built from the `third_parties/duckdb` submodule via `ExternalProject_Add`, currently pinned to `5406f514e6aa` (post-v2.0.0 tag).
+The engine is built outside the MariaDB server tree against an installed MariaDB plugin SDK (`find_package(mariadb-plugin)`, MDEV-40608). DuckDB is built from the `third_parties/duckdb` submodule via `ExternalProject_Add`, currently pinned to `8d78114e90a5` (v2.0.1).
 
 ### Prerequisites
 
@@ -131,6 +177,8 @@ Run `./build.sh -h` for the full list of options.
 
 ```bash
 ./run_mtr.sh create_table_column      # one test
+./run_mtr.sh user_variables
+./run_mtr.sh streaming_select
 ./run_mtr.sh -r create_table_column   # run and record
 ./run_mtr.sh -a                       # all tests
 ./run_mtr.sh -a -e                    # all tests against a running server
@@ -149,6 +197,15 @@ cmake --build build --target mariadb_dialect_test -j 4
 
 The standalone tests cover lexical preflight, single-parse AST handoff, and paired grammar/AST/result checks. Integration regressions include `duckdb_lexical_guard` and `duckdb_peg_pushdown`. Local RelWithDebInfo verification on 2026-11-10 passed all 57 enabled MTR runs (including replication combinations), with one debug-only skip and 24 disabled tests. This working-tree result includes separately updated DuckDB-pin expected results; it is not full security or release-readiness evidence. Release performance work remains: concurrency, end-to-end p95/p99 latency, and a production query corpus. Parser-only timings do not measure those workloads or the old text-rewrite cost.
 
+Local Debug verification on 2026-12-19 (MariaDB 13.2.2, DuckDB v2.0.1) passed
+a repeated full MTR run of 80 enabled runs, with three server-debug-only skips;
+subsequent targeted variable/coercion tests and the standalone dialect test
+also passed. The initial full run had a `now_ok` time-comparison failure that
+did not recur; its expectation was not relaxed. This is regression evidence,
+not proof of complete compatibility: a separate cross-engine variable probe
+exposed the known wrong-result case above. See the
+[verification scope](docs/architecture.md#verification-snapshot-native-scans-and-user-variables).
+
 ## Cross-Engine Queries
 
 The engine supports cross-engine joins — a single `SELECT` can combine DuckDB tables with tables from other engines (e.g. InnoDB). When the query planner detects a mix of engines, the `select_handler` does the following:
@@ -156,13 +213,13 @@ The engine supports cross-engine joins — a single `SELECT` can combine DuckDB 
 1. Opens the non-DuckDB tables via MariaDB's handler API and registers them in a thread-local table registry.
 2. Derives a per-table predicate from the query's `WHERE` (via `make_cond_for_table` in `ha_duckdb_select_handler::init_scan()`, `ha_duckdb_pushdown.cc`) and registers it alongside each external table.
 3. Pushes the **entire query** — including all `WHERE`, `JOIN`, `GROUP BY`, and `ORDER BY` clauses — down to DuckDB through the MariaDB PEG SELECT AST handoff.
-4. DuckDB's replacement scan callback transparently redirects references to non-DuckDB tables to the `_mdb_scan` table function.
+4. `mariadb_replacement_scan()` (`runtime/cross_engine_scan.cc`) redirects non-DuckDB tables to `_mdb_scan` by default (`duckdb_cross_engine_ryow=OFF`), or to `_mdb_scan_direct` when that session setting is ON.
 
-The `_mdb_scan` table function does **not** loop over the handler directly. On its first call it lazily spawns a **cooperative fiber** (stack-switching runtime borrowed from `libmariadb`) running on a dedicated background `THD`. Inside the fiber it builds a synthetic, projection- and predicate-pushed
+In the default mode, `_mdb_scan` does **not** loop over the handler directly. On its first call it lazily spawns a **cooperative fiber** (stack-switching runtime borrowed from `libmariadb`) running on a dedicated background `THD`. Inside the fiber it builds a synthetic, projection- and predicate-pushed
 `SELECT <needed columns> FROM <db>.<table> [WHERE <pushed predicate>]`
 and executes it through the **full MariaDB pipeline** (`lex_start` → `parse_sql` → `mysql_execute_command`, called in `fiber_scan_func()`, `runtime/fiber_scan.cc`). The predicate is printed with `COND::print()` in `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`); `build_synthetic_select()` (`runtime/fiber_scan.cc`) builds the synthetic SQL. This SELECT is parsed by MariaDB, not by the DuckDB MariaDB dialect. A custom `select_result_interceptor` (`select_to_duckdb`) converts each result row's `Item`s into a DuckDB `DataChunk`; when a chunk fills (`STANDARD_VECTOR_SIZE`) the fiber **yields** back to DuckDB, which consumes the chunk and resumes the fiber for the next batch.
 
-Because the external scan runs through `mysql_execute_command`, it uses the **MariaDB optimizer and all available access paths** (index range/ref access, etc.), and the pushed `WHERE` predicate is evaluated by MariaDB *before* rows reach DuckDB. On the DuckDB side, the full query AST lets DuckDB's optimizer reorder joins, build hash tables, and run all aggregation/sorting over the streamed rows. A direct `ha_rnd_next` loop is retained only as a fallback when no fiber is used.
+In the default fiber mode, the external scan runs through `mysql_execute_command` and uses the **MariaDB optimizer and available access paths** (index range/ref access, etc.); the pushed `WHERE` predicate is evaluated by MariaDB *before* rows reach DuckDB. DuckDB's optimizer reorders joins and runs aggregation/sorting over the streamed rows. RYOW ON intentionally selects a direct `ha_rnd_init` / `ha_rnd_next` scan of the parent's handler, using its transaction and applying filters in DuckDB instead; it is not merely a fallback after a fiber error. This exposes the parent's uncommitted writes but loses external range/index access. See the [mode comparison](docs/architecture.md#pushdown-modes-duckdb_cross_engine_ryow) and the variable-predicate caveat above.
 
 This means queries like the following just work:
 
@@ -174,7 +231,7 @@ SELECT d.id, d.amount, i.name
  WHERE d.amount > 1000;
 ```
 
-DuckDB handles the join, aggregation, and sorting; InnoDB rows are produced on demand by a fiber-driven MariaDB query. No data copying or ETL is required.
+DuckDB handles the join, aggregation, and sorting; InnoDB rows are produced on demand by a fiber-driven MariaDB query by default, or by the parent handler in direct RYOW mode. No separate ETL copy is required for the join.
 
 ## Current Limitations
 
@@ -184,7 +241,7 @@ DuckDB handles the join, aggregation, and sorting; InnoDB rows are produced on d
 - **XA transactions** — `XA PREPARE` is not supported by the engine.
 - **Table partitioning** — `CREATE TABLE ... PARTITION BY` and converting a DuckDB table with `ALTER TABLE ... PARTITION BY` are not supported; the engine declares `HTON_NO_PARTITION`.
 - **Collations** — MariaDB UCA-based collation rules are approximated via DuckDB's built-in `NOCASE`/`NOACCENT` collations for UTF-8 charsets; non-UTF8 charsets fall back to binary comparison. See [`docs/collation-mapping.md`](docs/collation-mapping.md) for the full mapping and known gaps.
-- **Cross-engine scan is yet single-threaded** — each external (non-DuckDB) table is produced by a single fiber-driven MariaDB query (`_mdb_scan` reports `MaxThreads() == 1`); only the DuckDB side of the query is parallelized.
+- **Cross-engine scan is yet single-threaded** — each external (non-DuckDB) table is produced by one fiber or direct handler cursor. Both modes use `MdbScanGlobalState::MaxThreads() == 1` (`runtime/cross_engine_scan.cc`); only the DuckDB side of the query is parallelized.
 - **ALTER COLUMN DROP DEFAULT** — not propagated to DuckDB catalog.
 - **Tables without a primary key** (allowed only with `duckdb_require_primary_key=OFF`) — row-by-row `UPDATE`/`DELETE` (used e.g. with triggers or on a replica) silently skips rows containing NULL values and changes all copies of duplicate rows. See [`docs/architecture.md`](docs/architecture.md#path-3-row-by-row-dml).
 - **Row-based replication into DuckDB tables requires `binlog_row_image=FULL` on the master** (the default). A replica rejects `UPDATE` events with a partial after-image (`MINIMAL`, `NOBLOB`, `FULL_NODUP`) instead of filling the missing columns with defaults. The replica does not detect missing or conflicting rows (`slave_exec_mode=STRICT` is not enforced) and is not crash-safe. See [`docs/architecture.md`](docs/architecture.md#path-3a-row-based-replication-apply).

@@ -388,6 +388,16 @@ static void test_registration(bool benchmark)
   require_base(connection);
   test_mariadb_select_grammar(connection);
   test_mariadb_expression_grammar(connection);
+  auto before= parser_entries.load();
+  auto variables= myduck::parse_mariadb_statement(connection, "SELECT @x + @x",
+      [](const std::string &) { return duckdb::Value::BIGINT(2); });
+  require(parser_entries == before + 1, "User variables caused repeated parsing");
+  require_base(connection);
+  before= parser_entries.load();
+  auto variable_result= connection.Submit(std::move(variables));
+  variable_result->Complete();
+  require(!variable_result->HasError() && parser_entries == before,
+          "User variable AST submission reparsed SQL");
   require_mariadb_query_parity(connection, "SELECT CONVERT(42, CHAR) AS v",
                               "SELECT CAST(42 AS CHAR) AS v");
   test_shared_grammar(database, connection, "SELECT CONVERT(42, CHAR) AS v LIMIT 0,1");
