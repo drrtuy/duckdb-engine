@@ -39,6 +39,7 @@
 #include "duckdb_context.h"
 #include "duckdb_query.h"
 #include "duckdb_config.h"
+#include "dt_experiments.h"
 #include "duckdb_types.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
@@ -1789,6 +1790,16 @@ static MYSQL_SYSVAR_SET(log_options, myduck::duckdb_log_options,
                         PLUGIN_VAR_RQCMDARG, "DuckDB operation types to log",
                         NULL, NULL, 0, &myduck::log_options_typelib);
 
+static MYSQL_SYSVAR_BOOL(cdc_exp_key_arena, myduck::cdc_exp_key_arena_setting, PLUGIN_VAR_RQCMDARG,
+                         "CDC experiment: store the staged keys in one arena instead of a string per row", nullptr,
+                         nullptr, TRUE);
+static MYSQL_SYSVAR_BOOL(cdc_exp_dedup_batch, myduck::cdc_exp_dedup_batch_setting, PLUGIN_VAR_RQCMDARG,
+                         "CDC experiment: fold a staged row into the row staged just before it when both carry the same key", nullptr,
+                         nullptr, TRUE);
+static MYSQL_SYSVAR_ULONGLONG(cdc_exp_chunk_rows, myduck::cdc_exp_chunk_rows_setting, PLUGIN_VAR_RQCMDARG,
+                               "CDC experiment: initial row capacity of a stage chunk (0 keeps the growth from 128)", nullptr,
+                               nullptr, 0, 0, 65536, 0);
+
 /* ---- Session variables (propagated per-connection) ---- */
 
 static MYSQL_THDVAR_ULONGLONG(merge_join_threshold, PLUGIN_VAR_RQCMDARG,
@@ -1869,6 +1880,9 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(require_primary_key),
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
+    MYSQL_SYSVAR(cdc_exp_key_arena),
+    MYSQL_SYSVAR(cdc_exp_dedup_batch),
+    MYSQL_SYSVAR(cdc_exp_chunk_rows),
     /* Session proxy */
     MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),
@@ -1882,8 +1896,23 @@ static int show_duckdb_version(MYSQL_THD, struct st_mysql_show_var *var,
   return 0;
 }
 
+static int show_cdc_stage_experiments(MYSQL_THD, struct st_mysql_show_var *var,
+                                      void *buf, system_status_var *, enum_var_type)
+{
+  std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
+                "key_arena=%s,dedup_batch=%s,chunk_rows=%llu",
+                myduck::CdcExpKeyArena() ? "ON" : "OFF",
+                myduck::CdcExpDedupBatch() ? "ON" : "OFF",
+                static_cast<unsigned long long>(std::min<uint64_t>(myduck::CdcExpChunkRows(),
+                                                                   STANDARD_VECTOR_SIZE)));
+  var->type= SHOW_CHAR;
+  var->value= static_cast<char *>(buf);
+  return 0;
+}
+
 static struct st_mysql_show_var duckdb_status_variables[]= {
     {"Duckdb_version", (char *) show_duckdb_version, SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stage_experiments", (char *) show_cdc_stage_experiments, SHOW_SIMPLE_FUNC},
     {"Duckdb_quack", (char *) quack_status_variables, SHOW_ARRAY},
     {"Duckdb_rows_insert", (char *) &srv_duckdb_status.duckdb_rows_insert,
      SHOW_LONGLONG},

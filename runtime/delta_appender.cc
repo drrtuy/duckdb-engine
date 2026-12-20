@@ -30,8 +30,10 @@
 #include "duckdb_context.h"
 #include "dt_stage.h"
 #include "dt_stage_rows.h"
+#include "dt_experiments.h"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <atomic>
 #include <map>
@@ -939,6 +941,22 @@ static void GatherRows(duckdb::DataChunk &out, duckdb::DataChunk &source, const 
   out.SetChildCardinality(rows.size());
 }
 
+struct PhaseTimer
+{
+  std::atomic<uint64_t> &total;
+  std::chrono::steady_clock::time_point start= std::chrono::steady_clock::now();
+  bool stopped= false;
+  explicit PhaseTimer(std::atomic<uint64_t> &target) : total(target) {}
+  ~PhaseTimer() { Stop(); }
+  void Stop()
+  {
+    if (stopped) return;
+    stopped= true;
+    total.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+  }
+};
+
 static bool MaterializeRows(duckdb::Connection &connection, const std::string &schema, const std::string &table,
                             StageRows &rows, std::string &name, std::string &error)
 {
@@ -1000,6 +1018,9 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
     bool erase;
   };
   std::unordered_map<std::string_view, Winner> winners;
+  PhaseTimer selection(cdc_stage_counters.selection_us);
+  uint64_t input_rows= 0;
+  uint64_t cross_hits= 0;
   for (const auto &stage : rows)
   {
     const size_t flag_column= stage->types.size() - 3;
@@ -1010,7 +1031,10 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
       const auto *erased= duckdb::FlatVector::GetData<bool>(chunk.data[flag_column]);
       for (duckdb::idx_t i= 0; i < chunk.size(); ++i)
       {
-        auto placed= winners.try_emplace(std::string_view(stage->keys[cursor++]));
+        ++input_rows;
+        auto placed= winners.try_emplace(stage->Key(cursor++));
+        if (!placed.second)
+          ++cross_hits;
         auto &winner= placed.first->second;
         winner.rows= stage.get();
         winner.chunk= static_cast<uint32_t>(c);
@@ -1019,6 +1043,10 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
       }
     }
   }
+  selection.Stop();
+  cdc_stage_counters.stage_rows_in.fetch_add(input_rows, std::memory_order_relaxed);
+  if (cross_hits)
+    cdc_stage_counters.dedup_cross_hits.fetch_add(cross_hits, std::memory_order_relaxed);
   std::map<RowGroup, std::vector<duckdb::sel_t>> deletes;
   for (const auto &entry : winners)
   {
@@ -1047,13 +1075,16 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
     return false;
   plan.keys_name= "k_" + std::to_string(++stage_keys_counter);
   plan.keys_table= "cdc_stage.main." + quote_duckdb_identifier(plan.keys_name);
+  PhaseTimer keys_create(cdc_stage_counters.keys_create_us);
   auto created= myduck::duckdb_query(side, "CREATE TABLE " + plan.keys_table + " AS SELECT " + pk_list +
                                                " FROM " + plan.target + " LIMIT 0");
+  keys_create.Stop();
   if (created->HasError())
   {
     error= "create keys: " + created->GetError();
     return true;
   }
+  PhaseTimer keys_fill(cdc_stage_counters.keys_fill_us);
   try
   {
     duckdb::Appender appender(side, duckdb::Identifier("cdc_stage"), duckdb::Identifier("main"),
@@ -1076,6 +1107,7 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
     error= std::string("keys: ") + e.what();
     return true;
   }
+  keys_fill.Stop();
   return false;
 }
 
@@ -1106,9 +1138,13 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
 {
   if (!plan.keys_table.empty())
   {
+    PhaseTimer deleted(cdc_stage_counters.delete_us);
     auto removed= myduck::duckdb_query(connection, "DELETE FROM " + plan.target + " AS t WHERE EXISTS (SELECT 1 FROM " +
                                                        plan.keys_table + " AS k WHERE " + plan.match + ")");
+    deleted.Stop();
+    PhaseTimer dropped_timer(cdc_stage_counters.keys_drop_us);
     auto dropped= myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.keys_table);
+    dropped_timer.Stop();
     if (removed->HasError())
     {
       error= "delete: " + removed->GetError();
@@ -1132,6 +1168,7 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
   uint64_t inserted= 0;
   for (const auto &group : plan.inserts)
     inserted+= group.second.size();
+  PhaseTimer inserted_timer(cdc_stage_counters.insert_us);
   try
   {
     duckdb::Appender appender(connection, duckdb::Identifier(plan.schema), duckdb::Identifier(plan.table));
@@ -1155,6 +1192,7 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
     error= std::string("inserts: ") + e.what();
     return true;
   }
+  inserted_timer.Stop();
   cdc_stage_counters.rows_inserted.fetch_add(inserted, std::memory_order_relaxed);
   return false;
 }
@@ -1203,15 +1241,18 @@ static bool ApplyMaterialized(duckdb::Connection &connection, const std::string 
       rows+= "SELECT *, CAST(" + std::to_string(stage.first) +
              " AS BIGINT) AS \"#mdb_batch_no\" FROM " + source;
     }
+    PhaseTimer deleted(cdc_stage_counters.delete_us);
     auto removed= myduck::duckdb_query(
         connection, "DELETE FROM " + name + " WHERE (" + target.pk_list +
                         ") IN (SELECT " + target.pk_list + " FROM (" + keys +
                         ") GROUP BY " + target.pk_list + ")");
+    deleted.Stop();
     if (removed->HasError())
     {
       error= removed->GetError();
       return true;
     }
+    PhaseTimer inserted(cdc_stage_counters.insert_us);
     auto added= myduck::duckdb_query(
         connection,
         "INSERT INTO " + name + " SELECT " + target.col_list + " FROM (" +
@@ -1219,6 +1260,7 @@ static bool ApplyMaterialized(duckdb::Connection &connection, const std::string 
             target.pk_list +
             " ORDER BY \"#mdb_batch_no\" DESC, \"#mdb_row_no\" DESC) = 1 AND NOT "
             "\"#mdb_delete_flag\"");
+    inserted.Stop();
     if (added->HasError())
     {
       error= added->GetError();
@@ -1280,8 +1322,11 @@ static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t 
       for (const auto &rows : target.rows)
       {
         std::string materialized;
-        if (MaterializeRows(*side, entry.first.first, entry.first.second, *rows, materialized, error))
-          return true;
+        {
+          PhaseTimer materialized_timer(cdc_stage_counters.materialize_us);
+          if (MaterializeRows(*side, entry.first.first, entry.first.second, *rows, materialized, error))
+            return true;
+        }
         target.tables.emplace_back(rows->generation, materialized);
         {
           std::lock_guard<std::mutex> guard(stage_mutex);
@@ -1458,8 +1503,11 @@ bool CdcStage::Clear(uint64_t first, uint64_t last, std::string &error)
       if (failed)
         break;
       std::string materialized;
-      failed= MaterializeRows(*connection, entry.first.first, entry.first.second, *rows, materialized,
-                              materialize_error);
+      {
+        PhaseTimer retained(cdc_stage_counters.retention_materialize_us);
+        failed= MaterializeRows(*connection, entry.first.first, entry.first.second, *rows, materialized,
+                                materialize_error);
+      }
       if (failed)
         break;
       names.push_back(materialized);

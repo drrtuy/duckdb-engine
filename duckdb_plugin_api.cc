@@ -199,6 +199,23 @@ static void FillStageReport(duckdb_cdc_stage_report *report)
   report->merge_parallel_tables= counters.merge_parallel_tables.load(std::memory_order_relaxed);
   report->merge_cpu_us= counters.merge_cpu_us.load(std::memory_order_relaxed);
   report->last_merge_cpu_us= counters.last_merge_cpu_us.load(std::memory_order_relaxed);
+  report->selection_us= counters.selection_us.load(std::memory_order_relaxed);
+  report->keys_create_us= counters.keys_create_us.load(std::memory_order_relaxed);
+  report->keys_drop_us= counters.keys_drop_us.load(std::memory_order_relaxed);
+  report->keys_fill_us= counters.keys_fill_us.load(std::memory_order_relaxed);
+  report->materialize_us= counters.materialize_us.load(std::memory_order_relaxed);
+  report->retention_materialize_us= counters.retention_materialize_us.load(std::memory_order_relaxed);
+  report->delete_us= counters.delete_us.load(std::memory_order_relaxed);
+  report->insert_us= counters.insert_us.load(std::memory_order_relaxed);
+  report->stage_rows_in= counters.stage_rows_in.load(std::memory_order_relaxed);
+  report->dedup_cross_hits= counters.dedup_cross_hits.load(std::memory_order_relaxed);
+  report->stage_chunk_allocs= counters.stage_chunk_allocs.load(std::memory_order_relaxed);
+  report->stage_chunk_rows= counters.stage_chunk_rows.load(std::memory_order_relaxed);
+  report->key_arena_runs= counters.key_arena_runs.load(std::memory_order_relaxed);
+  report->key_arena_bytes= counters.key_arena_bytes.load(std::memory_order_relaxed);
+  report->dedup_batch_runs= counters.dedup_batch_runs.load(std::memory_order_relaxed);
+  report->dedup_batch_rows= counters.dedup_batch_rows.load(std::memory_order_relaxed);
+  report->chunk_rows_runs= counters.chunk_rows_runs.load(std::memory_order_relaxed);
 }
 
 void StageReport(duckdb_cdc_stage_report *report, size_t size)

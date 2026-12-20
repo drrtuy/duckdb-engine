@@ -91,6 +91,23 @@ struct duckdb_cdc_stage_report
   uint64_t merge_parallel_tables;/* tables that went through that dispatch */
   uint64_t merge_cpu_us;         /* processor time of the thread that runs the merge */
   uint64_t last_merge_cpu_us;    /* the same for the last call (gauge) */
+  uint64_t selection_us;         /* winner selection over the staged rows, statement path only */
+  uint64_t keys_create_us;       /* CREATE TABLE of the key table of one merge */
+  uint64_t keys_drop_us;         /* DROP TABLE of the key table of one merge */
+  uint64_t keys_fill_us;         /* appending the deleted keys into it */
+  uint64_t materialize_us;       /* materialising in-memory stage rows */
+  uint64_t retention_materialize_us; /* materialising rows for the retention copy */
+  uint64_t delete_us;            /* the DELETE statements of the merges */
+  uint64_t insert_us;            /* the inserts of the winners */
+  uint64_t stage_rows_in;        /* rows the winner selection considered, statement path only */
+  uint64_t dedup_cross_hits;     /* staged rows that repeated a key of an earlier row, statement path only */
+  uint64_t stage_chunk_allocs;   /* chunk allocations on the native staging path */
+  uint64_t stage_chunk_rows;     /* rows those chunks held */
+  uint64_t key_arena_runs;          /* stage tables whose keys went into an arena */
+  uint64_t key_arena_bytes;         /* bytes those arenas held */
+  uint64_t dedup_batch_runs;        /* stage tables in which a row was folded into the row staged just before it */
+  uint64_t dedup_batch_rows;        /* rows that were folded into the row staged just before them instead of stored */
+  uint64_t chunk_rows_runs;         /* stage chunks that started from the configured row capacity */
 };
 
 struct duckdb_engine_api_v1

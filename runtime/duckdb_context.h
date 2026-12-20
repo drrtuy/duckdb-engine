@@ -61,7 +61,9 @@ namespace myduck
 
   Cost: one steady_clock reading pair per flush_all and per Merge, two thread CPU clock readings
   and a row count read per merge statement, one atomic addition and one map update under a shared
-  mutex per stage table registration, and one counter increment per row the native path stages.
+  mutex per stage table registration, one counter increment per row the native path stages, up to
+  eight steady_clock reading pairs per table and merge for the phase timers, and atomic additions
+  per stage chunk and per stage table and inject for the staging figures.
 */
 struct CdcStageCounters
 {
@@ -85,6 +87,23 @@ struct CdcStageCounters
   std::atomic<uint64_t> merge_parallel_runs{0};
   std::atomic<uint64_t> merge_parallel_tables{0};
   std::atomic<uint64_t> flush_stage_rows{0};      // stage rows the last merge consumed (gauge)
+  std::atomic<uint64_t> selection_us{0};
+  std::atomic<uint64_t> keys_create_us{0};
+  std::atomic<uint64_t> keys_drop_us{0};
+  std::atomic<uint64_t> keys_fill_us{0};
+  std::atomic<uint64_t> materialize_us{0};
+  std::atomic<uint64_t> retention_materialize_us{0};
+  std::atomic<uint64_t> delete_us{0};
+  std::atomic<uint64_t> insert_us{0};
+  std::atomic<uint64_t> stage_rows_in{0};
+  std::atomic<uint64_t> dedup_cross_hits{0};
+  std::atomic<uint64_t> stage_chunk_allocs{0};
+  std::atomic<uint64_t> stage_chunk_rows{0};
+  std::atomic<uint64_t> key_arena_runs{0};
+  std::atomic<uint64_t> key_arena_bytes{0};
+  std::atomic<uint64_t> dedup_batch_runs{0};
+  std::atomic<uint64_t> dedup_batch_rows{0};
+  std::atomic<uint64_t> chunk_rows_runs{0};
   // Rows staged for each merge generation. A merge consumes the generations it was asked for and
   // forgets them here; merges, registrations and stage clears touch the map.
   std::mutex stage_rows_mutex;
