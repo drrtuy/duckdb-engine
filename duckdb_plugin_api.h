@@ -60,32 +60,36 @@ struct duckdb_native_column
 };
 
 /*
-  Cumulative figures of the CDC stage path. A COMMIT the CDC plugin issues runs both halves of the
-  stage work inside the engine, so the plugin cannot time or count them itself; it reads this block
-  with one call, under its own status lock, and publishes the fields as its counters.
+  Cumulative figures of the CDC stage path. The merge runs inside the engine, in the first
+  statement on the requesting thread that reads or deletes from a DuckDB table (for the CDC
+  committer, the DELETE of its checkpoint row), and the fallback path's stage tables are written by
+  appender flushes on the inject workers, so the plugin cannot time or count either itself; it
+  reads this block with one call, under its own status lock, and publishes the fields as its
+  counters.
 
-  Every field is monotone except the two gauges of the last merge, which are overwritten when that
-  merge finishes. Rows are counted where the engine writes or deletes them: the native inject and
+  Every field is monotone except the gauges last_flush_only_us, last_merge_us, last_merge_cpu_us,
+  flush_keys and flush_stage_rows, which are overwritten when the flush or merge they describe
+  finishes. The fields are read one by one, so the block is not a snapshot of a single flush. Rows are counted where the engine writes or deletes them: the native inject and
   the stage tables of the fallback path both end up here.
 */
 struct duckdb_cdc_stage_report
 {
-  uint64_t flush_only_us;     /* DeltaAppenders::flush_all, all connections */
+  uint64_t flush_only_us;     /* DeltaAppenders::flush_all on CDC stage workers, summed */
   uint64_t merge_us;          /* CdcStage::Merge, all connections */
   uint64_t last_flush_only_us; /* the same for the last call only (gauge) */
   uint64_t last_merge_us;      /* the same for the last call only (gauge) */
   uint64_t stage_rows;        /* rows written into stage tables, both paths */
   uint64_t rows_deleted;      /* target rows the merges deleted */
   uint64_t rows_inserted;     /* target rows the merges inserted */
-  uint64_t rows_deleted_unknown; /* merges whose DELETE reported no row count */
-  uint64_t flush_keys;        /* distinct keys of the last merge (gauge) */
+  uint64_t rows_deleted_unknown; /* table DELETEs whose result carried no row count */
+  uint64_t flush_keys;        /* distinct keys of the last merge, statement path only (gauge) */
   uint64_t flush_keys_total;  /* sum of the distinct keys of every merge */
   uint64_t flush_stage_rows;  /* stage rows the last merge consumed (gauge) */
   uint64_t merge_rows_targets;   /* tables merged through the statement path */
   uint64_t merge_table_targets;  /* tables merged through materialised stage tables */
   uint64_t merge_parallel_runs;  /* flushes whose tables were spread over connections */
   uint64_t merge_parallel_tables;/* tables that went through that dispatch */
-  uint64_t merge_cpu_us;         /* processor time of the merge calls */
+  uint64_t merge_cpu_us;         /* processor time of the thread that runs the merge */
   uint64_t last_merge_cpu_us;    /* the same for the last call (gauge) */
 };
 
@@ -120,8 +124,9 @@ struct duckdb_engine_api_v1
                                      duckdb_checkpoint_report_fn, const char *, uint32_t, uint64_t,
                                      uint64_t, duckdb_compaction_report_fn, uint64_t, void *);
   /*
-    Last field on purpose: an engine that does not implement it leaves the pointer NULL, and the
-    plugin then publishes none of the stage counters instead of failing to load. The plugin zeroes
+    Last field on purpose: an engine of the same API version that does not implement it leaves
+    the pointer NULL, and the plugin then publishes none of the stage counters instead of failing
+    to load; an engine of another API version is refused by the version check. The plugin zeroes
     the block before the call, so a field the engine does not know stays zero.
   */
   void (*stage_report)(struct duckdb_cdc_stage_report *, size_t);

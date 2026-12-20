@@ -580,8 +580,8 @@ void NativeBatch::Inject(const duckdb_cdc_effect *effects, size_t first, size_t 
   {
     auto &sink = entry.second;
     sink.Flush();
-    // One addition per stage row: the counter the CDC plugin publishes as its stage rows, kept
-    // here because this is the only place where a stage row of the native path exists.
+    // One addition per stage table and inject: the counter the CDC plugin publishes as its stage
+    // rows, kept here because this is the only place where a stage row of the native path exists.
     cdc_stage_counters.StageRows(generation, sink.emitted);
     myduck::CdcStage::RegisterRows(generation, sink.plan->database, sink.plan->table, sink.plan->pk_list,
                                    sink.plan->col_list, sink.out);

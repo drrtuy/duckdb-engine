@@ -19,7 +19,7 @@
 
 #pragma once
 
-#include <sys/resource.h>
+#include <time.h>
 #include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
@@ -43,46 +43,50 @@ namespace myduck
 /*
   What the engine knows about the CDC stage path and the plugin cannot see.
 
-  A COMMIT that the CDC plugin hands to the engine runs flush_appenders() inside it, and that
-  function does two separate pieces of work: DeltaAppenders::flush_all() writes the batches the
-  engine queued itself, and CdcStage::Merge() applies the staged rows. The plugin issues one
-  COMMIT and cannot tell the two apart, so the split is measured here, where both calls are made,
-  and handed over as one block.
+  flush_appenders() does two separate pieces of work: DeltaAppenders::flush_all() writes the rows
+  the connection queued in appenders, and CdcStage::Merge() applies the staged rows once the
+  plugin has requested a merge on that thread. Every statement that reads or deletes from a
+  DuckDB table calls flush_appenders() first, so the merge runs in the first such statement after
+  the request: for the CDC committer that is the DELETE of its checkpoint row, which the plugin
+  times as part of its checkpoint section, not of its COMMIT. flush_only_us times flush_all() on a
+  CDC stage worker, where it writes the fallback path's stage tables as part of the injection; it
+  is summed over the workers, so it can exceed the elapsed time of the injection. The plugin
+  cannot time either piece itself, so both are measured here and handed over as one block.
 
-  The totals are cumulative and monotone, except the gauges of the last merge, which are
-  overwritten when that merge ends: flush_keys and flush_stage_rows describe one flush, not the
-  lifetime of the process. Every field is written by whichever thread did the work and read
-  through the plugin's status lock with a single call, so a reader never pairs a figure from
-  before a flush with one from after it.
+  The totals are cumulative and monotone, except the gauges, which are overwritten when the
+  flush or merge they describe ends: last_flush_only_us, last_merge_us, last_merge_cpu_us,
+  flush_keys and flush_stage_rows describe one flush, not the lifetime of the process. Every
+  field is a separate relaxed atomic written by whichever thread did the work, so one read of
+  the block is not a snapshot of a single flush.
 
-  Cost: one steady_clock reading pair per flush_all and per Merge, one atomic addition per stage
-  row and one map update per stage table, and nothing else on the row path.
+  Cost: one steady_clock reading pair per flush_all and per Merge, two thread CPU clock readings
+  and a row count read per merge statement, one atomic addition and one map update under a shared
+  mutex per stage table registration, and one counter increment per row the native path stages.
 */
 struct CdcStageCounters
 {
-  std::atomic<uint64_t> flush_only_us{0};  // DeltaAppenders::flush_all, all connections
-  std::atomic<uint64_t> merge_us{0};       // CdcStage::Merge, all connections
+  std::atomic<uint64_t> flush_only_us{0};  // DeltaAppenders::flush_all on CDC stage workers
+  std::atomic<uint64_t> merge_us{0};       // CdcStage::Merge
   std::atomic<uint64_t> last_flush_only_us{0};   // one call of it (gauge)
   std::atomic<uint64_t> last_merge_us{0};        // one call of it (gauge)
-  // Processor time, not elapsed: the merge is the largest thing the committer thread does, and the
-  // gap between the two says whether it is computing or waiting for something else.
+  // Processor time of the thread that runs the merge, not elapsed. DuckDB runs parts of the merge
+  // on its own threads, so a low share of elapsed time can mean parallel work as well as waiting.
   std::atomic<uint64_t> merge_cpu_us{0};
   std::atomic<uint64_t> last_merge_cpu_us{0};
   std::atomic<uint64_t> stage_rows{0};     // rows written into stage tables, both paths
   std::atomic<uint64_t> rows_deleted{0};   // target rows the merges deleted
   std::atomic<uint64_t> rows_inserted{0};  // target rows the merges inserted
-  std::atomic<uint64_t> rows_deleted_unknown{0};  // merges whose DELETE count was not available
-  std::atomic<uint64_t> flush_keys_total{0};      // sum of the distinct keys of every merge
-  std::atomic<uint64_t> flush_keys{0};            // distinct keys of the last merge (gauge)
-  // Which merge path a flush takes, and whether the parallel dispatch ran. Two rounds were lost
-  // to guessing this; a counter answers it in one drain.
+  std::atomic<uint64_t> rows_deleted_unknown{0};  // table DELETEs whose result carried no count
+  std::atomic<uint64_t> flush_keys_total{0};      // sum of flush_keys over every merge
+  std::atomic<uint64_t> flush_keys{0};            // distinct keys of the last merge, statement path only (gauge)
+  // Which merge path a flush takes, and whether the parallel dispatch ran.
   std::atomic<uint64_t> merge_rows_targets{0};
   std::atomic<uint64_t> merge_table_targets{0};
   std::atomic<uint64_t> merge_parallel_runs{0};
   std::atomic<uint64_t> merge_parallel_tables{0};
   std::atomic<uint64_t> flush_stage_rows{0};      // stage rows the last merge consumed (gauge)
   // Rows staged for each merge generation. A merge consumes the generations it was asked for and
-  // forgets them here; only a merge and one registration per stage table touch the map.
+  // forgets them here; merges, registrations and stage clears touch the map.
   std::mutex stage_rows_mutex;
   std::map<uint64_t, uint64_t> stage_rows_by_generation;
 
@@ -112,15 +116,13 @@ struct CdcStageCounters
 
 inline CdcStageCounters cdc_stage_counters;
 
-inline uint64_t ThreadCpuUs()
+inline bool ThreadCpuUs(uint64_t &us)
 {
-  struct rusage usage;
-  if (getrusage(RUSAGE_THREAD, &usage) != 0)
-    return 0;
-  return static_cast<uint64_t>(usage.ru_utime.tv_sec) * 1000000u +
-         static_cast<uint64_t>(usage.ru_utime.tv_usec) +
-         static_cast<uint64_t>(usage.ru_stime.tv_sec) * 1000000u +
-         static_cast<uint64_t>(usage.ru_stime.tv_usec);
+  struct timespec now;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0)
+    return false;
+  us= static_cast<uint64_t>(now.tv_sec) * 1000000u + static_cast<uint64_t>(now.tv_nsec) / 1000u;
+  return true;
 }
 
 inline uint64_t ElapsedUs(std::chrono::steady_clock::time_point since)
@@ -238,12 +240,10 @@ public:
   {
     if (m_appenders && !m_appenders->is_empty())
     {
-      // The two halves are timed apart: a reader can subtract them from the plugin's COMMIT only
-      // when it knows which part of that COMMIT each one is.
       const auto started= std::chrono::steady_clock::now();
       const bool failed= m_appenders->flush_all(false, error_msg);
       const uint64_t elapsed= ElapsedUs(started);
-      if (CdcStage::Active() || CdcStage::MergeRequested())
+      if (CdcStage::Active())
       {
         cdc_stage_counters.flush_only_us.fetch_add(elapsed, std::memory_order_relaxed);
         cdc_stage_counters.last_flush_only_us.store(elapsed, std::memory_order_relaxed);
@@ -254,15 +254,20 @@ public:
     uint64_t stage_first= 0, stage_last= 0;
     if (CdcStage::TakeMerge(stage_first, stage_last))
     {
-      const uint64_t cpu_before= ThreadCpuUs();
+      uint64_t cpu_before= 0;
+      const bool cpu_known= ThreadCpuUs(cpu_before);
       const auto started= std::chrono::steady_clock::now();
       const bool failed= CdcStage::Merge(*m_con, stage_first, stage_last, error_msg);
       const uint64_t elapsed= ElapsedUs(started);
       cdc_stage_counters.merge_us.fetch_add(elapsed, std::memory_order_relaxed);
       cdc_stage_counters.last_merge_us.store(elapsed, std::memory_order_relaxed);
-      const uint64_t cpu_used= ThreadCpuUs() - cpu_before;
-      cdc_stage_counters.merge_cpu_us.fetch_add(cpu_used, std::memory_order_relaxed);
-      cdc_stage_counters.last_merge_cpu_us.store(cpu_used, std::memory_order_relaxed);
+      uint64_t cpu_after= 0;
+      if (cpu_known && ThreadCpuUs(cpu_after))
+      {
+        const uint64_t cpu_used= cpu_after > cpu_before ? cpu_after - cpu_before : 0;
+        cdc_stage_counters.merge_cpu_us.fetch_add(cpu_used, std::memory_order_relaxed);
+        cdc_stage_counters.last_merge_cpu_us.store(cpu_used, std::memory_order_relaxed);
+      }
       if (failed)
         return true;
     }

@@ -38,6 +38,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include "duckdb_query.h"
 #include "duckdb_config.h"
@@ -714,10 +715,10 @@ struct MergeTarget
 };
 using StageTargets= std::map<std::pair<std::string, std::string>, StageTarget>;
 thread_local bool stage_active= false;
-// Stage rows already reported to the stage counter by this worker. The counter is per merge
-// generation, and a worker stages its rows table by table, so what a registration adds is what
-// this worker staged since the previous one.
-thread_local uint64_t stage_rows_reported= 0;
+// The last stage row number already reported to the stage counter by this worker. The counter is
+// per merge generation, and a worker stages its rows table by table, so what a registration adds is
+// what this worker staged since the previous one.
+thread_local uint64_t stage_row_counted= 0;
 thread_local unsigned stage_worker= 0;
 thread_local uint64_t stage_generation= 0;
 thread_local uint64_t stage_row= 0;
@@ -868,7 +869,7 @@ void CdcStage::SetWorker(bool active, unsigned worker, uint64_t base,
   stage_worker= worker;
   stage_generation= generation;
   stage_row= base;
-  stage_rows_reported= 0;
+  stage_row_counted= base;
 }
 
 bool CdcStage::Active() { return stage_active; }
@@ -904,11 +905,10 @@ void CdcStage::Register(uint64_t generation, const std::string &schema,
   target.pk_list= pk_list;
   target.col_list= col_list;
   // The rows this worker wrote into the stage since its previous registration. stage_row is the
-  // number of the last stage row this worker took, and the base is where it started, so the
-  // difference is the row count without a counter on the row path.
-  const uint64_t base= (uint64_t(stage_worker) + 1) << 40;
-  const uint64_t staged= stage_row > base + stage_rows_reported ? stage_row - base - stage_rows_reported : 0;
-  stage_rows_reported+= staged;
+  // number of the last stage row this worker took, and stage_row_counted the last one already
+  // counted, so the difference is the row count without a counter on the row path.
+  const uint64_t staged= stage_row > stage_row_counted ? stage_row - stage_row_counted : 0;
+  stage_row_counted+= staged;
   cdc_stage_counters.StageRows(generation, staged);
   for (const auto &present : target.tables)
     if (present == stage_table)
@@ -1108,14 +1108,14 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
   {
     auto removed= myduck::duckdb_query(connection, "DELETE FROM " + plan.target + " AS t WHERE EXISTS (SELECT 1 FROM " +
                                                        plan.keys_table + " AS k WHERE " + plan.match + ")");
-    AccountStatementRows(*removed, cdc_stage_counters.rows_deleted,
-                         &cdc_stage_counters.rows_deleted_unknown);
     auto dropped= myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.keys_table);
     if (removed->HasError())
     {
       error= "delete: " + removed->GetError();
       return true;
     }
+    AccountStatementRows(*removed, cdc_stage_counters.rows_deleted,
+                         &cdc_stage_counters.rows_deleted_unknown);
     if (dropped->HasError())
     {
       error= "drop keys: " + dropped->GetError();
@@ -1293,11 +1293,7 @@ static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t 
         }
       }
     }
-    // One work item per table, whichever way that table's rows arrived. The tables are
-    // independent of each other, so their statements need not run in turn: on eight tables of
-    // 200,000 rows the same deletes took 58.30 ms on one connection and 18.27 ms across four,
-    // with the duckdb thread count pinned to one on every connection so that the number of
-    // connections is the only difference.
+    // One work item per table, whichever way that table's rows arrived.
     struct Item
     {
       RowsPlan *plan= nullptr;
@@ -1388,25 +1384,21 @@ static bool MergeStage(duckdb::Connection &connection, uint64_t first, uint64_t 
         return true;
       }
       cdc_stage_counters.merge_parallel_runs.fetch_add(1, std::memory_order_relaxed);
-      cdc_stage_counters.merge_parallel_tables.store(items.size(), std::memory_order_relaxed);
+      cdc_stage_counters.merge_parallel_tables.fetch_add(items.size(), std::memory_order_relaxed);
     }
 #endif
     return false;
   }();
   if (failed && side)
     DropKeysTables(*side, plans);
-  // The figures of this flush: the rows it consumed, the keys the in-memory selection kept and the
-  // rows it touched. A merge of materialised stage tables selects its winners in SQL, so it has no
-  // key count to report; the gauges keep the last figure a selection did produce.
+  // The figures of this flush: the rows it consumed and the keys the in-memory selection kept. A
+  // table merged through materialised stage tables selects its winners in SQL and adds no keys.
   cdc_stage_counters.flush_stage_rows.store(staged, std::memory_order_relaxed);
   uint64_t keys= 0;
   for (const auto &plan : plans)
     keys+= plan.second.keys;
-  if (!plans.empty())
-  {
-    cdc_stage_counters.flush_keys.store(keys, std::memory_order_relaxed);
-    cdc_stage_counters.flush_keys_total.fetch_add(keys, std::memory_order_relaxed);
-  }
+  cdc_stage_counters.flush_keys.store(keys, std::memory_order_relaxed);
+  cdc_stage_counters.flush_keys_total.fetch_add(keys, std::memory_order_relaxed);
   return failed;
 }
 

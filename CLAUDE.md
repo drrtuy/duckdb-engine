@@ -131,7 +131,7 @@ The local extracted repository is `/git/duckdb-cdc`; the integration archive is
 The release in `VERSIONS` is `2.0.1-3` (plugin API 10); engine and daemon maturity remain STABLE.
 MariaDB SDK passes its numeric plugin VERSION to CMake `project()`, so root CMake
 passes `2.0.1` there and `cmake/duckdb-release.cmake` restores the full release in
-plugin metadata and package versions (RPM release 2). DuckDB's upstream version
+plugin metadata and package versions (RPM release 3). DuckDB's upstream version
 remains v2.0.1. The plugin API is 10 (the previous foundry build, 2.0.1-2, carried
 9 and was never released); require the exact engine/daemon release and server SDK
 match. Contract/ownership details are in `docs/architecture.md`.
