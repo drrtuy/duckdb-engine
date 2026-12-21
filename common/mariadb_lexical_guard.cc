@@ -107,7 +107,7 @@ bool mariadb_query_has_lexical_mismatch(std::string_view query,
       std::string original(query);
       return duckdb::Parser::NormalizeSQLString(original) != original;
     }
-    catch (const duckdb::Exception &)
+    catch (...)
     {
       return true;
     }

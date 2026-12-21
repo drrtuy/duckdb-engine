@@ -714,47 +714,51 @@ static bool prepare_user_variable_statement(
   if (thd->stmt_arena && !thd->stmt_arena->is_conventional())
     return false;
 
-  User_variable_items variables;
-  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
-       sl= sl->next_select_in_list())
-  {
-    List_iterator_fast<Item> items(sl->item_list);
-    while (Item *item= items++)
-      variables.inspect_root(item);
-    variables.inspect_root(sl->where);
-    variables.inspect_root(sl->having);
-    if ((sl->where && sl->where->result_type() == STRING_RESULT) ||
-        (sl->having && sl->having->result_type() == STRING_RESULT))
-      variables.safe= false;
-    variables.inspect_root(sl->limit_params.select_limit);
-    variables.inspect_root(sl->limit_params.offset_limit);
-    if ((sl->limit_params.select_limit &&
-         sl->limit_params.select_limit->result_type() != INT_RESULT) ||
-        (sl->limit_params.offset_limit &&
-         sl->limit_params.offset_limit->result_type() != INT_RESULT))
-      variables.safe= false;
-    for (ORDER *order= sl->group_list.first; order; order= order->next)
-      variables.inspect_root(*order->item);
-    for (ORDER *order= sl->order_list.first; order; order= order->next)
-      variables.inspect_root(*order->item);
-    List_iterator_fast<Window_spec> windows(sl->window_specs);
-    while (Window_spec *window= windows++)
-    {
-      for (ORDER *order= window->partition_list->first; order; order= order->next)
-        variables.inspect_root(*order->item);
-      for (ORDER *order= window->order_list->first; order; order= order->next)
-        variables.inspect_root(*order->item);
-    }
-    for (TABLE_LIST *table= sl->get_table_list(); table; table= table->next_local)
-      variables.inspect_root(table->on_expr);
-  }
-  if (variables.reads.empty())
-    return false;
-  if (!variables.safe)
-    return false;
-
   try
   {
+    User_variable_items variables;
+    for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+         sl= sl->next_select_in_list())
+    {
+      List_iterator_fast<Item> items(sl->item_list);
+      while (Item *item= items++)
+        variables.inspect_root(item);
+      variables.inspect_root(sl->where);
+      variables.inspect_root(sl->having);
+      if ((sl->where && sl->where->result_type() == STRING_RESULT) ||
+          (sl->having && sl->having->result_type() == STRING_RESULT))
+        variables.safe= false;
+      variables.inspect_root(sl->limit_params.select_limit);
+      variables.inspect_root(sl->limit_params.offset_limit);
+      if ((sl->limit_params.select_limit &&
+           sl->limit_params.select_limit->result_type() != INT_RESULT) ||
+          (sl->limit_params.offset_limit &&
+           sl->limit_params.offset_limit->result_type() != INT_RESULT))
+        variables.safe= false;
+      for (ORDER *order= sl->group_list.first; order; order= order->next)
+        variables.inspect_root(*order->item);
+      for (ORDER *order= sl->order_list.first; order; order= order->next)
+        variables.inspect_root(*order->item);
+      List_iterator_fast<Window_spec> windows(sl->window_specs);
+      while (Window_spec *window= windows++)
+      {
+        for (ORDER *order= window->partition_list->first; order; order= order->next)
+          variables.inspect_root(*order->item);
+        for (ORDER *order= window->order_list->first; order; order= order->next)
+          variables.inspect_root(*order->item);
+      }
+      for (TABLE_LIST *table= sl->get_table_list(); table; table= table->next_local)
+        variables.inspect_root(table->on_expr);
+    }
+    if (variables.reads.empty())
+      return false;
+    if (!variables.safe)
+      return false;
+
+    auto *ctx= myduck::get_thd_context(thd);
+    if (!ctx || !ctx->has_connection())
+      return false;
+
     auto names_equal= [thd](const LEX_CSTRING &a, const LEX_CSTRING &b) {
       if (a.length == b.length && !memcmp(a.str, b.str, a.length))
         return true;
@@ -779,7 +783,7 @@ static bool prepare_user_variable_statement(
       values.emplace_back(name, std::move(value));
     }
     statement= myduck::parse_mariadb_statement(
-        myduck::get_thd_context(thd)->get_connection(), query,
+        ctx->get_connection(), query,
         [&](const std::string &name) -> duckdb::Value {
           LEX_CSTRING identifier{ name.data(), name.size() };
           for (const auto &entry : values)
@@ -789,7 +793,7 @@ static bool prepare_user_variable_statement(
         });
     return statement->named_param_map.empty();
   }
-  catch (const std::exception &)
+  catch (...)
   {
     return false;
   }
@@ -797,7 +801,14 @@ static bool prepare_user_variable_statement(
 
 static select_handler *reject_select_pushdown(THD *thd, const char *reason)
 {
-  myduck::get_thd_context(thd)->record_select_pushdown_rejection(thd, reason);
+  try
+  {
+    if (auto *ctx= myduck::get_thd_context(thd))
+      ctx->record_select_pushdown_rejection(thd, reason);
+  }
+  catch (...)
+  {
+  }
   return nullptr;
 }
 
@@ -886,55 +897,62 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       thd->lex->sql_command != SQLCOM_INSERT_SELECT)
     return nullptr;
 
-  if (!sel_lex)
-    return reject_select_pushdown(thd, "SELECT query block is unavailable");
-  if (has_duckdb_insert_target(thd))
-    return reject_select_pushdown(
-        thd, "INSERT ... SELECT target is not eligible for pushdown");
-  if (has_unsupported_insert_select_clauses(thd))
-    return reject_select_pushdown(
-        thd, "INSERT ... SELECT clauses are not supported for pushdown");
-  if (query_has_explicit_system_time(thd))
-    return reject_select_pushdown(thd, "explicit system-time clause");
-  if (query_has_views(thd))
-    return reject_select_pushdown(thd, "query references a view");
-  if (query_references_invisible_fields(thd))
-    return reject_select_pushdown(thd, "query references invisible fields");
-
-  std::string query;
-  if (!extract_source_query(thd, query))
-    return reject_select_pushdown(
-        thd, "query source is not eligible for pushdown");
-
-  std::vector<std::string> external_tables;
-  bool has_duckdb_table= false;
-
-  if (!can_pushdown_to_duckdb(sel_lex, external_tables, has_duckdb_table,
-                              !use_direct_cross_engine_scan(thd)))
-    return reject_select_pushdown(thd, "tables are not eligible for pushdown");
-
-  /* At least one DuckDB table must participate */
-  if (!has_duckdb_table)
-    return reject_select_pushdown(thd, "no participating DuckDB table");
-
-  /* Do not push down queries with side-effects (e.g. user variables) */
-  duckdb::unique_ptr<duckdb::SQLStatement> statement;
-  if (!prepare_user_variable_statement(thd, query, statement))
-    return reject_select_pushdown(thd, "user variables or side effects");
-
-  auto *handler=
-      new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
-  handler->set_user_variable_statement(std::move(statement));
-  if (!external_tables.empty())
+  try
   {
-    handler->set_cross_engine(std::move(external_tables));
+    if (!sel_lex)
+      return reject_select_pushdown(thd, "SELECT query block is unavailable");
+    if (has_duckdb_insert_target(thd))
+      return reject_select_pushdown(
+          thd, "INSERT ... SELECT target is not eligible for pushdown");
+    if (has_unsupported_insert_select_clauses(thd))
+      return reject_select_pushdown(
+          thd, "INSERT ... SELECT clauses are not supported for pushdown");
+    if (query_has_explicit_system_time(thd))
+      return reject_select_pushdown(thd, "explicit system-time clause");
+    if (query_has_views(thd))
+      return reject_select_pushdown(thd, "query references a view");
+    if (query_references_invisible_fields(thd))
+      return reject_select_pushdown(thd, "query references invisible fields");
 
-    if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
-      sql_print_information("DuckDB: cross-engine pushdown with %zu "
-                            "external table(s)",
-                            handler->external_table_count());
+    std::string query;
+    if (!extract_source_query(thd, query))
+      return reject_select_pushdown(
+          thd, "query source is not eligible for pushdown");
+
+    std::vector<std::string> external_tables;
+    bool has_duckdb_table= false;
+
+    if (!can_pushdown_to_duckdb(sel_lex, external_tables, has_duckdb_table,
+                                !use_direct_cross_engine_scan(thd)))
+      return reject_select_pushdown(thd, "tables are not eligible for pushdown");
+
+    /* At least one DuckDB table must participate */
+    if (!has_duckdb_table)
+      return reject_select_pushdown(thd, "no participating DuckDB table");
+
+    /* Do not push down queries with side-effects (e.g. user variables) */
+    duckdb::unique_ptr<duckdb::SQLStatement> statement;
+    if (!prepare_user_variable_statement(thd, query, statement))
+      return reject_select_pushdown(thd, "user variables or side effects");
+
+    auto *handler=
+        new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
+    handler->set_user_variable_statement(std::move(statement));
+    if (!external_tables.empty())
+    {
+      handler->set_cross_engine(std::move(external_tables));
+
+      if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+        sql_print_information("DuckDB: cross-engine pushdown with %zu "
+                              "external table(s)",
+                              handler->external_table_count());
+    }
+    return handler;
   }
-  return handler;
+  catch (...)
+  {
+    return reject_select_pushdown(thd, "internal error");
+  }
 }
 
 select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
@@ -942,58 +960,66 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
   if (thd->lex->sql_command != SQLCOM_SELECT &&
       thd->lex->sql_command != SQLCOM_INSERT_SELECT)
     return nullptr;
-  if (has_duckdb_insert_target(thd))
-    return reject_select_pushdown(
-        thd, "INSERT ... SELECT target is not eligible for pushdown");
-  if (has_unsupported_insert_select_clauses(thd))
-    return reject_select_pushdown(
-        thd, "INSERT ... SELECT clauses are not supported for pushdown");
-  if (query_has_explicit_system_time(thd))
-    return reject_select_pushdown(thd, "explicit system-time clause");
-  if (query_has_views(thd))
-    return reject_select_pushdown(thd, "query references a view");
-  if (query_references_invisible_fields(thd))
-    return reject_select_pushdown(thd, "query references invisible fields");
 
-  if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
-    return reject_select_pushdown(thd, "query unit is being prepared");
-
-  if (!sel_unit)
-    return reject_select_pushdown(thd, "query unit is unavailable");
-
-  std::string query;
-  if (!extract_source_query(thd, query))
-    return reject_select_pushdown(
-        thd, "query source is not eligible for pushdown");
-
-  std::vector<std::string> external_tables;
-  bool has_duckdb_table= false;
-
-  if (!can_pushdown_unit_to_duckdb(
-          sel_unit, external_tables, has_duckdb_table,
-          !use_direct_cross_engine_scan(thd)))
-    return reject_select_pushdown(thd, "tables are not eligible for pushdown");
-
-  if (!has_duckdb_table)
-    return reject_select_pushdown(thd, "no participating DuckDB table");
-
-  duckdb::unique_ptr<duckdb::SQLStatement> statement;
-  if (!prepare_user_variable_statement(thd, query, statement))
-    return reject_select_pushdown(thd, "user variables or side effects");
-
-  auto *handler=
-      new ha_duckdb_select_handler(thd, sel_unit, std::move(query));
-  handler->set_user_variable_statement(std::move(statement));
-  if (!external_tables.empty())
+  try
   {
-    handler->set_cross_engine(std::move(external_tables));
+    if (has_duckdb_insert_target(thd))
+      return reject_select_pushdown(
+          thd, "INSERT ... SELECT target is not eligible for pushdown");
+    if (has_unsupported_insert_select_clauses(thd))
+      return reject_select_pushdown(
+          thd, "INSERT ... SELECT clauses are not supported for pushdown");
+    if (query_has_explicit_system_time(thd))
+      return reject_select_pushdown(thd, "explicit system-time clause");
+    if (query_has_views(thd))
+      return reject_select_pushdown(thd, "query references a view");
+    if (query_references_invisible_fields(thd))
+      return reject_select_pushdown(thd, "query references invisible fields");
 
-    if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
-      sql_print_information("DuckDB: cross-engine UNION pushdown with %zu "
-                            "external table(s)",
-                            handler->external_table_count());
+    if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
+      return reject_select_pushdown(thd, "query unit is being prepared");
+
+    if (!sel_unit)
+      return reject_select_pushdown(thd, "query unit is unavailable");
+
+    std::string query;
+    if (!extract_source_query(thd, query))
+      return reject_select_pushdown(
+          thd, "query source is not eligible for pushdown");
+
+    std::vector<std::string> external_tables;
+    bool has_duckdb_table= false;
+
+    if (!can_pushdown_unit_to_duckdb(
+            sel_unit, external_tables, has_duckdb_table,
+            !use_direct_cross_engine_scan(thd)))
+      return reject_select_pushdown(thd, "tables are not eligible for pushdown");
+
+    if (!has_duckdb_table)
+      return reject_select_pushdown(thd, "no participating DuckDB table");
+
+    duckdb::unique_ptr<duckdb::SQLStatement> statement;
+    if (!prepare_user_variable_statement(thd, query, statement))
+      return reject_select_pushdown(thd, "user variables or side effects");
+
+    auto *handler=
+        new ha_duckdb_select_handler(thd, sel_unit, std::move(query));
+    handler->set_user_variable_statement(std::move(statement));
+    if (!external_tables.empty())
+    {
+      handler->set_cross_engine(std::move(external_tables));
+
+      if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+        sql_print_information("DuckDB: cross-engine UNION pushdown with %zu "
+                              "external table(s)",
+                              handler->external_table_count());
+    }
+    return handler;
   }
-  return handler;
+  catch (...)
+  {
+    return reject_select_pushdown(thd, "internal error");
+  }
 }
 
 /* ----- ha_duckdb_select_handler implementation ----- */
