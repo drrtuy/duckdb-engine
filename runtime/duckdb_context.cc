@@ -30,6 +30,8 @@
 #include "duckdb_types.h"
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/valid_checker.hpp"
 
 #include <vector>
 
@@ -72,6 +74,14 @@ DuckdbThdContext *get_thd_context(THD *thd)
     thd_set_ha_data(thd, duckdb_hton, ctx);
   }
   return ctx;
+}
+
+bool DuckdbThdContext::duckdb_trans_invalidated() const
+{
+  if (!m_con || !m_con->HasActiveTransaction())
+    return false;
+  return duckdb::ValidChecker::IsInvalidated(
+      m_con->context->ActiveTransaction());
 }
 
 void DuckdbThdContext::record_select_pushdown_rejection(THD *thd,
