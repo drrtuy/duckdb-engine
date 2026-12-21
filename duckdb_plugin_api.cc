@@ -131,12 +131,25 @@ void CheckpointerStop(void *checkpointer)
 
 int CheckpointerVacuumDue(void *checkpointer)
 {
-  return static_cast<myduck::Checkpointer *>(checkpointer)->VacuumDue() ? 1 : 0;
+  try
+  {
+    return static_cast<myduck::Checkpointer *>(checkpointer)->VacuumDue() ? 1 : 0;
+  }
+  catch (...)
+  {
+    return 0;
+  }
 }
 
 void CheckpointerRunVacuum(void *checkpointer)
 {
-  static_cast<myduck::Checkpointer *>(checkpointer)->RunVacuum();
+  try
+  {
+    static_cast<myduck::Checkpointer *>(checkpointer)->RunVacuum();
+  }
+  catch (...)
+  {
+  }
 }
 
 int CopyError(const std::string &error, char *buffer, size_t capacity)
@@ -176,6 +189,10 @@ int StageClear(uint64_t first, uint64_t last, char *error, size_t capacity)
   {
     return CopyError(e.what(), error, capacity);
   }
+  catch (...)
+  {
+    return CopyError("unknown exception", error, capacity);
+  }
 }
 
 int StageClearAll(char *error, size_t capacity)
@@ -188,6 +205,10 @@ int StageClearAll(char *error, size_t capacity)
   catch (const std::exception &e)
   {
     return CopyError(e.what(), error, capacity);
+  }
+  catch (...)
+  {
+    return CopyError("unknown exception", error, capacity);
   }
 }
 
@@ -210,7 +231,14 @@ void NativeDestroy(void *batch)
 
 int NativeKnown(void *batch, const char *database, const char *table)
 {
-  return static_cast<myduck::NativeBatch *>(batch)->Known(database, table) ? 1 : 0;
+  try
+  {
+    return static_cast<myduck::NativeBatch *>(batch)->Known(database, table) ? 1 : 0;
+  }
+  catch (...)
+  {
+    return 0;
+  }
 }
 
 int NativeDescribe(void *batch, const char *database, const char *table,
@@ -241,7 +269,13 @@ int NativeDescribe(void *batch, const char *database, const char *table,
 
 void NativeForget(void *batch)
 {
-  static_cast<myduck::NativeBatch *>(batch)->Forget();
+  try
+  {
+    static_cast<myduck::NativeBatch *>(batch)->Forget();
+  }
+  catch (...)
+  {
+  }
 }
 
 int NativePrepare(void *batch, const duckdb_cdc_effect *effects, size_t count, int checksum,
@@ -261,6 +295,11 @@ int NativePrepare(void *batch, const duckdb_cdc_effect *effects, size_t count, i
     CopyError(e.what(), reason, capacity);
     return -1;
   }
+  catch (...)
+  {
+    CopyError("unknown exception", reason, capacity);
+    return -1;
+  }
 }
 
 int NativeInject(void *batch, const duckdb_cdc_effect *effects, size_t first, size_t last,
@@ -275,6 +314,10 @@ int NativeInject(void *batch, const duckdb_cdc_effect *effects, size_t first, si
   catch (const std::exception &e)
   {
     return CopyError(e.what(), error, capacity);
+  }
+  catch (...)
+  {
+    return CopyError("unknown exception", error, capacity);
   }
 }
 
@@ -300,6 +343,11 @@ int CompactAlone(const char *schema, const char *table, char *error, size_t capa
   catch (const std::exception &e)
   {
     CopyError(e.what(), error, capacity);
+    return DUCKDB_API_ERROR;
+  }
+  catch (...)
+  {
+    CopyError("unknown exception", error, capacity);
     return DUCKDB_API_ERROR;
   }
 }
