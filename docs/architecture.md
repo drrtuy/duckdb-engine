@@ -139,8 +139,9 @@ decline pushdown for:
   `_mdb_scan` can expose only a visible prefix while preserving MariaDB field
   indexes;
 - any invisible column on an external table when
-  `duckdb_cross_engine_ryow=ON`; the direct handler scan bypasses the synthetic
-  MariaDB SELECT that handles hidden metadata and implicit conditions.
+  `duckdb_cross_engine_ryow=ON` or when `LOCK TABLES` / prelocked mode forces
+  the direct scan; the direct handler scan bypasses the synthetic MariaDB
+  SELECT that handles hidden metadata and implicit conditions.
 
 With `duckdb_cross_engine_ryow=OFF`, trailing invisible columns are supported:
 `_mdb_scan` exposes only the visible prefix, while MariaDB applies implicit
@@ -256,13 +257,20 @@ of cross-engine variable semantics.
 #### Pushdown modes: `duckdb_cross_engine_ryow`
 
 For an eligible query, the session variable `duckdb_cross_engine_ryow`
-(default `OFF`) selects how external (non-DuckDB) tables are read. The flag is
-captured by `ha_duckdb_select_handler::init_scan()` in
-`ha_duckdb_pushdown.cc`, which calls `register_cross_engine_ryow()`; the
-replacement scan then redirects to one of two table functions. Eligibility is
-checked first: with RYOW enabled, an external table containing any invisible
-column makes the factory decline pushdown rather than select the direct table
-function.
+(default `OFF`) selects how external (non-DuckDB) tables are read; an active
+`LOCK TABLES` / prelocked mode (`thd->locked_tables_mode != LTM_NONE`) also
+forces the direct handler scan so the fiber's background THD does not block on
+locks held by the session. The flag is captured by
+`ha_duckdb_select_handler::init_scan()` in `ha_duckdb_pushdown.cc`, which calls
+`register_cross_engine_ryow()`; the replacement scan then redirects to one of
+two table functions. Eligibility is checked first: when the direct scan is used,
+an external table containing any invisible column makes the factory decline
+pushdown rather than select the direct table function. When `init_scan()`
+extracts the per-table `WHERE` via `make_cond_for_table()` and finds a
+subquery, `prune_subqueries_from_cond()` strips the subquery-bearing predicates
+from the fiber's `WHERE` text and `disable_external_filter_pushdown()` selects
+`_mdb_scan_direct` (`filter_pushdown=false`) while keeping the fiber scan, so
+DuckDB evaluates the full filter above the scan without recursive pushdown.
 
 | Aspect | `duckdb_cross_engine_ryow = OFF` (default) | `duckdb_cross_engine_ryow = ON` |
 |---|---|---|

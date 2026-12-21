@@ -801,6 +801,81 @@ static select_handler *reject_select_pushdown(THD *thd, const char *reason)
   return nullptr;
 }
 
+/*
+  MDEV-43128: under LOCK TABLES (or prelocked mode) the session holds the
+  locks on the external table, so the fiber scan's background THD would wait
+  for a metadata/table lock the session never releases, and KILL on the
+  session would not reach that THD.  Use the direct (RYOW) scan instead,
+  reading the external table through the session's own locked handler.
+*/
+static bool use_direct_cross_engine_scan(THD *thd)
+{
+  return myduck::get_thd_cross_engine_ryow(thd) ||
+         thd->locked_tables_mode != LTM_NONE;
+}
+
+/*
+  MDEV-43098: remove subquery-bearing predicates from a per-table condition
+  before printing it into the external scan's synthetic SELECT.  An
+  uncorrelated subquery has used_tables() == 0, so make_cond_for_table()
+  retains it; executing it inside the fiber's SELECT can read a DuckDB table,
+  push the synthetic SELECT down to DuckDB again, and recurse without bound.
+*/
+static COND *prune_subqueries_from_cond(THD *thd, COND *cond)
+{
+  if (!cond || !cond->with_subquery())
+    return cond;
+
+  if (cond->type() == Item::COND_ITEM)
+  {
+    Item_cond *icond= static_cast<Item_cond *>(cond);
+    if (icond->functype() == Item_func::COND_AND_FUNC)
+    {
+      Item_cond_and *new_cond= new (thd->mem_root) Item_cond_and(thd);
+      if (!new_cond)
+        return nullptr;
+      List_iterator<Item> li(*icond->argument_list());
+      Item *item;
+      while ((item= li++))
+      {
+        Item *fix= prune_subqueries_from_cond(thd, item);
+        if (fix)
+          new_cond->argument_list()->push_back(fix, thd->mem_root);
+      }
+      switch (new_cond->argument_list()->elements)
+      {
+      case 0:
+        return nullptr;
+      case 1:
+        return new_cond->argument_list()->head();
+      default:
+        if (new_cond->fix_fields(thd, nullptr))
+          return nullptr;
+        return new_cond;
+      }
+    }
+    if (icond->functype() == Item_func::COND_OR_FUNC)
+    {
+      Item_cond_or *new_cond= new (thd->mem_root) Item_cond_or(thd);
+      if (!new_cond)
+        return nullptr;
+      List_iterator<Item> li(*icond->argument_list());
+      Item *item;
+      while ((item= li++))
+      {
+        Item *fix= prune_subqueries_from_cond(thd, item);
+        if (!fix)
+          return nullptr;
+        new_cond->argument_list()->push_back(fix, thd->mem_root);
+      }
+      if (new_cond->fix_fields(thd, nullptr))
+        return nullptr;
+      return new_cond;
+    }
+  }
+  return nullptr;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -835,7 +910,7 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
   bool has_duckdb_table= false;
 
   if (!can_pushdown_to_duckdb(sel_lex, external_tables, has_duckdb_table,
-                              !myduck::get_thd_cross_engine_ryow(thd)))
+                              !use_direct_cross_engine_scan(thd)))
     return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
   /* At least one DuckDB table must participate */
@@ -896,7 +971,7 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
 
   if (!can_pushdown_unit_to_duckdb(
           sel_unit, external_tables, has_duckdb_table,
-          !myduck::get_thd_cross_engine_ryow(thd)))
+          !use_direct_cross_engine_scan(thd)))
     return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
   if (!has_duckdb_table)
@@ -996,16 +1071,7 @@ int ha_duckdb_select_handler::init_scan()
    */
   if (has_cross_engine)
   {
-    /*
-      MDEV-43128: under LOCK TABLES the session holds the locks on the
-      external table, so the fiber scan's background THD would wait forever
-      for a metadata/table lock the session never releases, and KILL on the
-      session would not reach that THD.  Force the direct (RYOW) scan, which
-      reads the external table through the session's own locked handler.
-    */
-    const bool force_direct= thd->locked_tables_mode != LTM_NONE;
-    myduck::register_cross_engine_ryow(
-        myduck::get_thd_cross_engine_ryow(thd) || force_direct);
+    myduck::register_cross_engine_ryow(use_direct_cross_engine_scan(thd));
 
     auto register_tables_from_sel= [this](SELECT_LEX *sl) {
       for (TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_global)
@@ -1021,16 +1087,11 @@ int ha_duckdb_select_handler::init_scan()
             COND *table_cond=
                 make_cond_for_table(thd, sl->where, tbl->table->map,
                                     tbl->table->map, -1, false, false);
-            /*
-              MDEV-43098: a condition on the external table may carry an
-              uncorrelated subquery on a DuckDB table (e.g.
-              t2.b = (SELECT MAX(b) FROM t1)).  Pushing it into the external
-              scan's synthetic SELECT would read that DuckDB table, push the
-              whole query down to DuckDB again, and recurse without bound.
-              Skip the pushdown; DuckDB still applies the predicate itself.
-            */
             if (table_cond && table_cond->with_subquery())
-              table_cond= nullptr;
+            {
+              myduck::disable_external_filter_pushdown(tbl->table_name.str);
+              table_cond= prune_subqueries_from_cond(thd, table_cond);
+            }
             if (table_cond)
             {
               StringBuffer<1024> buf;
