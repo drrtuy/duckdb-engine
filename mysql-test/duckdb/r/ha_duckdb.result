@@ -18,3 +18,13 @@ ERROR HY000: Got error 168 'Constraint Error: Duplicate key "id: 1" violates pri
 SELECT * FROM t1;
 id	v
 1	1
+# Test 4: Fallback rnd_next() conversion error is caught cleanly
+CREATE TABLE t_conv (
+id INT PRIMARY KEY,
+v INT
+) ENGINE = DuckDB;
+SELECT run_in_duckdb('ALTER TABLE db_ha_duckdb.t_conv ALTER COLUMN v TYPE VARCHAR');
+SELECT run_in_duckdb('INSERT INTO db_ha_duckdb.t_conv VALUES (1, ''not_an_int'')');
+SELECT id, v FROM t_conv WHERE SLEEP(0) = 0;
+ERROR HY000: Got error 122 'Invalid Input Error: Could not convert string 'not_an_int' to INT64' from DuckDB
+DROP TABLE t_conv;
