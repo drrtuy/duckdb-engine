@@ -88,15 +88,21 @@ void update_memory_limit_cb(MYSQL_THD thd, struct st_mysql_sys_var *var,
                             void *var_ptr, const void *save)
 {
   *(ulonglong *) var_ptr= *(const ulonglong *) save;
-  std::ostringstream oss;
-  if (global_memory_limit == 0)
-    oss << "RESET GLOBAL memory_limit";
-  else
+  try
   {
-    oss << "SET GLOBAL memory_limit = '";
-    oss << BytesToHumanReadableString(global_memory_limit) << "'";
+    std::ostringstream oss;
+    if (global_memory_limit == 0)
+      oss << "RESET GLOBAL memory_limit";
+    else
+    {
+      oss << "SET GLOBAL memory_limit = '";
+      oss << BytesToHumanReadableString(global_memory_limit) << "'";
+    }
+    duckdb_query(oss.str());
   }
-  duckdb_query(oss.str());
+  catch (...)
+  {
+  }
 }
 
 void update_max_temp_directory_size_cb(MYSQL_THD thd,
@@ -104,36 +110,54 @@ void update_max_temp_directory_size_cb(MYSQL_THD thd,
                                        void *var_ptr, const void *save)
 {
   *(ulonglong *) var_ptr= *(const ulonglong *) save;
-  std::ostringstream oss;
-  if (global_max_temp_directory_size == 0)
-    oss << "RESET GLOBAL max_temp_directory_size";
-  else
+  try
   {
-    oss << "SET GLOBAL max_temp_directory_size = '";
-    oss << BytesToHumanReadableString(global_max_temp_directory_size) << "'";
+    std::ostringstream oss;
+    if (global_max_temp_directory_size == 0)
+      oss << "RESET GLOBAL max_temp_directory_size";
+    else
+    {
+      oss << "SET GLOBAL max_temp_directory_size = '";
+      oss << BytesToHumanReadableString(global_max_temp_directory_size) << "'";
+    }
+    duckdb_query(oss.str());
   }
-  duckdb_query(oss.str());
+  catch (...)
+  {
+  }
 }
 
 void update_threads_cb(MYSQL_THD thd, struct st_mysql_sys_var *var,
                        void *var_ptr, const void *save)
 {
   *(ulonglong *) var_ptr= *(const ulonglong *) save;
-  std::ostringstream oss;
-  if (global_max_threads == 0)
-    oss << "RESET GLOBAL threads";
-  else
-    oss << "SET GLOBAL threads = " << global_max_threads;
-  duckdb_query(oss.str());
+  try
+  {
+    std::ostringstream oss;
+    if (global_max_threads == 0)
+      oss << "RESET GLOBAL threads";
+    else
+      oss << "SET GLOBAL threads = " << global_max_threads;
+    duckdb_query(oss.str());
+  }
+  catch (...)
+  {
+  }
 }
 
 void update_async_threads_cb(MYSQL_THD thd, struct st_mysql_sys_var *var,
                              void *var_ptr, const void *save)
 {
   *(ulonglong *) var_ptr= *(const ulonglong *) save;
-  std::ostringstream oss;
-  oss << "SET GLOBAL async_threads = " << global_async_threads;
-  duckdb_query(oss.str());
+  try
+  {
+    std::ostringstream oss;
+    oss << "SET GLOBAL async_threads = " << global_async_threads;
+    duckdb_query(oss.str());
+  }
+  catch (...)
+  {
+  }
 }
 
 void update_scheduler_process_partial_cb(MYSQL_THD thd,
@@ -141,10 +165,16 @@ void update_scheduler_process_partial_cb(MYSQL_THD thd,
                                          void *var_ptr, const void *save)
 {
   *(my_bool *) var_ptr= *(const my_bool *) save;
-  std::ostringstream oss;
-  oss << "SET scheduler_process_partial = "
-      << (global_scheduler_process_partial ? "true" : "false");
-  duckdb_query(oss.str());
+  try
+  {
+    std::ostringstream oss;
+    oss << "SET scheduler_process_partial = "
+        << (global_scheduler_process_partial ? "true" : "false");
+    duckdb_query(oss.str());
+  }
+  catch (...)
+  {
+  }
 }
 
 void update_appender_flush_threshold_cb(MYSQL_THD thd,
@@ -152,10 +182,16 @@ void update_appender_flush_threshold_cb(MYSQL_THD thd,
                                         void *var_ptr, const void *save)
 {
   *(ulonglong *) var_ptr= *(const ulonglong *) save;
-  std::ostringstream oss;
-  oss << "SET GLOBAL allocator_flush_threshold = '"
-      << BytesToHumanReadableString(appender_allocator_flush_threshold) << "'";
-  duckdb_query(oss.str());
+  try
+  {
+    std::ostringstream oss;
+    oss << "SET GLOBAL allocator_flush_threshold = '"
+        << BytesToHumanReadableString(appender_allocator_flush_threshold) << "'";
+    duckdb_query(oss.str());
+  }
+  catch (...)
+  {
+  }
 }
 
 void update_checkpoint_threshold_cb(MYSQL_THD thd,
@@ -163,10 +199,16 @@ void update_checkpoint_threshold_cb(MYSQL_THD thd,
                                     void *var_ptr, const void *save)
 {
   *(ulonglong *) var_ptr= *(const ulonglong *) save;
-  std::ostringstream oss;
-  oss << "SET GLOBAL checkpoint_threshold = '";
-  oss << BytesToHumanReadableString(checkpoint_threshold) << "'";
-  duckdb_query(oss.str());
+  try
+  {
+    std::ostringstream oss;
+    oss << "SET GLOBAL checkpoint_threshold = '";
+    oss << BytesToHumanReadableString(checkpoint_threshold) << "'";
+    duckdb_query(oss.str());
+  }
+  catch (...)
+  {
+  }
 }
 
 } // namespace myduck
