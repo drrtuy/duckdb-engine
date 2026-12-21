@@ -92,16 +92,33 @@ public:
       return NULL;
     }
 
-    auto conn= myduck::DuckdbManager::CreateConnection();
-    if (!conn)
+    std::string output;
+    try
     {
+      auto conn= myduck::DuckdbManager::CreateConnection();
+      if (!conn)
+      {
+        null_value= 1;
+        return NULL;
+      }
+
+      auto res= myduck::duckdb_query(*conn, sql);
+
+      output= res->HasError() ? res->GetError() : res->ToString();
+    }
+    catch (const std::exception &e)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, e.what(), "DuckDB");
       null_value= 1;
       return NULL;
     }
-
-    auto res= myduck::duckdb_query(*conn, sql);
-
-    std::string output= res->HasError() ? res->GetError() : res->ToString();
+    catch (...)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, "unknown exception",
+               "DuckDB");
+      null_value= 1;
+      return NULL;
+    }
 
     if (str->copy(output.c_str(), output.length(), &my_charset_bin))
     {
