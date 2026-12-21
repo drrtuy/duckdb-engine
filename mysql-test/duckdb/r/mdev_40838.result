@@ -1,7 +1,7 @@
 CREATE TABLE t (c SET('a','b') KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO t SET c=1;
 ALTER TABLE t CHANGE IF EXISTS c c FLOAT(2,2);
-ERROR HY000: Got error 168 'Conversion Error: Could not convert string 'a' to FLOAT' from DuckDB
+ERROR 22003: Out of range value for column 'c' at row 1
 SELECT * FROM t;
 c
 a
@@ -9,6 +9,14 @@ SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 't' AND COLUMN_NAME = 'c';
 DATA_TYPE
 set
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, c SET('a','b')) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO t VALUES (1, 1);
+ALTER TABLE t CHANGE IF EXISTS c c FLOAT, ALGORITHM=INPLACE;
+ERROR HY000: Got error 168 'Conversion Error: Could not convert string 'a' to FLOAT' from DuckDB
+SELECT * FROM t;
+id	c
+1	a
 DROP TABLE t;
 CREATE TABLE t (id INT PRIMARY KEY, c INT) ENGINE=DuckDB;
 INSERT INTO t VALUES (1, 42);

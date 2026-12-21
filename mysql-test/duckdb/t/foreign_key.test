@@ -10,8 +10,11 @@ USE duckdb_foreign_key_test;
 --enable_query_log
 
 --echo # Creating a child adds the missing PRIMARY KEY to its parents in DuckDB
+SET @saved_ignore_pk= @@GLOBAL.duckdb_ignore_pk;
+SET GLOBAL duckdb_ignore_pk= ON;
 CREATE TABLE students (id INT PRIMARY KEY, name VARCHAR(32)) ENGINE=DuckDB;
 CREATE TABLE subjects (id INT PRIMARY KEY, name VARCHAR(32)) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk= @saved_ignore_pk;
 CREATE TABLE exams (
   exam_id INT PRIMARY KEY,
   subject_id INT,
@@ -112,7 +115,9 @@ CREATE TABLE bad (id INT PRIMARY KEY, s INT,
   FOREIGN KEY (s) REFERENCES students(id) MATCH PARTIAL) ENGINE=DuckDB;
 
 --echo # Two FKs cannot ask for different keys on the same parent
+SET GLOBAL duckdb_ignore_pk= ON;
 CREATE TABLE keyless (id INT PRIMARY KEY, name VARCHAR(8)) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk= @saved_ignore_pk;
 --error ER_ALTER_OPERATION_NOT_SUPPORTED
 CREATE TABLE bad (id INT PRIMARY KEY, a INT, b VARCHAR(8),
   FOREIGN KEY (a) REFERENCES keyless(id),
@@ -283,9 +288,11 @@ SELECT run_in_duckdb('DROP SCHEMA duckdb_foreign_key_test5 CASCADE');
 --echo # The key added to a parent is a change of the parent: the privilege to
 --echo # ALTER it is required, SELECT on it is not enough for that
 CREATE DATABASE duckdb_foreign_key_acl;
+SET GLOBAL duckdb_ignore_pk= ON;
 CREATE TABLE duckdb_foreign_key_acl.p (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
 CREATE DATABASE duckdb_foreign_key_acl2;
 CREATE TABLE duckdb_foreign_key_acl2.p (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk= @saved_ignore_pk;
 CREATE USER fk_acl@localhost;
 GRANT CREATE ON duckdb_foreign_key_acl.* TO fk_acl@localhost;
 GRANT CREATE ON duckdb_foreign_key_acl2.* TO fk_acl@localhost;
