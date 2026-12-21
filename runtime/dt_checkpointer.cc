@@ -146,18 +146,25 @@ bool FailForTest(const char *)
 
 bool TransactionCheckWorks()
 {
-  auto first = DuckdbManager::CreateConnection();
-  auto second = DuckdbManager::CreateConnection();
-  if (!first || !second) return false;
-  const std::string read = "SELECT count(*) FROM duckdb_tables()";
-  first->Query("BEGIN TRANSACTION");
-  first->Query(read);
-  second->Query("BEGIN TRANSACTION");
-  second->Query(read);
-  const bool seen = OtherTransactions(*second->context);
-  second->Query("ROLLBACK");
-  first->Query("ROLLBACK");
-  return seen && !SelfTestBroken();
+  try
+  {
+    auto first = DuckdbManager::CreateConnection();
+    auto second = DuckdbManager::CreateConnection();
+    if (!first || !second) return false;
+    const std::string read = "SELECT count(*) FROM duckdb_tables()";
+    first->Query("BEGIN TRANSACTION");
+    first->Query(read);
+    second->Query("BEGIN TRANSACTION");
+    second->Query(read);
+    const bool seen = OtherTransactions(*second->context);
+    second->Query("ROLLBACK");
+    first->Query("ROLLBACK");
+    return seen && !SelfTestBroken();
+  }
+  catch (...)
+  {
+    return false;
+  }
 }
 
 bool CompactionUsable()
@@ -182,57 +189,70 @@ static bool EnsureHolder(std::string &error, bool &ready)
     error = "injected holder failure";
     return false;
   }
-  auto connection = DuckdbManager::CreateConnection();
-  if (!connection)
+  try
   {
-    error = "DuckDB connection unavailable";
-    return false;
-  }
-  auto listed = connection->Query("SELECT 1 FROM duckdb_tables() WHERE database_name = current_database() "
-                                  "AND schema_name = 'main' AND table_name = 'cdc_checkpoint_holder'");
-  if (listed->HasError())
-  {
-    error = listed->GetError();
-    return false;
-  }
-  auto chunk = listed->Fetch();
-  if (chunk && chunk->size() > 0)
-  {
+    auto connection = DuckdbManager::CreateConnection();
+    if (!connection)
+    {
+      error = "DuckDB connection unavailable";
+      return false;
+    }
+    auto listed = connection->Query("SELECT 1 FROM duckdb_tables() WHERE database_name = current_database() "
+                                    "AND schema_name = 'main' AND table_name = 'cdc_checkpoint_holder'");
+    if (listed->HasError())
+    {
+      error = listed->GetError();
+      return false;
+    }
+    auto chunk = listed->Fetch();
+    if (chunk && chunk->size() > 0)
+    {
+      ready = true;
+      return true;
+    }
+    auto begun = connection->Query("BEGIN TRANSACTION");
+    if (begun->HasError())
+    {
+      error = begun->GetError();
+      return false;
+    }
+    if (!OldestSnapshot(*connection->context))
+    {
+      connection->Query("ROLLBACK");
+      return true;
+    }
+    auto created = connection->Query("CREATE TABLE IF NOT EXISTS main.cdc_checkpoint_holder(i INTEGER)");
+    if (created->HasError())
+    {
+      error = created->GetError();
+      connection->Query("ROLLBACK");
+      return false;
+    }
+    PauseForTest("DUCKDB_CDC_TEST_HOLDER_PAUSE");
+    if (OtherTransactions(*connection->context))
+    {
+      connection->Query("ROLLBACK");
+      return true;
+    }
+    auto committed = connection->Query("COMMIT");
+    if (committed->HasError())
+    {
+      error = committed->GetError();
+      return false;
+    }
     ready = true;
     return true;
   }
-  auto begun = connection->Query("BEGIN TRANSACTION");
-  if (begun->HasError())
+  catch (const std::exception &e)
   {
-    error = begun->GetError();
+    error = e.what();
     return false;
   }
-  if (!OldestSnapshot(*connection->context))
+  catch (...)
   {
-    connection->Query("ROLLBACK");
-    return true;
-  }
-  auto created = connection->Query("CREATE TABLE IF NOT EXISTS main.cdc_checkpoint_holder(i INTEGER)");
-  if (created->HasError())
-  {
-    error = created->GetError();
-    connection->Query("ROLLBACK");
+    error = "unknown exception";
     return false;
   }
-  PauseForTest("DUCKDB_CDC_TEST_HOLDER_PAUSE");
-  if (OtherTransactions(*connection->context))
-  {
-    connection->Query("ROLLBACK");
-    return true;
-  }
-  auto committed = connection->Query("COMMIT");
-  if (committed->HasError())
-  {
-    error = committed->GetError();
-    return false;
-  }
-  ready = true;
-  return true;
 }
 
 Checkpointer::Checkpointer(std::string wal_path, uint64_t wal_bytes,
@@ -354,16 +374,23 @@ CheckpointResult Checkpointer::CheckpointOnce()
     if (ready)
     {
       holder = DuckdbManager::CreateConnection();
-      auto begun = holder->Query("BEGIN TRANSACTION");
-      if (begun->HasError())
-        holder_error = begun->GetError();
+      if (!holder)
+        holder_error = "DuckDB connection unavailable";
       else
       {
-        auto inserted = holder->Query("INSERT INTO main.cdc_checkpoint_holder VALUES (1)");
-        if (inserted->HasError()) holder_error = inserted->GetError();
+        auto begun = holder->Query("BEGIN TRANSACTION");
+        if (begun->HasError())
+          holder_error = begun->GetError();
+        else
+        {
+          auto inserted = holder->Query("INSERT INTO main.cdc_checkpoint_holder VALUES (1)");
+          if (inserted->HasError()) holder_error = inserted->GetError();
+        }
       }
     }
     auto connection = DuckdbManager::CreateConnection();
+    if (!connection)
+      throw std::runtime_error("DuckDB connection unavailable");
     auto query = connection->Query("CHECKPOINT");
     if (holder) holder->Query("ROLLBACK");
     if (!holder_error.empty())
@@ -381,6 +408,11 @@ CheckpointResult Checkpointer::CheckpointOnce()
   {
     result.failed = true;
     result.error = error.what();
+  }
+  catch (...)
+  {
+    result.failed = true;
+    result.error = "unknown exception";
   }
   result.microseconds = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - started).count();
@@ -436,6 +468,11 @@ void Checkpointer::NoteSwapFailure(const std::string &table)
 bool Checkpointer::TableBytes(const std::string &table, uint64_t stored, uint64_t &bytes, std::string &error)
 {
   auto connection = DuckdbManager::CreateConnection();
+  if (!connection)
+  {
+    error = table + ": DuckDB connection unavailable";
+    return false;
+  }
   const std::string info = "pragma_storage_info(" + QuoteText(QuoteName(swap_schema_) + "." + QuoteName(table)) + ")";
   auto sized = connection->Query(
       "SELECT (SELECT count(DISTINCT b) FROM (SELECT block_id AS b FROM " + info +
@@ -471,6 +508,11 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
 {
   static const std::string kSuffix = "__cdc_compact";
   auto connection = DuckdbManager::CreateConnection();
+  if (!connection)
+  {
+    error = "DuckDB connection unavailable";
+    return false;
+  }
   auto listed = connection->Query(
       "SELECT table_name, sql, estimated_size, table_oid FROM duckdb_tables() WHERE database_name = current_database() "
       "AND schema_name = " + QuoteText(swap_schema_) + " AND NOT temporary AND NOT internal ORDER BY table_name");
@@ -577,6 +619,13 @@ void Checkpointer::SwapNextTable(CheckpointResult &result)
   }
   result.error.clear();
   auto connection = DuckdbManager::CreateConnection();
+  if (!connection)
+  {
+    result.failed = true;
+    result.error = table + ": DuckDB connection unavailable";
+    NoteSwapFailure(table);
+    return;
+  }
   const std::string schema = QuoteName(swap_schema_);
   const std::string source = schema + "." + QuoteName(table);
   const std::string copy = schema + "." + QuoteName(table + "__cdc_compact");
@@ -636,6 +685,8 @@ void Checkpointer::RunVacuum()
     else
     {
       auto connection = DuckdbManager::CreateConnection();
+      if (!connection)
+        throw std::runtime_error("DuckDB connection unavailable");
       auto query = connection->Query("CHECKPOINT");
       if (query->HasError())
       {
@@ -648,6 +699,11 @@ void Checkpointer::RunVacuum()
   {
     result.failed = true;
     result.error = error.what();
+  }
+  catch (...)
+  {
+    result.failed = true;
+    result.error = "unknown exception";
   }
   result.microseconds = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - started).count();
@@ -777,6 +833,11 @@ bool Checkpointer::DropCopyNamed(const std::string &table, std::string &error)
       return false;
     }
     auto connection = DuckdbManager::CreateConnection();
+    if (!connection)
+    {
+      error = table + ": DuckDB connection unavailable";
+      return false;
+    }
     auto dropped = connection->Query("DROP TABLE IF EXISTS " + QuoteName(swap_schema_) + "." +
                                      QuoteName(table + "__cdc_compact"));
     if (dropped->HasError())
@@ -788,6 +849,11 @@ bool Checkpointer::DropCopyNamed(const std::string &table, std::string &error)
   catch (const std::exception &e)
   {
     error = table + ": " + e.what();
+    return false;
+  }
+  catch (...)
+  {
+    error = table + ": unknown exception";
     return false;
   }
   return true;
@@ -869,19 +935,22 @@ void Checkpointer::Compact()
   try
   {
     auto connection = DuckdbManager::CreateConnection();
-    auto listed = connection->Query(
-        "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = " +
-        QuoteText(swap_schema_) + " AND suffix(table_name, '__cdc_compact') AND comment = " +
-        QuoteText(copy_marker));
-    std::vector<std::string> names;
-    if (!listed->HasError())
-      while (auto chunk = listed->Fetch())
-        for (duckdb::idx_t row = 0; row < chunk->size(); ++row)
-          names.push_back(chunk->GetValue(0, row).ToString());
-    for (const auto &name : names)
-      connection->Query("DROP TABLE IF EXISTS " + QuoteName(swap_schema_) + "." + QuoteName(name));
+    if (connection)
+    {
+      auto listed = connection->Query(
+          "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = " +
+          QuoteText(swap_schema_) + " AND suffix(table_name, '__cdc_compact') AND comment = " +
+          QuoteText(copy_marker));
+      std::vector<std::string> names;
+      if (!listed->HasError())
+        while (auto chunk = listed->Fetch())
+          for (duckdb::idx_t row = 0; row < chunk->size(); ++row)
+            names.push_back(chunk->GetValue(0, row).ToString());
+      for (const auto &name : names)
+        connection->Query("DROP TABLE IF EXISTS " + QuoteName(swap_schema_) + "." + QuoteName(name));
+    }
   }
-  catch (const std::exception &)
+  catch (...)
   {
   }
   std::unique_lock<std::mutex> guard(mutex_);
@@ -891,7 +960,16 @@ void Checkpointer::Compact()
     wake_.wait_for(guard, std::chrono::milliseconds(200));
     if (stopping_) break;
     if (completed_ - idle_since_ < online_every_ || phase_ != Phase::None) continue;
-    CompactOnce(guard);
+    try
+    {
+      CompactOnce(guard);
+    }
+    catch (...)
+    {
+      if (!guard.owns_lock())
+        guard.lock();
+      Announce(Phase::None);
+    }
     if (online_connection_)
       online_connection_.reset();
     idle_since_ = completed_;
@@ -941,6 +1019,8 @@ void Checkpointer::CompactOnce(std::unique_lock<std::mutex> &guard)
     online_sql_ = sql_text;
     ++online_serial_;
     auto connection = DuckdbManager::CreateConnection();
+    if (!connection)
+      throw std::runtime_error(table + ": DuckDB connection unavailable");
     bool made = true;
     for (const std::string &statement : {std::string("BEGIN TRANSACTION"), "CREATE TABLE " + CopyName() + body,
                                          "COMMENT ON TABLE " + CopyName() + " IS " + QuoteText(copy_marker),
@@ -1216,6 +1296,8 @@ void Checkpointer::PinSnapshot()
   try
   {
     connection = DuckdbManager::CreateConnection();
+    if (!connection)
+      throw std::runtime_error(online_table_ + ": DuckDB connection unavailable");
     const std::string source = QuoteName(swap_schema_) + "." + QuoteName(online_table_);
     for (const std::string statement : {std::string("BEGIN TRANSACTION"), "SELECT 1 FROM " + source + " LIMIT 1"})
     {
@@ -1236,6 +1318,10 @@ void Checkpointer::PinSnapshot()
   catch (const std::exception &e)
   {
     error = e.what();
+  }
+  catch (...)
+  {
+    error = "unknown exception";
   }
   std::lock_guard<std::mutex> guard(mutex_);
   if (phase_ == Phase::WantSnapshot)
@@ -1277,6 +1363,8 @@ void Checkpointer::FinishOnline()
   {
     bool intact = CdcStage::RetainPeek(keys, filled, pk_list, rows);
     auto connection = DuckdbManager::CreateConnection();
+    if (!connection)
+      throw std::runtime_error(online_table_ + ": DuckDB connection unavailable");
     uint64_t oid = 0;
     std::string sql;
     if (!intact)
@@ -1334,6 +1422,10 @@ void Checkpointer::FinishOnline()
   catch (const std::exception &e)
   {
     error = e.what();
+  }
+  catch (...)
+  {
+    error = "unknown exception";
   }
   if (!error.empty())
   {

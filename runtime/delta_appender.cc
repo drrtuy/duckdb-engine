@@ -807,71 +807,80 @@ void RetainStageKeys(const std::pair<std::string, std::string> &target,
   if (!retention.active || retention.broken || stages.empty() ||
       !SameName(target.first, retention.target.first) || !SameName(target.second, retention.target.second))
     return;
-  auto connection= DuckdbManager::CreateConnection();
-  if (!connection)
+  try
+  {
+    auto connection= DuckdbManager::CreateConnection();
+    if (!connection)
+    {
+      retention.broken= true;
+      return;
+    }
+    const std::string keys=
+        "cdc_stage.main." + quote_duckdb_identifier(retention.keys_table);
+    if (!retention.filled)
+    {
+      auto created= myduck::duckdb_query(
+          *connection, "CREATE TABLE IF NOT EXISTS " + keys + " AS SELECT " + pk_list +
+                           " FROM cdc_stage.main." + quote_duckdb_identifier(stages.front()) +
+                           " LIMIT 0");
+      if (created->HasError())
+      {
+        retention.broken= true;
+        return;
+      }
+      retention.filled= true;
+      retention.pk_list= pk_list;
+      retention.created.push_back(retention.keys_table);
+    }
+    for (const auto &stage : stages)
+    {
+      auto added= myduck::duckdb_query(
+          *connection, "INSERT INTO " + keys + " SELECT DISTINCT " + pk_list +
+                           " FROM cdc_stage.main." + quote_duckdb_identifier(stage));
+      if (added->HasError())
+      {
+        retention.broken= true;
+        return;
+      }
+      if (auto chunk= added->Fetch())
+        if (chunk->size() == 1)
+        {
+          auto val= chunk->GetValue(0, 0);
+          const uint64_t count= val.IsNull() ? 0 : val.GetValue<int64_t>();
+          retention.rows+= count;
+          retention.held+= count;
+        }
+      auto sized= myduck::duckdb_query(
+          *connection, "SELECT coalesce(sum(octet_length(CAST(ROW(" + pk_list + ") AS VARCHAR))), 0) FROM (SELECT DISTINCT " +
+                           pk_list + " FROM cdc_stage.main." + quote_duckdb_identifier(stage) + ")");
+      if (sized->HasError())
+      {
+        retention.broken= true;
+        return;
+      }
+      if (auto chunk= sized->Fetch())
+        if (chunk->size() == 1)
+        {
+          auto val= chunk->GetValue(0, 0);
+          const uint64_t bytes= val.IsNull() ? 0 : val.GetValue<int64_t>();
+          retention.table_bytes[retention.keys_table]+= bytes;
+          retention.held_bytes+= bytes;
+        }
+      if (retention.held > RetainMaxRows() || retention.held_bytes > RetainMaxBytes())
+      {
+        retention.broken= true;
+        sql_print_warning("DuckDB CDC: online compaction of %s.%s is abandoned, more than %llu changed keys or "
+                          "%llu bytes of keys were kept during the copy",
+                          retention.target.first.c_str(), retention.target.second.c_str(),
+                          static_cast<unsigned long long>(RetainMaxRows()),
+                          static_cast<unsigned long long>(RetainMaxBytes()));
+        return;
+      }
+    }
+  }
+  catch (...)
   {
     retention.broken= true;
-    return;
-  }
-  const std::string keys=
-      "cdc_stage.main." + quote_duckdb_identifier(retention.keys_table);
-  if (!retention.filled)
-  {
-    auto created= myduck::duckdb_query(
-        *connection, "CREATE TABLE IF NOT EXISTS " + keys + " AS SELECT " + pk_list +
-                         " FROM cdc_stage.main." + quote_duckdb_identifier(stages.front()) +
-                         " LIMIT 0");
-    if (created->HasError())
-    {
-      retention.broken= true;
-      return;
-    }
-    retention.filled= true;
-    retention.pk_list= pk_list;
-    retention.created.push_back(retention.keys_table);
-  }
-  for (const auto &stage : stages)
-  {
-    auto added= myduck::duckdb_query(
-        *connection, "INSERT INTO " + keys + " SELECT DISTINCT " + pk_list +
-                         " FROM cdc_stage.main." + quote_duckdb_identifier(stage));
-    if (added->HasError())
-    {
-      retention.broken= true;
-      return;
-    }
-    if (auto chunk= added->Fetch())
-      if (chunk->size() == 1)
-      {
-        const uint64_t count= chunk->GetValue(0, 0).GetValue<int64_t>();
-        retention.rows+= count;
-        retention.held+= count;
-      }
-    auto sized= myduck::duckdb_query(
-        *connection, "SELECT coalesce(sum(octet_length(CAST(ROW(" + pk_list + ") AS VARCHAR))), 0) FROM (SELECT DISTINCT " +
-                         pk_list + " FROM cdc_stage.main." + quote_duckdb_identifier(stage) + ")");
-    if (sized->HasError())
-    {
-      retention.broken= true;
-      return;
-    }
-    if (auto chunk= sized->Fetch())
-      if (chunk->size() == 1)
-      {
-        const uint64_t bytes= chunk->GetValue(0, 0).GetValue<int64_t>();
-        retention.table_bytes[retention.keys_table]+= bytes;
-        retention.held_bytes+= bytes;
-      }
-    if (retention.held > RetainMaxRows() || retention.held_bytes > RetainMaxBytes())
-    {
-      retention.broken= true;
-      sql_print_warning("DuckDB CDC: online compaction of %s.%s is abandoned, more than %llu changed keys or "
-                        "%llu bytes of keys were kept during the copy",
-                        retention.target.first.c_str(), retention.target.second.c_str(),
-                        static_cast<unsigned long long>(RetainMaxRows()),
-                        static_cast<unsigned long long>(RetainMaxBytes()));
-      return;
-    }
   }
 }
 
@@ -1447,11 +1456,17 @@ void CdcStage::RetainRelease(const std::string &keys_table, uint64_t rows)
       retention.table_bytes.erase(sized);
     }
   }
-  auto connection= DuckdbManager::CreateConnection();
-  if (!connection)
-    return;
-  std::string ignored;
-  DropStageTables(*connection, {keys_table}, ignored);
+  try
+  {
+    auto connection= DuckdbManager::CreateConnection();
+    if (!connection)
+      return;
+    std::string ignored;
+    DropStageTables(*connection, {keys_table}, ignored);
+  }
+  catch (...)
+  {
+  }
 }
 
 bool CdcStage::RetainPeek(std::string &keys_table, bool &filled, std::string &pk_list,
@@ -1475,11 +1490,17 @@ void CdcStage::RetainEnd()
   }
   if (names.empty())
     return;
-  auto connection= DuckdbManager::CreateConnection();
-  if (!connection)
-    return;
-  std::string ignored;
-  DropStageTables(*connection, names, ignored);
+  try
+  {
+    auto connection= DuckdbManager::CreateConnection();
+    if (!connection)
+      return;
+    std::string ignored;
+    DropStageTables(*connection, names, ignored);
+  }
+  catch (...)
+  {
+  }
 }
 
 }
