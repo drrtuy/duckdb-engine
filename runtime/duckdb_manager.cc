@@ -418,9 +418,22 @@ DuckdbManager &DuckdbManager::Get()
 
 std::shared_ptr<duckdb::Connection> DuckdbManager::CreateConnection()
 {
-  auto &instance= Get();
-  auto connection= std::make_shared<duckdb::Connection>(*instance.m_database);
-  return connection;
+  if (m_instance == nullptr || m_instance->m_database == nullptr)
+    return nullptr;
+  try
+  {
+    return std::make_shared<duckdb::Connection>(*m_instance->m_database);
+  }
+  catch (const std::exception &e)
+  {
+    sql_print_error("DuckDB: failed to create connection: %s", e.what());
+    return nullptr;
+  }
+  catch (...)
+  {
+    sql_print_error("DuckDB: failed to create connection: unknown exception");
+    return nullptr;
+  }
 }
 
 bool DuckdbManager::StartQuack(

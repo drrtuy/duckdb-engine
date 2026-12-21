@@ -205,11 +205,10 @@ static void log_error(const std::string &error)
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(duckdb::Connection &connection, const std::string &query)
 {
-  const std::string q= backticks_to_double_quotes(query);
-  log_query(q);
-
   try
   {
+    const std::string q= backticks_to_double_quotes(query);
+    log_query(q);
     auto res= connection.Query(q);
     if (res->HasError())
       log_error(res->GetError());
@@ -222,6 +221,11 @@ duckdb_query(duckdb::Connection &connection, const std::string &query)
   catch (std::exception &e)
   {
     return duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(e.what()));
+  }
+  catch (...)
+  {
+    return duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("unknown exception"));
   }
 }
 
@@ -252,6 +256,10 @@ stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
   {
     error= duckdb::ErrorData(e).Message();
   }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
 
   log_error(error);
   return nullptr;
@@ -277,6 +285,8 @@ static const char lexical_mismatch_error[]=
 static duckdb::Connection &prepare_thd_connection(THD *thd, bool need_config)
 {
   auto *ctx= get_thd_context(thd);
+  if (!ctx || !ctx->has_connection())
+    throw duckdb::InvalidInputException("DuckDB connection is not available");
 
   if (need_config)
   {
@@ -289,11 +299,23 @@ static duckdb::Connection &prepare_thd_connection(THD *thd, bool need_config)
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(THD *thd, const std::string &query, bool need_config)
 {
-  if (mariadb_query_has_lexical_mismatch(thd, query.data(), query.size()))
-    return duckdb::make_uniq<duckdb::QueryResult>(
-        duckdb::ErrorData(lexical_mismatch_error));
+  try
+  {
+    if (mariadb_query_has_lexical_mismatch(thd, query.data(), query.size()))
+      return duckdb::make_uniq<duckdb::QueryResult>(
+          duckdb::ErrorData(lexical_mismatch_error));
 
-  return duckdb_query(prepare_thd_connection(thd, need_config), query);
+    return duckdb_query(prepare_thd_connection(thd, need_config), query);
+  }
+  catch (std::exception &e)
+  {
+    return duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(e.what()));
+  }
+  catch (...)
+  {
+    return duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("unknown exception"));
+  }
 }
 
 duckdb::unique_ptr<DuckdbChunkStream>
@@ -308,13 +330,26 @@ duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &err
                             bool need_config,
                             duckdb::unique_ptr<duckdb::SQLStatement> statement)
 {
-  auto &connection= prepare_thd_connection(thd, need_config);
-  auto *ctx= get_thd_context(thd);
-  /* Opened after the session setup so a kill cannot fail it. */
-  ctx->begin_interruptible();
-  auto stream= stream_mariadb_query(connection, query, error, std::move(statement));
-  ctx->interrupt_if_killed(thd);
-  return stream;
+  try
+  {
+    auto &connection= prepare_thd_connection(thd, need_config);
+    auto *ctx= get_thd_context(thd);
+    /* Opened after the session setup so a kill cannot fail it. */
+    ctx->begin_interruptible();
+    auto stream= stream_mariadb_query(connection, query, error, std::move(statement));
+    ctx->interrupt_if_killed(thd);
+    return stream;
+  }
+  catch (std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
+  log_error(error);
+  return nullptr;
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>
@@ -324,7 +359,23 @@ duckdb_query_interruptible(THD *thd, const std::string &sql)
     return duckdb::make_uniq<duckdb::QueryResult>(
         duckdb::ErrorData("the DuckDB engine is not initialized"));
   auto connection= DuckdbManager::CreateConnection();
-  auto *ctx= get_thd_context(thd);
+  if (!connection)
+    return duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("DuckDB connection is not available"));
+  DuckdbThdContext *ctx= nullptr;
+  try
+  {
+    ctx= get_thd_context(thd);
+  }
+  catch (std::exception &e)
+  {
+    return duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(e));
+  }
+  catch (...)
+  {
+    return duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("unknown exception"));
+  }
   log_query(sql);
 
   duckdb::unique_ptr<duckdb::QueryResult> res;
@@ -340,6 +391,11 @@ duckdb_query_interruptible(THD *thd, const std::string &sql)
   {
     res= duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(e));
   }
+  catch (...)
+  {
+    res= duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("unknown exception"));
+  }
   ctx->end_interruptible();
   if (res->HasError())
     log_error(res->GetError());
@@ -349,7 +405,13 @@ duckdb_query_interruptible(THD *thd, const std::string &sql)
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(const std::string &query)
 {
+  if (!DuckdbManager::IsInitialized())
+    return duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("the DuckDB engine is not initialized"));
   auto connection= DuckdbManager::CreateConnection();
+  if (!connection)
+    return duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("DuckDB connection is not available"));
   return duckdb_query(*connection, query);
 }
 
