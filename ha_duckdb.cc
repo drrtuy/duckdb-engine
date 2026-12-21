@@ -126,7 +126,7 @@ static void push_duckdb_query_error(const std::string &err)
   if (err.find("Parser Error") != std::string::npos ||
       err.find("syntax error") != std::string::npos)
   {
-    my_error(ER_PARSE_ERROR, MYF(0), err.c_str());
+    my_printf_error(ER_PARSE_ERROR, "%s", MYF(0), err.c_str());
     return;
   }
 

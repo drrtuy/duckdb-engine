@@ -1,0 +1,47 @@
+--source ../include/have_duckdb.inc
+
+#
+# MDEV-43300: a CREATE TABLE that DuckDB cannot parse must not crash the
+# server or leak server memory in the error message.
+#
+# push_duckdb_query_error() used to pass ER_PARSE_ERROR ("%s near '%-.80sT'
+# at line %d") a single argument, so the "near" string and the line number
+# were read from uninitialized memory.
+#
+
+--disable_query_log
+CREATE DATABASE db1;
+CREATE USER u1@localhost;
+GRANT CREATE, CREATE ROUTINE ON db1.* TO u1@localhost;
+--enable_query_log
+
+--connect (con1,localhost,u1,,db1)
+--delimiter |
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION GET DIAGNOSTICS CONDITION 1 @msg = MESSAGE_TEXT;
+  CREATE TABLE t1 (id INT PRIMARY KEY, b INT DEFAULT (7 DIV 2)) ENGINE=DuckDB;
+END|
+--delimiter ;
+
+SET @msg= NULL;
+# A server crash here (error 2013) fails the test by itself.
+CALL p1();
+
+# The message must not end with a "near '...' at line <n>" tail built from
+# uninitialized memory.
+--let $bad= query_get_value(SELECT (@msg REGEXP 'at line (-|[0-9]{2})') IS TRUE AS c, c, 1)
+if ($bad)
+{
+  --die The CREATE TABLE ENGINE=DuckDB parser error ends with text and a line number from no line of the statement
+}
+
+--disconnect con1
+--connection default
+
+--disable_query_log
+DROP USER u1@localhost;
+DROP DATABASE db1;
+--enable_query_log
+
+--echo done
