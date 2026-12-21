@@ -39,6 +39,23 @@ INSERT INTO t1 VALUES (1, '1');
 SELECT * FROM t1;
 
 # -----------------------------------------------------------------
+# Test 4: Fallback rnd_next() catches DuckDB conversion exceptions
+# -----------------------------------------------------------------
+--echo # Test 4: Fallback rnd_next() conversion error is caught cleanly
+
+CREATE TABLE t_conv (
+  id INT PRIMARY KEY,
+  v INT
+) ENGINE = DuckDB;
+--disable_result_log
+SELECT run_in_duckdb('ALTER TABLE db_ha_duckdb.t_conv ALTER COLUMN v TYPE VARCHAR');
+SELECT run_in_duckdb('INSERT INTO db_ha_duckdb.t_conv VALUES (1, ''not_an_int'')');
+--enable_result_log
+--error ER_GET_ERRMSG
+SELECT id, v FROM t_conv WHERE SLEEP(0) = 0;
+DROP TABLE t_conv;
+
+# -----------------------------------------------------------------
 # Cleanup
 # -----------------------------------------------------------------
 --disable_query_log
