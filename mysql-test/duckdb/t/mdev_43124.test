@@ -1,0 +1,164 @@
+--source include/have_innodb.inc
+--source ../include/have_duckdb.inc
+
+#
+# MDEV-43124 DuckDB: COMMIT loses the DuckDB rows of a transaction and
+# keeps its InnoDB rows, after an UPDATE in it fails with a write conflict
+#
+
+SET @saved_dml_in_batch= @@global.duckdb_dml_in_batch;
+
+--echo # 1. Exact ticket reproducer (default duckdb_dml_in_batch = ON)
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, 0);
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connect (con1,localhost,root,,test)
+BEGIN;
+UPDATE t1 SET b = 1 WHERE a = 1;
+
+--connect (con2,localhost,root,,test)
+BEGIN;
+INSERT INTO t1 VALUES (2, 2);
+INSERT INTO t2 VALUES (2);
+--replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+UPDATE t1 SET b = 2 WHERE a = 1;
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+
+--connection con1
+COMMIT;
+
+--connection default
+SELECT * FROM t1 ORDER BY a;
+SELECT * FROM t2 ORDER BY a;
+
+--echo # 2. With duckdb_dml_in_batch = OFF (non-batch SQL INSERT + direct UPDATE)
+SET GLOBAL duckdb_dml_in_batch= OFF;
+
+--connection con1
+BEGIN;
+UPDATE t1 SET b = 10 WHERE a = 1;
+
+--connection con2
+BEGIN;
+INSERT INTO t1 VALUES (3, 3);
+INSERT INTO t2 VALUES (3);
+--replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+UPDATE t1 SET b = 20 WHERE a = 1;
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+
+--connection con1
+COMMIT;
+
+--connection default
+SELECT * FROM t1 ORDER BY a;
+SELECT * FROM t2 ORDER BY a;
+
+--echo # 3. Single-engine DuckDB transaction with write conflict
+SET GLOBAL duckdb_dml_in_batch= ON;
+
+--connection con1
+BEGIN;
+UPDATE t1 SET b = 100 WHERE a = 1;
+
+--connection con2
+BEGIN;
+INSERT INTO t1 VALUES (4, 4);
+--replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+UPDATE t1 SET b = 200 WHERE a = 1;
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+
+--connection con1
+COMMIT;
+
+--connection default
+SELECT * FROM t1 ORDER BY a;
+
+--echo # 4. DELETE write conflict after in-transaction DuckDB + InnoDB writes
+--connection con1
+BEGIN;
+DELETE FROM t1 WHERE a = 1;
+
+--connection con2
+BEGIN;
+INSERT INTO t1 VALUES (5, 5);
+INSERT INTO t2 VALUES (5);
+--replace_regex /'.*(Conflict on tuple deletion).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+DELETE FROM t1 WHERE a = 1;
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+
+--connection con1
+ROLLBACK;
+
+--connection default
+SELECT * FROM t1 ORDER BY a;
+SELECT * FROM t2 ORDER BY a;
+
+--echo # 5. Under LOCK TABLES (server uses start_stmt())
+--connection con2
+SET autocommit= 0;
+LOCK TABLES t1 WRITE, t2 WRITE;
+INSERT INTO t1 VALUES (6, 6);
+INSERT INTO t2 VALUES (6);
+--replace_regex /'.*(Conversion Error).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+UPDATE t1 SET b = CAST('not_an_int' AS INT) WHERE a = 1;
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+UNLOCK TABLES;
+SET autocommit= 1;
+
+--connection default
+SELECT * FROM t1 ORDER BY a;
+SELECT * FROM t2 ORDER BY a;
+
+--echo # 6. A failed DuckDB statement with NO prior DuckDB changes still allows InnoDB to commit
+--connection con1
+BEGIN;
+UPDATE t1 SET b = 4000 WHERE a = 1;
+
+--connection con2
+BEGIN;
+INSERT INTO t2 VALUES (7);
+--replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+UPDATE t1 SET b = 5000 WHERE a = 1;
+COMMIT;
+
+--connection con1
+COMMIT;
+
+--connection default
+SELECT * FROM t1 ORDER BY a;
+SELECT * FROM t2 ORDER BY a;
+
+--echo # 7. Connection is clean for subsequent transactions after a failed COMMIT
+--connection con2
+BEGIN;
+INSERT INTO t1 VALUES (8, 8);
+INSERT INTO t2 VALUES (8);
+COMMIT;
+
+--connection default
+SELECT * FROM t1 ORDER BY a;
+SELECT * FROM t2 ORDER BY a;
+
+--disconnect con1
+--disconnect con2
+DROP TABLE t1, t2;
+SET GLOBAL duckdb_dml_in_batch= @saved_dml_in_batch;
+
+--source ../include/cleanup_duckdb.inc

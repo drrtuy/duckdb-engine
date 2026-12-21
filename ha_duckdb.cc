@@ -114,10 +114,10 @@ static myduck::DuckdbThdContext *get_duckdb_context(THD *thd)
   silently. In a two-phase commit this must happen in prepare, before the
   binlog and the other engines commit.
 
-  Only a transaction with changes needs the probe. The read-write flag of a
+  Only a transaction with changes needs the check. The read-write flag of a
   failed top-level statement is dropped with the statement, so a transaction
-  whose only DuckDB statement failed has nothing to lose, and the other engines must
-  still be able to commit. Its silent rollback is harmless.
+  whose only DuckDB statement failed has nothing to lose, and the other engines
+  must still be able to commit. Its silent rollback is harmless.
 
   @return true on error, the error is reported.
 */
@@ -129,19 +129,13 @@ static bool duckdb_transaction_invalid(THD *thd)
       !(all_info->is_started() && all_info->is_trx_read_write()))
     return false;
 
-  std::string error_msg;
-  if (!get_duckdb_context(thd)->duckdb_trans_validate(error_msg))
+  if (!get_duckdb_context(thd)->duckdb_trans_invalidated())
     return false;
 
-  /* The server rolls the transaction back, so drop DuckDB's advice. */
-  const std::string advice= " (please ROLLBACK)";
-  size_t pos= error_msg.find(advice);
-  if (pos != std::string::npos)
-    error_msg.erase(pos, advice.size());
-
   my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
-           ("the transaction was aborted by an earlier error and is rolled "
-            "back, its changes in DuckDB are lost: " + error_msg).c_str(),
+           "the transaction was aborted by an earlier error and is rolled "
+           "back, its changes in DuckDB are lost: TransactionContext Error: "
+           "Current transaction is aborted",
            "DuckDB");
   return true;
 }

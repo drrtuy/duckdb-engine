@@ -540,7 +540,7 @@ query is safe from OOM.
 ```
 MariaDB THD
   │
-  ├─ external_lock(F_WRLCK/F_RDLCK)
+  ├─ external_lock(F_WRLCK/F_RDLCK) / start_stmt()
   │    └─ duckdb_register_trx()
   │         ├─ trans_register_ha(stmt)   // register with MariaDB TC
   │         ├─ trans_register_ha(all)    // if explicit transaction
@@ -551,9 +551,12 @@ MariaDB THD
   │
   ├─ write_row / update_row / …
   │
-  ├─ duckdb_prepare()                   // flush appenders
+  ├─ duckdb_prepare()
+  │    ├─ duckdb_transaction_invalid()  // fail 2PC if DuckDB aborted
+  │    └─ flush_appenders()
   │
   ├─ duckdb_commit()
+  │    ├─ duckdb_transaction_invalid()  // single-engine path
   │    ├─ flush_appenders()             // safety net if prepare was skipped
   │    └─ DuckdbThdContext::duckdb_trans_commit()
   │
