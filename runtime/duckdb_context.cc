@@ -78,10 +78,17 @@ DuckdbThdContext *get_thd_context(THD *thd)
 
 bool DuckdbThdContext::duckdb_trans_invalidated() const
 {
-  if (!m_con || !m_con->HasActiveTransaction())
-    return false;
-  return duckdb::ValidChecker::IsInvalidated(
-      m_con->context->ActiveTransaction());
+  try
+  {
+    if (!m_con || !m_con->HasActiveTransaction())
+      return false;
+    return duckdb::ValidChecker::IsInvalidated(
+        m_con->context->ActiveTransaction());
+  }
+  catch (...)
+  {
+    return true;
+  }
 }
 
 void DuckdbThdContext::record_select_pushdown_rejection(THD *thd,
@@ -124,7 +131,8 @@ void DuckdbThdContext::begin_interruptible(duckdb::Connection *con)
 {
   std::lock_guard<std::mutex> guard(m_interrupt_mutex);
   m_interruptible= con ? con : m_con.get();
-  m_interruptible->context->ClearInterrupt();
+  if (m_interruptible)
+    m_interruptible->context->ClearInterrupt();
 }
 
 void DuckdbThdContext::interrupt_if_killed(THD *thd)
@@ -153,30 +161,41 @@ static std::string quote_sql_string(const std::string &str);
 
 void DuckdbThdContext::config_duckdb_env(const std::string &schema)
 {
-  if (schema.empty() || schema == m_current_schema)
+  if (!m_con || schema.empty() || schema == m_current_schema)
     return;
 
-  auto listed= duckdb_query(
-      get_connection(),
-      "SELECT 1 FROM duckdb_schemas() WHERE database_name = current_database() "
-      "AND lower(schema_name) = lower(" + quote_sql_string(schema) + ")");
-  auto chunk= listed->HasError() ? nullptr : listed->Fetch();
-  const bool schema_exists= chunk && chunk->size() > 0;
-
-  std::string sql1= schema_exists ? std::string()
-                                  : "CREATE SCHEMA IF NOT EXISTS " +
-                                        quote_duckdb_identifier(schema);
-  std::string sql2= "USE " + quote_duckdb_identifier(schema);
-  m_current_schema= schema;
-
-  for (auto &sql : {sql1, sql2})
+  try
   {
-    if (sql.empty())
-      continue;
-    auto res= duckdb_query(get_connection(), sql);
-    if (res && res->HasError())
-      sql_print_warning("DuckDB: config_duckdb_env failed: %s (sql=%s)",
-                        res->GetError().c_str(), sql.c_str());
+    auto listed= duckdb_query(
+        get_connection(),
+        "SELECT 1 FROM duckdb_schemas() WHERE database_name = current_database() "
+        "AND lower(schema_name) = lower(" + quote_sql_string(schema) + ")");
+    auto chunk= listed->HasError() ? nullptr : listed->Fetch();
+    const bool schema_exists= chunk && chunk->size() > 0;
+
+    std::string sql1= schema_exists ? std::string()
+                                    : "CREATE SCHEMA IF NOT EXISTS " +
+                                          quote_duckdb_identifier(schema);
+    std::string sql2= "USE " + quote_duckdb_identifier(schema);
+    m_current_schema= schema;
+
+    for (auto &sql : {sql1, sql2})
+    {
+      if (sql.empty())
+        continue;
+      auto res= duckdb_query(get_connection(), sql);
+      if (res && res->HasError())
+        sql_print_warning("DuckDB: config_duckdb_env failed: %s (sql=%s)",
+                          res->GetError().c_str(), sql.c_str());
+    }
+  }
+  catch (const std::exception &e)
+  {
+    sql_print_warning("DuckDB: config_duckdb_env failed: %s", e.what());
+  }
+  catch (...)
+  {
+    sql_print_warning("DuckDB: config_duckdb_env failed: unknown exception");
   }
 }
 
@@ -210,16 +229,26 @@ static ZoneCheck duckdb_knows_timezone(duckdb::Connection &con,
 {
   if (zone.compare(0, 4, "GMT+") == 0 || zone.compare(0, 4, "GMT-") == 0)
     return ZoneCheck::KNOWN;
-  auto res= duckdb_query(con, "SELECT count(*) FROM pg_timezone_names() "
-                              "WHERE lower(name) = lower(" +
-                                  quote_sql_string(zone) + ")");
-  if (!res || res->HasError())
+  try
+  {
+    auto res= duckdb_query(con, "SELECT count(*) FROM pg_timezone_names() "
+                                "WHERE lower(name) = lower(" +
+                                    quote_sql_string(zone) + ")");
+    if (!res || res->HasError())
+      return ZoneCheck::FAILED;
+    auto chunk= res->Fetch();
+    if (!chunk || chunk->size() == 0)
+      return ZoneCheck::FAILED;
+    auto val= chunk->GetValue(0, 0);
+    if (val.IsNull())
+      return ZoneCheck::FAILED;
+    return val.GetValue<int64_t>() > 0 ? ZoneCheck::KNOWN
+                                       : ZoneCheck::UNKNOWN;
+  }
+  catch (...)
+  {
     return ZoneCheck::FAILED;
-  auto chunk= res->Fetch();
-  if (!chunk || chunk->size() == 0)
-    return ZoneCheck::FAILED;
-  return chunk->GetValue(0, 0).GetValue<int64_t>() > 0 ? ZoneCheck::KNOWN
-                                                        : ZoneCheck::UNKNOWN;
+  }
 }
 
 static bool set_duckdb_timezone(duckdb::Connection &con,
@@ -294,74 +323,103 @@ void DuckdbThdContext::config_duckdb_timezone(THD *thd)
 
 void DuckdbThdContext::config_duckdb_session(THD *thd)
 {
-  std::vector<std::string> config_sql;
+  if (!m_con)
+    return;
 
-  config_duckdb_timezone(thd);
-
-  /* Collation: force_no_collation overrides to binary (POSIX) */
-  std::string warn_msg;
-  std::string collation;
-  if (get_thd_force_no_collation(thd))
-    collation= COLLATION_BINARY;
-  else
-    collation=
-        get_duckdb_collation(thd->variables.collation_connection, warn_msg);
-  if (collation != m_collation)
+  try
   {
-    config_sql.push_back("SET default_collation = '" + collation + "'");
-    /* Only warn when collation is explicitly changed, not on initial setup */
-    if (!m_collation.empty())
-      push_duckdb_warning(thd, warn_msg);
-    m_collation= collation;
+    std::vector<std::string> config_sql;
+
+    config_duckdb_timezone(thd);
+
+    /* Collation: force_no_collation overrides to binary (POSIX) */
+    std::string warn_msg;
+    std::string collation;
+    if (get_thd_force_no_collation(thd))
+      collation= COLLATION_BINARY;
+    else
+      collation=
+          get_duckdb_collation(thd->variables.collation_connection, warn_msg);
+    if (collation != m_collation)
+    {
+      config_sql.push_back("SET default_collation = '" + collation + "'");
+      /* Only warn when collation is explicitly changed, not on initial setup */
+      if (!m_collation.empty())
+        push_duckdb_warning(thd, warn_msg);
+      m_collation= collation;
+    }
+
+    /* merge_join_threshold (session) */
+    ulonglong mjt= get_thd_merge_join_threshold(thd);
+    if (mjt != m_merge_join_threshold)
+    {
+      config_sql.push_back("SET merge_join_threshold = " + std::to_string(mjt));
+      m_merge_join_threshold= mjt;
+    }
+
+    /* disabled_optimizers (session) */
+    ulonglong dopt= get_thd_disabled_optimizers(thd);
+    if (dopt != m_disabled_optimizers)
+    {
+      std::string val_str= disabled_optimizers_to_string(dopt);
+      config_sql.push_back("SET disabled_optimizers = '" + val_str + "'");
+      m_disabled_optimizers= dopt;
+    }
+
+    /* explain_output (session, only when EXPLAIN) */
+    ulong eo= get_thd_explain_output(thd);
+    std::string eo_str= explain_output_names[eo];
+    if (eo_str != m_explain_output_str)
+    {
+      config_sql.push_back("SET explain_output = '" + eo_str + "'");
+      m_explain_output_str= eo_str;
+    }
+
+    /* Execute all config statements */
+    for (auto &sql : config_sql)
+    {
+      auto res= duckdb_query(get_connection(), sql);
+      if (res && res->HasError())
+        sql_print_warning("DuckDB: config_duckdb_session failed: %s (sql=%s)",
+                          res->GetError().c_str(), sql.c_str());
+    }
   }
-
-  /* merge_join_threshold (session) */
-  ulonglong mjt= get_thd_merge_join_threshold(thd);
-  if (mjt != m_merge_join_threshold)
+  catch (const std::exception &e)
   {
-    config_sql.push_back("SET merge_join_threshold = " + std::to_string(mjt));
-    m_merge_join_threshold= mjt;
+    sql_print_warning("DuckDB: config_duckdb_session failed: %s", e.what());
   }
-
-  /* disabled_optimizers (session) */
-  ulonglong dopt= get_thd_disabled_optimizers(thd);
-  if (dopt != m_disabled_optimizers)
+  catch (...)
   {
-    std::string val_str= disabled_optimizers_to_string(dopt);
-    config_sql.push_back("SET disabled_optimizers = '" + val_str + "'");
-    m_disabled_optimizers= dopt;
-  }
-
-  /* explain_output (session, only when EXPLAIN) */
-  ulong eo= get_thd_explain_output(thd);
-  std::string eo_str= explain_output_names[eo];
-  if (eo_str != m_explain_output_str)
-  {
-    config_sql.push_back("SET explain_output = '" + eo_str + "'");
-    m_explain_output_str= eo_str;
-  }
-
-  /* Execute all config statements */
-  for (auto &sql : config_sql)
-  {
-    auto res= duckdb_query(get_connection(), sql);
-    if (res && res->HasError())
-      sql_print_warning("DuckDB: config_duckdb_session failed: %s (sql=%s)",
-                        res->GetError().c_str(), sql.c_str());
+    sql_print_warning("DuckDB: config_duckdb_session failed: unknown exception");
   }
 }
 
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 {
-  if (!m_appenders)
-    m_appenders= std::make_unique<DeltaAppenders>(m_con);
+  if (!m_con)
+    return nullptr;
+  try
+  {
+    if (!m_appenders)
+      m_appenders= std::make_unique<DeltaAppenders>(m_con);
 
-  DatabaseTableNames dt(table->s->normalized_path.str);
-  std::string db= dt.db_name;
-  std::string tb= dt.table_name;
+    DatabaseTableNames dt(table->s->normalized_path.str);
+    std::string db= dt.db_name;
+    std::string tb= dt.table_name;
 
-  return m_appenders->get_appender(
-      db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH, table);
+    return m_appenders->get_appender(
+        db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH, table);
+  }
+  catch (const std::exception &e)
+  {
+    sql_print_error("DuckDB: get_appender failed: %s", e.what());
+    return nullptr;
+  }
+  catch (...)
+  {
+    sql_print_error("DuckDB: get_appender failed: unknown exception");
+    return nullptr;
+  }
 }
 
 int DuckdbThdContext::append_row_insert(TABLE *table,

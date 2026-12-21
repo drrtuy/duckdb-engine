@@ -59,7 +59,19 @@ public:
     duckdb_trans_rollback(error_msg);
   }
 
-  bool has_transaction() { return m_con && m_con->HasActiveTransaction(); }
+  bool has_connection() const { return m_con != nullptr; }
+
+  bool has_transaction()
+  {
+    try
+    {
+      return m_con && m_con->HasActiveTransaction();
+    }
+    catch (...)
+    {
+      return false;
+    }
+  }
 
   bool duckdb_trans_begin(std::string &error_msg)
   {
@@ -68,16 +80,29 @@ public:
       error_msg= "DuckDB connection is not available";
       return true;
     }
-    if (m_con->HasActiveTransaction())
-      return false;
-
-    auto result= duckdb_query(*m_con, "BEGIN");
-    if (result->HasError())
+    try
     {
-      error_msg= result->GetError();
+      if (m_con->HasActiveTransaction())
+        return false;
+
+      auto result= duckdb_query(*m_con, "BEGIN");
+      if (result->HasError())
+      {
+        error_msg= result->GetError();
+        return true;
+      }
+      return false;
+    }
+    catch (const std::exception &e)
+    {
+      error_msg= e.what();
       return true;
     }
-    return false;
+    catch (...)
+    {
+      error_msg= "unknown exception";
+      return true;
+    }
   }
 
   /**
@@ -93,45 +118,74 @@ public:
   bool duckdb_trans_commit(std::string &error_msg)
   {
     if (!m_con)
-      return true;
-
-    if (m_con->HasActiveTransaction())
     {
-      auto result= duckdb_query(*m_con, "COMMIT");
-      if (result->HasError())
-      {
-        error_msg= result->GetError().c_str();
-        return true;
-      }
+      error_msg= "DuckDB connection is not available";
+      return true;
     }
-    set_batch_state(BatchState::UNDEFINED);
-    m_fk_tables.clear();
-    return false;
+
+    try
+    {
+      if (m_con->HasActiveTransaction())
+      {
+        auto result= duckdb_query(*m_con, "COMMIT");
+        if (result->HasError())
+        {
+          error_msg= result->GetError().c_str();
+          return true;
+        }
+      }
+      set_batch_state(BatchState::UNDEFINED);
+      m_fk_tables.clear();
+      return false;
+    }
+    catch (const std::exception &e)
+    {
+      error_msg= e.what();
+      return true;
+    }
+    catch (...)
+    {
+      error_msg= "unknown exception";
+      return true;
+    }
   }
 
   bool duckdb_trans_rollback(std::string &error_msg)
   {
-    if (m_appenders)
+    try
     {
-      m_appenders->discard_all();
-      m_appenders.reset();
-    }
-
-    if (!m_con)
-      return true;
-
-    if (m_con->HasActiveTransaction())
-    {
-      auto result= duckdb_query(*m_con, "ROLLBACK");
-      if (result->HasError())
+      if (m_appenders)
       {
-        error_msg= result->GetError().c_str();
-        return true;
+        m_appenders->discard_all();
+        m_appenders.reset();
       }
+
+      if (!m_con)
+        return true;
+
+      if (m_con->HasActiveTransaction())
+      {
+        auto result= duckdb_query(*m_con, "ROLLBACK");
+        if (result->HasError())
+        {
+          error_msg= result->GetError().c_str();
+          return true;
+        }
+      }
+      set_batch_state(BatchState::UNDEFINED);
+      m_fk_tables.clear();
+      return false;
     }
-    set_batch_state(BatchState::UNDEFINED);
-    m_fk_tables.clear();
-    return false;
+    catch (const std::exception &e)
+    {
+      error_msg= e.what();
+      return true;
+    }
+    catch (...)
+    {
+      error_msg= "unknown exception";
+      return true;
+    }
   }
 
   /**
@@ -170,17 +224,35 @@ public:
 
   bool flush_appenders(std::string &error_msg)
   {
-    if (m_appenders && !m_appenders->is_empty())
+    if (!m_con)
     {
-      if (m_appenders->flush_all(false, error_msg))
-        return true;
-    }
-    uint64_t stage_first= 0, stage_last= 0;
-    if (CdcStage::TakeMerge(stage_first, stage_last) &&
-        CdcStage::Merge(*m_con, stage_first, stage_last, error_msg))
+      error_msg= "DuckDB connection is not available";
       return true;
-    set_batch_state(BatchState::UNDEFINED);
-    return false;
+    }
+    try
+    {
+      if (m_appenders && !m_appenders->is_empty())
+      {
+        if (m_appenders->flush_all(false, error_msg))
+          return true;
+      }
+      uint64_t stage_first= 0, stage_last= 0;
+      if (CdcStage::TakeMerge(stage_first, stage_last) &&
+          CdcStage::Merge(*m_con, stage_first, stage_last, error_msg))
+        return true;
+      set_batch_state(BatchState::UNDEFINED);
+      return false;
+    }
+    catch (const std::exception &e)
+    {
+      error_msg= e.what();
+      return true;
+    }
+    catch (...)
+    {
+      error_msg= "unknown exception";
+      return true;
+    }
   }
 
   DeltaAppender *get_appender(TABLE *table);
