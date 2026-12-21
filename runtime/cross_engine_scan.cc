@@ -37,6 +37,9 @@
 
 #include "duckdb/main/database.hpp"
 #include "duckdb/common/types/datetime.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/main/error_manager.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -157,10 +160,13 @@ static duckdb::LogicalType field_to_logical_type(const Field *field)
   case MYSQL_TYPE_STRING:
   case MYSQL_TYPE_VARCHAR:
   case MYSQL_TYPE_VAR_STRING:
-  case MYSQL_TYPE_SET:
-  case MYSQL_TYPE_ENUM:
     if (is_uuid_field(field))
       return duckdb::LogicalType::UUID;
+    /* BINARY/VARBINARY (no charset) hold raw bytes → BLOB, not VARCHAR. */
+    return field->has_charset() ? duckdb::LogicalType::VARCHAR
+                                : duckdb::LogicalType::BLOB;
+  case MYSQL_TYPE_SET:
+  case MYSQL_TYPE_ENUM:
     return duckdb::LogicalType::VARCHAR;
   default:
     return duckdb::LogicalType::VARCHAR;
@@ -171,52 +177,61 @@ static duckdb::LogicalType field_to_logical_type(const Field *field)
    Read a MariaDB Field value → duckdb::Value
    ---------------------------------------------------------------- */
 
-static duckdb::Value field_to_duckdb_value(Field *field)
+/*
+  Write one Field into column vector `vec` at `row`.  Switches on the
+  target vector's logical type (not the field width) so integers land in
+  their exact physical slot with no per-cell cast, and BLOB bytes are
+  stored raw rather than parsed for \x escapes.
+*/
+static void write_field_to_vector(Field *field, duckdb::Vector &vec,
+                                   duckdb::idx_t row)
 {
   if (field->is_null())
-    return duckdb::Value();
-
-  switch (field->real_type())
   {
-  case MYSQL_TYPE_TINY:
-  case MYSQL_TYPE_SHORT:
-  case MYSQL_TYPE_INT24:
-  case MYSQL_TYPE_LONG:
-  case MYSQL_TYPE_LONGLONG:
-  case MYSQL_TYPE_YEAR: {
-    if (field->is_unsigned())
-      return duckdb::Value::UBIGINT(field->val_uint());
-    return duckdb::Value::BIGINT(field->val_int());
+    duckdb::FlatVector::SetNull(vec, row, true);
+    return;
   }
-  case MYSQL_TYPE_FLOAT: {
-    float v;
-    v= static_cast<float>(field->val_real());
-    return duckdb::Value::FLOAT(v);
-  }
-  case MYSQL_TYPE_DOUBLE:
-    return duckdb::Value::DOUBLE(field->val_real());
-  case MYSQL_TYPE_DECIMAL:
-  case MYSQL_TYPE_NEWDECIMAL: {
-    String buf;
-    field->val_str(&buf);
-    return duckdb::Value(std::string(buf.ptr(), buf.length()));
-  }
-  case MYSQL_TYPE_DATE:
-  case MYSQL_TYPE_NEWDATE:
-  case MYSQL_TYPE_DATETIME:
-  case MYSQL_TYPE_DATETIME2: {
-    String buf;
-    field->val_str(&buf);
-    return duckdb::Value(std::string(buf.ptr(), buf.length()));
-  }
-  case MYSQL_TYPE_TIMESTAMP:
-  case MYSQL_TYPE_TIMESTAMP2: {
-    /* The column is TIMESTAMP_TZ; a string would be cast as UTC. */
-    return duckdb::Value::TIMESTAMPTZ(
-        duckdb::timestamp_tz_t(myduck::get_timestamp_epoch_us(field)));
-  }
-  case MYSQL_TYPE_TIME:
-  case MYSQL_TYPE_TIME2: {
+
+  switch (vec.GetType().id())
+  {
+  case duckdb::LogicalTypeId::TINYINT:
+    duckdb::FlatVector::GetDataMutable<int8_t>(vec)[row]=
+        static_cast<int8_t>(field->val_int());
+    return;
+  case duckdb::LogicalTypeId::SMALLINT:
+    duckdb::FlatVector::GetDataMutable<int16_t>(vec)[row]=
+        static_cast<int16_t>(field->val_int());
+    return;
+  case duckdb::LogicalTypeId::INTEGER:
+    duckdb::FlatVector::GetDataMutable<int32_t>(vec)[row]=
+        static_cast<int32_t>(field->val_int());
+    return;
+  case duckdb::LogicalTypeId::BIGINT:
+    duckdb::FlatVector::GetDataMutable<int64_t>(vec)[row]= field->val_int();
+    return;
+  case duckdb::LogicalTypeId::UTINYINT:
+    duckdb::FlatVector::GetDataMutable<uint8_t>(vec)[row]=
+        static_cast<uint8_t>(field->val_uint());
+    return;
+  case duckdb::LogicalTypeId::USMALLINT:
+    duckdb::FlatVector::GetDataMutable<uint16_t>(vec)[row]=
+        static_cast<uint16_t>(field->val_uint());
+    return;
+  case duckdb::LogicalTypeId::UINTEGER:
+    duckdb::FlatVector::GetDataMutable<uint32_t>(vec)[row]=
+        static_cast<uint32_t>(field->val_uint());
+    return;
+  case duckdb::LogicalTypeId::UBIGINT:
+    duckdb::FlatVector::GetDataMutable<uint64_t>(vec)[row]= field->val_uint();
+    return;
+  case duckdb::LogicalTypeId::FLOAT:
+    duckdb::FlatVector::GetDataMutable<float>(vec)[row]=
+        static_cast<float>(field->val_real());
+    return;
+  case duckdb::LogicalTypeId::DOUBLE:
+    duckdb::FlatVector::GetDataMutable<double>(vec)[row]= field->val_real();
+    return;
+  case duckdb::LogicalTypeId::TIME: {
     MYSQL_TIME tm;
     field->get_date(&tm, date_mode_t(0));
     int64_t micros=
@@ -224,30 +239,44 @@ static duckdb::Value field_to_duckdb_value(Field *field)
         tm.second_part;
     if (tm.neg)
       micros= -micros;
-    return duckdb::Value::TIME(duckdb::dtime_t(micros));
+    vec.SetValue(row, duckdb::Value::TIME(duckdb::dtime_t(micros)));
+    return;
   }
-  case MYSQL_TYPE_BIT:
-  case MYSQL_TYPE_GEOMETRY: {
+  case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+    /* The column is TIMESTAMP_TZ; a string would be cast as UTC. */
+    vec.SetValue(row, duckdb::Value::TIMESTAMPTZ(duckdb::timestamp_tz_t(
+                          myduck::get_timestamp_epoch_us(field))));
+    return;
+  case duckdb::LogicalTypeId::BLOB: {
     String buf;
     field->val_str(&buf);
-    return duckdb::Value::BLOB(std::string(buf.ptr(), buf.length()));
+    /* Raw bytes: the overload below does not interpret \x escapes. */
+    duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
+        duckdb::StringVector::AddStringOrBlob(vec, buf.ptr(), buf.length());
+    return;
   }
-  case MYSQL_TYPE_BLOB:
-  case MYSQL_TYPE_TINY_BLOB:
-  case MYSQL_TYPE_MEDIUM_BLOB:
-  case MYSQL_TYPE_LONG_BLOB: {
+  case duckdb::LogicalTypeId::VARCHAR: {
     String buf;
     field->val_str(&buf);
-    if (field->has_charset())
-      return duckdb::Value(std::string(buf.ptr(), buf.length()));
-    return duckdb::Value::BLOB(std::string(buf.ptr(), buf.length()));
+    if (!duckdb::Value::StringIsValid(buf.ptr(), buf.length()))
+      throw duckdb::ErrorManager::InvalidUnicodeError(
+          std::string(buf.ptr(), buf.length()), "_mdb_scan");
+    duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
+        duckdb::StringVector::AddString(vec, buf.ptr(), buf.length());
+    return;
+  }
+  case duckdb::LogicalTypeId::UUID: {
+    String buf;
+    field->val_str(&buf);
+    vec.SetValue(row, duckdb::Value::UUID(std::string(buf.ptr(), buf.length())));
+    return;
   }
   default: {
+    /* DATE, DATETIME, DECIMAL, ...: a string literal cast to the column. */
     String buf;
     field->val_str(&buf);
-    if (is_uuid_field(field))
-      return duckdb::Value::UUID(std::string(buf.ptr(), buf.length()));
-    return duckdb::Value(std::string(buf.ptr(), buf.length()));
+    vec.SetValue(row, duckdb::Value(std::string(buf.ptr(), buf.length())));
+    return;
   }
   }
 }
@@ -589,12 +618,11 @@ static void mdb_scan_function(duckdb::ClientContext &context,
       {
         if (state.column_ids[i] >= nfields)
         {
-          output.data[i].SetValue(count, duckdb::Value());
+          duckdb::FlatVector::SetNull(output.data[i], count, true);
           continue;
         }
         Field *field= tbl->field[state.column_ids[i]];
-        duckdb::Value val= field_to_duckdb_value(field);
-        output.data[i].SetValue(count, val);
+        write_field_to_vector(field, output.data[i], count);
       }
       count++;
     }

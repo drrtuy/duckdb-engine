@@ -71,8 +71,8 @@ private:
   bool error_;
 };
 
-duckdb::Value item_to_duckdb_value(THD *thd, Item *item,
-                                   const duckdb::LogicalType &type);
+void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
+                          duckdb::idx_t row);
 
 /**
   Default fiber stack size (512 KB).

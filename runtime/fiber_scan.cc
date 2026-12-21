@@ -29,6 +29,9 @@
 #include "duckdb_timezone.h"
 #include "tztime.h"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/main/error_manager.hpp"
 
 MYSQL_THD create_background_thd();
 void destroy_background_thd(MYSQL_THD thd);
@@ -69,49 +72,117 @@ static duckdb::Value item_to_timestamptz(THD *thd, Item *item)
       (int64_t) sec * 1000000LL + (int64_t) tm.second_part));
 }
 
-duckdb::Value item_to_duckdb_value(THD *thd, Item *item,
-                                   const duckdb::LogicalType &type)
+/* A MariaDB TIME item as DuckDB micros-since-midnight, sign preserved. */
+static int64_t item_time_to_micros(THD *thd, Item *item)
+{
+  MYSQL_TIME tm;
+  if (item->get_time(thd, &tm))
+    return 0;
+  int64_t micros= (tm.hour * 3600LL + tm.minute * 60LL + tm.second) * 1000000LL +
+                  tm.second_part;
+  return tm.neg ? -micros : micros;
+}
+
+/*
+  Write one Item into column vector `vec` at `row`, without building a
+  temporary duckdb::Value for the hot numeric/string/BLOB/TIME types.
+  Temporal (TIMESTAMP_TZ) and the cast-driven types (DATE, DATETIME,
+  DECIMAL, UUID, ...) keep the Value + SetValue cast path.
+*/
+void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
+                          duckdb::idx_t row)
 {
   if (item->is_null())
-    return duckdb::Value();
+  {
+    duckdb::FlatVector::SetNull(vec, row, true);
+    return;
+  }
 
+  const duckdb::LogicalType &type= vec.GetType();
   switch (type.id())
   {
   case duckdb::LogicalTypeId::TINYINT:
-    return duckdb::Value::TINYINT(static_cast<int8_t>(item->val_int()));
+    duckdb::FlatVector::GetDataMutable<int8_t>(vec)[row]=
+        static_cast<int8_t>(item->val_int());
+    return;
   case duckdb::LogicalTypeId::SMALLINT:
-    return duckdb::Value::SMALLINT(static_cast<int16_t>(item->val_int()));
+    duckdb::FlatVector::GetDataMutable<int16_t>(vec)[row]=
+        static_cast<int16_t>(item->val_int());
+    return;
   case duckdb::LogicalTypeId::INTEGER:
-    return duckdb::Value::INTEGER(static_cast<int32_t>(item->val_int()));
+    duckdb::FlatVector::GetDataMutable<int32_t>(vec)[row]=
+        static_cast<int32_t>(item->val_int());
+    return;
   case duckdb::LogicalTypeId::BIGINT:
-    return duckdb::Value::BIGINT(item->val_int());
+    duckdb::FlatVector::GetDataMutable<int64_t>(vec)[row]= item->val_int();
+    return;
   case duckdb::LogicalTypeId::UTINYINT:
-    return duckdb::Value::UTINYINT(static_cast<uint8_t>(item->val_uint()));
+    duckdb::FlatVector::GetDataMutable<uint8_t>(vec)[row]=
+        static_cast<uint8_t>(item->val_uint());
+    return;
   case duckdb::LogicalTypeId::USMALLINT:
-    return duckdb::Value::USMALLINT(static_cast<uint16_t>(item->val_uint()));
+    duckdb::FlatVector::GetDataMutable<uint16_t>(vec)[row]=
+        static_cast<uint16_t>(item->val_uint());
+    return;
   case duckdb::LogicalTypeId::UINTEGER:
-    return duckdb::Value::UINTEGER(static_cast<uint32_t>(item->val_uint()));
+    duckdb::FlatVector::GetDataMutable<uint32_t>(vec)[row]=
+        static_cast<uint32_t>(item->val_uint());
+    return;
   case duckdb::LogicalTypeId::UBIGINT:
-    return duckdb::Value::UBIGINT(item->val_uint());
+    duckdb::FlatVector::GetDataMutable<uint64_t>(vec)[row]= item->val_uint();
+    return;
   case duckdb::LogicalTypeId::FLOAT:
-    return duckdb::Value::FLOAT(static_cast<float>(item->val_real()));
+    duckdb::FlatVector::GetDataMutable<float>(vec)[row]=
+        static_cast<float>(item->val_real());
+    return;
   case duckdb::LogicalTypeId::DOUBLE:
-    return duckdb::Value::DOUBLE(item->val_real());
-  case duckdb::LogicalTypeId::TIMESTAMP_TZ:
-    return item_to_timestamptz(thd, item);
+    duckdb::FlatVector::GetDataMutable<double>(vec)[row]= item->val_real();
+    return;
+  case duckdb::LogicalTypeId::TIME:
+    vec.SetValue(row, duckdb::Value::TIME(
+                          duckdb::dtime_t(item_time_to_micros(thd, item))));
+    return;
   case duckdb::LogicalTypeId::BLOB: {
     String buf;
     String *s= item->val_str(&buf);
     if (!s)
-      return duckdb::Value();
-    return duckdb::Value::BLOB(std::string(s->ptr(), s->length()));
+    {
+      duckdb::FlatVector::SetNull(vec, row, true);
+      return;
+    }
+    /* Raw bytes: the overload below does not interpret \x escapes. */
+    duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
+        duckdb::StringVector::AddStringOrBlob(vec, s->ptr(), s->length());
+    return;
   }
+  case duckdb::LogicalTypeId::VARCHAR: {
+    String buf;
+    String *s= item->val_str(&buf);
+    if (!s)
+    {
+      duckdb::FlatVector::SetNull(vec, row, true);
+      return;
+    }
+    if (!duckdb::Value::StringIsValid(s->ptr(), s->length()))
+      throw duckdb::ErrorManager::InvalidUnicodeError(
+          std::string(s->ptr(), s->length()), "_mdb_scan");
+    duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
+        duckdb::StringVector::AddString(vec, s->ptr(), s->length());
+    return;
+  }
+  case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+    vec.SetValue(row, item_to_timestamptz(thd, item));
+    return;
   default: {
     String buf;
     String *s= item->val_str(&buf);
     if (!s)
-      return duckdb::Value();
-    return duckdb::Value(std::string(s->ptr(), s->length()));
+    {
+      duckdb::FlatVector::SetNull(vec, row, true);
+      return;
+    }
+    vec.SetValue(row, duckdb::Value(std::string(s->ptr(), s->length())));
+    return;
   }
   }
 }
@@ -144,10 +215,7 @@ int select_to_duckdb::send_data(List<Item> &items)
     while ((item= it++))
     {
       if (col < types_->size())
-      {
-        duckdb::Value val= item_to_duckdb_value(thd, item, (*types_)[col]);
-        buffer_->data[col].SetValue(row_count_, val);
-      }
+        write_item_to_vector(thd, item, buffer_->data[col], row_count_);
       col++;
     }
   }
