@@ -488,14 +488,38 @@ static void duckdb_drop_database(handlerton *hton, char *path)
                         db.name.c_str(), left->GetError().c_str());
     DBUG_VOID_RETURN;
   }
-  for (auto chunk= left->Fetch(); chunk && chunk->size(); chunk= left->Fetch())
+  try
   {
-    for (size_t i= 0; i < chunk->size(); i++, remaining_count++)
+    for (auto chunk= left->Fetch(); chunk && chunk->size(); chunk= left->Fetch())
     {
-      if (remaining_count < 5)
-        remaining+= (remaining.empty() ? "" : ", ") +
-                    chunk->GetValue(0, i).ToString();
+      for (size_t i= 0; i < chunk->size(); i++, remaining_count++)
+      {
+        if (remaining_count < 5)
+          remaining+= (remaining.empty() ? "" : ", ") +
+                      chunk->GetValue(0, i).ToString();
+      }
     }
+  }
+  catch (const std::exception &e)
+  {
+    sql_print_warning("DuckDB: listing the objects of schema '%s' failed: %s",
+                      db.name.c_str(), e.what());
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                        "DuckDB: schema '%s' is not dropped, listing its "
+                        "objects failed: %s",
+                        db.name.c_str(), e.what());
+    DBUG_VOID_RETURN;
+  }
+  catch (...)
+  {
+    sql_print_warning("DuckDB: listing the objects of schema '%s' failed: "
+                      "unknown exception",
+                      db.name.c_str());
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                        "DuckDB: schema '%s' is not dropped, listing its "
+                        "objects failed: unknown exception",
+                        db.name.c_str());
+    DBUG_VOID_RETURN;
   }
   if (remaining_count)
   {
@@ -942,18 +966,31 @@ static ulonglong reserve_autoinc_block(THD *thd, const char *db_name,
       "') AS x FROM range(" + std::to_string(want) + ")) t";
 
   auto *ctx= get_duckdb_context(thd);
+  if (!ctx || !ctx->has_connection())
+    return 0;
   for (int attempt= 0; attempt < 3; attempt++)
   {
     auto result= myduck::duckdb_query(ctx->get_connection(), query);
     if (result == nullptr || result->HasError())
       return 0;
-    auto chunk= result->Fetch();
-    if (chunk == nullptr || chunk->size() == 0)
+    try
+    {
+      auto chunk= result->Fetch();
+      if (chunk == nullptr || chunk->size() == 0)
+        return 0;
+      auto lo_val= chunk->GetValue(0, 0);
+      auto hi_val= chunk->GetValue(1, 0);
+      if (lo_val.IsNull() || hi_val.IsNull())
+        return 0;
+      int64_t lo= lo_val.GetValue<int64_t>();
+      int64_t hi= hi_val.GetValue<int64_t>();
+      if ((ulonglong) (hi - lo) + 1 == want)
+        return (ulonglong) lo;
+    }
+    catch (...)
+    {
       return 0;
-    int64_t lo= chunk->GetValue(0, 0).GetValue<int64_t>();
-    int64_t hi= chunk->GetValue(1, 0).GetValue<int64_t>();
-    if ((ulonglong) (hi - lo) + 1 == want)
-      return (ulonglong) lo;
+    }
   }
   return 0;
 }
@@ -1507,11 +1544,28 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   }
 
   /* DuckDB returns a single row with the count of affected rows */
-  auto chunk= result->Fetch();
-  if (chunk && chunk->size() > 0)
-    *delete_rows= chunk->GetValue(0, 0).GetValue<int64_t>();
-  else
-    *delete_rows= 0;
+  try
+  {
+    auto chunk= result->Fetch();
+    if (chunk && chunk->size() > 0)
+    {
+      auto val= chunk->GetValue(0, 0);
+      *delete_rows= val.IsNull() ? 0 : val.GetValue<int64_t>();
+    }
+    else
+      *delete_rows= 0;
+  }
+  catch (const std::exception &e)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, e.what(), "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
+  catch (...)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, "unknown exception",
+             "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
 
   srv_duckdb_status.duckdb_rows_delete+= *delete_rows;
 
@@ -1565,10 +1619,28 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   }
 
   /* DuckDB returns a single row with the count of affected rows */
-  auto chunk= result->Fetch();
   ha_rows affected= 0;
-  if (chunk && chunk->size() > 0)
-    affected= chunk->GetValue(0, 0).GetValue<int64_t>();
+  try
+  {
+    auto chunk= result->Fetch();
+    if (chunk && chunk->size() > 0)
+    {
+      auto val= chunk->GetValue(0, 0);
+      if (!val.IsNull())
+        affected= val.GetValue<int64_t>();
+    }
+  }
+  catch (const std::exception &e)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, e.what(), "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
+  catch (...)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, "unknown exception",
+             "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
 
   *update_rows= affected;
   *found_rows= affected;
@@ -1698,22 +1770,43 @@ static bool duckdb_query_counts(THD *thd, const std::string &query,
                                 std::vector<int64_t> *counts)
 {
   auto *ctx= get_duckdb_context(thd);
+  if (!ctx || !ctx->has_connection())
+  {
+    push_duckdb_query_error("DuckDB connection is not available");
+    return true;
+  }
   auto res= myduck::duckdb_query(ctx->get_connection(), query);
   if (res->HasError())
   {
     push_duckdb_query_error(res->GetError());
     return true;
   }
-  auto chunk= res->Fetch();
-  if (!chunk || !chunk->size())
+  try
   {
-    my_printf_error(ER_GET_ERRMSG, "DuckDB: unexpected empty result of '%s'",
-                    MYF(0), query.c_str());
+    auto chunk= res->Fetch();
+    if (!chunk || !chunk->size() || chunk->ColumnCount() < counts->size())
+    {
+      my_printf_error(ER_GET_ERRMSG, "DuckDB: unexpected empty result of '%s'",
+                      MYF(0), query.c_str());
+      return true;
+    }
+    for (size_t i= 0; i < counts->size(); i++)
+    {
+      auto val= chunk->GetValue(i, 0);
+      (*counts)[i]= val.IsNull() ? 0 : val.GetValue<int64_t>();
+    }
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(e.what());
     return true;
   }
-  for (size_t i= 0; i < counts->size(); i++)
-    (*counts)[i]= chunk->GetValue(i, 0).GetValue<int64_t>();
-  return false;
+  catch (...)
+  {
+    push_duckdb_query_error("unknown exception");
+    return true;
+  }
 }
 
 /*
@@ -2267,15 +2360,28 @@ static bool any_foreign_key(THD *thd)
 
   bool any= true;
   auto *ctx= get_duckdb_context(thd);
-  auto res= myduck::duckdb_query(
-      ctx->get_connection(),
-      "SELECT count(*) FROM duckdb_constraints() WHERE "
-      "constraint_type='FOREIGN KEY'");
-  if (!res->HasError())
+  if (ctx && ctx->has_connection())
   {
-    auto chunk= res->Fetch();
-    if (chunk && chunk->size())
-      any= chunk->GetValue(0, 0).GetValue<int64_t>() > 0;
+    auto res= myduck::duckdb_query(
+        ctx->get_connection(),
+        "SELECT count(*) FROM duckdb_constraints() WHERE "
+        "constraint_type='FOREIGN KEY'");
+    if (!res->HasError())
+    {
+      try
+      {
+        auto chunk= res->Fetch();
+        if (chunk && chunk->size())
+        {
+          auto val= chunk->GetValue(0, 0);
+          if (!val.IsNull())
+            any= val.GetValue<int64_t>() > 0;
+        }
+      }
+      catch (...)
+      {
+      }
+    }
   }
   cached= {thd, thd->query_id, any};
   return any;
@@ -2473,10 +2579,28 @@ static bool get_pk_index_exprs(duckdb::Connection &con,
              result->GetError().c_str(), "DuckDB");
     return true;
   }
-  auto chunk= result->Fetch();
-  if (chunk && chunk->size())
-    exprs= chunk->GetValue(0, 0).GetValue<std::string>();
-  return false;
+  try
+  {
+    auto chunk= result->Fetch();
+    if (chunk && chunk->size())
+    {
+      auto val= chunk->GetValue(0, 0);
+      if (!val.IsNull())
+        exprs= val.GetValue<std::string>();
+    }
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, e.what(), "DuckDB");
+    return true;
+  }
+  catch (...)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, "unknown exception",
+             "DuckDB");
+    return true;
+  }
 }
 
 int ha_duckdb::rename_table(const char *from, const char *to)
@@ -2817,6 +2941,12 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
   /* A single MariaDB ALTER TABLE can produce multiple DuckDB statements.
      Execute the generated operations atomically on a dedicated connection. */
   auto con= myduck::DuckdbManager::CreateConnection();
+  if (!con)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+             "DuckDB connection is not available", "DuckDB");
+    DBUG_RETURN(true);
+  }
 
   std::string pk_exprs;
   if (get_pk_index_exprs(*con, schema_name, table_name, pk_exprs))
@@ -2853,7 +2983,15 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
   if (query_result->HasError())
   {
     std::string error= query_result->GetError();
-    if (con->HasActiveTransaction())
+    bool has_trx= false;
+    try
+    {
+      has_trx= con->HasActiveTransaction();
+    }
+    catch (...)
+    {
+    }
+    if (has_trx)
       myduck::duckdb_query(*con, "ROLLBACK");
     my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
     DBUG_RETURN(true);
