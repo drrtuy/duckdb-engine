@@ -1172,6 +1172,12 @@ int ha_duckdb_select_handler::next_row()
       if (!query_stream->HasError())
         query_stream->SetError(duckdb::ErrorData(e));
     }
+    catch (...)
+    {
+      current_chunk.reset();
+      if (!query_stream->HasError())
+        query_stream->SetError(duckdb::ErrorData("unknown exception"));
+    }
 
     if (!current_chunk)
     {
@@ -1217,6 +1223,11 @@ int ha_duckdb_select_handler::next_row()
   catch (std::exception &e)
   {
     report_duckdb_error(thd, duckdb::ErrorData(e).Message());
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
+  catch (...)
+  {
+    report_duckdb_error(thd, "unknown exception");
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
 
