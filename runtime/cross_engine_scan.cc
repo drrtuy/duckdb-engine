@@ -58,6 +58,8 @@ static thread_local std::unordered_map<std::string, TABLE *>
     tls_external_tables;
 static thread_local std::unordered_map<std::string, std::string>
     tls_external_where;
+static thread_local std::unordered_set<std::string>
+    tls_external_no_filter_pushdown;
 static thread_local bool tls_cross_engine_ryow= false;
 
 void register_external_table(const std::string &name, TABLE *table)
@@ -79,10 +81,16 @@ std::string find_external_where(const std::string &name)
   return std::string();
 }
 
+void disable_external_filter_pushdown(const std::string &name)
+{
+  tls_external_no_filter_pushdown.insert(name);
+}
+
 void clear_external_tables()
 {
   tls_external_tables.clear();
   tls_external_where.clear();
+  tls_external_no_filter_pushdown.clear();
   tls_cross_engine_ryow= false;
 }
 
@@ -636,8 +644,11 @@ duckdb::unique_ptr<duckdb::TableRef> mariadb_replacement_scan(
   children.push_back(
       duckdb::ConstantExpression::FromValue(duckdb::Value(input.table_name)));
 
+  const bool no_filter_pushdown=
+      cross_engine_ryow_enabled() ||
+      tls_external_no_filter_pushdown.count(input.table_name) > 0;
   const char *func_name=
-      cross_engine_ryow_enabled() ? "_mdb_scan_direct" : "_mdb_scan";
+      no_filter_pushdown ? "_mdb_scan_direct" : "_mdb_scan";
 
   ref->function= duckdb::make_uniq<duckdb::FunctionExpression>(
       func_name, std::move(children));

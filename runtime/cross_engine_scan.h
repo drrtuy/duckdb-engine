@@ -54,6 +54,7 @@ void register_external_table(const std::string &name, TABLE *table);
 void register_external_where(const std::string &name,
                              const std::string &where_sql);
 std::string find_external_where(const std::string &name);
+void disable_external_filter_pushdown(const std::string &name);
 void clear_external_tables();
 TABLE *find_external_table(const std::string &name);
 
