@@ -174,7 +174,7 @@ static duckdb::LogicalType field_to_logical_type(const Field *field)
 }
 
 /* ----------------------------------------------------------------
-   Read a MariaDB Field value → duckdb::Value
+   Write a MariaDB Field value into a duckdb::Vector
    ---------------------------------------------------------------- */
 
 /*
@@ -239,43 +239,68 @@ static void write_field_to_vector(Field *field, duckdb::Vector &vec,
         tm.second_part;
     if (tm.neg)
       micros= -micros;
-    vec.SetValue(row, duckdb::Value::TIME(duckdb::dtime_t(micros)));
+    duckdb::FlatVector::GetDataMutable<duckdb::dtime_t>(vec)[row]=
+        duckdb::dtime_t(micros);
     return;
   }
   case duckdb::LogicalTypeId::TIMESTAMP_TZ:
     /* The column is TIMESTAMP_TZ; a string would be cast as UTC. */
-    vec.SetValue(row, duckdb::Value::TIMESTAMPTZ(duckdb::timestamp_tz_t(
-                          myduck::get_timestamp_epoch_us(field))));
+    duckdb::FlatVector::GetDataMutable<duckdb::timestamp_tz_t>(vec)[row]=
+        duckdb::timestamp_tz_t(myduck::get_timestamp_epoch_us(field));
     return;
   case duckdb::LogicalTypeId::BLOB: {
-    String buf;
-    field->val_str(&buf);
+    char raw_buf[128];
+    String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
+    String *s= field->val_str(&buf);
+    if (!s)
+    {
+      duckdb::FlatVector::SetNull(vec, row, true);
+      return;
+    }
     /* Raw bytes: the overload below does not interpret \x escapes. */
     duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
-        duckdb::StringVector::AddStringOrBlob(vec, buf.ptr(), buf.length());
+        duckdb::StringVector::AddStringOrBlob(vec, s->ptr(), s->length());
     return;
   }
   case duckdb::LogicalTypeId::VARCHAR: {
-    String buf;
-    field->val_str(&buf);
-    if (!duckdb::Value::StringIsValid(buf.ptr(), buf.length()))
+    char raw_buf[128];
+    String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
+    String *s= field->val_str(&buf);
+    if (!s)
+    {
+      duckdb::FlatVector::SetNull(vec, row, true);
+      return;
+    }
+    if (!duckdb::Value::StringIsValid(s->ptr(), s->length()))
       throw duckdb::ErrorManager::InvalidUnicodeError(
-          std::string(buf.ptr(), buf.length()), "_mdb_scan");
+          std::string(s->ptr(), s->length()), "_mdb_scan");
     duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
-        duckdb::StringVector::AddString(vec, buf.ptr(), buf.length());
+        duckdb::StringVector::AddStringOrBlob(vec, s->ptr(), s->length());
     return;
   }
   case duckdb::LogicalTypeId::UUID: {
-    String buf;
-    field->val_str(&buf);
-    vec.SetValue(row, duckdb::Value::UUID(std::string(buf.ptr(), buf.length())));
+    char raw_buf[128];
+    String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
+    String *s= field->val_str(&buf);
+    if (!s)
+    {
+      duckdb::FlatVector::SetNull(vec, row, true);
+      return;
+    }
+    vec.SetValue(row, duckdb::Value::UUID(std::string(s->ptr(), s->length())));
     return;
   }
   default: {
     /* DATE, DATETIME, DECIMAL, ...: a string literal cast to the column. */
-    String buf;
-    field->val_str(&buf);
-    vec.SetValue(row, duckdb::Value(std::string(buf.ptr(), buf.length())));
+    char raw_buf[128];
+    String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
+    String *s= field->val_str(&buf);
+    if (!s)
+    {
+      duckdb::FlatVector::SetNull(vec, row, true);
+      return;
+    }
+    vec.SetValue(row, duckdb::Value(std::string(s->ptr(), s->length())));
     return;
   }
   }
