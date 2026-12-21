@@ -353,7 +353,13 @@ FiberScanState::~FiberScanState()
 
     while (!finished)
     {
-      buffer.Reset();
+      try
+      {
+        buffer.Reset();
+      }
+      catch (...)
+      {
+      }
       int rc= fiber_context_continue(&ctx);
       if (rc <= 0)  /* 0 = fiber returned, -1 = error */
         break;

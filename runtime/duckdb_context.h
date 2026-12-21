@@ -55,8 +55,14 @@ public:
 
   ~DuckdbThdContext()
   {
-    std::string error_msg;
-    duckdb_trans_rollback(error_msg);
+    try
+    {
+      std::string error_msg;
+      duckdb_trans_rollback(error_msg);
+    }
+    catch (...)
+    {
+    }
   }
 
   bool has_connection() const { return m_con != nullptr; }

@@ -272,14 +272,29 @@ Checkpointer::~Checkpointer()
     stopping_ = true;
     running = online_connection_;
   }
-  if (running)
-    running->Interrupt();
+  try
+  {
+    if (running)
+      running->Interrupt();
+  }
+  catch (...)
+  {
+  }
   wake_.notify_all();
-  thread_.join();
+  if (thread_.joinable())
+    thread_.join();
   if (compactor_.joinable())
     compactor_.join();
   if (online_)
-    CdcStage::RetainEnd();
+  {
+    try
+    {
+      CdcStage::RetainEnd();
+    }
+    catch (...)
+    {
+    }
+  }
 }
 
 bool Checkpointer::WalReached() const
