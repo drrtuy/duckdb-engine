@@ -634,21 +634,33 @@ bool DeltaAppender::flush(bool idempotent_flag)
 
 void DeltaAppender::discard()
 {
-  if (m_appender)
-    m_appender->Clear();
+  try
+  {
+    if (m_appender)
+      m_appender->Clear();
+  }
+  catch (...)
+  {
+  }
 }
 
 void DeltaAppender::cleanup()
 {
-  if (m_use_tmp_table)
+  try
   {
-    my_bitmap_free(&m_pk_bitmap);
-    if (m_stage)
-      return;
-    std::stringstream ss;
-    ss << "DROP TABLE IF EXISTS main." << quote_duckdb_identifier(m_tmp_table_name)
-       << ";";
-    myduck::duckdb_query(*m_con, ss.str());
+    if (m_use_tmp_table)
+    {
+      my_bitmap_free(&m_pk_bitmap);
+      if (m_stage || !m_con)
+        return;
+      std::stringstream ss;
+      ss << "DROP TABLE IF EXISTS main." << quote_duckdb_identifier(m_tmp_table_name)
+         << ";";
+      myduck::duckdb_query(*m_con, ss.str());
+    }
+  }
+  catch (...)
+  {
   }
 }
 
