@@ -39,6 +39,7 @@ jobs:
       # Stable series resolved via mirror/archive.mariadb.org
       mariadb_versions: |
         11.4
+        11.8
         12.3
         13.2
       package_formats: deb rpm tgz
