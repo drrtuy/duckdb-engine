@@ -249,11 +249,32 @@ int select_to_duckdb::send_data(List<Item> &items)
              duckdb::ErrorData(ex).RawMessage().c_str(), "DuckDB");
     return -1;
   }
+  catch (...)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, "unknown exception",
+             "DuckDB");
+    return -1;
+  }
   row_count_++;
 
   if (row_count_ >= STANDARD_VECTOR_SIZE)
   {
-    buffer_->SetChildCardinality(row_count_);
+    try
+    {
+      buffer_->SetChildCardinality(row_count_);
+    }
+    catch (const std::exception &ex)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+               duckdb::ErrorData(ex).RawMessage().c_str(), "DuckDB");
+      return -1;
+    }
+    catch (...)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, "unknown exception",
+               "DuckDB");
+      return -1;
+    }
     row_count_= 0;
     fiber_context_yield(ctx_);
   }
@@ -265,7 +286,28 @@ bool select_to_duckdb::send_eof()
 {
   if (row_count_ > 0)
   {
-    buffer_->SetChildCardinality(row_count_);
+    try
+    {
+      buffer_->SetChildCardinality(row_count_);
+    }
+    catch (const std::exception &ex)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+               duckdb::ErrorData(ex).RawMessage().c_str(), "DuckDB");
+      row_count_= 0;
+      error_= true;
+      finished_= true;
+      return true;
+    }
+    catch (...)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, "unknown exception",
+               "DuckDB");
+      row_count_= 0;
+      error_= true;
+      finished_= true;
+      return true;
+    }
     row_count_= 0;
   }
   finished_= true;
@@ -287,17 +329,24 @@ int FiberScanState::init(TABLE *tbl,
                          const duckdb::vector<duckdb::LogicalType> &col_types,
                          const std::string &where_sql)
 {
-  table= tbl;
-  column_ids= col_ids;
-  types= col_types;
-  where_clause= where_sql;
+  try
+  {
+    table= tbl;
+    column_ids= col_ids;
+    types= col_types;
+    where_clause= where_sql;
 
-  if (tbl->s->db.str)
-    db_name.assign(tbl->s->db.str, tbl->s->db.length);
-  if (tbl->s->table_name.str)
-    table_name.assign(tbl->s->table_name.str, tbl->s->table_name.length);
+    if (tbl->s->db.str)
+      db_name.assign(tbl->s->db.str, tbl->s->db.length);
+    if (tbl->s->table_name.str)
+      table_name.assign(tbl->s->table_name.str, tbl->s->table_name.length);
 
-  buffer.Initialize(duckdb::Allocator::DefaultAllocator(), types);
+    buffer.Initialize(duckdb::Allocator::DefaultAllocator(), types);
+  }
+  catch (...)
+  {
+    return 1;
+  }
 
   size_t fiber_stack_size= FIBER_STACK_SIZE;
 #if defined(FIBER_ASAN_ENABLED) || defined(WITH_UBSAN)
@@ -462,74 +511,103 @@ void fiber_scan_func(void *arg)
   thd->thread_stack= reinterpret_cast<char *>(
     fiber_context_stack_top(&state->ctx));
 
-  state->result= new select_to_duckdb(thd, &state->ctx,
-                                      &state->buffer,
-                                      &state->types);
-
-  std::string sql= build_synthetic_select(state);
-
-  if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
-    sql_print_information("FIBER: synthetic SQL: %s", sql.c_str());
-
-  /* Allocate query buffer on THD mem_root */
-  size_t len= sql.size();
-  char *buf= static_cast<char *>(thd->alloc(len + 1));
-  if (!buf)
+  bool lex_started= false;
+  try
   {
-    state->error= true;
-    state->finished= true;
-    return;
-  }
-  memcpy(buf, sql.c_str(), len + 1);
-  thd->set_query_inner(buf, static_cast<uint32>(len),
-                       system_charset_info);
+    state->result= new select_to_duckdb(thd, &state->ctx,
+                                        &state->buffer,
+                                        &state->types);
 
-  /* Initialize parser */
-  lex_start(thd);
-  thd->reset_for_next_command();
+    std::string sql= build_synthetic_select(state);
 
-  Parser_state parser_state;
-  if (parser_state.init(thd, buf, len) ||
-      parse_sql(thd, &parser_state, NULL) ||
-      thd->is_error())
-  {
-    sql_print_error("FIBER: parse/init error for: %s", sql.c_str());
+    if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+      sql_print_information("FIBER: synthetic SQL: %s", sql.c_str());
+
+    /* Allocate query buffer on THD mem_root */
+    size_t len= sql.size();
+    char *buf= static_cast<char *>(thd->alloc(len + 1));
+    if (!buf)
+    {
+      state->error= true;
+      state->finished= true;
+      return;
+    }
+    memcpy(buf, sql.c_str(), len + 1);
+    thd->set_query_inner(buf, static_cast<uint32>(len),
+                         system_charset_info);
+
+    /* Initialize parser */
+    lex_start(thd);
+    lex_started= true;
+    thd->reset_for_next_command();
+
+    Parser_state parser_state;
+    if (parser_state.init(thd, buf, len) ||
+        parse_sql(thd, &parser_state, NULL) ||
+        thd->is_error())
+    {
+      sql_print_error("FIBER: parse/init error for: %s", sql.c_str());
+      if (thd->is_error())
+      {
+        sql_print_error("FIBER: THD error: %s", thd->get_stmt_da()->message());
+        state->error_msg= thd->get_stmt_da()->message();
+      }
+      state->error= true;
+      state->finished= true;
+      lex_started= false;
+      thd->end_statement();
+      thd->cleanup_after_query();
+      return;
+    }
+
+    /* Install our result interceptor */
+    thd->lex->result= state->result;
+
+    /* Execute — send_data() will yield when DataChunk is full */
+    mysql_execute_command(thd);
+
+    /* Prevent end_statement() from deleting our result interceptor */
+    thd->lex->result= NULL;
+
     if (thd->is_error())
     {
-      sql_print_error("FIBER: THD error: %s", thd->get_stmt_da()->message());
+      sql_print_error("FIBER: execution error: %s",
+                      thd->get_stmt_da()->message());
       state->error_msg= thd->get_stmt_da()->message();
+      state->error= true;
     }
-    state->error= true;
-    state->finished= true;
+
+    if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+      sql_print_information("FIBER: finished, buffer rows=%llu error=%d",
+                            (ulonglong) state->buffer.size(),
+                            (int) state->error);
+
+    lex_started= false;
     thd->end_statement();
     thd->cleanup_after_query();
-    return;
   }
-
-  /* Install our result interceptor */
-  thd->lex->result= state->result;
-
-  /* Execute — send_data() will yield when DataChunk is full */
-  mysql_execute_command(thd);
-
-  /* Prevent end_statement() from deleting our result interceptor */
-  thd->lex->result= NULL;
-
-  if (thd->is_error())
+  catch (const std::exception &ex)
   {
-    sql_print_error("FIBER: execution error: %s",
-                    thd->get_stmt_da()->message());
-    state->error_msg= thd->get_stmt_da()->message();
+    if (lex_started)
+    {
+      thd->lex->result= NULL;
+      thd->end_statement();
+      thd->cleanup_after_query();
+    }
+    state->error_msg= ex.what();
     state->error= true;
   }
-
-  if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
-    sql_print_information("FIBER: finished, buffer rows=%llu error=%d",
-                          (ulonglong) state->buffer.size(),
-                          (int) state->error);
-
-  thd->end_statement();
-  thd->cleanup_after_query();
+  catch (...)
+  {
+    if (lex_started)
+    {
+      thd->lex->result= NULL;
+      thd->end_statement();
+      thd->cleanup_after_query();
+    }
+    state->error_msg= "unknown exception";
+    state->error= true;
+  }
 
   state->finished= true;
 }
