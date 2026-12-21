@@ -1243,6 +1243,12 @@ int ha_duckdb::rnd_init(bool)
     report_duckdb_error(thd, duckdb::ErrorData(e).Message());
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
+  catch (...)
+  {
+    rnd_end();
+    report_duckdb_error(thd, "unknown exception");
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
   ctx->warn_select_fallback(thd);
 
   for (auto *field= table->field; *field; ++field)
@@ -1277,10 +1283,10 @@ int ha_duckdb::rnd_next(uchar *buf)
 
   memset(buf, 0, table->s->reclength);
 
-  /* fetch new chunk when current chunk is empty */
-  if (current_row_index >= current_chunk->size())
+  try
   {
-    try
+    /* fetch new chunk when current chunk is empty */
+    if (current_row_index >= current_chunk->size())
     {
       auto &context= *get_duckdb_context(thd)->get_connection().context;
       context.RunFunctionInTransaction([&]() {
@@ -1289,24 +1295,30 @@ int ha_duckdb::rnd_next(uchar *buf)
             context, scan_state->storage->GetAttached());
         scan_state->storage->Scan(transaction, *current_chunk, scan_state->cursor);
       });
+      current_row_index= 0;
+      if (current_chunk->size() == 0)
+        DBUG_RETURN(HA_ERR_END_OF_FILE);
     }
-    catch (std::exception &e)
-    {
-      rnd_end();
-      report_duckdb_error(thd, duckdb::ErrorData(e).Message());
-      DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
-    }
-    current_row_index= 0;
-    if (current_chunk->size() == 0)
-      DBUG_RETURN(HA_ERR_END_OF_FILE);
-  }
 
-  /* store the fields of a tuple */
-  for (size_t col_idx= 0; col_idx < current_chunk->ColumnCount(); ++col_idx)
+    /* store the fields of a tuple */
+    for (size_t col_idx= 0; col_idx < current_chunk->ColumnCount(); ++col_idx)
+    {
+      duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
+      Field *field= scan_state->fields[col_idx];
+      store_duckdb_field_in_mysql_format(field, value, thd);
+    }
+  }
+  catch (std::exception &e)
   {
-    duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
-    Field *field= scan_state->fields[col_idx];
-    store_duckdb_field_in_mysql_format(field, value, thd);
+    rnd_end();
+    report_duckdb_error(thd, duckdb::ErrorData(e).Message());
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
+  catch (...)
+  {
+    rnd_end();
+    report_duckdb_error(thd, "unknown exception");
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
 
   /* update NULL field tag */
