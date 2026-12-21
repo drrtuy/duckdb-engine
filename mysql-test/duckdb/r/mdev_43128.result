@@ -1,0 +1,15 @@
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1), (2);
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1), (2);
+connect  con1,localhost,root,,test;
+LOCK TABLES t1 WRITE, t2 WRITE;
+SELECT COUNT(*) FROM t1 JOIN t2 ON t1.a = t2.a;
+connection default;
+connection con1;
+COUNT(*)
+2
+UNLOCK TABLES;
+disconnect con1;
+connection default;
+DROP TABLE t1, t2;
