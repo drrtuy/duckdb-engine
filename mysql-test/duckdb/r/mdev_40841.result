@@ -39,9 +39,24 @@ id	HEX(b)
 4	5C616263
 SET SESSION duckdb_cross_engine_ryow = DEFAULT;
 
-# BIT(30) original repro: truncated value 0x3FFFFFFF must round-trip.
+# BIT(30) original MDEV-40841 reproducer (both ryow modes) and BIT UNION.
 
 SET sql_mode='';
+CREATE TABLE t1 (c1 INT KEY, c2 INT) ENGINE=DuckDB;
+CREATE TABLE t2 (c1 INT KEY, c2 BIT(30)) ENGINE=InnoDB;
+REPLACE INTO t2 SET c1='a', c2='a+abc';
+Warnings:
+Warning	1366	Incorrect integer value: 'a' for column `mdev_40841`.`t2`.`c1` at row 1
+Warning	1264	Out of range value for column 'c2' at row 1
+SET SESSION duckdb_cross_engine_ryow = 0;
+SELECT c1, HEX(c2) FROM (SELECT * FROM t1 WHERE EXISTS (SELECT 1) UNION SELECT * FROM t2) u;
+c1	HEX(c2)
+0	3FFFFFFF
+SET SESSION duckdb_cross_engine_ryow = 1;
+SELECT c1, HEX(c2) FROM (SELECT * FROM t1 WHERE EXISTS (SELECT 1) UNION SELECT * FROM t2) u;
+c1	HEX(c2)
+0	3FFFFFFF
+SET SESSION duckdb_cross_engine_ryow = DEFAULT;
 CREATE TABLE d_bit (id INT PRIMARY KEY, x BIT(30)) ENGINE=DuckDB;
 CREATE TABLE i_bit (id INT PRIMARY KEY, x BIT(30)) ENGINE=InnoDB;
 INSERT INTO d_bit VALUES (1, b'111111111111111111111111111111');
@@ -51,6 +66,24 @@ id	HEX(x)
 1	3FFFFFFF
 2	3FFFFFFF
 SET sql_mode=DEFAULT;
+
+# Fixed-length BINARY(4) (MYSQL_TYPE_STRING) with NUL padding and 0xFF.
+
+CREATE TABLE d_fbin (id INT PRIMARY KEY, b BINARY(4)) ENGINE=DuckDB;
+CREATE TABLE i_fbin (id INT PRIMARY KEY, b BINARY(4)) ENGINE=InnoDB;
+INSERT INTO d_fbin VALUES (1, 0xFF41);
+INSERT INTO i_fbin VALUES (2, 0x41FF);
+SET SESSION duckdb_cross_engine_ryow = 0;
+SELECT id, HEX(b) FROM d_fbin UNION ALL SELECT id, HEX(b) FROM i_fbin;
+id	HEX(b)
+1	FF410000
+2	41FF0000
+SET SESSION duckdb_cross_engine_ryow = 1;
+SELECT id, HEX(b) FROM d_fbin UNION ALL SELECT id, HEX(b) FROM i_fbin;
+id	HEX(b)
+1	FF410000
+2	41FF0000
+SET SESSION duckdb_cross_engine_ryow = DEFAULT;
 
 # BLOB with embedded NUL and backslash bytes.
 
@@ -62,18 +95,29 @@ SELECT HEX(i_blob.b) FROM d_blob JOIN i_blob USING (id);
 HEX(i_blob.b)
 005C780041
 
-# TIME out of the 0..24h range from an InnoDB table, read in the fiber.
+# TIME negative and >= 24h from an InnoDB table, read in fiber and direct.
 
 CREATE TABLE d_t (id INT PRIMARY KEY) ENGINE=DuckDB;
 CREATE TABLE i_t (id INT PRIMARY KEY, t TIME) ENGINE=InnoDB;
-INSERT INTO d_t VALUES (1), (2);
-INSERT INTO i_t VALUES (1, '25:00:00'), (2, '838:59:59');
-SELECT i_t.t FROM d_t JOIN i_t USING (id);
-t
-25:00:00
-838:59:59
+INSERT INTO d_t VALUES (1), (2), (3), (4);
+INSERT INTO i_t VALUES (1, '25:00:00'), (2, '838:59:59'), (3, '-05:30:00'), (4, '-838:59:59');
+SET SESSION duckdb_cross_engine_ryow = 0;
+SELECT i_t.id, i_t.t FROM d_t JOIN i_t USING (id) ORDER BY i_t.id;
+id	t
+1	25:00:00
+2	838:59:59
+3	-05:30:00
+4	-838:59:59
+SET SESSION duckdb_cross_engine_ryow = 1;
+SELECT i_t.id, i_t.t FROM d_t JOIN i_t USING (id) ORDER BY i_t.id;
+id	t
+1	25:00:00
+2	838:59:59
+3	-05:30:00
+4	-838:59:59
+SET SESSION duckdb_cross_engine_ryow = DEFAULT;
 
 # Cleanup
 
-DROP TABLE d_bin, i_bin, d_bit, i_bit, d_blob, i_blob, d_t, i_t;
+DROP TABLE t1, t2, d_bin, i_bin, d_fbin, i_fbin, d_bit, i_bit, d_blob, i_blob, d_t, i_t;
 DROP DATABASE mdev_40841;
