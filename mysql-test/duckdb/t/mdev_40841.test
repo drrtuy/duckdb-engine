@@ -1,0 +1,74 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-40841: cross-engine UNION/JOIN reading binary columns
+--echo # (BIT, BLOB, BINARY, VARBINARY, GEOMETRY) from a non-DuckDB table
+--echo # must not crash or corrupt bytes via \x-escape interpretation.
+--echo #
+
+CREATE DATABASE IF NOT EXISTS mdev_40841 CHARACTER SET utf8mb4;
+USE mdev_40841;
+
+--echo
+--echo # VARBINARY with bytes that broke the old Value::BLOB(string) path:
+--echo #   0xFF00 (non-printable), 0x5C783431 = "\x41", 0x5C616263 = "\abc"
+--echo
+CREATE TABLE d_bin (id INT PRIMARY KEY, b VARBINARY(16)) ENGINE=DuckDB;
+CREATE TABLE i_bin (id INT PRIMARY KEY, b VARBINARY(16)) ENGINE=InnoDB;
+INSERT INTO d_bin VALUES (1, 0xFF00), (2, 0x5C783431);
+INSERT INTO i_bin VALUES (3, 0x00FF), (4, 0x5C616263);
+
+--echo
+--echo # (fiber scan, duckdb_cross_engine_ryow = 0)
+--echo
+SET SESSION duckdb_cross_engine_ryow = 0;
+--sorted_result
+SELECT id, HEX(b) FROM d_bin UNION ALL SELECT id, HEX(b) FROM i_bin;
+--sorted_result
+SELECT d_bin.id, HEX(i_bin.b) FROM d_bin JOIN i_bin ON d_bin.id + 2 = i_bin.id;
+
+--echo
+--echo # (direct scan, duckdb_cross_engine_ryow = 1)
+--echo
+SET SESSION duckdb_cross_engine_ryow = 1;
+--sorted_result
+SELECT id, HEX(b) FROM d_bin UNION ALL SELECT id, HEX(b) FROM i_bin;
+SET SESSION duckdb_cross_engine_ryow = DEFAULT;
+
+--echo
+--echo # BIT(30) original repro: truncated value 0x3FFFFFFF must round-trip.
+--echo
+SET sql_mode='';
+CREATE TABLE d_bit (id INT PRIMARY KEY, x BIT(30)) ENGINE=DuckDB;
+CREATE TABLE i_bit (id INT PRIMARY KEY, x BIT(30)) ENGINE=InnoDB;
+INSERT INTO d_bit VALUES (1, b'111111111111111111111111111111');
+INSERT INTO i_bit VALUES (2, b'111111111111111111111111111111');
+--sorted_result
+SELECT id, HEX(x) FROM d_bit UNION ALL SELECT id, HEX(x) FROM i_bit;
+SET sql_mode=DEFAULT;
+
+--echo
+--echo # BLOB with embedded NUL and backslash bytes.
+--echo
+CREATE TABLE d_blob (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i_blob (id INT PRIMARY KEY, b BLOB) ENGINE=InnoDB;
+INSERT INTO d_blob VALUES (1);
+INSERT INTO i_blob VALUES (1, 0x005C780041);
+--sorted_result
+SELECT HEX(i_blob.b) FROM d_blob JOIN i_blob USING (id);
+
+--echo
+--echo # TIME out of the 0..24h range from an InnoDB table, read in the fiber.
+--echo
+CREATE TABLE d_t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i_t (id INT PRIMARY KEY, t TIME) ENGINE=InnoDB;
+INSERT INTO d_t VALUES (1), (2);
+INSERT INTO i_t VALUES (1, '25:00:00'), (2, '838:59:59');
+--sorted_result
+SELECT i_t.t FROM d_t JOIN i_t USING (id);
+
+--echo
+--echo # Cleanup
+--echo
+DROP TABLE d_bin, i_bin, d_bit, i_bit, d_blob, i_blob, d_t, i_t;
+DROP DATABASE mdev_40841;
