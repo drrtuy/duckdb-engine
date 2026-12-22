@@ -1,0 +1,65 @@
+#
+# Iceberg lake tables (MDEV-41384) are off by default:
+# duckdb_lake_enabled=OFF.  Table options are validated, but nothing
+# is mapped, and the catalog functions refuse to run.
+#
+SELECT @@global.duckdb_lake_enabled;
+@@global.duckdb_lake_enabled
+0
+#
+# 1) The catalog and secret functions need the feature
+#
+SELECT duckdb_lake_attach('lake', 'warehouse', 'http://127.0.0.1:8181', '');
+ERROR HY000: The MariaDB server is running with the --duckdb-lake-enabled=OFF option so it cannot execute this statement
+SELECT duckdb_lake_detach('lake');
+ERROR HY000: The MariaDB server is running with the --duckdb-lake-enabled=OFF option so it cannot execute this statement
+SELECT duckdb_lake_secret_create('s', 'id', 'secret', 'http://127.0.0.1:8181/v1/oauth/tokens');
+ERROR HY000: The MariaDB server is running with the --duckdb-lake-enabled=OFF option so it cannot execute this statement
+SELECT duckdb_lake_secret_create_token('s', 'token');
+ERROR HY000: The MariaDB server is running with the --duckdb-lake-enabled=OFF option so it cannot execute this statement
+SELECT duckdb_lake_secret_drop('s');
+ERROR HY000: The MariaDB server is running with the --duckdb-lake-enabled=OFF option so it cannot execute this statement
+#
+# 2) ... and the SUPER privilege, checked first
+#
+CREATE USER lake_user@localhost;
+GRANT ALL ON test.* TO lake_user@localhost;
+connect lake_con, localhost, lake_user,, test;
+SELECT duckdb_lake_attach('lake', 'warehouse', 'http://127.0.0.1:8181', '');
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SELECT duckdb_lake_secret_create_token('s', 'token');
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+disconnect lake_con;
+connection default;
+DROP USER lake_user@localhost;
+#
+# 3) LAKE_* table options: all three or none, valid catalog name
+#
+CREATE TABLE lake_partial (id INT) ENGINE=DuckDB CHARSET=utf8mb4 LAKE_CATALOG='lake';
+ERROR HY000: Got error 140 'LAKE_CATALOG, LAKE_SCHEMA and LAKE_TABLE must be given together' from DuckDB
+CREATE TABLE lake_badname (id INT) ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='a-b' LAKE_SCHEMA='demo' LAKE_TABLE='events';
+ERROR HY000: Got error 140 'LAKE_CATALOG must match [A-Za-z0-9_]{1,48}' from DuckDB
+CREATE TABLE lake_off (id INT) ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='lake' LAKE_SCHEMA='demo' LAKE_TABLE='events';
+ERROR HY000: Got error 140 'lake tables need --duckdb-lake-enabled=ON' from DuckDB
+SHOW TABLES;
+Tables_in_test
+#
+# 4) Ordinary tables are unaffected and show no lake options
+#
+CREATE TABLE plain (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE=DuckDB CHARSET=utf8mb4;
+INSERT INTO plain VALUES (1, 'a'), (2, 'b');
+UPDATE plain SET v = 'c' WHERE id = 2;
+SELECT * FROM plain ORDER BY id;
+id	v
+1	a
+2	c
+SHOW CREATE TABLE plain;
+Table	Create Table
+plain	CREATE TABLE `plain` (
+  `id` int(11) NOT NULL,
+  `v` varchar(10) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE plain;

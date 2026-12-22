@@ -26,6 +26,7 @@
 #include "sys_vars_shared.h"
 #include "log.h"
 #include "duckdb_config.h"
+#include "duckdb_lake.h"
 
 #undef UNKNOWN
 
@@ -308,6 +309,10 @@ bool DuckdbManager::Initialize()
 
     /* Quack: stock entry points closed, sessions guarded (MDEV-41383) */
     m_quack_guard= quack_guard::Install(*m_database->instance, *con);
+
+    /* Iceberg lake tables (MDEV-41384): secret directory, registry and
+       re-attach.  Before the configuration lock below. */
+    lake_init(*con);
 
     if (disabled_compression_methods && *disabled_compression_methods)
     {

@@ -49,6 +49,7 @@ Step-by-step guides for loading and analyzing open datasets with the DuckDB stor
 
 - [NYC Taxi Trips](docs/tutorials/nyc-taxi-trips.md) — loading Parquet via `run_in_duckdb()`, then cross-engine joins between `ENGINE=DuckDB` and `ENGINE=InnoDB` tables. Follows the ClickHouse taxi tutorial.
 - [OWID CO₂ Emissions](docs/tutorials/owid-co2-emissions.md) — loading a CSV dataset and running aggregations and window functions.
+- [Iceberg Lake Tables](docs/tutorials/iceberg-lake-tables.md) — mapping an Iceberg table of a REST catalog (`LAKE_CATALOG`/`LAKE_SCHEMA`/`LAKE_TABLE`), credentials kept in DuckDB secrets, and reading the `ICEBERG_SCAN` plan. Needs a build with `-DWITH_DUCKDB_LAKE=ON`.
 
 ## How It Works
 

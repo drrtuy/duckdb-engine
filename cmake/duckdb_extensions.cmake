@@ -22,6 +22,17 @@ if(WITH_DUCKDB_HTTPFS)
   duckdb_extension_statically_link(httpfs)
 endif()
 
+# Iceberg lake tables (MDEV-41384): the iceberg extension reads and writes
+# tables of an Iceberg REST catalog and needs avro for manifests. The pins
+# are DuckDB's own (.github/config/extensions/{avro,iceberg}.cmake), included
+# so that they follow DuckDB on every bump. Off unless -DWITH_DUCKDB_LAKE=ON.
+if(WITH_DUCKDB_LAKE)
+  include("${CMAKE_SOURCE_DIR}/.github/config/extensions/avro.cmake")
+  duckdb_extension_statically_link(avro)
+  include("${CMAKE_SOURCE_DIR}/.github/config/extensions/iceberg.cmake")
+  duckdb_extension_statically_link(iceberg)
+endif()
+
 # Quack client/server protocol: third_parties/duckdb-quack (pinned to the
 # commit DuckDB itself pins) plus patches/duckdb-quack, staged by
 # cmake/duckdb.cmake into MARIADB_QUACK_SOURCE_DIR.
