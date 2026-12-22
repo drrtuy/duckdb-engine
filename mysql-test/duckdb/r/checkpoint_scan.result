@@ -1,0 +1,280 @@
+#
+# A statement that reads a DuckDB table row by row and then writes to
+# DuckDB must not hang together with a checkpoint
+#
+SET @saved_cache= @@GLOBAL.duckdb_autoinc_cache_size;
+SET @saved_threshold= @@GLOBAL.duckdb_checkpoint_threshold;
+SET GLOBAL duckdb_autoinc_cache_size= 1;
+CREATE TABLE s (v INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO s VALUES (1), (2), (3);
+CREATE TABLE auto_inc (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+CREATE TABLE plain (v INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE copied (v INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE inno (v INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE big (v INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE FUNCTION add_row(a INT) RETURNS INT
+BEGIN
+INSERT INTO auto_inc (v) VALUES (a + 100);
+RETURN a;
+END|
+connect  writer, localhost, root,,;
+connect  ckpt, localhost, root,,;
+connection default;
+SELECT GET_LOCK('go0', 60);
+connection writer;
+INSERT INTO auto_inc (v) SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+connection default;
+connection ckpt;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+SELECT RELEASE_ALL_LOCKS();
+connection default;
+SELECT GET_LOCK('go0', 60);
+connection writer;
+INSERT INTO plain SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+connection default;
+connection ckpt;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+SELECT RELEASE_ALL_LOCKS();
+connection default;
+SELECT GET_LOCK('go0', 60);
+connection writer;
+CREATE TABLE created (v INT PRIMARY KEY) ENGINE=DuckDB SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+connection default;
+connection ckpt;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+connection default;
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+SELECT RELEASE_ALL_LOCKS();
+connection ckpt;
+done
+1
+connection default;
+SELECT GET_LOCK('go0', 60);
+connection writer;
+SET @total= (SELECT SUM(add_row(v)) FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60));
+connection default;
+connection ckpt;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+SELECT RELEASE_ALL_LOCKS();
+connection default;
+SELECT GET_LOCK('go0', 60);
+connection writer;
+SELECT run_in_duckdb(CONCAT('INSERT INTO test.copied VALUES (', v, ')')) IS NULL AS failed FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+connection default;
+connection ckpt;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+failed
+0
+0
+0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT RELEASE_ALL_LOCKS();
+connection default;
+SELECT GET_LOCK('go0', 60);
+connection writer;
+INSERT INTO inno SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+connection default;
+connection ckpt;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT RELEASE_ALL_LOCKS();
+#
+# The same with an automatic checkpoint of another session's commit
+#
+connection default;
+SET GLOBAL duckdb_checkpoint_threshold= 1024;
+SELECT GET_LOCK('go0', 60);
+connection writer;
+INSERT INTO auto_inc (v) SELECT v + 200 FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+connection default;
+connection ckpt;
+SELECT run_in_duckdb('INSERT INTO test.big SELECT range FROM range(100000)') IS NULL AS failed;
+failed
+0
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+SELECT RELEASE_ALL_LOCKS();
+connection default;
+SELECT v FROM auto_inc ORDER BY v;
+v
+1
+2
+3
+101
+102
+103
+201
+202
+203
+SELECT COUNT(*) FROM plain;
+COUNT(*)
+3
+SELECT COUNT(*) FROM created;
+COUNT(*)
+3
+SELECT COUNT(*) FROM copied;
+COUNT(*)
+3
+SELECT COUNT(*) FROM inno;
+COUNT(*)
+3
+SELECT COUNT(*) FROM big;
+COUNT(*)
+100000
+#
+# An open scan returns the rows it started with, whatever checkpoints
+# and other sessions do meanwhile
+#
+SET GLOBAL duckdb_checkpoint_threshold= @saved_threshold;
+CREATE TABLE r (id INT PRIMARY KEY, n INT, p VARCHAR(40)) ENGINE=DuckDB;
+SELECT run_in_duckdb("INSERT INTO test.r SELECT range, 1, md5(range::VARCHAR) FROM range(400000)") IS NULL AS failed;
+failed
+0
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+done
+1
+SELECT COUNT(*), SUM(id), SUM(n), SUM(LENGTH(p)), COUNT(DISTINCT p) FROM r;
+COUNT(*)	SUM(id)	SUM(n)	SUM(LENGTH(p))	COUNT(DISTINCT p)
+400000	79999800000	400000	12800000	400000
+SELECT GET_LOCK('go0', 60);
+connection writer;
+SELECT COUNT(*), SUM(id), SUM(n), SUM(LENGTH(p)), COUNT(DISTINCT p) FROM r WHERE IF(id = 0, GET_LOCK('go0', 60), 1);
+connection default;
+connection ckpt;
+DELETE FROM r WHERE id BETWEEN 3 * 100000 AND 3 * 100000 + 60000;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+SELECT run_in_duckdb("INSERT INTO test.r SELECT range + 3 * 1000000, 5, 'new' FROM range(150000)") IS NULL AS failed;
+failed
+0
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+DELETE FROM r WHERE id BETWEEN 2 * 100000 AND 2 * 100000 + 60000;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+SELECT run_in_duckdb("INSERT INTO test.r SELECT range + 2 * 1000000, 5, 'new' FROM range(150000)") IS NULL AS failed;
+failed
+0
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+DELETE FROM r WHERE id BETWEEN 1 * 100000 AND 1 * 100000 + 60000;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+SELECT run_in_duckdb("INSERT INTO test.r SELECT range + 1 * 1000000, 5, 'new' FROM range(150000)") IS NULL AS failed;
+failed
+0
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+done
+1
+UPDATE r SET n = n + 1, p = 'changed' WHERE id % 3 = 0;
+connection default;
+SELECT RELEASE_LOCK('go0');
+connection writer;
+COUNT(*)	SUM(id)	SUM(n)	SUM(LENGTH(p))	COUNT(DISTINCT p)
+400000	79999800000	400000	12800000	400000
+SELECT RELEASE_ALL_LOCKS();
+SELECT COUNT(*), SUM(id), SUM(n), SUM(LENGTH(p)), COUNT(DISTINCT p) FROM r;
+COUNT(*)	SUM(id)	SUM(n)	SUM(LENGTH(p))	COUNT(DISTINCT p)
+669997	972348885000	2693330	7156579	146666
+#
+# A scan sees the rows its own transaction has written
+#
+connection writer;
+BEGIN;
+INSERT INTO plain SELECT v + 10 FROM s;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+DELETE FROM plain WHERE v = 1;
+UPDATE plain SET v = v + 20 WHERE v = 2;
+SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
+v
+11
+12
+13
+22
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+INSERT INTO plain SELECT v + 100 FROM plain WHERE SLEEP(v * 0) = 0;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
+v
+103
+11
+111
+112
+113
+12
+122
+13
+22
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ROLLBACK;
+SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
+v
+1
+2
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+#
+# A checkpoint called by the scan itself
+#
+connection default;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done FROM s;
+done
+1
+1
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+disconnect writer;
+disconnect ckpt;
+connection default;
+DROP FUNCTION add_row;
+DROP TABLE s, auto_inc, plain, created, copied, inno, big, r;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;

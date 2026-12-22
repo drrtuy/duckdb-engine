@@ -642,14 +642,14 @@ rnd_init()
   → end any previous scan; register the THD's DuckDB transaction
   → flush pending appenders into that transaction
   → resolve the table and retain its DataTable storage
-  → create per-handler NativeScan / TableScanState and shared checkpoint lock
+  → create per-handler NativeScan / TableScanState
   → DataTable::InitializeScan() over mapped non-system-invisible columns
 rnd_next()
   → check the THD kill state
   → reset the exhausted DataChunk; DataTable::Scan() fetches the next chunk
   → convert one row to MariaDB Field values; return EOF for an empty chunk
 rnd_end() / close()
-  → release the current chunk, cursor, storage reference and checkpoint lock
+  → release the current chunk, cursor and storage reference
 ```
 
 `rnd_init()` and `rnd_next()` call the storage APIs under
@@ -677,6 +677,33 @@ full-result materialization source of OOM, not every possible OOM. The path
 still scans and converts all mapped columns; MariaDB evaluates the remaining
 query logic. It does not add handler index access or analytical filter pushdown,
 and a fallback plan can still request an unsupported row-interface operation.
+
+#### Scans and checkpoints
+
+A checkpoint takes the database checkpoint lock and then, table by table, the
+table lock. An UPDATE, a DDL and a `nextval()` share the database lock until
+their transaction ends. An open scan must therefore not hold a table lock: a
+statement that scans first and writes later would wait for the checkpoint while
+the checkpoint waits for the scan, and `KILL` does not reach either of them.
+
+DuckDB does not change the data under a scan: a checkpoint builds a new row
+group tree and puts it in place of the old one, and a scan keeps the tree it
+started with. But that tree protects only the parts that are already loaded.
+Delete marks and column metadata that are still on disk are read through plain
+pointers, and later checkpoints overwrite those places.
+
+So `open_native_scan()` in `ha_duckdb.cc` holds the table lock only while it
+opens the scan, and loads both for every row group before it lets the lock go.
+It waits for nothing else meanwhile, so it can delay a checkpoint but not
+deadlock with it. The first scan of a big table after a restart starts a little
+later because of this, also with LIMIT; a handler does not repeat it until a
+checkpoint has replaced the tree. DuckDB's own table scans, used by pushed-down queries, take no
+table lock at all (since v1.5, duckdb/duckdb#19867) and do not load the metadata
+in advance.
+
+After an UPDATE, a DDL or a `nextval()` commits, DuckDB keeps its share of the
+database lock until every older transaction has ended. A long SELECT therefore
+still holds checkpoints back once something was updated during it.
 
 #### Fallback warning
 
@@ -851,6 +878,7 @@ storage/duckdb/
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
 │   ├── duckdb_autoinc.h/cc       — finds, names and drops AUTO_INCREMENT sequences
 │   ├── duckdb_change_log.h/cc    — what a DDL statement committed, for crash recovery
+│   ├── duckdb_checkpoint.h/cc    — one attempt at a checkpoint, and its turn before new transactions
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers

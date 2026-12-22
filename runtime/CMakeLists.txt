@@ -5,6 +5,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_manager.cc
   duckdb_autoinc.cc
   duckdb_change_log.cc
+  duckdb_checkpoint.cc
   duckdb_query.cc
   mariadb_dialect.cc
   mariadb_dialect_expression.cc
@@ -28,6 +29,7 @@ duckdb_setup_target(duckdb_runtime)
 TARGET_INCLUDE_DIRECTORIES(duckdb_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 TARGET_INCLUDE_DIRECTORIES(duckdb_runtime PRIVATE
   ${DUCKDB_SUBMODULE_DIR}/third_party/utf8proc/include
+  ${DUCKDB_SUBMODULE_DIR}/third_party/fmt/include
   ${DUCKDB_SUBMODULE_DIR}/extension/icu/datetime/include)
 TARGET_LINK_LIBRARIES(duckdb_runtime PUBLIC duckdb_convertor duckdb_common)
 TARGET_LINK_LIBRARIES(duckdb_runtime PUBLIC quack_guard)

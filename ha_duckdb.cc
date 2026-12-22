@@ -49,6 +49,7 @@
 #include "duckdb_foreign_key.h"
 #include "duckdb_autoinc.h"
 #include "duckdb_change_log.h"
+#include "duckdb_checkpoint.h"
 #include "duckdb_types.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
@@ -63,6 +64,8 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/row_group_segment_tree.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 
@@ -540,6 +543,9 @@ static void register_with_server(THD *thd)
 static int duckdb_register_trx(THD *thd)
 {
   auto *ctx= get_duckdb_context(thd);
+  if (!ctx->has_transaction())
+    myduck::let_checkpoint_go_first();
+    ctx->set_began_in_program(thd->spcont && !thd->transaction->all.ha_list);
   std::string error_msg;
   if (ctx->duckdb_trans_begin(error_msg))
   {
@@ -1766,6 +1772,28 @@ int ha_duckdb::index_last(uchar *)
 
 /* ----- Table scan (rnd_*) ----- */
 
+void ha_duckdb::open_native_scan(
+    duckdb::ClientContext &context, duckdb::DuckTransaction &transaction,
+    NativeScan &scan, const duckdb::vector<duckdb::StorageIndex> &columns)
+{
+  auto &storage= *scan.storage;
+  auto table_lock= transaction.SharedLockTable(*storage.GetDataTableInfo());
+  storage.InitializeScan(context, transaction, scan.cursor, columns);
+  auto &row_groups= scan.cursor.table_state.row_groups;
+  if (m_loaded_row_groups.lock() == row_groups)
+    return;
+
+  duckdb::TableScanState loader;
+  storage.InitializeScan(context, transaction, loader, columns);
+  const duckdb::TransactionData snapshot(transaction);
+  for (auto &node : loader.table_state.row_groups->SegmentNodes())
+  {
+    node.GetNode().GetVisibleRowCount(snapshot, 0, 0);
+    node.GetNode().InitializeScan(loader.table_state, node);
+  }
+  m_loaded_row_groups= row_groups;
+}
+
 int ha_duckdb::rnd_init(bool)
 {
   DBUG_ENTER("ha_duckdb::rnd_init");
@@ -1809,8 +1837,6 @@ int ha_duckdb::rnd_init(bool)
       scan->storage= entry.GetStorage().shared_from_this();
       auto &transaction= duckdb::DuckTransaction::Get(
           context, scan->storage->GetAttached());
-      scan->cursor.checkpoint_lock=
-          transaction.SharedLockTable(*scan->storage->GetDataTableInfo());
       duckdb::vector<duckdb::StorageIndex> columns;
       duckdb::vector<duckdb::LogicalType> types;
       for (Field **field= table->field; *field; ++field)
@@ -1825,7 +1851,7 @@ int ha_duckdb::rnd_init(bool)
       }
       auto chunk= std::make_unique<duckdb::DataChunk>();
       chunk->Initialize(context, types);
-      scan->storage->InitializeScan(context, transaction, scan->cursor, columns);
+      open_native_scan(context, transaction, *scan, columns);
       current_chunk= std::move(chunk);
       scan_state= std::move(scan);
     });
@@ -4608,8 +4634,8 @@ extern Plugin_function plugin_descriptor_function_quack_bridge_test;
   X(duckdb_export_database, "DUCKDB_EXPORT_DATABASE",                         \
     "Export the whole DuckDB database to a local directory")                  \
   X(duckdb_checkpoint, "DUCKDB_CHECKPOINT",                                   \
-    "Run CHECKPOINT (FORCE CHECKPOINT with argument 1) and report the "       \
-    "database file size before and after")                                    \
+    "Run CHECKPOINT (with argument 1 wait for running write transactions "    \
+    "first) and report the database file size before and after")              \
   X(duckdb_analyze, "DUCKDB_ANALYZE",                                         \
     "Run ANALYZE on all DuckDB tables or on one table")                       \
   X(duckdb_file_size, "DUCKDB_FILE_SIZE",                                     \

@@ -1,7 +1,7 @@
 #
 # DuckDB space reclaim test
 #
-# Verifies that DROP TABLE + FORCE CHECKPOINT frees DuckDB storage
+# Verifies that DROP TABLE + checkpoint frees DuckDB storage
 # blocks, i.e. the disk-cleanup path reclaims used_blocks.
 #
 # Uses 4 SHA2 columns (incompressible data) over 5000 rows so several
@@ -26,7 +26,7 @@ row_count
 # 2) Force checkpoint to flush the WAL into the main database file
 #    so the data blocks are actually allocated on disk.
 #
-SELECT run_in_duckdb('FORCE CHECKPOINT');
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
 #
 # 3) Record used_blocks after the initial load.
 #
@@ -34,11 +34,11 @@ SELECT run_in_duckdb('FORCE CHECKPOINT');
 # 4) Drop the only table and checkpoint again so its blocks are freed.
 #
 DROP TABLE t_big;
-SELECT run_in_duckdb('FORCE CHECKPOINT');
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
 #
 # 5) Verify the disk-cleanup path actually reclaimed the blocks.
 #
-PASS: DROP TABLE + FORCE CHECKPOINT reclaimed at least half of used blocks
+PASS: DROP TABLE + checkpoint reclaimed at least half of used blocks
 #
 # 6) Cleanup
 #

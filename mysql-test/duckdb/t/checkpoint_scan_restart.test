@@ -1,0 +1,100 @@
+--source ../include/have_duckdb.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # An open row-by-row scan keeps the delete marks of its start, also when
+--echo # they were still on disk and later checkpoints reuse that place
+--echo #
+
+let $tables= 8;
+let $check= COUNT(*), SUM(id), SUM(m), SUM(id % 122880 BETWEEN 300 AND 399);
+
+--disable_query_log
+--disable_result_log
+let $i= $tables;
+while ($i)
+{
+  eval CREATE TABLE b$i (id INT PRIMARY KEY, m INT) ENGINE=DuckDB;
+  eval SELECT run_in_duckdb('INSERT INTO test.b$i SELECT range, range * 7 FROM range($i * 100000 + 50000)');
+  SELECT duckdb_checkpoint(1);
+  eval DELETE FROM b$i WHERE id % 122880 BETWEEN 300 AND 399;
+  SELECT duckdb_checkpoint(1);
+  dec $i;
+}
+--enable_result_log
+--enable_query_log
+
+let $j= 2;
+while ($j)
+{
+  --source include/restart_mysqld.inc
+  let $i= $tables;
+  while ($i)
+  {
+    eval ALTER TABLE b$i ADD COLUMN z$j INT DEFAULT 5, ALGORITHM=INPLACE;
+    dec $i;
+  }
+  dec $j;
+}
+CREATE TABLE other (i INT PRIMARY KEY) ENGINE=DuckDB;
+
+connection default;
+let $i= $tables;
+while ($i)
+{
+  connection default;
+  --disable_result_log
+  eval SELECT GET_LOCK('go$i', 600);
+  --enable_result_log
+  connect (reader$i, localhost, root,,);
+  --disable_warnings
+  --send_eval SELECT $check FROM b$i WHERE IF(id = 0, GET_LOCK('go$i', 600), 1)
+  dec $i;
+}
+connection default;
+let $wait_condition= SELECT COUNT(*) = $tables FROM information_schema.processlist
+  WHERE state = 'User lock';
+--source include/wait_condition.inc
+
+connect (writer, localhost, root,,);
+INSERT INTO other VALUES (1);
+--disable_result_log
+SELECT duckdb_checkpoint();
+let $round= 8;
+while ($round > 3)
+{
+  let $i= $tables;
+  while ($i)
+  {
+    eval DELETE FROM b$i WHERE id % 122880 BETWEEN $round * 100 AND $round * 100 + 99;
+    dec $i;
+  }
+  SELECT duckdb_checkpoint();
+  dec $round;
+}
+--enable_result_log
+disconnect writer;
+
+connection default;
+--disable_result_log
+SELECT RELEASE_ALL_LOCKS();
+--enable_result_log
+let $i= $tables;
+while ($i)
+{
+  connection reader$i;
+  --reap
+  disconnect reader$i;
+  dec $i;
+}
+
+--enable_warnings
+connection default;
+let $i= $tables;
+while ($i)
+{
+  eval SELECT $check FROM b$i;
+  eval DROP TABLE b$i;
+  dec $i;
+}
+DROP TABLE other;

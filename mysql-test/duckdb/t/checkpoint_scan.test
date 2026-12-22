@@ -1,0 +1,213 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # A statement that reads a DuckDB table row by row and then writes to
+--echo # DuckDB must not hang together with a checkpoint
+--echo #
+
+SET @saved_cache= @@GLOBAL.duckdb_autoinc_cache_size;
+SET @saved_threshold= @@GLOBAL.duckdb_checkpoint_threshold;
+SET GLOBAL duckdb_autoinc_cache_size= 1;
+
+CREATE TABLE s (v INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO s VALUES (1), (2), (3);
+CREATE TABLE auto_inc (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+CREATE TABLE plain (v INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE copied (v INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE inno (v INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE big (v INT PRIMARY KEY) ENGINE=DuckDB;
+
+delimiter |;
+CREATE FUNCTION add_row(a INT) RETURNS INT
+BEGIN
+  INSERT INTO auto_inc (v) VALUES (a + 100);
+  RETURN a;
+END|
+delimiter ;|
+
+connect (writer, localhost, root,,);
+let $writer_id= `SELECT CONNECTION_ID()`;
+connect (ckpt, localhost, root,,);
+let $ckpt_id= `SELECT CONNECTION_ID()`;
+
+let $i= 6;
+while ($i)
+{
+  let $wait= 0;
+  if ($i == 6)
+  {
+    let $stmt= INSERT INTO auto_inc (v) SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+  }
+  if ($i == 5)
+  {
+    let $stmt= INSERT INTO plain SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+  }
+  if ($i == 4)
+  {
+    let $wait= 1;
+      let $stmt= CREATE TABLE created (v INT PRIMARY KEY) ENGINE=DuckDB SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+  }
+  if ($i == 3)
+  {
+    let $stmt= SET @total= (SELECT SUM(add_row(v)) FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60));
+  }
+  if ($i == 2)
+  {
+    let $stmt= SELECT run_in_duckdb(CONCAT('INSERT INTO test.copied VALUES (', v, ')')) IS NULL AS failed FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+  }
+  if ($i == 1)
+  {
+    let $stmt= INSERT INTO inno SELECT v FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60);
+  }
+  connection default;
+  --disable_result_log
+  SELECT GET_LOCK('go0', 60);
+  --enable_result_log
+  connection writer;
+  --send_eval $stmt
+  connection default;
+  let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+    WHERE id = $writer_id AND state = 'User lock';
+  --source include/wait_condition.inc
+  connection ckpt;
+  if (!$wait)
+  {
+    SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+  }
+  if ($wait)
+  {
+    --send SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done
+    connection default;
+    let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+      WHERE id = $ckpt_id AND state = 'Waiting for DuckDB write transactions';
+    --source include/wait_condition.inc
+  }
+  connection default;
+  --disable_result_log
+  SELECT RELEASE_LOCK('go0');
+  --enable_result_log
+  connection writer;
+  --sorted_result
+  --reap
+  --disable_result_log
+  SELECT RELEASE_ALL_LOCKS();
+  --enable_result_log
+  if ($wait)
+  {
+    connection ckpt;
+    --reap
+  }
+  dec $i;
+}
+
+--echo #
+--echo # The same with an automatic checkpoint of another session's commit
+--echo #
+connection default;
+SET GLOBAL duckdb_checkpoint_threshold= 1024;
+--disable_result_log
+SELECT GET_LOCK('go0', 60);
+--enable_result_log
+connection writer;
+--send INSERT INTO auto_inc (v) SELECT v + 200 FROM s WHERE GET_LOCK(CONCAT('go', v * 0), 60)
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $writer_id AND state = 'User lock';
+--source include/wait_condition.inc
+connection ckpt;
+SELECT run_in_duckdb('INSERT INTO test.big SELECT range FROM range(100000)') IS NULL AS failed;
+connection default;
+--disable_result_log
+SELECT RELEASE_LOCK('go0');
+--enable_result_log
+connection writer;
+--reap
+--disable_result_log
+SELECT RELEASE_ALL_LOCKS();
+--enable_result_log
+
+connection default;
+SELECT v FROM auto_inc ORDER BY v;
+SELECT COUNT(*) FROM plain;
+SELECT COUNT(*) FROM created;
+SELECT COUNT(*) FROM copied;
+SELECT COUNT(*) FROM inno;
+SELECT COUNT(*) FROM big;
+
+--echo #
+--echo # An open scan returns the rows it started with, whatever checkpoints
+--echo # and other sessions do meanwhile
+--echo #
+SET GLOBAL duckdb_checkpoint_threshold= @saved_threshold;
+CREATE TABLE r (id INT PRIMARY KEY, n INT, p VARCHAR(40)) ENGINE=DuckDB;
+SELECT run_in_duckdb("INSERT INTO test.r SELECT range, 1, md5(range::VARCHAR) FROM range(400000)") IS NULL AS failed;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+let $sum= SELECT COUNT(*), SUM(id), SUM(n), SUM(LENGTH(p)), COUNT(DISTINCT p) FROM r;
+eval $sum;
+--disable_result_log
+SELECT GET_LOCK('go0', 60);
+--enable_result_log
+connection writer;
+--disable_warnings
+--send_eval $sum WHERE IF(id = 0, GET_LOCK('go0', 60), 1)
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $writer_id AND state = 'User lock';
+--source include/wait_condition.inc
+connection ckpt;
+let $j= 3;
+while ($j)
+{
+  --eval DELETE FROM r WHERE id BETWEEN $j * 100000 AND $j * 100000 + 60000
+  SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+  --eval SELECT run_in_duckdb("INSERT INTO test.r SELECT range + $j * 1000000, 5, 'new' FROM range(150000)") IS NULL AS failed
+  SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
+  dec $j;
+}
+UPDATE r SET n = n + 1, p = 'changed' WHERE id % 3 = 0;
+connection default;
+--disable_result_log
+SELECT RELEASE_LOCK('go0');
+--enable_result_log
+connection writer;
+--reap
+--enable_warnings
+--disable_result_log
+SELECT RELEASE_ALL_LOCKS();
+--enable_result_log
+eval $sum;
+
+--echo #
+--echo # A scan sees the rows its own transaction has written
+--echo #
+connection writer;
+BEGIN;
+INSERT INTO plain SELECT v + 10 FROM s;
+DELETE FROM plain WHERE v = 1;
+UPDATE plain SET v = v + 20 WHERE v = 2;
+--sorted_result
+SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
+INSERT INTO plain SELECT v + 100 FROM plain WHERE SLEEP(v * 0) = 0;
+--sorted_result
+SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
+ROLLBACK;
+--sorted_result
+SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
+
+--echo #
+--echo # A checkpoint called by the scan itself
+--echo #
+connection default;
+SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done FROM s;
+
+disconnect writer;
+disconnect ckpt;
+connection default;
+DROP FUNCTION add_row;
+DROP TABLE s, auto_inc, plain, created, copied, inno, big, r;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;
+--source include/wait_until_count_sessions.inc
+--source ../include/restore_test_db.inc

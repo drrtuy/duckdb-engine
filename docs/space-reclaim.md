@@ -58,7 +58,7 @@ calls `Truncate()`. However, file shrinking depends on:
 
 All must be true simultaneously:
 - No other DuckDB connections (each MariaDB THD holds a persistent connection).
-- No active transactions (`FORCE CHECKPOINT` waits for them).
+- No active transactions.
 - The free blocks at the end of the file form a contiguous range from `max_block`
   downward.
 
@@ -67,17 +67,34 @@ often remain at high block IDs, preventing any truncation.
 
 ## Practical methods
 
-### 1. FORCE CHECKPOINT (reuse space, may shrink)
+### 1. CHECKPOINT (reuse space, may shrink)
 
 ```sql
-SELECT duckdb_checkpoint();   -- CHECKPOINT; fails if transactions are running
-SELECT duckdb_checkpoint(1);  -- FORCE CHECKPOINT; ABORTS running transactions
+SELECT duckdb_checkpoint();   -- fails if an UPDATE, DDL or nextval() is uncommitted
+SELECT duckdb_checkpoint(1);  -- waits for them, up to lock_wait_timeout
 -- both return size_before / size_after and need SUPER
 ```
 
 **Effect**: WAL flushed, free blocks marked for reuse. File **may** shrink if
 tail blocks are all free. In most cases, the file size stays the same but new
 inserts will reuse freed blocks without growing the file.
+
+`duckdb_checkpoint(1)` does not run DuckDB's `FORCE CHECKPOINT`. That one keeps
+every new transaction out until it is done, and a session stopped there can
+hold a metadata lock or the AUTO_INCREMENT mutex that a running transaction
+needs to finish: both then wait forever. `run_in_duckdb()` refuses
+`FORCE CHECKPOINT` for the same reason.
+
+Instead, new transactions of MariaDB sessions (except RENAME TABLE) let the
+checkpoint go first for a moment, 0.1 s at the start and at most 1 s, and then carry on. The checkpoint
+tries again after a pause that grows to 20 s. Overlapping writes shorter than
+that moment do not keep it out, and nobody waits without a limit for a
+transaction that waits for them. The function is refused in a statement that
+uses tables and in a session that holds table or user locks, because a writer
+may need those to finish. While a long write transaction is open the
+checkpoint keeps waiting. The same goes for a long SELECT if an UPDATE, a DDL or
+a `nextval()` was committed after it started: DuckDB keeps those transactions
+until the SELECT ends.
 
 **Important**: Close all other MariaDB connections first (each holds a DuckDB
 connection via `DuckdbThdContext`).
@@ -145,7 +162,7 @@ accumulation.
 
 | Method             | File shrinks | Reuses space | Cost   | Reliability |
 |--------------------|--------------|--------------|--------|-------------|
-| FORCE CHECKPOINT   | Rarely       | Yes          | Low    | Always works for reuse |
+| CHECKPOINT         | Rarely       | Yes          | Low    | Needs a moment without uncommitted UPDATE, DDL, nextval() |
 | VACUUM             | No           | No           | Low    | Only updates stats |
 | Export + Reimport  | Yes          | N/A          | High   | Always shrinks |
 | Delete file        | Yes          | N/A          | None   | Loses all data |

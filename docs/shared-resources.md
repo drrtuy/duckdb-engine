@@ -64,7 +64,7 @@ Instead, `ha_duckdb::rnd_init()` / `rnd_next()` in `ha_duckdb.cc` use
 `TableScanState` per handler and the existing THD transaction. Pending appender
 data is flushed into that transaction before initialization, not committed to
 another connection. The native cursors do not occupy the active SQL-query slot;
-their chunk, storage reference and shared checkpoint lock are released by
+their chunk and storage reference are released by
 `rnd_end()` / `close()` in the same file.
 
 Memory still includes variable-width data in each current chunk, storage pins,
