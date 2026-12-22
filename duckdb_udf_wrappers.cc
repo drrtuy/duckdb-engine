@@ -59,10 +59,12 @@
 #include "duckdb_query.h"
 #include "duckdb_manager.h"
 #include "duckdb_types.h"
+#include "duckdb_lake.h"
 #include "ha_table_exists_compat.h"
 
 extern my_bool allow_duckdb_file_io;
 extern char *duckdb_remote_url_prefixes;
+extern my_bool duckdb_lake_enabled;
 
 namespace
 {
@@ -576,6 +578,206 @@ bool fn_loaded_extensions(THD *thd, const Args &, FnResult &out)
   return false;
 }
 
+/* ----- Iceberg lake catalogs (MDEV-41384) ----- */
+
+/*
+  Every lake function changes server-wide state or handles credentials, so
+  all of them need SUPER, the lake feature enabled, and a writable server.
+*/
+bool lake_gate(THD *thd)
+{
+  if (check_no_open_trx(thd) || check_global_access(thd, SUPER_ACL))
+    return true;
+  /* Enabling without a lake build fails at plugin initialisation. */
+  if (!duckdb_lake_enabled)
+  {
+    my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0),
+             "--duckdb-lake-enabled=OFF");
+    return true;
+  }
+  return check_writable(thd);
+}
+
+bool lake_check_name(const std::string &what, const std::string &name)
+{
+  return !myduck::lake_name_valid(name) &&
+         fail((what + " must match [A-Za-z0-9_]{1,48}").c_str());
+}
+
+bool lake_check_secret_text(const char *what, const std::string &v)
+{
+  return (v.empty() || has_bad_chars(v)) &&
+         fail((std::string(what) +
+               " must be non-empty without control characters").c_str());
+}
+
+/*
+  Catalog and token endpoints receive the credentials, so they get the same
+  allow-list as remote file reads (duckdb_remote_url_prefixes); an entry
+  must end with '/'.  Only http(s) is accepted, and no '..'.
+*/
+bool lake_check_url(const char *what, const std::string &url)
+{
+  if (url.empty() || has_bad_chars(url))
+    return fail((std::string(what) + " is not a valid URL").c_str());
+  std::string lower= url.substr(0, 8);
+  for (char &c : lower)
+    c= (char) tolower((unsigned char) c);
+  if (lower.compare(0, 7, "http://") != 0 && lower != "https://")
+    return fail((std::string(what) + " must be an http:// or https:// URL")
+                    .c_str());
+  if (url_has_dotdot(url))
+    return fail((std::string(what) + " must not contain '..'").c_str());
+  return !url_allowed(url.back() == '/' ? url : url + "/");
+}
+
+bool lake_secret_exists(THD *thd, const std::string &name, bool &exists)
+{
+  duckdb::Value n;
+  if (run_sql(thd, "SELECT count(*) FROM duckdb_secrets() WHERE name = " +
+                       literal(name), &n))
+    return true;
+  exists= !n.IsNull() && n.GetValue<int64_t>() > 0;
+  return false;
+}
+
+std::string lake_registry()
+{
+  return quote_duckdb_identifier(myduck::LAKE_REGISTRY_SCHEMA) + ".catalogs";
+}
+
+/* duckdb_lake_secret_create(name, client_id, client_secret, token_url) */
+bool fn_lake_secret_create(THD *thd, const Args &a, FnResult &out)
+{
+  if (lake_gate(thd) || lake_check_name("secret name", a[0]) ||
+      lake_check_secret_text("client id", a[1]) ||
+      lake_check_secret_text("client secret", a[2]) ||
+      lake_check_url("OAuth2 server URI", a[3]))
+    return true;
+  if (run_sql(thd, "CREATE OR REPLACE PERSISTENT SECRET " +
+                       quote_duckdb_identifier(a[0]) +
+                       " IN LOCAL_FILE (TYPE iceberg, CLIENT_ID " +
+                       literal(a[1]) + ", CLIENT_SECRET " + literal(a[2]) +
+                       ", OAUTH2_SERVER_URI " + literal(a[3]) + ")"))
+    return true;
+  out.str= "OK";
+  return false;
+}
+
+/* duckdb_lake_secret_create_token(name, token) */
+bool fn_lake_secret_create_token(THD *thd, const Args &a, FnResult &out)
+{
+  if (lake_gate(thd) || lake_check_name("secret name", a[0]) ||
+      lake_check_secret_text("token", a[1]))
+    return true;
+  if (run_sql(thd, "CREATE OR REPLACE PERSISTENT SECRET " +
+                       quote_duckdb_identifier(a[0]) +
+                       " IN LOCAL_FILE (TYPE iceberg, TOKEN " +
+                       literal(a[1]) + ")"))
+    return true;
+  out.str= "OK";
+  return false;
+}
+
+/* duckdb_lake_secret_drop(name) */
+bool fn_lake_secret_drop(THD *thd, const Args &a, FnResult &out)
+{
+  if (lake_gate(thd) || lake_check_name("secret name", a[0]))
+    return true;
+  duckdb::Value n;
+  if (run_sql(thd, "SELECT count(*) FROM " + lake_registry() +
+                       " WHERE secret = " + literal(a[0]), &n))
+    return true;
+  if (!n.IsNull() && n.GetValue<int64_t>() > 0)
+    return fail("the secret is used by an attached catalog; detach it first");
+  if (run_sql(thd, "DROP PERSISTENT SECRET IF EXISTS " +
+                       quote_duckdb_identifier(a[0])))
+    return true;
+  out.str= "OK";
+  return false;
+}
+
+/* duckdb_lake_attach(catalog, warehouse, uri, secret) */
+bool fn_lake_attach(THD *thd, const Args &a, FnResult &out)
+{
+  const std::string &catalog= a[0], &warehouse= a[1], &uri= a[2],
+                    &secret= a[3];
+  if (lake_gate(thd) || lake_check_name("catalog name", catalog) ||
+      lake_check_secret_text("warehouse", warehouse) ||
+      lake_check_url("catalog URI", uri))
+    return true;
+  if (!secret.empty())
+  {
+    bool exists= false;
+    if (lake_check_name("secret name", secret) ||
+        lake_secret_exists(thd, secret, exists))
+      return true;
+    if (!exists)
+      return fail("no such secret; create it with "
+                  "duckdb_lake_secret_create()");
+  }
+
+  /*
+    A registered catalog that is not attached (it was unreachable at
+    startup) is attached again, with the arguments given now.
+  */
+  duckdb::Value n;
+  if (run_sql(thd, "SELECT count(*) FROM duckdb_databases() WHERE "
+                   "database_name = " +
+                       literal(myduck::lake_alias(catalog)), &n))
+    return true;
+  if (!n.IsNull() && n.GetValue<int64_t>() > 0)
+    return fail("catalog is already attached");
+
+  if (run_sql(thd, myduck::lake_attach_sql(catalog, warehouse, uri, secret)))
+    return true;
+  if (run_sql(thd, "INSERT OR REPLACE INTO " + lake_registry() +
+                       " VALUES (" + literal(catalog) + ", " +
+                       literal(warehouse) + ", " + literal(uri) + ", " +
+                       (secret.empty() ? "NULL" : literal(secret)) + ")"))
+  {
+    /* Keep attached and registered catalogs identical. */
+    thd->clear_error();
+    run_sql(thd, "DETACH " +
+                     quote_duckdb_identifier(myduck::lake_alias(catalog)));
+    return fail("cannot record the catalog in the lake registry");
+  }
+  out.str= "OK";
+  return false;
+}
+
+/* duckdb_lake_detach(catalog) */
+bool fn_lake_detach(THD *thd, const Args &a, FnResult &out)
+{
+  if (lake_gate(thd) || lake_check_name("catalog name", a[0]))
+    return true;
+  std::string alias= quote_duckdb_identifier(myduck::lake_alias(a[0]));
+  /* DuckDB prints the alias unquoted in view definitions; the name is
+     [A-Za-z0-9_], so it is safe inside the pattern. */
+  std::string used_in_view=
+      "SELECT count(*) FROM duckdb_views() WHERE NOT internal AND "
+      "regexp_matches(sql, '(^|[^A-Za-z0-9_])" + myduck::lake_alias(a[0]) +
+      "[.\"]')";
+  duckdb::Value n;
+  if (run_sql(thd, "SELECT count(*) FROM " + lake_registry() +
+                       " WHERE name = " + literal(a[0]), &n))
+    return true;
+  if (n.IsNull() || n.GetValue<int64_t>() == 0)
+    return fail("no such catalog");
+  if (run_sql(thd, used_in_view, &n))
+    return true;
+  if (!n.IsNull() && n.GetValue<int64_t>() > 0)
+    return fail("lake tables still use the catalog; drop them first");
+  /* The row goes first: a catalog that is attached but unregistered can be
+     detached again, a registered one that is gone would fail at restart. */
+  if (run_sql(thd, "DETACH DATABASE IF EXISTS " + alias) ||
+      run_sql(thd, "DELETE FROM " + lake_registry() + " WHERE name = " +
+                       literal(a[0])))
+    return true;
+  out.str= "OK";
+  return false;
+}
+
 /* ----- generic Item / Create_func glue ----- */
 
 bool eval_args(Item **args, uint n, Args &vals)
@@ -774,3 +976,11 @@ DUCKDB_FN(Item_duckdb_int, duckdb_file_size, 0, 0, fn_file_size);
 DUCKDB_FN(Item_duckdb_str, duckdb_setting, 1, 1, fn_setting);
 DUCKDB_FN(Item_duckdb_str, duckdb_loaded_extensions, 0, 0,
           fn_loaded_extensions);
+DUCKDB_FN(Item_duckdb_str, duckdb_lake_secret_create, 4, 4,
+          fn_lake_secret_create);
+DUCKDB_FN(Item_duckdb_str, duckdb_lake_secret_create_token, 2, 2,
+          fn_lake_secret_create_token);
+DUCKDB_FN(Item_duckdb_str, duckdb_lake_secret_drop, 1, 1,
+          fn_lake_secret_drop);
+DUCKDB_FN(Item_duckdb_str, duckdb_lake_attach, 4, 4, fn_lake_attach);
+DUCKDB_FN(Item_duckdb_str, duckdb_lake_detach, 1, 1, fn_lake_detach);
