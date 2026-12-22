@@ -46,6 +46,7 @@
 #include "duckdb_context.h"
 #include "duckdb_query.h"
 #include "duckdb_config.h"
+#include "duckdb_foreign_key.h"
 #include "duckdb_types.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
@@ -790,10 +791,23 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
   */
   const myduck::BatchState cur_state= ctx->get_batch_state();
   bool in_fk= false;
-  if ((dml_in_batch || cur_state == myduck::BatchState::IN_INSERT_ONLY_BATCH ||
+  if ((dml_in_batch || myduck::CdcStage::Active() ||
+       cur_state == myduck::BatchState::IN_INSERT_ONLY_BATCH ||
        cur_state == myduck::BatchState::IN_MIX_BATCH) &&
       table_in_foreign_key(thd, table, &in_fk))
     return HA_DUCKDB_DML_ERROR;
+  if (in_fk && myduck::CdcStage::Active())
+  {
+    std::string error_msg= "staged apply cannot write this table; set "
+                           "duckdb_cdc_apply_pipeline=OFF and "
+                           "duckdb_cdc_inject_workers=1: " +
+                           std::string(table->s->db.str) + "." +
+                           table->s->table_name.str +
+                           " takes part in a FOREIGN KEY";
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error_msg.c_str(),
+             "DuckDB");
+    return HA_DUCKDB_DML_ERROR;
+  }
   if (in_fk)
   {
     std::string error_msg;
@@ -1715,28 +1729,6 @@ ha_rows ha_duckdb::records_in_range(uint, const key_range *, const key_range *,
 
 /* ----- DDL operations ----- */
 
-static std::string duckdb_string_literal(const char *str, size_t length)
-{
-  std::string out= "'";
-  for (size_t i= 0; i < length; i++)
-  {
-    if (str[i] == '\'')
-      out+= '\'';
-    out+= str[i];
-  }
-  return out + "'";
-}
-
-/*
-  SQL expression for lower(<str>). DuckDB keeps the case of names and compares
-  them case-insensitively, so lowering both sides with its lower() makes the
-  comparison independent of the case the user typed.
-*/
-static std::string duckdb_lower_literal(const std::string &str)
-{
-  return "lower(" + duckdb_string_literal(str.data(), str.size()) + ")";
-}
-
 /*
   Names of databases and tables compare as the server compares them: with
   lower_case_table_names=0 the case matters, so `parent` and `PARENT` are two
@@ -1856,14 +1848,8 @@ static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk)
   }
 
   std::vector<int64_t> counts(1);
-  if (duckdb_query_counts(
-          thd,
-          "SELECT count(*) FROM duckdb_constraints() WHERE "
-          "constraint_type='FOREIGN KEY' AND lower(schema_name)=" +
-              duckdb_lower_literal(db) + " AND (lower(table_name)=" +
-              duckdb_lower_literal(name) + " OR lower(referenced_table)=" +
-              duckdb_lower_literal(name) + ")",
-          &counts))
+  if (duckdb_query_counts(thd, duckdb_foreign_key_count_query(db, name),
+                          &counts))
     return true;
   *in_fk= counts[0] > 0;
   cache[key]= *in_fk;

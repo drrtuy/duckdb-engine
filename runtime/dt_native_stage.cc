@@ -3,6 +3,7 @@
 #include "dt_native_stage.h"
 #include "duckdb_context.h"
 #include "duckdb_manager.h"
+#include "duckdb_foreign_key.h"
 #include "duckdb_types.h"
 #include "dt_stage.h"
 #include "dt_stage_rows.h"
@@ -97,9 +98,22 @@ struct NativeBatch::Impl
 {
   std::map<std::pair<std::string, std::string>, NativeTableMeta> meta;
   std::map<uint64_t, std::shared_ptr<NativePlan>> plans;
+  std::map<std::pair<std::string, std::string>, bool> foreign_keys;
   std::shared_ptr<duckdb::Connection> connection;
   bool checksum = false;
   mutable std::shared_mutex mutex;
+
+  bool InForeignKey(const std::string &database, const std::string &table)
+  {
+    const auto key = std::make_pair(database, table);
+    auto found = foreign_keys.find(key);
+    if (found != foreign_keys.end()) return found->second;
+    auto counted = connection->Query(duckdb_foreign_key_count_query(database, table));
+    if (counted->HasError()) throw std::runtime_error("CDC native: foreign key lookup failed: " + counted->GetError());
+    auto chunk = counted->Fetch();
+    if (!chunk || chunk->size() != 1) throw std::runtime_error("CDC native: foreign key lookup returned no count");
+    return foreign_keys[key] = chunk->GetValue(0, 0).GetValue<int64_t>() > 0;
+  }
 
   std::shared_ptr<NativePlan> Build(const uint8_t *event, size_t end)
   {
@@ -128,6 +142,7 @@ struct NativeBatch::Impl
     auto shape = connection->Query("SELECT * FROM " + quote_duckdb_identifier(plan->database) + "." +
                                    quote_duckdb_identifier(plan->table) + " LIMIT 0");
     if (shape->HasError() || shape->GetTypes().size() != count) { plan->reason = "target table shape mismatch"; return plan; }
+    if (InForeignKey(plan->database, plan->table)) { plan->reason = "takes part in a FOREIGN KEY"; return plan; }
     plan->types = shape->GetTypes();
     for (uint64_t i = 0; i < count; ++i)
     {
@@ -226,6 +241,7 @@ void NativeBatch::Forget()
   std::unique_lock<std::shared_mutex> guard(impl_->mutex);
   impl_->meta.clear();
   impl_->plans.clear();
+  impl_->foreign_keys.clear();
 }
 
 static bool FullImage(const uint8_t *event, size_t size, unsigned type)
