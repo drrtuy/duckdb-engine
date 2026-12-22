@@ -60,11 +60,21 @@ compaction. The optional daemon is built and released from a separate repository
 
 The installed SDK contains `include/duckdb-engine/duckdb_plugin_api.h` and a
 relocatable `duckdb-engine` CMake package exporting `duckdb-engine::sdk`,
-`DUCKDB_ENGINE_PLUGIN_VERSION` and `DUCKDB_ENGINE_SERVER_VERSION`. The current
-release is `2.0.1-2`, with ABI 9 (`;duckdb-api=9`); both plugin descriptors remain
-STABLE. Consumers must match the full plugin release, server SDK and ABI, and
-validate metadata before reading the extended plugin `info` structure. The
-`duckdb_engine_api_v1` name is historical, not ABI version 1.
+`DUCKDB_ENGINE_PLUGIN_VERSION` and `DUCKDB_ENGINE_SERVER_VERSION`. This release is
+`2.0.1-3` with plugin API 10 (`;duckdb-api=10`), the first release with API 10: it
+appends `stage_report` to `duckdb_engine_api_v1`. The `2.0.1-2` build carried API 9
+and was not released. Both plugin descriptors remain STABLE. Consumers must match
+the full plugin release, server SDK and ABI, and validate metadata before reading
+the extended plugin `info` structure. The `duckdb_engine_api_v1` name is historical,
+not ABI version 1.
+
+Upgrade: the DT (data transfer) plugin `duckdb_cdc.so` passes its full release
+string (`2.0.1-3;duckdb-api=10`) to the engine in its own init. MariaDB initializes
+daemon plugins before storage engines, so a DT plugin built for API 9 fails there,
+logs "incompatible DUCKDB engine version, API tag or descriptor" and is not loaded;
+the engine starts normally without it. Install and upgrade the engine, its SDK and
+the DT plugin together, from the same release and for the same MariaDB server
+version.
 
 The SDK's `duckdb_apply_release_version(target)` packaging adapter is called after
 `MARIADB_ADD_PLUGIN` in the consumer's MariaDB SDK project. The consumer supplies
@@ -85,6 +95,120 @@ from the `duckdb_api_result` values used by catalog snapshots and compaction.
 `native_prepare` returns 1 for prepared input, 0 for fallback, and -1 for errors.
 Worker/merge state is thread-local; consumers must maintain ordered commits and
 stop all calls before engine teardown.
+
+### DT stage path
+
+The DT plugin does not write transferred rows into the target tables one statement
+at a time. It hands batches of source row events to the engine, which stages them
+and later merges them into the target tables in the same DuckDB transaction that
+records the new source position, so the data and the position commit together.
+
+```text
+plugin                              engine
+------                              ------
+row events of batch N
+  native_inject (worker threads) ─► staged rows per table, in memory
+                                    (fallback path: appender flushes into stage tables)
+stage_request_merge(first, last) ─► merge requested on the committer thread
+
+committer transaction
+  DELETE checkpoint row ──────────► flush_appenders() runs the merge first; per table:
+                                      DELETE target rows whose key was staged
+                                      INSERT the last image of each key,
+                                        unless that last change was a delete
+  INSERT new position
+  COMMIT ─────────────────────────► rows and position become visible together
+```
+
+Rows staged natively are usually merged with an in-memory winner selection; stage
+tables are merged in SQL (`QUALIFY ROW_NUMBER() ... = 1`). While staging, the native
+path folds a row into the row staged just before it when both have the same key
+(same table, worker and batch); the merge keeps the last image of each key anyway,
+so the result is the same with fewer staged rows.
+Both staged merges and ordinary batch DML compare text keys by bytes. Keys that
+MariaDB tells apart but a DuckDB collation does not (such as `n` and `ñ`) stay
+two rows when the target has no conflicting unique index. Cleanup pins the engine's
+`cdc_stage` attachment in the transaction that drops the staging tables. It refuses
+a different attachment with the same name.
+Code: `runtime/dt_native_stage.cc`, `CdcStage` in `runtime/delta_appender.cc`,
+`flush_appenders()` in `runtime/duckdb_context.h`.
+
+#### Stage report
+
+What: cumulative timers and counters of the stage path, kept by the engine: flush
+and merge time, merge CPU time, staged, deleted and inserted rows, per-phase merge
+timers and staging counters (`struct duckdb_dt_stage_report` in
+`duckdb_plugin_api.h`).
+
+Why: the merge runs inside the engine, in the committer's `DELETE` of its checkpoint
+row, and the fallback stage tables are written by engine appender flushes, so the
+plugin cannot time or count either itself.
+
+How: always on. The plugin calls `stage_report()` (plugin API 10, release 2.0.1-3
+and later) and publishes the fields as its own status variables, for example
+`Duckdb_cdc_merge_us`, `Duckdb_cdc_merge_cpu_us`, `Duckdb_cdc_flush_only_us` and
+`Duckdb_cdc_stage_rows`.
+
+Limits:
+- Each field is a separate relaxed atomic, so one read is not a snapshot of one
+  flush. `last_*`, `flush_keys` and `flush_stage_rows` describe the last flush only.
+- The thread CPU clock is read once before and once after each merge.
+- Row, key and target counters are added when a merge succeeds, so a failed merge
+  and its replay count once. A merge whose transaction fails to commit afterwards
+  is still counted. Timers and the staging counters (`stage_chunk_*`,
+  `stage_rows_folded`) include failed attempts.
+
+#### Table compaction (vacuum swap)
+
+What: DuckDB does not shrink a table's storage when rows are deleted (see
+[space-reclaim.md](space-reclaim.md)). On a target server with steady updates and
+deletes the dead rows pile up. The engine's checkpointer can copy one table into a
+fresh table (`<name>__cdc_compact`) and swap it in, in one transaction, so the copy
+holds only live rows.
+
+How: the variables belong to the DT plugin. With background checkpoints on
+(`duckdb_cdc_checkpoint_wal_bytes` above 0), `duckdb_cdc_vacuum_swap=ON` and
+`duckdb_cdc_vacuum_every=N` compact one table on every N-th background checkpoint,
+between apply batches. With `duckdb_cdc_vacuum_online=ON` a background thread copies
+the table from a snapshot (rate limit `duckdb_cdc_vacuum_copy_rows_per_sec`) and the
+applier only replays the keys changed since then before the swap.
+
+Choosing a table, per round:
+1. Skip a table whose stored rows (`duckdb_tables().estimated_size`, deleted rows
+   included) exceed `duckdb_cdc_vacuum_max_table_rows`; it is not scanned. Tables
+   with a leftover copy or a recent failed attempt are skipped too. Both modes skip
+   tables with separate indexes, including the unique expression index used for
+   collated primary keys. The CREATE TABLE statement alone cannot recreate them.
+2. Count live rows with `count(*)`; skip it if deleted rows are under
+   `duckdb_cdc_vacuum_min_dead_percent` of stored rows.
+3. Take the table with the highest dead share whose copy fits into
+   the free disk space; otherwise log a warning once per table and try the next.
+
+Limits:
+- The space for a copy is twice its bytes in blocks, plus its uncompressed bytes when
+  its rows go through the WAL: DuckDB logs a commit of fewer rows than a row group
+  (122,880) instead of writing blocks directly. For online copies that is the last
+  commit, charged at most the 128 MiB limit of one commit, or the whole copy when the
+  average row is so wide that the limit ends every commit early. Uneven row sizes can
+  still cause earlier splits that are not charged.
+- The bytes in blocks are at most the table's on-disk blocks plus the current WAL
+  file (rows not yet written to blocks were all logged to the WAL since the last
+  checkpoint; the WAL is shared by all tables). An offline copy that does not go
+  through the WAL and fits by that number is started without reading the table.
+  Otherwise the live rows are measured: the width of the fixed-size columns times the
+  live rows, plus the summed byte length of the text and binary columns. The share of
+  live rows is not used, because it says nothing about their size.
+- Measuring reads the text and binary columns once. A table that does not fit is
+  retried after a growing number of rounds.
+- These are estimates: compression of the copy is not predicted and the size of an
+  inline primary key index is not counted. If the disk
+  still fills up while the copy is written, the original table stays as it was: the
+  offline copy is rolled back, the online copy is dropped.
+- A table whose size cannot be read is logged once and skipped, not guessed. This
+  covers a WAL file whose size cannot be read (a missing file is an empty WAL).
+- A table above the row limit is never compacted, however many of its rows are dead.
+- Offline mode runs on the apply thread: data transfer stops while the tables are
+  counted and measured and the chosen one is copied.
 
 ---
 
@@ -599,7 +723,12 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is
-  reported by its own statement.
+  reported by its own statement. The staged DT apply refuses such a table,
+  child or parent, with native decode on or off: the worker would commit the
+  row apart from the position, and the merge deletes a changed row before it
+  inserts it again, which a referenced parent does not allow. The apply that
+  commits rows and position together accepts it
+  (`duckdb_cdc_apply_pipeline=OFF` and `duckdb_cdc_inject_workers=1`).
 - **Metadata.** `SHOW CREATE TABLE`, `information_schema` and `mysqldump`
   do not show FKs; `duckdb_constraints()` does.
 
@@ -634,6 +763,7 @@ storage/duckdb/
 ├── ha_duckdb.h/cc                — handler class, handlerton, DDL/DML entry points
 ├── ha_duckdb_pushdown.h/cc       — SELECT/unit eligibility, source extraction, AST streaming
 ├── duckdb_udf.cc                 — UDF plugin registration
+├── duckdb_plugin_api.h/cc        — C API for the DT plugin (plugin API 10)
 │
 ├── convertor/
 │   ├── ddl_convertor.h/cc        — CREATE/ALTER/DROP/RENAME SQL generation
@@ -653,7 +783,10 @@ storage/duckdb/
 │   ├── cross_engine_scan.h/cc    — _mdb_scan table function + replacement scan
 │   ├── fiber_context.h/c         — stackful coroutine (fiber) primitives
 │   ├── fiber_scan.h/cc           — fiber-based MariaDB scan for cross-engine queries
-│   └── delta_appender.h/cc       — batch DML via Appender API + temp tables
+│   ├── delta_appender.h/cc       — batch DML via Appender API + temp tables; DT stage merge
+│   ├── dt_native_stage.h/cc      — DT native decode of row events into staged rows
+│   ├── dt_checkpointer.h/cc      — DT background checkpoints and table compaction
+│   └── dt_copy_size.h/cc         — size of a table and of its live rows for compaction
 │
 ├── common/
 │   ├── duckdb_config.h/cc        — global sysvar definitions

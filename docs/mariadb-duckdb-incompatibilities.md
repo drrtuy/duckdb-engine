@@ -200,7 +200,7 @@ fix it or establish complete cross-engine variable compatibility.
 
 A factory refusal, including failure of variable-aware preparsing before admission, permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. After pushdown acceptance, runtime parse/bind/execute failures are reported without retrying either the old text executor or MariaDB execution. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
 
-Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora. See [mariadb-peg-dialect-migration-design.md](mariadb-peg-dialect-migration-design.md) for scope, parser-count evidence, measurements, and open release gates.
+Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora.
 
 ---
 
@@ -236,7 +236,7 @@ The resolution result, including failure to recover a name, is cached for the li
 
 MariaDB's `SYSTEM` conversions can still work correctly through libc even when the plugin cannot recover an IANA name, for example with a copied `/etc/localtime`. To retain date-dependent rules in DuckDB, provide a resolvable zone name through the server process's `TZ`, or configure `/etc/localtime` and `/etc/timezone` consistently with the actual system zone before starting the server. Changing the log level or suppressing this message in MTR does not change conversion semantics.
 
-Limits: the rewrite does not run when DuckDB's optimizer or its `extension` optimizer is disabled (`duckdb_disabled_optimizers`); DuckDB folds a cast of a pure constant such as `TIMESTAMP '...'::TIMESTAMPTZ` before the rewrite (MariaDB SQL cannot express that cast); casts inside lambda bodies and the column conversion of `ALTER TABLE ... MODIFY` from DATETIME to TIMESTAMP keep DuckDB's rules; zone data comes from DuckDB's ICU copy, which can differ from the server's time zone tables.
+Limits: the rewrite does not run when DuckDB's optimizer or its `extension` optimizer is disabled (`duckdb_disabled_optimizers`); DuckDB folds a cast of a pure constant such as `TIMESTAMP '...'::TIMESTAMPTZ` before the rewrite (MariaDB SQL cannot express that cast); casts inside lambda bodies and the column conversion of `ALTER TABLE ... MODIFY` from DATETIME to TIMESTAMP keep DuckDB's rules; zone data comes from DuckDB's ICU copy, which can differ from the server's time zone tables. `mariadb_to_timestamptz()` raises an error on an out-of-range value or an unknown zone and is registered as a function that can fail, so DuckDB's optimizer does not move it ahead of a condition that would have excluded the row.
 
 Rows written by the batch appender before this change hold wall-clock time instead of the instant, and read back shifted by the writer's offset.
 
