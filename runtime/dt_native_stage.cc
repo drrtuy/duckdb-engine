@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <set>
+#include <shared_mutex>
 #include <stdexcept>
 
 namespace myduck
@@ -95,6 +96,7 @@ struct NativeBatch::Impl
   std::map<uint64_t, std::shared_ptr<NativePlan>> plans;
   std::shared_ptr<duckdb::Connection> connection;
   bool checksum = false;
+  mutable std::shared_mutex mutex;
 
   std::shared_ptr<NativePlan> Build(const uint8_t *event, size_t end)
   {
@@ -207,15 +209,18 @@ NativeBatch::NativeBatch() : impl_(std::make_unique<Impl>()) {}
 NativeBatch::~NativeBatch() = default;
 bool NativeBatch::Known(const std::string &database, const std::string &table) const
 {
+  std::shared_lock<std::shared_mutex> guard(impl_->mutex);
   return impl_->meta.count({database, table}) != 0;
 }
 void NativeBatch::Describe(NativeTableMeta meta)
 {
   auto key = std::make_pair(meta.database, meta.table);
+  std::unique_lock<std::shared_mutex> guard(impl_->mutex);
   impl_->meta[std::move(key)] = std::move(meta);
 }
 void NativeBatch::Forget()
 {
+  std::unique_lock<std::shared_mutex> guard(impl_->mutex);
   impl_->meta.clear();
   impl_->plans.clear();
 }
@@ -249,6 +254,7 @@ bool NativeBatch::Prepare(const duckdb_cdc_effect *effects, size_t count, bool c
                           size_t flag_count, std::string &reason)
 {
   auto &s = *impl_;
+  std::unique_lock<std::shared_mutex> guard(s.mutex);
   s.checksum = checksum;
   if (s.plans.size() > 256) s.plans.clear();
   const size_t trailer = checksum ? 4 : 0;
@@ -482,6 +488,7 @@ void NativeBatch::Inject(const duckdb_cdc_effect *effects, size_t first, size_t 
                          unsigned worker, uint64_t base, uint64_t generation) const
 {
   const auto &s = *impl_;
+  std::shared_lock<std::shared_mutex> guard(s.mutex);
   const size_t trailer = s.checksum ? 4 : 0;
   std::map<std::pair<std::string, std::string>, Sink> tables;
   std::map<uint64_t, Sink *> sinks;
