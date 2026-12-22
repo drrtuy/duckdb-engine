@@ -49,4 +49,10 @@ IF(DUCKDB_UNIT_TESTS)
     CXX_STANDARD_REQUIRED ON)
   TARGET_INCLUDE_DIRECTORIES(fiber_context_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   TARGET_COMPILE_OPTIONS(fiber_context_test PRIVATE -Wno-frame-larger-than)
+  ADD_EXECUTABLE(dt_native_stage_test dt_native_stage_test.cc dt_native_stage.cc
+    ${DUCKDB_STATIC_EXTENSION_LOADER})
+  duckdb_setup_target(dt_native_stage_test)
+  TARGET_INCLUDE_DIRECTORIES(dt_native_stage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/quack_guard/include)
+  TARGET_LINK_LIBRARIES(dt_native_stage_test PRIVATE ${DUCKDB_LIBRARY} pthread dl)
 ENDIF()
