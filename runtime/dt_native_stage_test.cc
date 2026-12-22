@@ -422,12 +422,60 @@ void StageCatalogOwnership()
         "ownership does not carry over to another DuckDB instance");
 }
 
+void ForeignKeyTablesAreNotNative()
+{
+  duckdb::Connection connection(*database);
+  for (const char *statement : {"ATTACH ':memory:' AS unrelated",
+                                "CREATE SCHEMA unrelated.test",
+                                "CREATE TABLE unrelated.test.numbers (id INTEGER PRIMARY KEY)",
+                                "CREATE TABLE unrelated.test.refs (id INTEGER REFERENCES unrelated.test.numbers(id))",
+                                "CREATE TABLE test.parents (id INTEGER PRIMARY KEY, v INTEGER)",
+                                "CREATE TABLE test.children (id INTEGER, pid INTEGER REFERENCES test.parents(id))"})
+    Check(!connection.Query(statement)->HasError(), std::string("setup: ") + statement);
+  const std::vector<Column> columns{{false, true}, {false, false}};
+  const Table parents{201, "parents", columns}, children{202, "children", columns};
+  myduck::NativeBatch native;
+  for (const auto &table : {parents, children})
+    native.Describe({"test", table.name, {{"id", "", false, true}, {"v", "", false, false}}});
+  native.Describe({"test", "numbers", {{"id", "", false, true}, {"v", "utf8mb4", false, false}}});
+  const auto prepare= [&](const Table &table, const std::vector<Bytes> &events, std::string &reason) {
+    Batch batch;
+    batch.Add(table, events);
+    batch.Add(numbers, {Write(numbers, {{Int(1), Text("a")}})});
+    const char *statements[]= {batch.statements[0].data(), batch.statements[1].data()};
+    size_t lengths[]= {batch.statements[0].size(), batch.statements[1].size()};
+    duckdb_cdc_effect effect{statements, lengths, 2};
+    std::vector<unsigned char> flags(2);
+    native.Prepare(&effect, 1, false, flags.data(), flags.size(), reason);
+    return flags;
+  };
+  std::string reason;
+  Check(prepare(parents, {Update(parents, {{Int(1), Int(1)}, {Int(1), Int(2)}})}, reason) ==
+            std::vector<unsigned char>({0, 1}) && reason.find("FOREIGN KEY") != std::string::npos,
+        "a referenced parent is left to the handler, other tables stay native: " + reason);
+  reason.clear();
+  Check(prepare(children, {Write(children, {{Int(1), Int(1)}})}, reason) == std::vector<unsigned char>({0, 1}) &&
+            reason.find("FOREIGN KEY") != std::string::npos,
+        "a child is left to the handler: " + reason);
+  Check(!connection.Query("DROP TABLE test.children")->HasError(), "drop the child");
+  native.Forget();
+  for (const auto &table : {parents, numbers})
+    native.Describe({"test", table.name, {{"id", "", false, true}, {"v", table.columns[1].text ? "utf8mb4" : "", false, false}}});
+  reason.clear();
+  Check(prepare(parents, {Write(parents, {{Int(1), Int(1)}})}, reason) == std::vector<unsigned char>({1, 1}),
+        "the former parent is native again after the metadata is forgotten: " + reason);
+}
+
+extern "C" int32_t duckdb_register_static_extensions(void);
+
 int main()
 {
+  if (duckdb_register_static_extensions() != 0) return 1;
   database= std::make_unique<duckdb::DuckDB>(nullptr);
   {
     duckdb::Connection connection(*database);
-    for (const char *statement : {"CREATE SCHEMA test", "CREATE TABLE test.numbers (id INTEGER, v VARCHAR)",
+    for (const char *statement : {"SET autoload_known_extensions = true", "CREATE SCHEMA test",
+                                  "CREATE TABLE test.numbers (id INTEGER, v VARCHAR)",
                                   "CREATE TABLE test.words (k VARCHAR, v INTEGER)"})
     {
       auto result= connection.Query(statement);
@@ -452,6 +500,7 @@ int main()
   TextKeys(native);
   CountedPerTable(native);
   StageCatalogOwnership();
+  ForeignKeyTablesAreNotNative();
   if (failures)
   {
     std::printf("%d check(s) failed\n", failures);
