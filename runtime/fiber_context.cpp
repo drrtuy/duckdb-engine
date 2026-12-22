@@ -148,8 +148,8 @@ fiber_context_destroy(struct fiber_context *c)
 
 #ifdef FIBER_USE_X86_64_GCC_ASM
 
-int
-fiber_context_spawn(struct fiber_context *c, void (*f)(void *), void *d)
+static __attribute__((noinline)) int
+fiber_context_spawn_switch(struct fiber_context *c, void (*f)(void *), void *d)
 {
   int ret;
 
@@ -190,8 +190,8 @@ fiber_context_spawn(struct fiber_context *c, void (*f)(void *), void *d)
   return ret;
 }
 
-int
-fiber_context_continue(struct fiber_context *c)
+static __attribute__((noinline)) int
+fiber_context_continue_switch(struct fiber_context *c)
 {
   int ret;
 
@@ -318,8 +318,8 @@ fiber_context_destroy(struct fiber_context *c)
 
 #ifdef FIBER_USE_I386_GCC_ASM
 
-int
-fiber_context_spawn(struct fiber_context *c, void (*f)(void *), void *d)
+static __attribute__((noinline)) int
+fiber_context_spawn_switch(struct fiber_context *c, void (*f)(void *), void *d)
 {
   int ret;
 
@@ -362,8 +362,8 @@ fiber_context_spawn(struct fiber_context *c, void (*f)(void *), void *d)
   return ret;
 }
 
-int
-fiber_context_continue(struct fiber_context *c)
+static __attribute__((noinline)) int
+fiber_context_continue_switch(struct fiber_context *c)
 {
   int ret;
 
@@ -485,8 +485,8 @@ fiber_context_destroy(struct fiber_context *c)
 # define BTI_J_STR ".inst 0xd503249f"
 #endif
 
-int
-fiber_context_spawn(struct fiber_context *c, void (*f)(void *), void *d)
+static __attribute__((noinline)) int
+fiber_context_spawn_switch(struct fiber_context *c, void (*f)(void *), void *d)
 {
   register int ret asm("w0");
   register void (*f_reg)(void *) asm("x1") = f;
@@ -549,8 +549,8 @@ fiber_context_spawn(struct fiber_context *c, void (*f)(void *), void *d)
   return ret;
 }
 
-int
-fiber_context_continue(struct fiber_context *c)
+static __attribute__((noinline)) int
+fiber_context_continue_switch(struct fiber_context *c)
 {
   register int ret asm("w0");
   register const uint64_t *save asm("x19") = &c->save[0];
@@ -751,6 +751,33 @@ fiber_context_destroy(struct fiber_context *c)
 }
 
 #endif  /* FIBER_USE_AARCH64_GCC_ASM */
+
+
+#if defined(FIBER_USE_X86_64_GCC_ASM) || defined(FIBER_USE_I386_GCC_ASM) || \
+    defined(FIBER_USE_AARCH64_GCC_ASM)
+
+int
+fiber_context_spawn(struct fiber_context *c, void (*f)(void *), void *d)
+{
+  c->active= 1;
+  int ret= fiber_context_spawn_switch(c, f, d);
+  if (ret != 1)
+    c->active= 0;
+  return ret;
+}
+
+int
+fiber_context_continue(struct fiber_context *c)
+{
+  if (!c->active)
+    return 0;
+  int ret= fiber_context_continue_switch(c);
+  if (ret != 1)
+    c->active= 0;
+  return ret;
+}
+
+#endif
 
 
 #ifdef FIBER_USE_WIN32_FIBERS
