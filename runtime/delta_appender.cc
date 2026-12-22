@@ -36,6 +36,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <string_view>
 #include <vector>
@@ -340,8 +341,12 @@ bool DeltaAppender::Initialize(TABLE *table)
     {
       if (i)
         m_pk_list+= ", ";
-      m_pk_list+= quote_duckdb_identifier(key_part->field->field_name.str,
-                                          key_part->field->field_name.length);
+      const Field *field= key_part->field;
+      const auto name= quote_duckdb_identifier(field->field_name.str,
+                                               field->field_name.length);
+      const bool text= !m_stage && m_appender->GetActiveTypes().at(field->field_index).id() ==
+                                      duckdb::LogicalTypeId::VARCHAR;
+      m_pk_list+= text ? "encode(" + name + ")" : name;
       bitmap_set_bit(&m_pk_bitmap, key_part->field->field_index);
     }
 
@@ -939,7 +944,6 @@ void CdcStage::SetWorker(bool active, unsigned worker, uint64_t base,
 }
 
 bool CdcStage::Active() { return stage_active; }
-bool CdcStage::MergeRequested() { return stage_merge; }
 uint64_t CdcStage::NextRow() { return ++stage_row; }
 unsigned CdcStage::Worker() { return stage_worker; }
 uint64_t CdcStage::Generation() { return stage_generation; }
@@ -1018,6 +1022,11 @@ struct PhaseTimer
   }
 };
 
+static std::string ErrorKind(const char *phase, const duckdb::ErrorData &error)
+{
+  return std::string(phase) + ": " + duckdb::Exception::ExceptionTypeToString(error.Type()) + " error";
+}
+
 static bool MaterializeRows(duckdb::Connection &connection, const std::string &schema, const std::string &table,
                             StageRows &rows, std::string &name, std::string &error)
 {
@@ -1033,7 +1042,7 @@ static bool MaterializeRows(duckdb::Connection &connection, const std::string &s
                       quote_duckdb_identifier(table) + " LIMIT 0");
   if (created->HasError())
   {
-    error= created->GetError();
+    error= ErrorKind("create stage table", created->GetErrorObject());
     return true;
   }
   try
@@ -1046,7 +1055,7 @@ static bool MaterializeRows(duckdb::Connection &connection, const std::string &s
   }
   catch (const std::exception &e)
   {
-    error= e.what();
+    error= ErrorKind("materialize rows", duckdb::ErrorData(e));
     return true;
   }
   return false;
@@ -1148,7 +1157,7 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
   keys_create.Stop();
   if (created->HasError())
   {
-    error= "create keys: " + created->GetError();
+    error= ErrorKind("create keys", created->GetErrorObject());
     return true;
   }
   PhaseTimer keys_fill(dt_stage_counters.keys_fill_us);
@@ -1171,7 +1180,7 @@ static bool PrepareRows(duckdb::Connection &side, const std::string &schema, con
   }
   catch (const std::exception &e)
   {
-    error= std::string("keys: ") + e.what();
+    error= ErrorKind("fill keys", duckdb::ErrorData(e));
     return true;
   }
   keys_fill.Stop();
@@ -1211,13 +1220,13 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
     dropped_timer.Stop();
     if (removed->HasError())
     {
-      error= "delete: " + removed->GetError();
+      error= ErrorKind("delete", removed->GetErrorObject());
       return true;
     }
     AccountStatementRows(*removed, tally.rows_deleted, &tally.rows_deleted_unknown);
     if (dropped->HasError())
     {
-      error= "drop keys: " + dropped->GetError();
+      error= ErrorKind("drop keys", dropped->GetErrorObject());
       return true;
     }
     plan.keys_table.clear();
@@ -1251,7 +1260,7 @@ static bool ApplyRows(duckdb::Connection &connection, duckdb::Connection &side, 
   }
   catch (const std::exception &e)
   {
-    error= std::string("inserts: ") + e.what();
+    error= ErrorKind("inserts", duckdb::ErrorData(e));
     return true;
   }
   inserted_timer.Stop();
@@ -1266,11 +1275,34 @@ static void DropKeysTables(duckdb::Connection &side, const std::map<std::pair<st
       myduck::duckdb_query(side, "DROP TABLE IF EXISTS " + plan.second.keys_table);
 }
 
+static bool ByteKeyList(duckdb::Connection &connection, const std::string &target, const std::string &pk_list,
+                        std::string &keys, std::string &error)
+{
+  auto shape= myduck::duckdb_query(connection, "SELECT " + pk_list + " FROM " + target + " LIMIT 0");
+  if (shape->HasError())
+  {
+    error= ErrorKind("key types", shape->GetErrorObject());
+    return true;
+  }
+  keys.clear();
+  for (duckdb::idx_t column= 0; column < shape->ColumnCount(); ++column)
+  {
+    if (!keys.empty())
+      keys+= ", ";
+    const std::string quoted= quote_duckdb_identifier(shape->ColumnName(column).GetIdentifierName());
+    keys+= shape->GetTypes()[column].id() == duckdb::LogicalTypeId::VARCHAR ? "encode(" + quoted + ")" : quoted;
+  }
+  return false;
+}
+
 static bool ApplyMaterialized(duckdb::Connection &connection, const std::string &schema,
                               const std::string &table, const MergeTarget &target, MergeTally &tally,
                               std::string &error)
 {
   const std::string name= quote_duckdb_identifier(schema) + "." + quote_duckdb_identifier(table);
+  std::string key_list;
+  if (ByteKeyList(connection, name, target.pk_list, key_list, error))
+    return true;
   std::string keys, rows;
   for (const auto &stage : target.tables)
   {
@@ -1287,13 +1319,13 @@ static bool ApplyMaterialized(duckdb::Connection &connection, const std::string 
   }
   PhaseTimer deleted(dt_stage_counters.delete_us);
   auto removed= myduck::duckdb_query(
-      connection, "DELETE FROM " + name + " WHERE (" + target.pk_list +
-                      ") IN (SELECT " + target.pk_list + " FROM (" + keys +
-                      ") GROUP BY " + target.pk_list + ")");
+      connection, "DELETE FROM " + name + " WHERE (" + key_list +
+                      ") IN (SELECT " + key_list + " FROM (" + keys +
+                      ") GROUP BY " + key_list + ")");
   deleted.Stop();
   if (removed->HasError())
   {
-    error= removed->GetError();
+    error= ErrorKind("delete", removed->GetErrorObject());
     return true;
   }
   PhaseTimer inserted(dt_stage_counters.insert_us);
@@ -1301,13 +1333,13 @@ static bool ApplyMaterialized(duckdb::Connection &connection, const std::string 
       connection,
       "INSERT INTO " + name + " SELECT " + target.col_list + " FROM (" +
           rows + ") QUALIFY ROW_NUMBER() OVER (PARTITION BY " +
-          target.pk_list +
+          key_list +
           " ORDER BY \"#mdb_batch_no\" DESC, \"#mdb_row_no\" DESC) = 1 AND NOT "
           "\"#mdb_delete_flag\"");
   inserted.Stop();
   if (added->HasError())
   {
-    error= added->GetError();
+    error= ErrorKind("inserts", added->GetErrorObject());
     return true;
   }
   AccountStatementRows(*removed, tally.rows_deleted, &tally.rows_deleted_unknown);
