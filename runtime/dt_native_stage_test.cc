@@ -5,6 +5,7 @@
 #include "duckdb_manager.h"
 #include "dt_stage.h"
 #include "dt_stage_rows.h"
+#include "dt_stage_catalog.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -371,6 +372,56 @@ void CountedPerTable(myduck::NativeBatch &native)
 }
 }
 
+void StageCatalogOwnership()
+{
+  auto claim= [](duckdb::Connection &con, std::string &error) {
+    con.BeginTransaction();
+    bool failed= myduck::ClaimStageCatalog(con, error);
+    con.Commit();
+    return failed;
+  };
+  duckdb::Connection connection(*database);
+  for (const char *statement : {"ATTACH ':memory:' AS cdc_stage", "CREATE TABLE cdc_stage.main.existing (id INTEGER)",
+                                "INSERT INTO cdc_stage.main.existing VALUES (1)"})
+    Check(!connection.Query(statement)->HasError(), std::string("setup: ") + statement);
+  std::string error;
+  Check(claim(connection, error) && !error.empty(), "a foreign cdc_stage is refused");
+  auto kept= connection.Query("SELECT count(*) FROM cdc_stage.main.existing");
+  Check(!kept->HasError() && kept->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1,
+        "the table of a foreign cdc_stage is untouched");
+  Check(!connection.Query("DETACH cdc_stage")->HasError(), "detach the foreign cdc_stage");
+  error.clear();
+  Check(!claim(connection, error) && error.empty(), "a missing cdc_stage is created");
+  Check(!connection.Query("CREATE TABLE cdc_stage.main.existing (id INTEGER)")->HasError(),
+        "the claimed cdc_stage takes tables");
+  Check(!claim(connection, error) && error.empty(),
+        "the catalog created by the data transfer is claimed again");
+  connection.BeginTransaction();
+  Check(!myduck::ClaimStageCatalog(connection, error), "pin the catalog for cleanup");
+  duckdb::Connection replacement(*database);
+  for (const char *statement : {"DETACH cdc_stage", "ATTACH ':memory:' AS cdc_stage",
+                                "CREATE TABLE cdc_stage.main.existing (id INTEGER)",
+                                "INSERT INTO cdc_stage.main.existing VALUES (2)"})
+    Check(!replacement.Query(statement)->HasError(), std::string("replace: ") + statement);
+  Check(!connection.Query("DROP TABLE IF EXISTS cdc_stage.main.existing")->HasError(), "clean the pinned catalog");
+  connection.Commit();
+  error.clear();
+  Check(claim(connection, error) && !error.empty(),
+        "a database attached in place of the claimed one is refused");
+  kept= connection.Query("SELECT id FROM cdc_stage.main.existing");
+  Check(!kept->HasError() && kept->Fetch()->GetValue(0, 0).GetValue<int32_t>() == 2,
+        "the table of the replacing database is untouched");
+  Check(!connection.Query("DETACH cdc_stage")->HasError(), "detach the replacing cdc_stage");
+  error.clear();
+  Check(!claim(connection, error) && error.empty(), "cdc_stage is created again");
+
+  duckdb::DuckDB restarted(nullptr);
+  duckdb::Connection fresh(restarted);
+  Check(!fresh.Query("ATTACH ':memory:' AS cdc_stage")->HasError(), "attach a foreign cdc_stage to a new instance");
+  Check(claim(fresh, error) && !error.empty(),
+        "ownership does not carry over to another DuckDB instance");
+}
+
 int main()
 {
   database= std::make_unique<duckdb::DuckDB>(nullptr);
@@ -400,6 +451,7 @@ int main()
   FoldIntoFlushedChunk(native);
   TextKeys(native);
   CountedPerTable(native);
+  StageCatalogOwnership();
   if (failures)
   {
     std::printf("%d check(s) failed\n", failures);
