@@ -349,13 +349,18 @@ struct Sink
   std::shared_ptr<NativePlan> plan;
   std::shared_ptr<StageRows> out;
   std::unique_ptr<duckdb::DataChunk> chunk;
+  std::string key_buffer;
   duckdb::idx_t rows = 0, capacity = 0;
   uint64_t emitted = 0;
+  uint64_t folded = 0;
+  uint32_t last_chunk = 0;
+  uint32_t last_row = 0;
 
   void NewChunk()
   {
     if (capacity < STANDARD_VECTOR_SIZE) capacity = capacity ? capacity * 2 : 128;
     if (capacity > STANDARD_VECTOR_SIZE) capacity = STANDARD_VECTOR_SIZE;
+    dt_stage_counters.stage_chunk_allocs.fetch_add(1, std::memory_order_relaxed);
     chunk = std::make_unique<duckdb::DataChunk>();
     chunk->Initialize(duckdb::Allocator::DefaultAllocator(), plan->types, capacity);
   }
@@ -364,11 +369,13 @@ struct Sink
     if (!rows) return;
     chunk->SetChildCardinality(rows);
     out->chunks.push_back(std::move(chunk));
+    dt_stage_counters.stage_chunk_rows.fetch_add(rows, std::memory_order_relaxed);
     rows = 0;
   }
   void AddKey(const std::vector<Ref> &refs)
   {
-    std::string key;
+    std::string &key= key_buffer;
+    key.clear();
     const auto &slots = plan->slots;
     for (size_t c = 0; c < slots.size(); ++c)
     {
@@ -400,24 +407,42 @@ struct Sink
       key.append(reinterpret_cast<const char *>(&size), 4);
       key.append(reinterpret_cast<const char *>(ref.data), size);
     }
-    out->keys.push_back(std::move(key));
   }
   void Emit(const std::vector<Ref> &refs, bool marker, uint64_t row_no)
   {
-    const auto &slots = plan->slots;
-    if (!chunk) NewChunk();
-    const duckdb::idx_t r = rows;
     AddKey(refs);
+    if (emitted && out->keys.back() == key_buffer)
+    {
+      auto &target = last_chunk < out->chunks.size() ? *out->chunks[last_chunk] : *chunk;
+      WriteRow(target, last_row, refs, marker, row_no, true);
+      ++folded;
+      return;
+    }
+    if (!chunk) NewChunk();
+    last_chunk = static_cast<uint32_t>(out->chunks.size());
+    last_row = static_cast<uint32_t>(rows);
+    out->keys.push_back(std::move(key_buffer));
+    key_buffer.clear();
+    WriteRow(*chunk, rows, refs, marker, row_no, false);
+    ++emitted;
+    if (++rows == chunk->GetCapacity()) Flush();
+  }
+  void WriteRow(duckdb::DataChunk &target, duckdb::idx_t r, const std::vector<Ref> &refs,
+                bool marker, uint64_t row_no, bool overwrite)
+  {
+    const auto &slots = plan->slots;
     for (size_t c = 0; c < slots.size(); ++c)
     {
       const auto &slot = slots[c];
-      auto &vector = chunk->data[c];
+      auto &vector = target.data[c];
       const auto &ref = refs[c];
       if (ref.null || (marker && !slot.primary))
       {
         duckdb::FlatVector::SetNull(vector, r, true);
         continue;
       }
+      if (overwrite)
+        duckdb::FlatVector::SetNull(vector, r, false);
       switch (slot.kind)
       {
       case Kind::Integer:
@@ -451,11 +476,9 @@ struct Sink
       }
     }
     const size_t n = slots.size();
-    duckdb::FlatVector::GetDataMutable<bool>(chunk->data[n])[r] = marker;
-    duckdb::FlatVector::GetDataMutable<int64_t>(chunk->data[n + 1])[r] = int64_t(row_no);
-    duckdb::FlatVector::GetDataMutable<int64_t>(chunk->data[n + 2])[r] = 0;
-    ++emitted;
-    if (++rows == chunk->GetCapacity()) Flush();
+    duckdb::FlatVector::GetDataMutable<bool>(target.data[n])[r] = marker;
+    duckdb::FlatVector::GetDataMutable<int64_t>(target.data[n + 1])[r] = int64_t(row_no);
+    duckdb::FlatVector::GetDataMutable<int64_t>(target.data[n + 2])[r] = 0;
   }
 };
 
@@ -580,6 +603,8 @@ void NativeBatch::Inject(const duckdb_cdc_effect *effects, size_t first, size_t 
   {
     auto &sink = entry.second;
     sink.Flush();
+    if (sink.folded)
+      dt_stage_counters.stage_rows_folded.fetch_add(sink.folded, std::memory_order_relaxed);
     dt_stage_counters.StageRows(generation, sink.emitted);
     myduck::CdcStage::RegisterRows(generation, sink.plan->database, sink.plan->table, sink.plan->pk_list,
                                    sink.plan->col_list, sink.out);
