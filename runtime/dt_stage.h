@@ -20,6 +20,7 @@ public:
   static void SetWorker(bool active, unsigned worker, uint64_t base,
                         uint64_t generation);
   static bool Active();
+  static bool MergeRequested();
   static uint64_t NextRow();
   static unsigned Worker();
   static uint64_t Generation();

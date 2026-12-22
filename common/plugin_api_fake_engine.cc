@@ -21,8 +21,21 @@ int Snapshot(const char *, const char *, uint32_t, char *, size_t, size_t *)
 {
   return DUCKDB_API_ERROR;
 }
-duckdb_engine_api_v1 info = {MYSQL_HANDLERTON_INTERFACE_VERSION, 99,
-                            sizeof(duckdb_engine_api_v1), Ready, Snapshot};
+void StageReport(duckdb_dt_stage_report *report, size_t size)
+{
+  if (report)
+    memset(report, 0, size < sizeof(*report) ? size : sizeof(*report));
+}
+duckdb_engine_api_v1 info = [] {
+  duckdb_engine_api_v1 api{};
+  api.interface_version= MYSQL_HANDLERTON_INTERFACE_VERSION;
+  api.abi_version= 99;
+  api.struct_size= sizeof(duckdb_engine_api_v1);
+  api.is_ready= Ready;
+  api.catalog_snapshot= Snapshot;
+  api.stage_report= StageReport;
+  return api;
+}();
 const char *version = PLUGIN_VERSION DUCKDB_PLUGIN_API_TAG;
 #else
 st_mysql_storage_engine info = {MYSQL_HANDLERTON_INTERFACE_VERSION};

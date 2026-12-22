@@ -11,6 +11,7 @@ void Check(bool value)
 }
 int Ready() { return 1; }
 int Snapshot(const char *, const char *, uint32_t, char *, size_t, size_t *) { return DUCKDB_API_OK; }
+void StageReport(duckdb_dt_stage_report *report, size_t size) { memset(report, 0, size); }
 void Stop() {}
 }
 
@@ -41,6 +42,12 @@ int main()
   engine.catalog_snapshot = Snapshot;
   engine.struct_size += 16;
   Check(duckdb_engine_api_get(version, version, &engine, 17));
+  engine.stage_report= nullptr;
+  Check(duckdb_engine_api_get(version, version, &engine, 17) == &engine);
+  engine.stage_report= StageReport;
+  Check(duckdb_engine_api_get(version, version, &engine, 17) == &engine);
+  Check(!duckdb_engine_api_get(PLUGIN_VERSION ";duckdb-api=9", version, &engine, 17));
+  Check(!duckdb_engine_api_get(version, PLUGIN_VERSION ";duckdb-api=9", &engine, 17));
   legacy = 23;
   Check(!duckdb_cdc_api_get("2.0.1", version, &legacy, 23));
   Check(!duckdb_cdc_api_get(version, version, nullptr, 23));

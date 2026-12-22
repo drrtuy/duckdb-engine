@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <time.h>
 #include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
@@ -27,6 +28,9 @@
 #include <my_global.h>
 #include <my_bitmap.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <string>
@@ -36,6 +40,77 @@ struct TABLE;
 
 namespace myduck
 {
+
+struct DtStageCounters
+{
+  std::atomic<uint64_t> flush_only_us{0};
+  std::atomic<uint64_t> merge_us{0};
+  std::atomic<uint64_t> last_flush_only_us{0};
+  std::atomic<uint64_t> last_merge_us{0};
+  std::atomic<uint64_t> merge_cpu_us{0};
+  std::atomic<uint64_t> last_merge_cpu_us{0};
+  std::atomic<uint64_t> stage_rows{0};
+  std::atomic<uint64_t> rows_deleted{0};
+  std::atomic<uint64_t> rows_inserted{0};
+  std::atomic<uint64_t> rows_deleted_unknown{0};
+  std::atomic<uint64_t> flush_keys_total{0};
+  std::atomic<uint64_t> flush_keys{0};
+  std::atomic<uint64_t> merge_rows_targets{0};
+  std::atomic<uint64_t> merge_table_targets{0};
+  std::atomic<uint64_t> flush_stage_rows{0};
+  std::atomic<uint64_t> selection_us{0};
+  std::atomic<uint64_t> keys_create_us{0};
+  std::atomic<uint64_t> keys_drop_us{0};
+  std::atomic<uint64_t> keys_fill_us{0};
+  std::atomic<uint64_t> materialize_us{0};
+  std::atomic<uint64_t> retention_materialize_us{0};
+  std::atomic<uint64_t> delete_us{0};
+  std::atomic<uint64_t> insert_us{0};
+  std::atomic<uint64_t> stage_rows_in{0};
+  std::atomic<uint64_t> dedup_cross_hits{0};
+  std::atomic<uint64_t> stage_chunk_allocs{0};
+  std::atomic<uint64_t> stage_chunk_rows{0};
+  std::atomic<uint64_t> stage_rows_folded{0};
+  std::mutex stage_rows_mutex;
+  std::map<uint64_t, uint64_t> stage_rows_by_generation;
+
+  void StageRows(uint64_t generation, uint64_t rows)
+  {
+    if (!rows)
+      return;
+    std::lock_guard<std::mutex> guard(stage_rows_mutex);
+    stage_rows_by_generation[generation]+= rows;
+  }
+  uint64_t TakeStageRows(uint64_t first, uint64_t last)
+  {
+    uint64_t rows= 0;
+    std::lock_guard<std::mutex> guard(stage_rows_mutex);
+    for (auto found= stage_rows_by_generation.lower_bound(first);
+         found != stage_rows_by_generation.end() && found->first <= last;)
+    {
+      rows+= found->second;
+      found= stage_rows_by_generation.erase(found);
+    }
+    return rows;
+  }
+};
+
+inline DtStageCounters dt_stage_counters;
+
+inline bool ThreadCpuUs(uint64_t &us)
+{
+  struct timespec now;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0)
+    return false;
+  us= static_cast<uint64_t>(now.tv_sec) * 1000000u + static_cast<uint64_t>(now.tv_nsec) / 1000u;
+  return true;
+}
+
+inline uint64_t ElapsedUs(std::chrono::steady_clock::time_point since)
+{
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - since).count());
+}
 
 enum class BatchState
 {
@@ -239,13 +314,37 @@ public:
     {
       if (m_appenders && !m_appenders->is_empty())
       {
-        if (m_appenders->flush_all(false, error_msg))
+        const auto started= std::chrono::steady_clock::now();
+        const bool failed= m_appenders->flush_all(false, error_msg);
+        const uint64_t elapsed= ElapsedUs(started);
+        if (CdcStage::Active())
+        {
+          dt_stage_counters.flush_only_us.fetch_add(elapsed, std::memory_order_relaxed);
+          dt_stage_counters.last_flush_only_us.store(elapsed, std::memory_order_relaxed);
+        }
+        if (failed)
           return true;
       }
       uint64_t stage_first= 0, stage_last= 0;
-      if (CdcStage::TakeMerge(stage_first, stage_last) &&
-          CdcStage::Merge(*m_con, stage_first, stage_last, error_msg))
-        return true;
+      if (CdcStage::TakeMerge(stage_first, stage_last))
+      {
+        uint64_t cpu_before= 0;
+        const bool cpu_known= ThreadCpuUs(cpu_before);
+        const auto started= std::chrono::steady_clock::now();
+        const bool failed= CdcStage::Merge(*m_con, stage_first, stage_last, error_msg);
+        const uint64_t elapsed= ElapsedUs(started);
+        dt_stage_counters.merge_us.fetch_add(elapsed, std::memory_order_relaxed);
+        dt_stage_counters.last_merge_us.store(elapsed, std::memory_order_relaxed);
+        uint64_t cpu_after= 0;
+        if (cpu_known && ThreadCpuUs(cpu_after))
+        {
+          const uint64_t cpu_used= cpu_after > cpu_before ? cpu_after - cpu_before : 0;
+          dt_stage_counters.merge_cpu_us.fetch_add(cpu_used, std::memory_order_relaxed);
+          dt_stage_counters.last_merge_cpu_us.store(cpu_used, std::memory_order_relaxed);
+        }
+        if (failed)
+          return true;
+      }
       set_batch_state(BatchState::UNDEFINED);
       return false;
     }
