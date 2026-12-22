@@ -56,7 +56,7 @@ SELECT-dialect bitwise `^` is transformed by `finalize_xor()` in `runtime/mariad
 
 RPM builds (`-DRPM=1`, including `build.sh -p rpm`) do not install or package the MTR suite in this release, avoiding file conflicts with `MariaDB-test`. Non-RPM builds retain suite installation; testing current source tests on RPM systems requires explicitly providing that suite rather than assuming it came from the plugin package.
 
-`run_mtr.sh` tests the installed plugin, not automatically `build/ha_duckdb.so`; it copies source tests into the installed suite before each run and copies results back only with `-r`. After building/installing the matching plugin, run `./run_mtr.sh -a -j 4`. Local RelWithDebInfo verification on 2026-11-10 passed all 57 runs after updating expected type/error rendering for the DuckDB pin; 1 test requires a debug build and 24 remain disabled. This is not coverage of the disabled scenarios or a full release/security gate.
+`run_mtr.sh` tests the installed plugin, not automatically `build/ha_duckdb.so`; it copies source tests into the installed suite before each run and copies results back only with `-r`. After building/installing the matching plugin, run `./run_mtr.sh -a -j 4`. The last recorded run (RelWithDebInfo, 2026-11-10) passed 57 runs. The suite holds 116 `*.test` files (counted on 2026-12-21), 24 listed in `mysql-test/duckdb/disabled.def`; three enabled tests (`create_table_column_timestamp`, `create_table_constraint`, `cross_engine_scan_error`) need a debug build and are skipped otherwise. This is not coverage of the disabled scenarios or a full release/security gate.
 
 Local working-tree verification on 2026-12-19 used MariaDB 13.2.2 and Debug plugin/DuckDB builds at DuckDB pin `8d78114e90a5`: the repeated full MTR run passed 80 enabled runs with `--parallel=2 --check-testcases`, with three server-debug-only skips and existing disabled tests excluded. Later coercion guards passed a fresh targeted `user_variables` / `unix_timestamp_time_zone` run and `mariadb_dialect_test`. An earlier four-worker run failed the time-dependent `now_ok` comparison; reruns passed without changing its expectation, not with an established root-cause fix. This suite did not cover the cross-engine user-variable defect below; see `docs/architecture.md` for verification scope.
 
@@ -128,7 +128,7 @@ Phase 3 finalizes the matcher graph in `MariadbMatcherFactory` (`runtime/mariadb
 
 ### DuckDB source and patches
 
-DuckDB source is at `third_parties/duckdb/`, pinned to `8d78114e90a53823803660bf821f6073ac87da8c` (`v2.0.1`), built without local patches. New database files use the v2.0.0 storage format. HTTPFS uses DuckDB v2.0.1's pin `f71cfdb4bff85b9e15b1f3b842d9aa395aff0167`, which already includes the explicit-move compatibility fix; the old local HTTPFS patch is no longer applied. If FetchContent conflicts while carrying old applied patches across a pin update, preserve that checkout and configure the nested DuckDB build with a fresh `FETCHCONTENT_BASE_DIR` instead of resetting it. See `docs/mariadb-peg-dialect-migration-design.md` for implementation status, parser-only and limited end-to-end measurements, and the still-open corpus/concurrency/tail-latency/release-margin gates. The Quack extension (`third_parties/duckdb-quack/`, MDEV-41383) is built from a staged copy with `patches/duckdb-quack/*` applied; see `Quack.MD`. Statically linked extensions are listed in `cmake/duckdb_extensions.cmake` and in `_DUCKDB_LINKED_EXTENSIONS` in `cmake/duckdb.cmake`, which renders DuckDB's static extension loader template into `duckdb_static_extension_loader.c`; `DuckdbManager::Initialize()` calls `duckdb_register_static_extensions()` before opening the database. Other compatibility is handled at runtime via `duckdb_mysql_compat.cc`. The build produces a static library; `_GLIBCXX_DEBUG` is explicitly undefined in CMakeLists.txt to avoid ABI mismatch with MariaDB's debug build.
+DuckDB source is at `third_parties/duckdb/`, pinned to `8d78114e90a53823803660bf821f6073ac87da8c` (`v2.0.1`), built without local patches. New database files use the v2.0.0 storage format. HTTPFS uses DuckDB v2.0.1's pin `f71cfdb4bff85b9e15b1f3b842d9aa395aff0167`, which already includes the explicit-move compatibility fix; the old local HTTPFS patch is no longer applied. If FetchContent conflicts while carrying old applied patches across a pin update, preserve that checkout and configure the nested DuckDB build with a fresh `FETCHCONTENT_BASE_DIR` instead of resetting it. The PEG dialect migration's measurements and open release gates (corpus, concurrency, tail latency, release margin) are not written up in this repository. The Quack extension (`third_parties/duckdb-quack/`, MDEV-41383) is built from a staged copy with `patches/duckdb-quack/*` applied; see `Quack.MD`. Statically linked extensions are listed in `cmake/duckdb_extensions.cmake` and in `_DUCKDB_LINKED_EXTENSIONS` in `cmake/duckdb.cmake`, which renders DuckDB's static extension loader template into `duckdb_static_extension_loader.c`; `DuckdbManager::Initialize()` calls `duckdb_register_static_extensions()` before opening the database. Other compatibility is handled at runtime via `duckdb_mysql_compat.cc`. The build produces a static library; `_GLIBCXX_DEBUG` is explicitly undefined in CMakeLists.txt to avoid ABI mismatch with MariaDB's debug build.
 
 ### Configuration
 
@@ -142,12 +142,14 @@ separate repository. Do not merge its private ancestry into public engine refs.
 The local extracted repository is `/git/duckdb-cdc`; the integration archive is
 `/git/duckdb-engine-integration-private`. Neither is a build dependency.
 
-The release in `VERSIONS` is `2.0.1-2`; engine and daemon maturity remain STABLE.
+The release in `VERSIONS` is `2.0.1-3`, the first with plugin API 10 (the unreleased
+`2.0.1-2` build carried 9); engine and daemon maturity remain STABLE.
 MariaDB SDK passes its numeric plugin VERSION to CMake `project()`, so root CMake
 passes `2.0.1` there and `cmake/duckdb-release.cmake` restores the full release in
-plugin metadata and package versions (RPM release 2). DuckDB's upstream version
-remains v2.0.1. The C ABI is 9; require the exact engine/daemon release and server
-SDK match. Contract/ownership details are in `docs/architecture.md`.
+plugin metadata and package versions (RPM release 3). DuckDB's upstream version
+remains v2.0.1. Require the exact engine/daemon release and server SDK match.
+Contract/ownership details, the DT stage path, the stage report and table
+compaction are in `docs/architecture.md`.
 
 Configure normally, then stage only the SDK without a host install:
 `cmake --install build --prefix "$PWD/build/sdk" --component duckdb-sdk`.
@@ -163,8 +165,4 @@ suite expectations use the installed server's default utf8mb4 collation.
 MariaDB views are structurally refused by both pushdown factories and stay in
 MariaDB; `pushdown_paren` covers this without generating CTE text.
 
-On the local x86_64/GCC build, the additional `fiber_context_test` has a pre-existing
-failure at `runtime/fiber_context_test.cc:184` (`continue_after_done`, 50/51 checks).
-An independent compile of those files from original foundry `67bf88f31e8` reproduces
-it; the migration does not modify them. The ASM continuation path has no inactive
-context guard like the ucontext implementation. Do not report this unit as passing.
+`runtime/fiber_context_test.cc` is a standalone unit (no DuckDB) and runs in the `api-contract` CI job. Until `1c22818` its `continue_after_done` check failed on x86-64 GCC (50/51 checks): the ASM continuation path had no inactive-context guard like the ucontext implementation, so continuing a finished fiber jumped to a stale return address. That commit fixed the x86_64, i386 and aarch64 variants; the unit passes 51/51 on x86-64 (2026-12-21). It has not been run on i386 or aarch64 from this tree. `runtime/dt_native_stage_test.cc` and `runtime/dt_copy_size_test.cc` link the DuckDB library, so they are built and run by the `unit-tests` CI job (`-DDUCKDB_UNIT_TESTS=ON`, targets `dt_native_stage_test`, `dt_copy_size_test` and `fiber_context_test`).

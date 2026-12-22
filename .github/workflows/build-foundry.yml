@@ -29,8 +29,42 @@ jobs:
           "$RUNNER_TEMP/plugin_api_test"
           c++ -std=c++17 runtime/dt_stage_name_test.cc -o "$RUNNER_TEMP/dt_stage_name_test"
           "$RUNNER_TEMP/dt_stage_name_test"
+          c++ -std=c++17 -I runtime runtime/dt_checkpointer_test.cc -o "$RUNNER_TEMP/dt_checkpointer_test"
+          "$RUNNER_TEMP/dt_checkpointer_test"
+          c++ -std=c++17 -I runtime -Wno-frame-larger-than runtime/fiber_context_test.cc runtime/fiber_context.cpp -o "$RUNNER_TEMP/fiber_context_test"
+          "$RUNNER_TEMP/fiber_context_test"
           python3 -B common/plugin_release_test.py
           printf '#include "duckdb_plugin_api.h"\n' | cc -std=c11 -Wall -Werror -I . -x c -fsyntax-only -
+
+  unit-tests:
+    needs: api-contract
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+      - name: Install the MariaDB SDK
+        run: |
+          set -euo pipefail
+          sudo tee /etc/apt/sources.list.d/mariadb.sources >/dev/null <<'EOF'
+          Types: deb
+          URIs: https://mirror.mariadb.org/repo/13.2/ubuntu
+          Suites: noble
+          Components: main
+          Trusted: yes
+          EOF
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y -- libmariadb-dev libcrypt-dev libssl-dev cmake g++ make dpkg-dev lsb-release
+      - name: Build and run the DT stage and fiber tests
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DDEB=1 -DDUCKDB_UNIT_TESTS=ON
+          cmake --build build --target dt_native_stage_test dt_copy_size_test fiber_context_test --parallel "$(nproc)"
+          build/runtime/dt_native_stage_test
+          build/runtime/dt_copy_size_test
+          build/runtime/fiber_context_test
 
   build:
     needs: api-contract
