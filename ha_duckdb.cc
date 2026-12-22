@@ -39,6 +39,7 @@
 #include "sql_class.h"
 #include "sql_table.h"
 #include "sql_acl.h"
+#include "privilege.h"
 #include "sql_parse.h"
 
 #include "duckdb_manager.h"
@@ -48,6 +49,7 @@
 #include "duckdb_config.h"
 #include "duckdb_foreign_key.h"
 #include "duckdb_types.h"
+#include "duckdb_lake.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
 #include "dml_convertor.h"
@@ -548,6 +550,31 @@ static void duckdb_drop_database(handlerton *hton, char *path)
   DBUG_VOID_RETURN;
 }
 
+/* ----- Iceberg lake tables (common/duckdb_lake.h) ----- */
+
+my_bool duckdb_lake_enabled= FALSE;
+char *duckdb_lake_secret_directory= NULL;
+
+static ha_create_table_option duckdb_table_option_list[]= {
+    HA_TOPTION_STRING("LAKE_CATALOG", lake_catalog),
+    HA_TOPTION_STRING("LAKE_SCHEMA", lake_schema),
+    HA_TOPTION_STRING("LAKE_TABLE", lake_table), HA_TOPTION_END};
+
+static bool is_lake_share(const TABLE_SHARE *share)
+{
+  myduck::LakeTarget lake;
+  return myduck::lake_target(share, lake);
+}
+
+/* Raise the error for a write that lake tables do not support. */
+static int lake_unsupported(const char *what)
+{
+  std::string msg= std::string(what) +
+                   " is not supported on Iceberg lake tables (INSERT only)";
+  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, msg.c_str(), "DuckDB");
+  return HA_DUCKDB_DML_ERROR;
+}
+
 /* ----- Handlerton init ----- */
 
 static int duckdb_init_func(void *p)
@@ -576,6 +603,7 @@ static int duckdb_init_func(void *p)
 
   duckdb_hton->create_select= create_duckdb_select_handler;
   duckdb_hton->create_unit= create_duckdb_unit_handler;
+  duckdb_hton->table_options= duckdb_table_option_list;
 
   if (myduck::DuckdbManager::CreateInstance())
   {
@@ -871,6 +899,49 @@ static void build_duckdb_blob_map(Field **field_list, MY_BITMAP *map)
 
 /* ----- DML operations ----- */
 
+/* Rows or bytes after which a lake table's pending rows are written. */
+static const size_t LAKE_BATCH_ROWS= 5000;
+static const size_t LAKE_BATCH_BYTES= 8 << 20;
+
+int ha_duckdb::flush_lake_rows(THD *thd)
+{
+  if (m_lake_count == 0)
+    return 0;
+  std::string query= m_lake_prefix + m_lake_rows;
+  size_t rows= m_lake_count;
+  m_lake_rows.clear();
+  m_lake_count= 0;
+
+  auto *ctx= get_duckdb_context(thd);
+  auto result= myduck::duckdb_query(ctx->get_connection(), query);
+  if (result->HasError())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+             result->GetError().c_str(), "DuckDB");
+    return HA_DUCKDB_DML_ERROR;
+  }
+  srv_duckdb_status.duckdb_rows_insert+= rows;
+  return 0;
+}
+
+void ha_duckdb::start_bulk_insert(ha_rows, uint)
+{
+  m_lake_bulk= is_lake_share(table->s);
+  m_lake_rows.clear();
+  m_lake_count= 0;
+}
+
+int ha_duckdb::end_bulk_insert()
+{
+  int ret= 0;
+  if (m_lake_bulk)
+    ret= flush_lake_rows(ha_thd());
+  m_lake_bulk= false;
+  m_lake_rows.clear();
+  m_lake_count= 0;
+  return ret;
+}
+
 int ha_duckdb::write_row(const uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::write_row");
@@ -883,6 +954,40 @@ int ha_duckdb::write_row(const uchar *buf)
   ret= duckdb_register_trx(thd);
   if (ret)
   {
+    dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
+    DBUG_RETURN(ret);
+  }
+
+  /*
+    Lake tables insert straight into the Iceberg table, never through the
+    delta appender: DuckDB commits one Iceberg snapshot per transaction.
+  */
+  if (is_lake_share(table->s))
+  {
+    InsertConvertor lake_convertor(table, false);
+    if (m_lake_bulk)
+    {
+      /*
+        Multi-row INSERT, INSERT ... SELECT, LOAD DATA: one Iceberg data
+        file and snapshot per batch, not per row.
+      */
+      if (m_lake_count == 0)
+        m_lake_prefix= lake_convertor.batch_prefix();
+      else
+        m_lake_rows+= ", ";
+      m_lake_rows+= lake_convertor.batch_tuple();
+      m_lake_count++;
+      ret= 0;
+      if (m_lake_count >= LAKE_BATCH_ROWS ||
+          m_lake_rows.size() >= LAKE_BATCH_BYTES)
+        ret= flush_lake_rows(thd);
+    }
+    else
+    {
+      ret= execute_dml(thd, &lake_convertor);
+      if (ret == 0)
+        srv_duckdb_status.duckdb_rows_insert++;
+    }
     dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
     DBUG_RETURN(ret);
   }
@@ -1091,6 +1196,9 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   int ret= 0;
   THD *thd= ha_thd();
 
+  if (is_lake_share(table->s))
+    DBUG_RETURN(lake_unsupported("UPDATE"));
+
   /*
     The batch path writes the whole record[0] as the new row version, so
     a replicated UPDATE needs a complete after-image. Rows_log_event::
@@ -1155,6 +1263,9 @@ int ha_duckdb::delete_row(const uchar *)
   DBUG_ENTER("ha_duckdb::delete_row");
   int ret= 0;
   THD *thd= ha_thd();
+
+  if (is_lake_share(table->s))
+    DBUG_RETURN(lake_unsupported("DELETE"));
 
   ret= duckdb_register_trx(thd);
   if (ret)
@@ -1481,6 +1592,9 @@ int ha_duckdb::delete_all_rows()
   int ret= 0;
   THD *thd= ha_thd();
 
+  if (is_lake_share(table->s))
+    DBUG_RETURN(lake_unsupported("DELETE"));
+
   ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
@@ -1515,6 +1629,8 @@ const COND *ha_duckdb::cond_push(const COND *)
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
+  if (is_lake_share(table->s))
+    DBUG_RETURN(lake_unsupported("DELETE"));
   DBUG_RETURN(0);
 }
 
@@ -1590,6 +1706,8 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
                                        __attribute__((unused)))
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
+  if (is_lake_share(table->s))
+    DBUG_RETURN(lake_unsupported("UPDATE"));
   DBUG_RETURN(0);
 }
 
@@ -2228,6 +2346,50 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
   return false;
 }
 
+/*
+  CREATE TABLE ... LAKE_CATALOG=.. LAKE_SCHEMA=.. LAKE_TABLE=..: map an
+  existing Iceberg table.  The mapping is a DuckDB view over the table
+  attached for the catalog; nothing is created in the lake.  It exposes lake
+  data under a MariaDB name, so it needs the SUPER privilege like the
+  functions that register catalogs.
+*/
+static int create_lake_table(THD *thd, TABLE *form,
+                             const DatabaseTableNames &dt,
+                             const myduck::LakeTarget &lake)
+{
+  auto fail= [](const std::string &msg) {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_CREATE_ERROR, msg.c_str(),
+             "DuckDB");
+    return HA_DUCKDB_CREATE_ERROR;
+  };
+
+  if (!duckdb_lake_enabled)
+    return fail("lake tables need --duckdb-lake-enabled=ON");
+  if (check_global_access(thd, SUPER_ACL))
+    return HA_DUCKDB_CREATE_ERROR;
+  if (form->s->keys)
+    return fail("indexes are not supported on lake tables");
+
+  auto *ctx= get_duckdb_context(thd);
+  duckdb::Connection &con= ctx->get_connection();
+  if (!myduck::lake_catalog_registered(con, lake.catalog))
+    return fail("lake catalog '" + lake.catalog +
+                "' is not registered; see duckdb_lake_attach()");
+
+  std::string mismatch= myduck::lake_check_columns(con, form, lake);
+  if (!mismatch.empty())
+    return fail(mismatch);
+
+  auto res= myduck::duckdb_query(con,
+      myduck::lake_view_sql(form, dt.db_name, dt.table_name, lake));
+  if (res->HasError())
+  {
+    push_duckdb_query_error(res->GetError());
+    return HA_DUCKDB_CREATE_ERROR;
+  }
+  return 0;
+}
+
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
 {
@@ -2240,6 +2402,18 @@ int ha_duckdb::create(const char *name, TABLE *form,
 
   DatabaseTableNames dt(name);
   myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
+
+  std::string lake_error= myduck::lake_check_options(form->s);
+  if (!lake_error.empty())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_CREATE_ERROR,
+             lake_error.c_str(), "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+  }
+  myduck::LakeTarget lake;
+  if (myduck::lake_target(form->s, lake))
+    DBUG_RETURN(create_lake_table(thd, form, dt, lake));
+
   CreateTableConvertor convertor(thd, form, create_info, dt.db_name,
                                  dt.table_name);
 
@@ -2484,11 +2658,25 @@ int ha_duckdb::delete_table(const char *name)
     }
   }
 
+  auto *ctx= get_duckdb_context(thd);
+
+  /* A lake table is a view; dropping it never touches the Iceberg table. */
+  if (myduck::lake_view_exists(ctx->get_connection(), dt.db_name,
+                               dt.table_name))
+  {
+    auto view_result= myduck::duckdb_query(
+        ctx->get_connection(),
+        "DROP VIEW IF EXISTS " + quote_duckdb_identifier(dt.db_name) + "." +
+            quote_duckdb_identifier(dt.table_name));
+    if (view_result == nullptr || view_result->HasError())
+      DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+    DBUG_RETURN(0);
+  }
+
   std::string query= "DROP TABLE IF EXISTS " +
                      quote_duckdb_identifier(dt.db_name) + "." +
                      quote_duckdb_identifier(dt.table_name);
 
-  auto *ctx= get_duckdb_context(thd);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
   if (query_result == nullptr)
@@ -2626,6 +2814,27 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   myduck::CdcStage::RetainBreak(new_t.db_name, new_t.table_name);
   get_duckdb_context(thd)->fk_tables().clear();
 
+  {
+    auto *lctx= get_duckdb_context(thd);
+    if (myduck::lake_view_exists(lctx->get_connection(), old_t.db_name,
+                                 old_t.table_name))
+    {
+      if (old_t.db_name != new_t.db_name)
+      {
+        my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_RENAME_ERROR,
+                 "a lake table cannot be moved to another database",
+                 "DuckDB");
+        DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+      }
+      auto vres= myduck::duckdb_query(
+          lctx->get_connection(),
+          "ALTER VIEW " + quote_duckdb_identifier(old_t.db_name) + "." +
+              quote_duckdb_identifier(old_t.table_name) + " RENAME TO " +
+              quote_duckdb_identifier(new_t.table_name));
+      DBUG_RETURN(vres->HasError() ? HA_DUCKDB_RENAME_ERROR : 0);
+    }
+  }
+
   auto convertor= std::make_unique<RenameTableConvertor>(
       old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
 
@@ -2689,6 +2898,9 @@ int ha_duckdb::truncate()
 {
   DBUG_ENTER("ha_duckdb::truncate");
   THD *thd= ha_thd();
+
+  if (is_lake_share(table->s))
+    DBUG_RETURN(lake_unsupported("TRUNCATE"));
 
   int ret= duckdb_register_trx(thd);
   if (ret)
@@ -2763,6 +2975,15 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
                                             Alter_inplace_info *ha_alter_info)
 {
   DBUG_ENTER("ha_duckdb::check_if_supported_inplace_alter");
+
+  if (is_lake_share(table->s) || is_lake_share(altered_table->s))
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+             "ALTER TABLE is not supported on Iceberg lake tables; drop "
+             "and re-create the mapping instead",
+             "DuckDB");
+    DBUG_RETURN(HA_ALTER_ERROR);
+  }
 
   if (database_changed(table->s->db.str, altered_table->s->db.str))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
@@ -3013,6 +3234,21 @@ static MYSQL_SYSVAR_STR(remote_url_prefixes, duckdb_remote_url_prefixes,
                         "Comma-separated list of https://, http:// or s3:// "
                         "URL prefixes the duckdb_load_* functions may read "
                         "from. Empty (the default) disables remote reads",
+                        NULL, NULL, "");
+
+/* ---- Iceberg lake tables (MDEV-41384, common/duckdb_lake.h) ---- */
+
+static MYSQL_SYSVAR_BOOL(lake_enabled, duckdb_lake_enabled,
+                         PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+                         "Enable Iceberg lake tables and the duckdb_lake_* "
+                         "functions (needs a build with WITH_DUCKDB_LAKE)",
+                         NULL, NULL, FALSE);
+static MYSQL_SYSVAR_STR(lake_secret_directory, duckdb_lake_secret_directory,
+                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG |
+                            PLUGIN_VAR_MEMALLOC,
+                        "Directory (mode 0700) holding the persistent DuckDB "
+                        "secrets of lake catalogs. Empty: .duckdb_lake_secrets "
+                        "in the data directory",
                         NULL, NULL, "");
 
 /* ---- Quack (MDEV-41383, see Quack.MD) ---- */
@@ -3290,6 +3526,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(require_primary_key), MYSQL_SYSVAR(ignore_pk),
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
+    MYSQL_SYSVAR(lake_enabled), MYSQL_SYSVAR(lake_secret_directory),
     /* Session proxy */
     MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),
@@ -3357,7 +3594,17 @@ extern Plugin_function plugin_descriptor_function_quack_bridge_test;
   X(duckdb_setting, "DUCKDB_SETTING",                                         \
     "Return the value of a DuckDB setting")                                   \
   X(duckdb_loaded_extensions, "DUCKDB_LOADED_EXTENSIONS",                     \
-    "List the loaded DuckDB extensions")
+    "List the loaded DuckDB extensions")                                      \
+  X(duckdb_lake_secret_create, "DUCKDB_LAKE_SECRET_CREATE",                   \
+    "Store OAuth2 client credentials for an Iceberg catalog (SUPER)")         \
+  X(duckdb_lake_secret_create_token, "DUCKDB_LAKE_SECRET_CREATE_TOKEN",       \
+    "Store a bearer token for an Iceberg catalog (SUPER)")                    \
+  X(duckdb_lake_secret_drop, "DUCKDB_LAKE_SECRET_DROP",                       \
+    "Remove the stored credentials of an Iceberg catalog (SUPER)")            \
+  X(duckdb_lake_attach, "DUCKDB_LAKE_ATTACH",                                 \
+    "Register and attach an Iceberg REST catalog (SUPER)")                    \
+  X(duckdb_lake_detach, "DUCKDB_LAKE_DETACH",                                 \
+    "Detach and unregister an Iceberg REST catalog (SUPER)")
 
 #define DUCKDB_DECLARE_FN(SYM, NAME, DESC)                                    \
   extern Plugin_function plugin_descriptor_function_##SYM;

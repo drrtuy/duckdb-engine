@@ -55,6 +55,14 @@ public:
   {
   }
 
+  /*
+    One INSERT statement is "<prefix><tuple>[, <tuple>...]": the prefix
+    names the table and the written columns, a tuple holds the values of the
+    current row.  Used to send many rows in one statement.
+  */
+  std::string batch_prefix();
+  std::string batch_tuple();
+
 protected:
   void generate_prefix(String &query) override;
 

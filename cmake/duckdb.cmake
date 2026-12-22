@@ -68,6 +68,33 @@ IF(WITH_DUCKDB_HTTPFS)
   ENDIF()
 ENDIF()
 
+# Iceberg lake tables (MDEV-41384). Links DuckDB's avro and iceberg
+# extensions and their native dependencies (roaring, jansson, snappy, zlib,
+# lzma, bzip2, zstd). DUCKDB_LAKE_DEPS_PREFIX is an install prefix holding
+# them, for example vcpkg's installed/x64-linux; without it the system's are
+# used. The iceberg and avro sources are fetched when DuckDB is configured.
+OPTION(WITH_DUCKDB_LAKE "Link DuckDB's iceberg and avro extensions (Iceberg lake tables)" OFF)
+SET(DUCKDB_LAKE_DEPS_PREFIX "" CACHE PATH "Install prefix with the native dependencies of the iceberg extension")
+SET(_DUCKDB_LAKE_LIBS "")
+IF(WITH_DUCKDB_LAKE)
+  LIST(APPEND _DUCKDB_LINKED_EXTENSIONS avro iceberg)
+  ADD_COMPILE_DEFINITIONS(DUCKDB_WITH_LAKE)
+  FOREACH(_lib roaring jansson snappy lzma bz2 zstd z)
+    UNSET(_LAKE_LIB_${_lib} CACHE)
+    IF(DUCKDB_LAKE_DEPS_PREFIX)
+      FIND_LIBRARY(_LAKE_LIB_${_lib} NAMES ${_lib}
+        PATHS "${DUCKDB_LAKE_DEPS_PREFIX}/lib" NO_DEFAULT_PATH)
+    ELSE()
+      FIND_LIBRARY(_LAKE_LIB_${_lib} NAMES ${_lib})
+    ENDIF()
+    IF(NOT _LAKE_LIB_${_lib})
+      MESSAGE(FATAL_ERROR "WITH_DUCKDB_LAKE: lib${_lib} not found; set "
+              "-DDUCKDB_LAKE_DEPS_PREFIX=<prefix with lib/lib${_lib}.a>")
+    ENDIF()
+    LIST(APPEND _DUCKDB_LAKE_LIBS "${_LAKE_LIB_${_lib}}")
+  ENDFOREACH()
+ENDIF()
+
 SET(_DUCKDB_STATIC_LIBS
   "${_DUCKDB_BUILD_DIR}/src/main/http/libduckdb_httplib.a"
   "${_DUCKDB_BUILD_DIR}/src/main/extension/libduckdb_loadable_extensions.a"
@@ -81,6 +108,13 @@ SET(_DUCKDB_STATIC_LIBS
 IF(WITH_DUCKDB_HTTPFS)
   LIST(INSERT _DUCKDB_STATIC_LIBS 0
     "${_DUCKDB_BUILD_DIR}/extension/httpfs/libhttpfs_extension.a")
+ENDIF()
+IF(WITH_DUCKDB_LAKE)
+  LIST(INSERT _DUCKDB_STATIC_LIBS 0
+    "${_DUCKDB_BUILD_DIR}/extension/iceberg/libiceberg_extension.a"
+    "${_DUCKDB_BUILD_DIR}/extension/avro/libavro_extension.a"
+    "${_DUCKDB_BUILD_DIR}/extension/avro/third_party/avro-c/lang/c/src/libavro.a"
+    "${_DUCKDB_BUILD_DIR}/tools/cpp/libduckdb_cpp_api.a")
 ENDIF()
 
 MESSAGE(STATUS "=== Building DuckDB from submodule (${DUCKDB_SUBMODULE_DIR}) ===")
@@ -208,6 +242,13 @@ ELSE()
   SET(UB_SANITIZER FALSE)
 ENDIF()
 
+# avro-c is C99 code that GCC 15 (default -std=gnu23) rejects: a prototype
+# without parameters now means (void). Keep the C dialect of older compilers.
+SET(_DUCKDB_C_FLAGS "${CMAKE_C_FLAGS}")
+IF(WITH_DUCKDB_LAKE)
+  SET(_DUCKDB_C_FLAGS "${_DUCKDB_C_FLAGS} -std=gnu17")
+ENDIF()
+
 ExternalProject_Add(duckdb_build
   PREFIX          "${_DUCKDB_BUILD_DIR}"
   SOURCE_DIR      "${DUCKDB_SUBMODULE_DIR}"
@@ -231,7 +272,7 @@ ExternalProject_Add(duckdb_build
     "-DOPENSSL_SSL_LIBRARY=${OPENSSL_SSL_LIBRARY}"
     "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}"
     "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS} ${_DUCKDB_EXTRA_CXX_FLAGS}"
-    "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
+    "-DCMAKE_C_FLAGS=${_DUCKDB_C_FLAGS}"
     "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
     "-DCMAKE_MODULE_LINKER_FLAGS=${CMAKE_MODULE_LINKER_FLAGS}"
     "-DCMAKE_C_LINKER_LAUNCHER=${CMAKE_C_LINKER_LAUNCHER}"
@@ -240,6 +281,8 @@ ExternalProject_Add(duckdb_build
     -DENABLE_UBSAN=${UB_SANITIZER}
     -DOVERRIDE_GIT_DESCRIBE=${_DUCKDB_GIT_DESCRIBE}
     -DWITH_DUCKDB_HTTPFS=${WITH_DUCKDB_HTTPFS}
+    -DWITH_DUCKDB_LAKE=${WITH_DUCKDB_LAKE}
+    "-DCMAKE_PREFIX_PATH=${DUCKDB_LAKE_DEPS_PREFIX}"
   INSTALL_COMMAND  ""
   BUILD_BYPRODUCTS ${_DUCKDB_STATIC_LIBS}
   USES_TERMINAL_BUILD ON
@@ -249,7 +292,7 @@ ExternalProject_Add(duckdb_build
 # (submodule + patches) change.
 FILE(GLOB_RECURSE _QUACK_STAGED_FILES "${QUACK_SOURCE_DIR}/*")
 ExternalProject_Add_StepDependencies(duckdb_build build ${_QUACK_STAGED_FILES})
-IF(WITH_DUCKDB_HTTPFS)
+IF(WITH_DUCKDB_HTTPFS OR WITH_DUCKDB_LAKE)
   ExternalProject_Add_StepDependencies(duckdb_build configure
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/duckdb_extensions.cmake")
 ENDIF()
@@ -260,6 +303,9 @@ ADD_LIBRARY(libduckdb INTERFACE)
 TARGET_LINK_LIBRARIES(libduckdb INTERFACE -Wl,--start-group ${_DUCKDB_STATIC_LIBS} -Wl,--end-group)
 IF(WITH_DUCKDB_HTTPFS)
   TARGET_LINK_LIBRARIES(libduckdb INTERFACE CURL::libcurl)
+ENDIF()
+IF(WITH_DUCKDB_LAKE)
+  TARGET_LINK_LIBRARIES(libduckdb INTERFACE ${_DUCKDB_LAKE_LIBS})
 ENDIF()
 # OpenSSL after the archives: libquack_extension.a (and httpfs) use it.
 TARGET_LINK_LIBRARIES(libduckdb INTERFACE OpenSSL::SSL OpenSSL::Crypto)

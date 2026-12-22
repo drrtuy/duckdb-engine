@@ -77,9 +77,10 @@ SELECT * FROM peg_dest ORDER BY v;
 v
 2
 3
+# DuckDB's type suggestion depends on the linked extensions (lake build)
 SELECT CONVERT(v, UNSIGNED) FROM peg_t;
 ERROR HY000: Got error 122 'Catalog Error: Type with name UNSIGNED does not exist!
-Did you mean "PARQUET_VARIANT"?
+Did you mean "SUGGESTION"?
 
 LINE 1: SELECT CONVERT(v, UNSIGNED) FROM peg_t
                           ^^^^^^^^' from DuckDB
