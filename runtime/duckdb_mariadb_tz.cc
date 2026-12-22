@@ -469,6 +469,8 @@ static duckdb::ScalarFunctionSet to_timestamptz_functions(bool try_cast)
       try_cast ? to_timestamptz_varchar_func<true>
                : to_timestamptz_varchar_func<false>,
       session_zone_bind));
+  if (!try_cast)
+    set.SetFallible();
   return set;
 }
 
