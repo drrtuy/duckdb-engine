@@ -5,8 +5,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define DUCKDB_PLUGIN_API_VERSION 9U
-#define DUCKDB_PLUGIN_API_TAG ";duckdb-api=9"
+#define DUCKDB_PLUGIN_API_VERSION 10U
+#define DUCKDB_PLUGIN_API_TAG ";duckdb-api=10"
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,6 +59,38 @@ struct duckdb_native_column
   int primary;
 };
 
+struct duckdb_dt_stage_report
+{
+  uint64_t flush_only_us;
+  uint64_t merge_us;
+  uint64_t last_flush_only_us;
+  uint64_t last_merge_us;
+  uint64_t stage_rows;
+  uint64_t rows_deleted;
+  uint64_t rows_inserted;
+  uint64_t rows_deleted_unknown;
+  uint64_t flush_keys;
+  uint64_t flush_keys_total;
+  uint64_t flush_stage_rows;
+  uint64_t merge_rows_targets;
+  uint64_t merge_table_targets;
+  uint64_t merge_cpu_us;
+  uint64_t last_merge_cpu_us;
+  uint64_t selection_us;
+  uint64_t keys_create_us;
+  uint64_t keys_drop_us;
+  uint64_t keys_fill_us;
+  uint64_t materialize_us;
+  uint64_t retention_materialize_us;
+  uint64_t delete_us;
+  uint64_t insert_us;
+  uint64_t stage_rows_in;
+  uint64_t dedup_cross_hits;
+  uint64_t stage_chunk_allocs;
+  uint64_t stage_chunk_rows;
+  uint64_t stage_rows_folded;
+};
+
 struct duckdb_engine_api_v1
 {
   int interface_version;
@@ -89,6 +121,7 @@ struct duckdb_engine_api_v1
   void *(*checkpointer_start_online)(uint64_t, duckdb_checkpoint_report_fn, uint32_t,
                                      duckdb_checkpoint_report_fn, const char *, uint32_t, uint64_t,
                                      uint64_t, duckdb_compaction_report_fn, uint64_t, void *);
+  void (*stage_report)(struct duckdb_dt_stage_report *, size_t);
 };
 
 struct duckdb_cdc_api_v1
