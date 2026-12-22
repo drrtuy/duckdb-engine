@@ -838,7 +838,7 @@ void RetainStageKeys(const std::pair<std::string, std::string> &target,
     for (const auto &stage : stages)
     {
       auto added= myduck::duckdb_query(
-          *connection, "INSERT INTO " + keys + " SELECT DISTINCT " + pk_list +
+          *connection, "INSERT INTO " + keys + " (" + pk_list + ") SELECT DISTINCT " + pk_list +
                            " FROM cdc_stage.main." + quote_duckdb_identifier(stage));
       if (added->HasError())
       {
