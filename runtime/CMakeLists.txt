@@ -10,6 +10,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_context.cc
   dt_checkpointer.cc
   dt_native_stage.cc
+  dt_stage_catalog.cc
   delta_appender.cc
   cross_engine_scan.cc
   duckdb_mysql_compat.cc
@@ -49,7 +50,7 @@ IF(DUCKDB_UNIT_TESTS)
     CXX_STANDARD_REQUIRED ON)
   TARGET_INCLUDE_DIRECTORIES(fiber_context_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   TARGET_COMPILE_OPTIONS(fiber_context_test PRIVATE -Wno-frame-larger-than)
-  ADD_EXECUTABLE(dt_native_stage_test dt_native_stage_test.cc dt_native_stage.cc
+  ADD_EXECUTABLE(dt_native_stage_test dt_native_stage_test.cc dt_native_stage.cc dt_stage_catalog.cc
     ${DUCKDB_STATIC_EXTENSION_LOADER})
   duckdb_setup_target(dt_native_stage_test)
   TARGET_INCLUDE_DIRECTORIES(dt_native_stage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}

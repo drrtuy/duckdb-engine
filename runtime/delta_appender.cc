@@ -28,6 +28,7 @@
 #include "duckdb_context.h"
 #include "dt_stage.h"
 #include "dt_stage_rows.h"
+#include "dt_stage_catalog.h"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -888,21 +889,42 @@ void RetainStageKeys(const std::pair<std::string, std::string> &target,
 }
 
 bool DropStageTables(duckdb::Connection &connection,
-                     const std::vector<std::string> &names, std::string &error)
+                     std::vector<std::string> names, std::string &error, bool all= false)
 {
-  bool failed= false;
+  auto begun= connection.Query("BEGIN TRANSACTION");
+  if (begun->HasError())
+  {
+    error= begun->GetError();
+    return true;
+  }
+  if (ClaimStageCatalog(connection, error))
+    return true;
+  if (all)
+  {
+    auto listed= connection.Query("SELECT table_name FROM duckdb_tables() WHERE "
+                                  "database_name='cdc_stage' AND schema_name='main'");
+    if (listed->HasError())
+    {
+      error= listed->GetError();
+      return true;
+    }
+    while (auto chunk= listed->Fetch())
+      for (size_t row= 0; row < chunk->size(); ++row)
+        names.push_back(chunk->GetValue(0, row).ToString());
+  }
   for (const auto &name : names)
   {
-    auto dropped= myduck::duckdb_query(
-        connection,
-        "DROP TABLE IF EXISTS cdc_stage.main." + quote_duckdb_identifier(name));
-    if (dropped->HasError() && !failed)
+    auto dropped= connection.Query("DROP TABLE IF EXISTS cdc_stage.main." + quote_duckdb_identifier(name));
+    if (dropped->HasError())
     {
       error= dropped->GetError();
-      failed= true;
+      return true;
     }
   }
-  return failed;
+  auto committed= connection.Query("COMMIT");
+  if (committed->HasError())
+    error= committed->GetError();
+  return committed->HasError();
 }
 }
 
@@ -1481,7 +1503,7 @@ bool CdcStage::Clear(uint64_t first, uint64_t last, std::string &error)
     error= "DuckDB connection unavailable";
     return true;
   }
-  return DropStageTables(*connection, names, error);
+  return DropStageTables(*connection, std::move(names), error);
 }
 
 bool CdcStage::ClearAll(std::string &error)
@@ -1502,26 +1524,7 @@ bool CdcStage::ClearAll(std::string &error)
     error= "DuckDB connection unavailable";
     return true;
   }
-  auto attached= myduck::duckdb_query(
-      *connection, "ATTACH IF NOT EXISTS ':memory:' AS cdc_stage");
-  if (attached->HasError())
-  {
-    error= attached->GetError();
-    return true;
-  }
-  auto listed= myduck::duckdb_query(
-      *connection, "SELECT table_name FROM duckdb_tables() WHERE "
-                   "database_name='cdc_stage'");
-  if (listed->HasError())
-  {
-    error= listed->GetError();
-    return true;
-  }
-  std::vector<std::string> names;
-  while (auto chunk= listed->Fetch())
-    for (size_t row= 0; row < chunk->size(); ++row)
-      names.push_back(chunk->GetValue(0, row).ToString());
-  return DropStageTables(*connection, names, error);
+  return DropStageTables(*connection, {}, error, true);
 }
 
 void CdcStage::RetainBegin(const std::string &schema, const std::string &table,
@@ -1618,7 +1621,7 @@ void CdcStage::RetainEnd()
     if (!connection)
       return;
     std::string ignored;
-    DropStageTables(*connection, names, ignored);
+    DropStageTables(*connection, std::move(names), ignored);
   }
   catch (...)
   {
