@@ -9,6 +9,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   mariadb_dialect_select.cc
   duckdb_context.cc
   dt_checkpointer.cc
+  dt_copy_size.cc
   dt_native_stage.cc
   dt_stage_catalog.cc
   delta_appender.cc
@@ -40,6 +41,11 @@ TARGET_LINK_LIBRARIES(mariadb_dialect_test PRIVATE duckdb_runtime ${DUCKDB_LIBRA
   -Wl,--wrap=_ZN6duckdb21PEGTransformerFactory26TransformTopLevelStatementERNS_13TokenIteratorERNS_13ParserOptionsERKNS_15CompiledGrammarE)
 
 IF(DUCKDB_UNIT_TESTS)
+  ADD_EXECUTABLE(dt_checkpointer_test dt_checkpointer_test.cc)
+  SET_TARGET_PROPERTIES(dt_checkpointer_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
+  TARGET_INCLUDE_DIRECTORIES(dt_checkpointer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   ADD_EXECUTABLE(dt_stage_name_test dt_stage_name_test.cc)
   SET_TARGET_PROPERTIES(dt_stage_name_test PROPERTIES
     CXX_STANDARD 17
@@ -56,4 +62,9 @@ IF(DUCKDB_UNIT_TESTS)
   TARGET_INCLUDE_DIRECTORIES(dt_native_stage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/quack_guard/include)
   TARGET_LINK_LIBRARIES(dt_native_stage_test PRIVATE ${DUCKDB_LIBRARY} pthread dl)
+  ADD_EXECUTABLE(dt_copy_size_test dt_copy_size_test.cc dt_copy_size.cc
+    ${DUCKDB_STATIC_EXTENSION_LOADER})
+  duckdb_setup_target(dt_copy_size_test)
+  TARGET_INCLUDE_DIRECTORIES(dt_copy_size_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  TARGET_LINK_LIBRARIES(dt_copy_size_test PRIVATE ${DUCKDB_LIBRARY} pthread dl)
 ENDIF()

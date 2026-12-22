@@ -1,8 +1,13 @@
 #pragma once
 
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -11,7 +16,6 @@
 #include <string>
 #include <thread>
 #include <utility>
-#include <vector>
 
 namespace duckdb
 {
@@ -55,6 +59,44 @@ struct OnlineCompaction
   std::function<void(const CompactionReport &)> report;
 };
 
+inline bool VacuumWalBytes(const std::string &path, uint64_t &bytes, std::string &error)
+{
+  struct stat st;
+  bytes = 0;
+  if (stat(path.c_str(), &st) == 0)
+  {
+    bytes = uint64_t(st.st_size);
+    return true;
+  }
+  if (errno == ENOENT)
+    return true;
+  error = "cannot read the size of " + path + ": " + std::strerror(errno);
+  return false;
+}
+
+inline bool VacuumCountable(uint64_t stored_rows, uint64_t max_table_rows)
+{
+  return stored_rows && (!max_table_rows || stored_rows <= max_table_rows);
+}
+
+inline bool VacuumDeadEnough(uint64_t stored_rows, uint64_t live_rows, uint32_t min_dead_percent)
+{
+  return live_rows < stored_rows && (stored_rows - live_rows) * 100 >= uint64_t(min_dead_percent) * stored_rows;
+}
+
+inline uint64_t VacuumCopySpace(uint64_t block_bytes, uint64_t logged_bytes)
+{
+  if (block_bytes > (UINT64_MAX - logged_bytes) / 2) return UINT64_MAX;
+  return 2 * block_bytes + logged_bytes;
+}
+
+inline uint64_t VacuumOnlineCopyLogBytes(uint64_t live_rows, uint64_t live_bytes, uint64_t commit_rows,
+                                         uint64_t commit_bytes)
+{
+  if (live_bytes / live_rows >= commit_bytes / commit_rows) return live_bytes;
+  return live_rows % commit_rows ? std::min(live_bytes, commit_bytes) : 0;
+}
+
 class Checkpointer
 {
 public:
@@ -96,13 +138,15 @@ private:
   uint64_t swap_rounds_ = 0;
   bool free_warned_ = false;
   std::set<std::string> space_warned_;
+  std::map<std::string, std::string> size_warned_;
   std::map<std::string, std::pair<uint32_t, uint64_t>> swap_failures_;
   void SwapNextTable(CheckpointResult &result);
   bool PickTable(std::string &name, std::string &body, uint64_t &oid, std::string &sql_text,
                  std::string &error);
   uint64_t FreeBytes();
   void NoteSwapFailure(const std::string &table);
-  bool TableBytes(const std::string &table, uint64_t stored, uint64_t &bytes, std::string &error);
+  bool CopyFits(const std::string &table, uint64_t live, uint64_t free_bytes, uint64_t &needed, bool &measured,
+                std::string &error);
   std::thread thread_;
 
   enum class Phase { None = 0, WantSnapshot = 1, Copying = 2, Ready = 3, Swapping = 4, CatchingUp = 5 };

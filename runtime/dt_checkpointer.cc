@@ -1,6 +1,7 @@
 #include <my_global.h>
 #include "log.h"
 #include "dt_checkpointer.h"
+#include "dt_copy_size.h"
 #include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb/main/appender.hpp"
@@ -443,6 +444,18 @@ static std::string QuoteText(const std::string &text)
 
 uint64_t Checkpointer::FreeBytes()
 {
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  if (const char *path = std::getenv("DUCKDB_CDC_TEST_FREE_BYTES"))
+  {
+    unsigned long long bytes = 0;
+    if (FILE *file = std::fopen(path, "r"))
+    {
+      if (std::fscanf(file, "%llu", &bytes) != 1) bytes = 0;
+      std::fclose(file);
+    }
+    return bytes;
+  }
+#endif
   const auto slash = wal_path_.rfind('/');
   const std::string directory = slash == std::string::npos ? "." : slash ? wal_path_.substr(0, slash) : "/";
   struct statvfs st;
@@ -465,42 +478,69 @@ void Checkpointer::NoteSwapFailure(const std::string &table)
   failed.second = swap_rounds_ + (uint64_t(1) << failed.first);
 }
 
-bool Checkpointer::TableBytes(const std::string &table, uint64_t stored, uint64_t &bytes, std::string &error)
+static constexpr uint64_t copy_chunk_rows = 245760;
+static constexpr uint64_t copy_commit_rows = DEFAULT_ROW_GROUP_SIZE;
+static uint64_t CopyCommitBytes()
 {
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  if (const char *value = std::getenv("DUCKDB_CDC_TEST_COPY_COMMIT_BYTES"))
+    return std::strtoull(value, nullptr, 10);
+#endif
+  return uint64_t(128) << 20;
+}
+
+bool Checkpointer::CopyFits(const std::string &table, uint64_t live, uint64_t free_bytes, uint64_t &needed,
+                            bool &measured, std::string &error)
+{
+  needed = 0;
+  measured = false;
+  if (!live) return free_bytes != 0;
   auto connection = DuckdbManager::CreateConnection();
   if (!connection)
   {
     error = table + ": DuckDB connection unavailable";
     return false;
   }
-  const std::string info = "pragma_storage_info(" + QuoteText(QuoteName(swap_schema_) + "." + QuoteName(table)) + ")";
-  auto sized = connection->Query(
-      "SELECT (SELECT count(DISTINCT b) FROM (SELECT block_id AS b FROM " + info +
-      " WHERE persistent AND block_id >= 0 UNION ALL SELECT unnest(additional_block_ids) FROM " + info +
-      " WHERE persistent)), (SELECT sum(\"count\") FROM " + info +
-      " WHERE persistent AND column_id = 0 AND segment_type <> 'VALIDITY'), "
-      "(SELECT block_size FROM pragma_database_size() WHERE database_name = current_database())");
-  if (sized->HasError())
+  const std::string name = QuoteName(swap_schema_) + "." + QuoteName(table);
+  uint64_t persisted_bytes = 0, wal_bytes = 0;
+  if (!PersistedTableBytes(*connection, name, persisted_bytes, error)) return false;
+  std::string wal_error;
+  if (!VacuumWalBytes(wal_path_, wal_bytes, wal_error))
   {
-    error = table + ": " + sized->GetError();
+    error = table + ": " + wal_error;
     return false;
   }
-  auto chunk = sized->Fetch();
-  if (!chunk || chunk->size() != 1)
+  const uint64_t stored_bytes = persisted_bytes + wal_bytes;
+  const bool small = live < DEFAULT_ROW_GROUP_SIZE;
+  needed = VacuumCopySpace(stored_bytes, 0);
+  if (!free_bytes) return false;
+  if (!online_ && !small && stored_bytes && needed <= free_bytes) return true;
+  measured = true;
+  if (online_)
   {
-    error = table + ": no table size";
-    return false;
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (stopping_)
+    {
+      error = "stopping";
+      return false;
+    }
+    online_connection_ = connection;
   }
-  const auto blocks = chunk->GetValue(0, 0), rows = chunk->GetValue(1, 0), block_size = chunk->GetValue(2, 0);
-  const double persisted_rows = rows.IsNull() ? 0 : double(rows.GetValue<int64_t>());
-  if (persisted_rows < 1 || blocks.IsNull() || block_size.IsNull())
+  uint64_t live_bytes = 0;
+  const bool known = LiveRowBytes(*connection, name, live, live_bytes, error);
+  if (online_)
   {
-    bytes = wal_bytes_;
-    return true;
+    std::lock_guard<std::mutex> guard(mutex_);
+    online_connection_.reset();
   }
-  const double persisted_bytes = double(blocks.GetValue<int64_t>()) * double(block_size.GetValue<int64_t>());
-  bytes = uint64_t(persisted_bytes * std::max(1.0, double(stored) / persisted_rows));
-  return true;
+  if (!known) return false;
+  uint64_t logged_bytes = 0;
+  if (small)
+    logged_bytes = live_bytes;
+  else if (online_)
+    logged_bytes = VacuumOnlineCopyLogBytes(live, live_bytes, copy_commit_rows, CopyCommitBytes());
+  needed = VacuumCopySpace(stored_bytes ? std::min(live_bytes, stored_bytes) : live_bytes, logged_bytes);
+  return needed <= free_bytes;
 }
 
 bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid, std::string &sql_text,
@@ -515,7 +555,9 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
   }
   auto listed = connection->Query(
       "SELECT table_name, sql, estimated_size, table_oid FROM duckdb_tables() WHERE database_name = current_database() "
-      "AND schema_name = " + QuoteText(swap_schema_) + " AND NOT temporary AND NOT internal ORDER BY table_name");
+      "AND schema_name = " + QuoteText(swap_schema_) + " AND NOT temporary AND NOT internal "
+      "AND table_oid NOT IN (SELECT table_oid FROM duckdb_indexes() WHERE database_name = current_database()) "
+      "ORDER BY table_name");
   if (listed->HasError())
   {
     error = listed->GetError();
@@ -530,12 +572,14 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
       tables.emplace_back(chunk->GetValue(0, row).ToString(), chunk->GetValue(1, row).ToString(),
                           chunk->GetValue(2, row).GetValue<int64_t>(), chunk->GetValue(3, row).GetValue<int64_t>());
     }
+  for (auto warned = size_warned_.begin(); warned != size_warned_.end();)
+    warned = present.count(warned->first) ? std::next(warned) : size_warned_.erase(warned);
   const std::string schema = duckdb::SQLIdentifier::ToString(swap_schema_);
   struct Candidate
   {
     double dead;
     std::string name, body, sql;
-    uint64_t stored, oid;
+    uint64_t live, oid;
   };
   std::vector<Candidate> candidates;
   std::string first_error;
@@ -543,7 +587,7 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
   {
     const std::string &table_name = std::get<0>(table);
     const uint64_t stored = std::get<2>(table);
-    if (!stored || (max_table_rows_ && stored > max_table_rows_)) continue;
+    if (!VacuumCountable(stored, max_table_rows_)) continue;
     if (table_name.size() >= kSuffix.size() &&
         table_name.compare(table_name.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0)
       continue;
@@ -564,31 +608,39 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
       continue;
     }
     const uint64_t live = counted_chunk->GetValue(0, 0).GetValue<int64_t>();
-    if (live >= stored) continue;
+    if (!VacuumDeadEnough(stored, live, min_dead_percent_)) continue;
     const double dead = double(stored - live) / double(stored);
-    if (dead * 100 < min_dead_percent_) continue;
-    candidates.push_back({dead, table_name, sql.substr(prefix.size()), sql, stored, std::get<3>(table)});
+    candidates.push_back({dead, table_name, sql.substr(prefix.size()), sql, live, std::get<3>(table)});
   }
   std::stable_sort(candidates.begin(), candidates.end(),
                    [](const Candidate &a, const Candidate &b) { return a.dead > b.dead; });
-  const double free_bytes = double(FreeBytes());
+  const uint64_t free_bytes = FreeBytes();
   for (const auto &candidate : candidates)
   {
-    uint64_t bytes = 0;
+    uint64_t needed = 0;
+    bool measured = false;
     std::string size_error;
-    if (!TableBytes(candidate.name, candidate.stored, bytes, size_error))
+    const bool fits = CopyFits(candidate.name, candidate.live, free_bytes, needed, measured, size_error);
+    if (!size_error.empty())
     {
       if (first_error.empty()) first_error = size_error;
       NoteSwapFailure(candidate.name);
+      auto &warned = size_warned_[candidate.name];
+      if (warned != size_error)
+        sql_print_warning("DuckDB CDC: table %s is not compacted, the size of its copy cannot be estimated: %s",
+                          candidate.name.c_str(), size_error.c_str());
+      warned = size_error;
       continue;
     }
-    if (free_bytes < 2.0 * double(bytes))
+    size_warned_.erase(candidate.name);
+    if (!fits)
     {
       if (space_warned_.insert(candidate.name).second)
-        sql_print_warning("DuckDB CDC: table %s is not compacted, it needs twice %llu bytes of free disk space "
+        sql_print_warning("DuckDB CDC: table %s is not compacted, its copy needs %llu bytes of free disk space "
                           "and only %llu are free",
-                          candidate.name.c_str(), static_cast<unsigned long long>(bytes),
+                          candidate.name.c_str(), static_cast<unsigned long long>(needed),
                           static_cast<unsigned long long>(free_bytes));
+      if (measured) NoteSwapFailure(candidate.name);
       continue;
     }
     space_warned_.erase(candidate.name);
@@ -781,16 +833,6 @@ CompactResult CompactAlone(const std::string &schema, const std::string &table, 
   return CompactResult::DONE;
 }
 
-static constexpr uint64_t copy_chunk_rows = 245760;
-static constexpr uint64_t copy_commit_rows = DEFAULT_ROW_GROUP_SIZE;
-static uint64_t CopyCommitBytes()
-{
-#ifdef DUCKDB_CDC_TEST_HOOKS
-  if (const char *value = std::getenv("DUCKDB_CDC_TEST_COPY_COMMIT_BYTES"))
-    return std::strtoull(value, nullptr, 10);
-#endif
-  return uint64_t(128) << 20;
-}
 static constexpr std::chrono::seconds copy_yield_budget{30};
 static constexpr uint64_t final_keys = 50000;
 static constexpr uint64_t max_rounds = 8;
@@ -1005,7 +1047,7 @@ void Checkpointer::CompactOnce(std::unique_lock<std::mutex> &guard)
   }
   if (!picked || table.empty())
   {
-    if (!picked) fail(error);
+    if (!picked || !error.empty()) fail(error);
     guard.lock();
     return;
   }
@@ -1446,6 +1488,7 @@ void Checkpointer::FinishOnline()
   report.swap_us = result.microseconds;
   report.keys = rows;
   report.rounds = online_rounds_;
+  if (error.empty()) swap_failures_.erase(online_table_);
   if (compaction_report_) compaction_report_(report);
   Announce(Phase::None);
   wake_.notify_all();
