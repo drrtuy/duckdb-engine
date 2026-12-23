@@ -267,7 +267,7 @@ Rows written by the batch appender before this change hold wall-clock time inste
 
 DuckDB holds up to 38 digits. A wider column with a scale up to 18 is a `DECIMAL(38,scale)`: queries run in DuckDB, and a number with more than 38 - scale digits before the point is refused with an error. So is one next to a number with more digits after the point (`big + 0.5`), if both together need more than 38. MariaDB runs a query with a product of such columns that has a scale above 18. With a larger scale the column is a `VARCHAR` with the number as MariaDB prints it: no leading zeros, all digits of the scale, and no sign for zero, such as `-0.50` for a scale of 2. All digits stay, and a primary key works, because equal numbers have equal text. A SELECT that reads such a column runs in MariaDB row by row, and so do UPDATE and DELETE with a condition on it. That holds for every wide column of a table of another engine. Quack sessions see the text.
 
-`duckdb_use_double_for_decimal=ON` stores a new column as `DOUBLE`, which keeps about 15 digits. This was the default before, and such columns keep working; the error log names them once, and `ALTER TABLE ... FORCE` changes them to text. Digits that are lost already do not come back.
+`duckdb_use_double_for_decimal=ON` stores a new column as `DOUBLE`, which keeps about 15 digits. This was the default before, and such columns keep working; the error log names them once, and `ALTER TABLE ... FORCE` changes them. Digits that are lost already do not come back. `FORCE` always copies the table.
 
 ### INET6 and INET4
 

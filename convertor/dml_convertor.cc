@@ -355,8 +355,8 @@ void InsertConvertor::generate_prefix(String &query)
 
 void InsertConvertor::generate_fields_and_values(String &query)
 {
-  std::vector<Field *> fields;
-  get_write_fields(m_table, fields);
+  const std::vector<Field *> fields(m_table->field,
+                                    m_table->field + m_table->s->fields);
 
   if (fields.size())
   {

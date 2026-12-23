@@ -5,6 +5,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_manager.cc
   duckdb_autoinc.cc
   duckdb_change_log.cc
+  duckdb_foreign_key_tables.cc
   duckdb_checkpoint.cc
   duckdb_macro.cc
   duckdb_null_order.cc

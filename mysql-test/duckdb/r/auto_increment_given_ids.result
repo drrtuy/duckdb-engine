@@ -34,6 +34,8 @@ ALTER TABLE a AUTO_INCREMENT= 7000;
 INSERT INTO a (v) VALUES (17);
 # A number that is too low does nothing
 ALTER TABLE a AUTO_INCREMENT= 10;
+Warnings:
+Note	4190	ALTER TABLE is implicitly changing the value of 'AUTO_INCREMENT' from '10' to '7001'
 INSERT INTO a (v) VALUES (18);
 ALTER TABLE a AUTO_INCREMENT= 8000, ADD COLUMN w INT;
 INSERT INTO a (v) VALUES (19);

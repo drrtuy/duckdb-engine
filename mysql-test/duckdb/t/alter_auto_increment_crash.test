@@ -1,0 +1,22 @@
+--source ../include/have_duckdb.inc
+--source ../include/utf8mb4_test_db.inc
+--source include/not_embedded.inc
+
+--echo # DuckDB opens after a crash that follows an ALTER of AUTO_INCREMENT
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t (v) VALUES (1), (2);
+INSERT INTO u (v) VALUES (1), (2);
+ALTER TABLE t MODIFY id INT NOT NULL;
+ALTER TABLE u FORCE, ALGORITHM=COPY;
+INSERT INTO u (v) VALUES (3);
+
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+
+SHOW CREATE TABLE t;
+SELECT * FROM t ORDER BY id;
+INSERT INTO u (v) VALUES (4);
+SELECT v, id > 3 FROM u ORDER BY v;
+DROP TABLE t, u;
+--source ../include/restore_test_db.inc

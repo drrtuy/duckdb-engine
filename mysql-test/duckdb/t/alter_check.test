@@ -1,0 +1,18 @@
+--source ../include/have_duckdb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # ALTER checks old rows against a new CHECK
+--echo #
+CREATE TABLE t (id INT PRIMARY KEY, a INT, s VARCHAR(50)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 7, '{}'), (2, 3, 'zz');
+--error ER_CONSTRAINT_FAILED
+ALTER TABLE t ADD CHECK (a > 5);
+--error ER_CONSTRAINT_FAILED
+ALTER TABLE t MODIFY s JSON;
+ALTER TABLE t ADD CHECK (a > 2);
+--error ER_CONSTRAINT_FAILED
+INSERT INTO t VALUES (3, 1, NULL);
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+--source ../include/restore_test_db.inc

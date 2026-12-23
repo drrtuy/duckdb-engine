@@ -321,6 +321,13 @@ public:
 
   ~AddColumnConvertor() override= default;
 
+  /**
+    Whether each added column has one value in all rows that DuckDB can take as
+    a constant. If not, the table has to be copied.
+  */
+  static bool has_constant_values(const TABLE *altered_table,
+                                  Alter_info *alter_info);
+
   bool check() override;
 
   std::string translate() override;

@@ -137,9 +137,10 @@ std::string current_autoinc_sequence(duckdb::Connection &con,
 std::string choose_autoinc_sequence(duckdb::Connection &con,
                                     const std::string &schema_name,
                                     const std::string &table_name,
+                                    const std::string &lasting_name,
                                     bool *replace)
 {
-  const std::string base= autoinc_sequence_name(table_name);
+  const std::string base= autoinc_sequence_name(lasting_name);
   std::string sequence= base;
   auto &context= *con.context;
   context.RunFunctionInTransaction([&]() {

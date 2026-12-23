@@ -37,9 +37,11 @@ id	a
 CREATE SEQUENCE s2 START WITH 100 INCREMENT BY 1;
 ALTER TABLE t ADD COLUMN b BIGINT DEFAULT(NEXT VALUE FOR s2);
 Warnings:
+Note	1105	DuckDB: sequence default of column 'id' is not forwarded to DuckDB; MariaDB supplies the value
 Note	1105	DuckDB: sequence default of column 'b' is not forwarded to DuckDB; MariaDB supplies the value
 SHOW WARNINGS;
 Level	Code	Message
+Note	1105	DuckDB: sequence default of column 'id' is not forwarded to DuckDB; MariaDB supplies the value
 Note	1105	DuckDB: sequence default of column 'b' is not forwarded to DuckDB; MariaDB supplies the value
 SELECT run_in_duckdb("SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = 'db_default_expr' AND table_name = 't' ORDER BY column_name");
 run_in_duckdb("SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = 'db_default_expr' AND table_name = 't' ORDER BY column_name")
@@ -54,9 +56,9 @@ id	NULL
 INSERT INTO t (a) VALUES (30);
 SELECT id, a, b FROM t ORDER BY id;
 id	a	b
-1	10	NULL
-2	20	NULL
-3	30	100
+1	10	100
+2	20	101
+3	30	102
 # MODIFY COLUMN, adding a sequence default to a plain column
 ALTER TABLE t MODIFY COLUMN a INT DEFAULT(NEXT VALUE FOR s2);
 Warnings:
@@ -77,10 +79,10 @@ id	NULL
 INSERT INTO t () VALUES ();
 SELECT id, a, b FROM t ORDER BY id;
 id	a	b
-1	10	NULL
-2	20	NULL
-3	30	100
-4	101	102
+1	10	100
+2	20	101
+3	30	102
+4	103	104
 # MODIFY COLUMN, replacing a sequence default with a literal
 ALTER TABLE t MODIFY COLUMN a INT DEFAULT 7;
 SHOW WARNINGS;

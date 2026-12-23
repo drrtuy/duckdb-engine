@@ -470,6 +470,11 @@ commit_inplace_alter_table()
   → all generated operations execute in one explicit DuckDB transaction
 ```
 
+A type changes in place only if every value stays the same (`changes_values()`
+in `ha_duckdb.cc`). For all other types, for names that columns swap, and for
+AUTO_INCREMENT on another column, the server copies the table, so the values are
+those that MariaDB would give, with its errors and `sql_mode`.
+
 Table partitioning is disabled with `HTON_NO_PARTITION`; both
 `CREATE TABLE ... PARTITION BY` and `ALTER TABLE ... PARTITION BY` are rejected
 before MariaDB creates a partition handler or starts the table-copy protocol.
@@ -565,7 +570,9 @@ statement. `reserve_autoinc_block()` compares each new block with that id and wi
 `max(id)` of the table, which covers rows from older versions. Rows that DuckDB
 itself writes with explicit ids are noticed only when the cached block
 (`duckdb_autoinc_cache_size`) is used up or the table is reopened. `ALTER TABLE ...
-AUTO_INCREMENT=N` and `TRUNCATE` set the sequence too. A sequence ends at
+AUTO_INCREMENT=N` and `TRUNCATE` set the sequence too. An `ALTER TABLE` that
+copies the table gives the copy a sequence of its own, which goes on where the
+old one stood (`ha_duckdb::next_id()`). A sequence ends at
 9223372036854775807; ids above it, in a BIGINT UNSIGNED column, follow `max(id)`.
 
 ### Path 3: Row-by-Row DML
@@ -870,10 +877,16 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
 - **Refused** (`ER_ALTER_OPERATION_NOT_SUPPORTED`): actions other than
   RESTRICT / NO ACTION, MATCH FULL / PARTIAL, self-references, parents in
   another database or not in DuckDB, parents whose `PRIMARY KEY` uses a
-  case- or accent-insensitive collation index, `ADD FOREIGN KEY`,
-  copy-ALTER and engine switch of a child or parent, renaming either, and a
-  multi-table `DROP TABLE` that drops a parent before its child or without
-  it.
+  case- or accent-insensitive collation index, `ADD FOREIGN KEY`, engine
+  switch of a child or parent, renaming either, and a multi-table
+  `DROP TABLE` that drops a parent before its child or without it.
+- **ALTER.** DuckDB cannot change, drop or rename a referenced table, nor a
+  FOREIGN KEY. So only `ADD COLUMN` and changes of a default run in place. For
+  others the server copies the table, and `replace_table()`
+  (`runtime/duckdb_foreign_key_tables.cc`) puts the copy in its place: it
+  creates all tables that depend on it again, with their rows, in one DuckDB
+  transaction. It waits for transactions that write to them. The copy carries
+  the keys in its comment, so that recovery can finish the statement.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is

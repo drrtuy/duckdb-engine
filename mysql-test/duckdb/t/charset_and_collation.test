@@ -324,9 +324,9 @@ CREATE TABLE t_duckdb (id INT PRIMARY KEY, a varchar(32) CHARSET utf8mb3, b varc
 ALTER TABLE t_duckdb ADD COLUMN c varchar(32);
 ALTER TABLE t_duckdb ADD COLUMN c varchar(32) CHARSET utf8mb3, ADD COLUMN d varchar(32) CHARSET utf8mb4;
 
---error ER_GET_ERRMSG
+--error ER_ILLEGAL_HA_CREATE_OPTION
 ALTER TABLE t_duckdb MODIFY COLUMN a varchar(32);
---error ER_GET_ERRMSG
+--error ER_ILLEGAL_HA_CREATE_OPTION
 ALTER TABLE t_duckdb MODIFY COLUMN b varchar(32) CHARSET latin1;
 
 

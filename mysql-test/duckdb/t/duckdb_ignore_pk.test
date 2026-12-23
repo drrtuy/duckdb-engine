@@ -262,7 +262,6 @@ SELECT id FROM pk_ci_copy ORDER BY id;
 SET GLOBAL duckdb_dml_in_batch= OFF;
 CREATE TABLE pk_autoinc (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
 INSERT INTO pk_autoinc (v) VALUES (10);
---error ER_TABLE_CANT_HANDLE_AUTO_INCREMENT
 ALTER TABLE pk_autoinc DROP PRIMARY KEY, ADD PRIMARY KEY (id, v);
 SELECT id, v FROM pk_autoinc;
 DROP TABLE pk_autoinc;

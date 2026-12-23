@@ -1,0 +1,240 @@
+#
+# ADD COLUMN gives the old rows the same value as InnoDB
+#
+CREATE DATABASE db_add_default;
+USE db_add_default;
+CREATE SEQUENCE s;
+SET @old_sql_mode= @@sql_mode;
+SET sql_mode= '';
+SET time_zone= '+09:00';
+SET timestamp= 1700000000.123456;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1),(2);
+ALTER TABLE t
+ADD COLUMN c_text TEXT DEFAULT 'it''s',
+ADD COLUMN c_blob BLOB DEFAULT x'00FF41',
+ADD COLUMN c_long LONGTEXT NOT NULL DEFAULT 'z',
+ADD COLUMN c_empty TEXT NOT NULL,
+ADD COLUMN c_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ADD COLUMN c_ts6 TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ADD COLUMN c_upd TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP,
+ADD COLUMN c_const TIMESTAMP NULL DEFAULT '2021-06-01 12:00:00',
+ADD COLUMN c_now DATETIME DEFAULT NOW(),
+ADD COLUMN c_day DATE DEFAULT CURDATE(),
+ADD COLUMN c_expr INT DEFAULT (1 + 2),
+ADD COLUMN c_bin VARBINARY(5) NOT NULL DEFAULT x'00FF41',
+ADD COLUMN c_bit BIT(4) DEFAULT b'101',
+ADD COLUMN c_null INT;
+# Values that need a table copy
+ALTER TABLE t ADD COLUMN c_zero DATETIME NOT NULL;
+Warnings:
+Note	1105	DuckDB: unsafe expression default of column 'c_text' is not forwarded to DuckDB; MariaDB supplies the value
+ALTER TABLE t ADD COLUMN c_zerots TIMESTAMP NOT NULL;
+Warnings:
+Note	1105	DuckDB: unsafe expression default of column 'c_text' is not forwarded to DuckDB; MariaDB supplies the value
+ALTER TABLE t ADD COLUMN c_neg TIME DEFAULT '-100:00:01';
+Warnings:
+Note	1105	DuckDB: unsafe expression default of column 'c_text' is not forwarded to DuckDB; MariaDB supplies the value
+ALTER TABLE t ADD COLUMN c_seq INT DEFAULT NEXTVAL(s);
+Warnings:
+Note	1105	DuckDB: unsafe expression default of column 'c_text' is not forwarded to DuckDB; MariaDB supplies the value
+Note	1105	DuckDB: sequence default of column 'c_seq' is not forwarded to DuckDB; MariaDB supplies the value
+ALTER TABLE t ADD COLUMN c_uuid VARCHAR(40) DEFAULT (UUID());
+Warnings:
+Note	1105	DuckDB: unsafe expression default of column 'c_text' is not forwarded to DuckDB; MariaDB supplies the value
+Note	1105	DuckDB: sequence default of column 'c_seq' is not forwarded to DuckDB; MariaDB supplies the value
+ALTER TABLE t ADD COLUMN c_inp VARCHAR(40) DEFAULT (UUID()), ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+INSERT INTO t (id) VALUES (3);
+Warnings:
+Warning	1364	Field 'c_empty' doesn't have a default value
+Warning	1364	Field 'c_zero' doesn't have a default value
+Warning	1364	Field 'c_zerots' doesn't have a default value
+SET time_zone= '-03:00';
+SELECT id, c_text, HEX(c_blob), c_long, c_empty, c_ts, c_ts6, c_upd, c_const, c_now, c_day, c_expr, HEX(c_bin), HEX(c_bit), c_null, c_zero, c_zerots, c_neg, c_seq > 0, LENGTH(c_uuid) FROM t ORDER BY id;
+id	1
+c_text	it's
+HEX(c_blob)	00FF41
+c_long	z
+c_empty	
+c_ts	2023-11-14 19:13:20
+c_ts6	2023-11-14 19:13:20.123456
+c_upd	NULL
+c_const	2021-06-01 00:00:00
+c_now	2023-11-15 07:13:20
+c_day	2023-11-15
+c_expr	3
+HEX(c_bin)	00FF41
+HEX(c_bit)	05
+c_null	NULL
+c_zero	0000-00-00 00:00:00
+c_zerots	0000-00-00 00:00:00
+c_neg	-100:00:01
+c_seq > 0	1
+LENGTH(c_uuid)	36
+id	2
+c_text	it's
+HEX(c_blob)	00FF41
+c_long	z
+c_empty	
+c_ts	2023-11-14 19:13:20
+c_ts6	2023-11-14 19:13:20.123456
+c_upd	NULL
+c_const	2021-06-01 00:00:00
+c_now	2023-11-15 07:13:20
+c_day	2023-11-15
+c_expr	3
+HEX(c_bin)	00FF41
+HEX(c_bit)	05
+c_null	NULL
+c_zero	0000-00-00 00:00:00
+c_zerots	0000-00-00 00:00:00
+c_neg	-100:00:01
+c_seq > 0	1
+LENGTH(c_uuid)	36
+id	3
+c_text	it's
+HEX(c_blob)	00FF41
+c_long	z
+c_empty	
+c_ts	2023-11-14 19:13:20
+c_ts6	2023-11-14 19:13:20.123456
+c_upd	NULL
+c_const	2021-06-01 00:00:00
+c_now	2023-11-15 07:13:20
+c_day	2023-11-15
+c_expr	3
+HEX(c_bin)	00FF41
+HEX(c_bit)	05
+c_null	NULL
+c_zero	0000-00-00 00:00:00
+c_zerots	0000-00-00 00:00:00
+c_neg	-100:00:01
+c_seq > 0	1
+LENGTH(c_uuid)	36
+SELECT COUNT(DISTINCT c_seq), COUNT(DISTINCT c_uuid) FROM t;
+COUNT(DISTINCT c_seq)	COUNT(DISTINCT c_uuid)
+3	3
+SET time_zone= '+09:00';
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t VALUES (1),(2);
+ALTER TABLE t
+ADD COLUMN c_text TEXT DEFAULT 'it''s',
+ADD COLUMN c_blob BLOB DEFAULT x'00FF41',
+ADD COLUMN c_long LONGTEXT NOT NULL DEFAULT 'z',
+ADD COLUMN c_empty TEXT NOT NULL,
+ADD COLUMN c_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ADD COLUMN c_ts6 TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ADD COLUMN c_upd TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP,
+ADD COLUMN c_const TIMESTAMP NULL DEFAULT '2021-06-01 12:00:00',
+ADD COLUMN c_now DATETIME DEFAULT NOW(),
+ADD COLUMN c_day DATE DEFAULT CURDATE(),
+ADD COLUMN c_expr INT DEFAULT (1 + 2),
+ADD COLUMN c_bin VARBINARY(5) NOT NULL DEFAULT x'00FF41',
+ADD COLUMN c_bit BIT(4) DEFAULT b'101',
+ADD COLUMN c_null INT;
+# Values that need a table copy
+ALTER TABLE t ADD COLUMN c_zero DATETIME NOT NULL;
+ALTER TABLE t ADD COLUMN c_zerots TIMESTAMP NOT NULL;
+ALTER TABLE t ADD COLUMN c_neg TIME DEFAULT '-100:00:01';
+ALTER TABLE t ADD COLUMN c_seq INT DEFAULT NEXTVAL(s);
+ALTER TABLE t ADD COLUMN c_uuid VARCHAR(40) DEFAULT (UUID());
+INSERT INTO t (id) VALUES (3);
+Warnings:
+Warning	1364	Field 'c_empty' doesn't have a default value
+Warning	1364	Field 'c_zero' doesn't have a default value
+Warning	1364	Field 'c_zerots' doesn't have a default value
+SET time_zone= '-03:00';
+SELECT id, c_text, HEX(c_blob), c_long, c_empty, c_ts, c_ts6, c_upd, c_const, c_now, c_day, c_expr, HEX(c_bin), HEX(c_bit), c_null, c_zero, c_zerots, c_neg, c_seq > 0, LENGTH(c_uuid) FROM t ORDER BY id;
+id	1
+c_text	it's
+HEX(c_blob)	00FF41
+c_long	z
+c_empty	
+c_ts	2023-11-14 19:13:20
+c_ts6	2023-11-14 19:13:20.123456
+c_upd	NULL
+c_const	2021-06-01 00:00:00
+c_now	2023-11-15 07:13:20
+c_day	2023-11-15
+c_expr	3
+HEX(c_bin)	00FF41
+HEX(c_bit)	5
+c_null	NULL
+c_zero	0000-00-00 00:00:00
+c_zerots	0000-00-00 00:00:00
+c_neg	-100:00:01
+c_seq > 0	1
+LENGTH(c_uuid)	36
+id	2
+c_text	it's
+HEX(c_blob)	00FF41
+c_long	z
+c_empty	
+c_ts	2023-11-14 19:13:20
+c_ts6	2023-11-14 19:13:20.123456
+c_upd	NULL
+c_const	2021-06-01 00:00:00
+c_now	2023-11-15 07:13:20
+c_day	2023-11-15
+c_expr	3
+HEX(c_bin)	00FF41
+HEX(c_bit)	5
+c_null	NULL
+c_zero	0000-00-00 00:00:00
+c_zerots	0000-00-00 00:00:00
+c_neg	-100:00:01
+c_seq > 0	1
+LENGTH(c_uuid)	36
+id	3
+c_text	it's
+HEX(c_blob)	00FF41
+c_long	z
+c_empty	
+c_ts	2023-11-14 19:13:20
+c_ts6	2023-11-14 19:13:20.123456
+c_upd	NULL
+c_const	2021-06-01 00:00:00
+c_now	2023-11-15 07:13:20
+c_day	2023-11-15
+c_expr	3
+HEX(c_bin)	00FF41
+HEX(c_bit)	5
+c_null	NULL
+c_zero	0000-00-00 00:00:00
+c_zerots	0000-00-00 00:00:00
+c_neg	-100:00:01
+c_seq > 0	1
+LENGTH(c_uuid)	36
+SELECT COUNT(DISTINCT c_seq), COUNT(DISTINCT c_uuid) FROM t;
+COUNT(DISTINCT c_seq)	COUNT(DISTINCT c_uuid)
+3	3
+SET time_zone= '+09:00';
+DROP TABLE t;
+# Expressions that DuckDB does not know, and a default from another column
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+ALTER TABLE t ADD COLUMN a INT DEFAULT (7 DIV 2), ADD COLUMN b VARCHAR(9) DEFAULT (LPAD(5,3,0));
+ALTER TABLE t ADD COLUMN c INT DEFAULT (id * 2);
+Warnings:
+Note	1105	DuckDB: unsafe expression default of column 'a' is not forwarded to DuckDB; MariaDB supplies the value
+Note	1105	DuckDB: unsafe expression default of column 'b' is not forwarded to DuckDB; MariaDB supplies the value
+Note	1105	DuckDB: unsafe expression default of column 'c' is not forwarded to DuckDB; MariaDB supplies the value
+INSERT INTO t (id) VALUES (2);
+CREATE TABLE t2 LIKE t;
+Warnings:
+Note	1105	DuckDB: unsafe expression default of column 'a' is not forwarded to DuckDB; MariaDB supplies the value
+Note	1105	DuckDB: unsafe expression default of column 'b' is not forwarded to DuckDB; MariaDB supplies the value
+Note	1105	DuckDB: unsafe expression default of column 'c' is not forwarded to DuckDB; MariaDB supplies the value
+INSERT INTO t2 (id) VALUES (3);
+SELECT * FROM t ORDER BY id;
+id	a	b	c
+1	3	005	2
+2	3	005	4
+SELECT * FROM t2;
+id	a	b	c
+3	3	005	6
+DROP TABLE t, t2;
+SET sql_mode= @old_sql_mode;
+DROP DATABASE db_add_default;

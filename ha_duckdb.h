@@ -185,6 +185,7 @@ public:
   int rnd_pos(uchar *buf, uchar *pos) override;
   int rnd_pos_by_record(uchar *record) override;
   void position(const uchar *record) override;
+  void update_create_info(HA_CREATE_INFO *create_info) override;
   int info(uint) override;
   int extra(enum ha_extra_function operation) override;
   int external_lock(THD *thd, int lock_type) override;
@@ -249,6 +250,8 @@ private:
   void note_given_id();
   void note_highest_id();
   void move_sequence();
+  ulonglong next_id();
+  void return_ids(duckdb::Connection &con);
   ulonglong m_highest_written_id= 0;
   bool m_in_bulk_insert= false;
   void open_native_scan(duckdb::ClientContext &context,
