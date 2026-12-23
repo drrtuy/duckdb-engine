@@ -937,6 +937,16 @@ the staged apply, Galera and a binary log inside InnoDB (`--binlog-storage-engin
 do not commit in `prepare()`. With the last two a crash can leave the engines
 different.
 
+`START TRANSACTION WITH CONSISTENT SNAPSHOT` shows the same moment in DuckDB, in
+InnoDB and in the binary log, also for `mariadb-dump --single-transaction
+--master-data`. The server holds `LOCK_commit_ordered` meanwhile. If DuckDB is ahead
+then, `duckdb_start_consistent_snapshot()` releases the lock, waits for those
+transactions, and starts the snapshots of the other engines again. There are two
+exceptions. With Galera or a binary log inside InnoDB the statement gives a warning.
+And if a transaction reads or writes an Aria table, MariaDB commits it without
+`prepare()`, first in the binary log and then in one engine after the other: a
+snapshot between them can lack its part in DuckDB, and so can DuckDB after a crash.
+
 #### Write conflicts
 
 DuckDB compares two UPDATEs of the same column and two DELETEs of the same row,

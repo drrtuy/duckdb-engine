@@ -92,7 +92,8 @@ public:
   */
   bool close();
   void open();
-  void wait_until_decided();
+  /** @return false if it takes longer than the limit */
+  bool wait_until_decided(std::chrono::milliseconds limit);
 
   /**
     Run a checkpoint that contains no undecided transaction. Others go on as
@@ -143,6 +144,10 @@ void mark_transaction(duckdb::Connection &con, uint64_t ticket, uint64_t xid,
                       TransactionKind kind);
 
 bool has_changes(duckdb::Connection &con);
+
+/** A transaction sees what is committed at its first use of the database:
+    use it now. May throw. */
+void fix_snapshot(duckdb::Connection &con);
 
 /** Create what mark_transaction() needs. May throw. */
 void create_commit_marker(duckdb::Connection &con);

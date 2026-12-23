@@ -546,6 +546,8 @@ static void end_prepared_commit(THD *thd)
   auto *ctx= get_duckdb_context(thd);
   if (!ctx->commit_logged)
   {
+    /* InnoDB answers before its COMMIT is on the disk */
+    ha_flush_logs();
     myduck::commit_order.decided(ctx->commit_ticket);
     myduck::commit_order.store_decided(ctx->commit_ticket);
   }
@@ -706,6 +708,11 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
   else
     return undo_statement(thd);
   return 0;
+}
+
+static bool duckdb_savepoint_can_release_mdl(HTON_ARGUMENT THD *)
+{
+  return true;
 }
 
 /* XAER_NOTA ("unknown XID") of the X/Open XA spec; the server headers
@@ -914,6 +921,98 @@ static int duckdb_register_trx(THD *thd)
   }
 
   register_with_server(thd);
+  return 0;
+}
+
+#if MYSQL_VERSION_ID >= 110800
+using Participant= transaction_participant;
+#else
+using Participant= handlerton;
+#endif
+
+static std::vector<Participant *> engines_of_transaction(const THD *thd)
+{
+  std::vector<Participant *> engines;
+  for (auto *info= thd->transaction->all.ha_list; info; info= info->next())
+    engines.push_back(info->ht());
+  return engines;
+}
+
+/** Let the engines that have started before DuckDB start again */
+static bool restart_snapshots(THD *thd, const std::vector<Participant *> &engines)
+{
+  for (auto *engine : engines)
+#if MYSQL_VERSION_ID >= 110800
+    if (engine->start_consistent_snapshot &&
+        engine->start_consistent_snapshot(thd))
+#else
+    if (engine->start_consistent_snapshot &&
+        engine->start_consistent_snapshot(engine, thd))
+#endif
+      return true;
+  return false;
+}
+
+/**
+  START TRANSACTION WITH CONSISTENT SNAPSHOT. The server holds
+  LOCK_commit_ordered, so that no transaction commits in the binary log and in
+  other engines meanwhile. But DuckDB can have some already that wait for this
+  lock. They must go on first, and the snapshots of other engines be renewed.
+*/
+static int duckdb_start_consistent_snapshot(HTON_ARGUMENT THD *thd)
+{
+#if MYSQL_VERSION_ID >= 120300
+  const bool other_log= opt_binlog_engine_hton || WSREP(thd);
+#else
+  const bool other_log= WSREP(thd);
+#endif
+  if (other_log)
+    push_warning(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                 "DuckDB: with --binlog-storage-engine or Galera the snapshot can "
+                 "lack transactions in DuckDB that other engines have");
+  auto &order= myduck::commit_order;
+  struct Closed
+  {
+    ~Closed() { myduck::commit_order.open(); }
+  } closed;
+  if (!order.close())
+  {
+    mysql_mutex_unlock(&LOCK_commit_ordered);
+    bool failed= false;
+    while (!order.wait_until_decided(std::chrono::milliseconds(100)))
+      if (thd->killed)
+      {
+        thd->send_kill_message();
+        failed= true;
+        break;
+      }
+    const auto engines= engines_of_transaction(thd);
+    failed|= ha_rollback_trans(thd, false) || ha_rollback_trans(thd, true);
+    mysql_mutex_lock(&LOCK_commit_ordered);
+    if (failed || restart_snapshots(thd, engines))
+      return 1;
+  }
+
+  auto *ctx= get_duckdb_context(thd);
+  std::string error;
+  if (ctx->duckdb_trans_begin(error))
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
+    return 1;
+  }
+  register_with_server(thd);
+  try
+  {
+    myduck::fix_snapshot(ctx->get_connection());
+    /* So that a warning says if a failed query loses it */
+    ctx->end_statement(false);
+  }
+  catch (const std::exception &e)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+             duckdb::ErrorData(e).Message().c_str(), "DuckDB");
+    return 1;
+  }
   return 0;
 }
 
@@ -1256,6 +1355,9 @@ static int duckdb_init_func(void *p)
   duckdb_hton->prepare_ordered= duckdb_prepare_ordered;
   duckdb_hton->commit_ordered= duckdb_commit_ordered;
   duckdb_hton->commit_checkpoint_request= duckdb_commit_checkpoint_request;
+  duckdb_hton->savepoint_rollback_can_release_mdl=
+      duckdb_savepoint_can_release_mdl;
+  duckdb_hton->start_consistent_snapshot= duckdb_start_consistent_snapshot;
   duckdb_hton->close_connection= duckdb_close_connection;
   duckdb_hton->kill_query= duckdb_kill_query;
   duckdb_hton->drop_database= duckdb_drop_database;

@@ -295,10 +295,10 @@ bool CommitOrder::close()
   return m_undecided.empty();
 }
 
-void CommitOrder::wait_until_decided()
+bool CommitOrder::wait_until_decided(std::chrono::milliseconds limit)
 {
   std::unique_lock<std::mutex> lock(m_mutex);
-  m_changed.wait(lock, [&] { return m_undecided.empty(); });
+  return m_changed.wait_for(lock, limit, [&] { return m_undecided.empty(); });
 }
 
 void CommitOrder::open()
@@ -328,7 +328,8 @@ void CommitOrder::run_checkpoint(const std::function<void()> &checkpoint)
   };
   close();
   Opener opener{*this};
-  wait_until_decided();
+  while (!wait_until_decided(std::chrono::hours(1)))
+    ;
   {
     std::lock_guard<std::mutex> guard(m_mutex);
     m_new_log= [&storage] {
@@ -392,6 +393,13 @@ void mark_transaction(duckdb::Connection &con, uint64_t ticket, uint64_t xid,
     duckdb::DuckTransaction::Get(context, sequence.ParentCatalog())
         .PushSequenceUsage(sequence, data);
   });
+}
+
+void fix_snapshot(duckdb::Connection &con)
+{
+  auto &context= *con.context;
+  context.RunFunctionInTransaction(
+      [&]() { duckdb::Transaction::Get(context, *main_database); });
 }
 
 bool has_changes(duckdb::Connection &con)
