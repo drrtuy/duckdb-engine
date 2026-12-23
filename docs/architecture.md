@@ -475,6 +475,29 @@ before MariaDB creates a partition handler or starts the table-copy protocol.
 
 DROP DATABASE: `duckdb_drop_database()` → `DROP SCHEMA IF EXISTS "db"`.
 
+#### AUTO_INCREMENT sequences
+
+An AUTO_INCREMENT column takes its ids from a DuckDB sequence named
+`mdb_autoinc_<table>` when the table is created. The sequence keeps its name when
+the table is renamed, so the engine finds it through the column default. If the
+name is taken by a renamed table, a new table gets a number added to it.
+
+A block of ids is taken in a transaction of its own (`reserve_autoinc_block()`),
+so that it is in DuckDB's log also if the transaction of the user is rolled back.
+Otherwise the ids of deleted rows would be given again after a crash. Only for a
+table that is not committed yet the transaction of the user is used.
+
+A row that brings its own id does not move the sequence. `Duckdb_share` therefore
+remembers the highest id that INSERT or UPDATE gave a row
+(`Duckdb_share::note_given_id()`) and drops cached ids up to it, and
+`ha_duckdb::move_sequence()` moves the sequence with `setval()`, once per
+statement. `reserve_autoinc_block()` compares each new block with that id and with
+`max(id)` of the table, which covers rows from older versions. Rows that DuckDB
+itself writes with explicit ids are noticed only when the cached block
+(`duckdb_autoinc_cache_size`) is used up or the table is reopened. `ALTER TABLE ...
+AUTO_INCREMENT=N` and `TRUNCATE` set the sequence too. A sequence ends at
+9223372036854775807; ids above it, in a BIGINT UNSIGNED column, follow `max(id)`.
+
 ### Path 3: Row-by-Row DML
 
 ```
@@ -773,6 +796,7 @@ storage/duckdb/
 ├── runtime/
 │   ├── duckdb_manager.h/cc       — DuckdbManager singleton, DuckDB instance lifecycle
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
+│   ├── duckdb_autoinc.h/cc       — finds, names and drops AUTO_INCREMENT sequences
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers

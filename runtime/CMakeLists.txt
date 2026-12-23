@@ -3,6 +3,7 @@ INCLUDE(${PROJECT_SOURCE_DIR}/cmake/duckdb_target_setup.cmake)
 SET(DUCKDB_RUNTIME_SOURCES
   duckdb_config.cc
   duckdb_manager.cc
+  duckdb_autoinc.cc
   duckdb_query.cc
   mariadb_dialect.cc
   mariadb_dialect_expression.cc

@@ -1,0 +1,25 @@
+# Ids of deleted rows are not given again after a crash, also if the
+# transaction that took the first id was rolled back
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+BEGIN;
+INSERT INTO t (v) VALUES (1);
+ROLLBACK;
+INSERT INTO t (v) VALUES (2), (3);
+SELECT * FROM t ORDER BY id;
+id	v
+2	2
+3	3
+DELETE FROM t;
+# Kill and restart
+INSERT INTO t (v) VALUES (4);
+SELECT id > 3 AS new_id, v FROM t;
+new_id	v
+1	4
+DROP TABLE t;
+# A table that is not committed yet
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY) ENGINE=DuckDB SELECT 1 AS v UNION ALL SELECT 2;
+SELECT * FROM t ORDER BY id;
+id	v
+1	1
+2	2
+DROP TABLE t;

@@ -47,6 +47,7 @@
 #include "duckdb_query.h"
 #include "duckdb_config.h"
 #include "duckdb_foreign_key.h"
+#include "duckdb_autoinc.h"
 #include "duckdb_types.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
@@ -56,6 +57,7 @@
 #include "ha_duckdb_quack.h"
 #include "duckdb_plugin_api.h"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/sequence_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -342,14 +344,54 @@ static thread_local struct DeferredDrops
 /*
   Drop the AUTO_INCREMENT sequence of a table, if any. It must go after the
   table: while the column default exists the catalog dependency blocks the
-  drop. The name is derived from the table alone, so no lookup is needed and
-  the statement is harmless for tables without AUTO_INCREMENT.
+  drop. RENAME TABLE leaves the sequence under its old name, so the caller
+  looks it up before it drops the table.
 */
-static std::string drop_sequence_query(const std::string &db,
-                                       const std::string &table)
+static bool find_table_sequence(duckdb::Connection &con, const std::string &db,
+                                const std::string &table,
+                                std::string &sequence, std::string &error)
 {
-  return "DROP SEQUENCE IF EXISTS " + quote_duckdb_identifier(db) + "." +
-         quote_duckdb_identifier(autoinc_sequence_name(table));
+  try
+  {
+    sequence= myduck::find_autoinc_sequence(con, db, table);
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
+  return true;
+}
+
+static bool drop_table_sequence(duckdb::Connection &con, const std::string &db,
+                                const std::string &table,
+                                const std::string &sequence,
+                                std::string &error)
+{
+  try
+  {
+    std::string query=
+        myduck::drop_autoinc_sequences_query(con, db, table, sequence);
+    if (query.empty())
+      return false;
+    auto res= myduck::duckdb_query(con, query);
+    if (!res->HasError())
+      return false;
+    error= res->GetError();
+  }
+  catch (const std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
+  return true;
 }
 
 static bool duckdb_fk_count(THD *thd, const std::string &db,
@@ -411,6 +453,14 @@ static void duckdb_drop_database(handlerton *hton, char *path)
           ++it;
           continue;
         }
+        std::string sequence, seq_error;
+        if (find_table_sequence(ctx->get_connection(), db.name, *it, sequence,
+                                seq_error))
+        {
+          last_error= seq_error;
+          ++it;
+          continue;
+        }
         auto res= myduck::duckdb_query(
             ctx->get_connection(),
             "DROP TABLE IF EXISTS " + quote_duckdb_identifier(db.name) + "." +
@@ -421,12 +471,10 @@ static void duckdb_drop_database(handlerton *hton, char *path)
           ++it;
           continue;
         }
-        auto seq= myduck::duckdb_query(ctx->get_connection(),
-                                       drop_sequence_query(db.name, *it));
-        if (seq->HasError())
+        if (drop_table_sequence(ctx->get_connection(), db.name, *it, sequence,
+                                seq_error))
           sql_print_warning("DuckDB: DROP SEQUENCE of '%s.%s' failed: %s",
-                            db.name.c_str(), it->c_str(),
-                            seq->GetError().c_str());
+                            db.name.c_str(), it->c_str(), seq_error.c_str());
         it= pending.erase(it);
         progress= true;
       }
@@ -938,24 +986,14 @@ int ha_duckdb::write_row(const uchar *buf)
     }
   }
 
+  if (ret == 0)
+    note_given_id();
   dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
   DBUG_RETURN(ret);
 }
 
-/*
-  Consume `want` ids from the table's AUTO_INCREMENT sequence in one query
-  and return the first id of the block, or 0 on failure (a sequence value is
-  never 0: CREATE SEQUENCE is emitted with START WITH >= 1).
-
-  nextval() calls of a concurrent DuckDB-side writer (batch ingestion through
-  run_in_duckdb relying on the column default) may interleave with ours
-  inside this query. The ids missing from our span belong to that writer, so
-  such a block must not be handed out; detect it by comparing the span width
-  with the block size and retry. MariaDB-side callers cannot cause this: they
-  are serialized on the share's autoinc_refill_mutex.
-*/
-static ulonglong reserve_autoinc_block(THD *thd, const char *db_name,
-                                       const char *table_name, ulonglong want)
+static std::string sequence_literal(const std::string &db_name,
+                                    const std::string &sequence)
 {
   /*
     The qualified sequence name is a quoted identifier nested inside a
@@ -964,48 +1002,277 @@ static ulonglong reserve_autoinc_block(THD *thd, const char *db_name,
     literal (doubling ') so a crafted schema/table name cannot inject SQL
     (MDEV-40653).
   */
-  std::string qualified=
-      quote_duckdb_identifier(std::string(db_name)) + "." +
-      quote_duckdb_identifier(autoinc_sequence_name(table_name));
-  std::string escaped;
-  escaped.reserve(qualified.size());
+  const std::string qualified=
+      quote_duckdb_identifier(db_name) + "." + quote_duckdb_identifier(sequence);
+  std::string literal= "'";
   for (char c : qualified)
   {
     if (c == '\'')
-      escaped.push_back('\'');
-    escaped.push_back(c);
+      literal.push_back('\'');
+    literal.push_back(c);
   }
-  std::string query=
-      "SELECT min(x), max(x) FROM (SELECT nextval('" + escaped +
-      "') AS x FROM range(" + std::to_string(want) + ")) t";
+  return literal + "'";
+}
 
+static bool query_ids(duckdb::Connection &con, const std::string &query,
+                      std::vector<ulonglong> &ids)
+{
+  auto result= myduck::duckdb_query(con, query);
+  if (result == nullptr || result->HasError())
+    return true;
+  try
+  {
+    auto chunk= result->Fetch();
+    if (chunk == nullptr || chunk->size() == 0)
+      return true;
+    ids.clear();
+    for (duckdb::idx_t i= 0; i < chunk->ColumnCount(); i++)
+    {
+      const auto value= chunk->GetValue(i, 0);
+      if (value.IsNull())
+        return true;
+      const auto number= value.GetValue<duckdb::hugeint_t>();
+      ids.push_back(number < 0 ? 0 : (ulonglong) number.lower);
+    }
+    return false;
+  }
+  catch (...)
+  {
+    return true;
+  }
+}
+
+static std::string highest_id_query(const std::string &db_name,
+                                    const std::string &table_name,
+                                    const Field *field)
+{
+  return "SELECT coalesce(max(" +
+         quote_duckdb_identifier(std::string(field->field_name.str,
+                                             field->field_name.length)) +
+         "), 0)::HUGEINT FROM " + quote_duckdb_identifier(db_name) + "." +
+         quote_duckdb_identifier(table_name);
+}
+
+static bool sequence_position(duckdb::Connection &con,
+                              const std::string &db_name,
+                              const std::string &sequence, ulonglong &next)
+{
+  try
+  {
+    auto &context= *con.context;
+    context.RunFunctionInTransaction([&]() {
+      const int64_t counter=
+          duckdb::Catalog::GetEntry<duckdb::SequenceCatalogEntry>(
+              context,
+              duckdb::QualifiedName(duckdb::Identifier::InvalidCatalog(),
+                                    duckdb::Identifier(db_name),
+                                    duckdb::Identifier(sequence)))
+              .GetData()
+              .counter;
+      next= counter < 0 ? (ulonglong) LONGLONG_MAX + 1 : (ulonglong) counter;
+    });
+    return false;
+  }
+  catch (...)
+  {
+    return true;
+  }
+}
+
+static std::string autoinc_sequence_of(THD *thd, const std::string &db_name,
+                                       const std::string &table_name)
+{
   auto *ctx= get_duckdb_context(thd);
   if (!ctx || !ctx->has_connection())
-    return 0;
-  for (int attempt= 0; attempt < 3; attempt++)
+    return "";
+  try
   {
-    auto result= myduck::duckdb_query(ctx->get_connection(), query);
-    if (result == nullptr || result->HasError())
-      return 0;
-    try
-    {
-      auto chunk= result->Fetch();
-      if (chunk == nullptr || chunk->size() == 0)
-        return 0;
-      auto lo_val= chunk->GetValue(0, 0);
-      auto hi_val= chunk->GetValue(1, 0);
-      if (lo_val.IsNull() || hi_val.IsNull())
-        return 0;
-      int64_t lo= lo_val.GetValue<int64_t>();
-      int64_t hi= hi_val.GetValue<int64_t>();
-      if ((ulonglong) (hi - lo) + 1 == want)
-        return (ulonglong) lo;
-    }
-    catch (...)
-    {
-      return 0;
-    }
+    return myduck::current_autoinc_sequence(ctx->get_connection(), db_name,
+                                            table_name);
   }
+  catch (...)
+  {
+    return "";
+  }
+}
+
+/*
+  Reserve ids for an AUTO_INCREMENT column from the DuckDB sequence backing it:
+  at least @p need of them, consecutive, and up to @p want. At the end of the
+  range of the column there can be fewer, but not fewer than @p least. They lie
+  above every id in the table and above @p given. Returns an empty range if there is
+  no sequence, it is exhausted, or on any error.
+
+  A row that brings its own id does not move the sequence, so ids that are
+  already used are skipped here. A DuckDB-side writer can take ids from the same
+  sequence at the same time; the count of a block then does not match and the
+  next one is tried.
+*/
+static Duckdb_share::Autoinc_range
+reserve_autoinc_block(THD *thd, const std::string &db_name,
+                      const std::string &table_name, const Field *field,
+                      ulonglong given, ulonglong least, ulonglong need,
+                      ulonglong want)
+{
+  const std::string sequence= autoinc_sequence_of(thd, db_name, table_name);
+  if (sequence.empty())
+    return {0, 0};
+  auto &con= get_duckdb_context(thd)->get_connection();
+  const std::string literal= sequence_literal(db_name, sequence);
+
+  std::vector<ulonglong> ids;
+  if (query_ids(con, highest_id_query(db_name, table_name, field), ids))
+    return {0, 0};
+  const ulonglong used= std::max(given, ids[0]);
+  ulonglong next= 0;
+  if (sequence_position(con, db_name, sequence, next))
+    return {0, 0};
+  /*
+    A sequence ends at the highest signed number, and asking for more would end
+    the transaction. Above it only the table itself tells which ids are free.
+  */
+  if (used >= (ulonglong) LONGLONG_MAX)
+  {
+    if (!field->is_unsigned() || field->pack_length() < 8 ||
+        ULONGLONG_MAX - used <= least)
+      return {0, 0};
+    return {used + 1, used + 1 + std::min(want, ULONGLONG_MAX - used - 1)};
+  }
+  const ulonglong left=
+      (ulonglong) LONGLONG_MAX - std::max(used, next ? next - 1 : 0);
+  if (left < least)
+    return {0, 0};
+  need= std::min(need, left);
+  want= std::min(want, left);
+
+  const std::string query=
+      "SELECT min(x), max(x) FROM (SELECT nextval(" + literal +
+      ") AS x FROM range(" + std::to_string(want) + ")) t";
+  auto separate= myduck::DuckdbManager::CreateConnection();
+  auto &ids_con=
+      separate && !sequence_position(*separate, db_name, sequence, next)
+          ? *separate
+          : con;
+  for (int attempt= 0; attempt < 4; attempt++)
+  {
+    if (query_ids(ids_con, query, ids))
+      return {0, 0};
+    const ulonglong first= std::max(ids[0], used + 1), last= ids[1];
+    if (ids[1] - ids[0] + 1 == want && last >= first && last - first + 1 >= need)
+      return {first, last + 1};
+    if (last < used &&
+        query_ids(ids_con,
+                  "SELECT setval(" + literal + ", " + std::to_string(used) +
+                      ", true)",
+                  ids))
+      return {0, 0};
+  }
+  return {0, 0};
+}
+
+void Duckdb_share::note_given_id(ulonglong id)
+{
+  ulonglong highest= highest_given_id.load();
+  while (highest < id && !highest_given_id.compare_exchange_weak(highest, id))
+  {
+  }
+  Autoinc_range range= autoinc_range.load();
+  while (range.next < range.end && id >= range.next)
+  {
+    const Autoinc_range rest=
+        id + 1 < range.end ? Autoinc_range{id + 1, range.end}
+                           : Autoinc_range{0, 0};
+    if (autoinc_range.compare_exchange_weak(range, rest))
+      break;
+  }
+}
+
+void Duckdb_share::forget_ids()
+{
+  highest_given_id.store(0);
+  sequence_next.store(0);
+  autoinc_range.store({0, 0});
+}
+
+void ha_duckdb::note_highest_id()
+{
+  const Field *field= table->found_next_number_field;
+  if (!field || !bitmap_is_set(table->write_set, field->field_index))
+    return;
+  const DatabaseTableNames dt(table->s->normalized_path.str);
+  std::vector<ulonglong> ids;
+  if (!query_ids(get_duckdb_context(ha_thd())->get_connection(),
+                 highest_id_query(dt.db_name, dt.table_name, field), ids))
+  {
+    share->note_given_id(ids[0]);
+    m_highest_written_id= ids[0];
+    move_sequence();
+  }
+}
+
+void ha_duckdb::note_given_id()
+{
+  Field *field= table->found_next_number_field;
+  if (!field || field->is_null())
+    return;
+  const longlong id= field->val_int();
+  if (id <= 0 && !field->is_unsigned())
+    return;
+  share->note_given_id((ulonglong) id);
+  m_highest_written_id= std::max(m_highest_written_id, (ulonglong) id);
+  if (!m_in_bulk_insert)
+    move_sequence();
+}
+
+/*
+  The share forgets its numbers when the table is closed. The sequence does not,
+  and its position is visible to all transactions at once.
+*/
+void ha_duckdb::move_sequence()
+{
+  const ulonglong id= m_highest_written_id;
+  m_highest_written_id= 0;
+  if (!id || id < share->sequence_next.load() ||
+      id >= (ulonglong) LONGLONG_MAX || myduck::CdcStage::Active())
+    return;
+  THD *thd= ha_thd();
+  const DatabaseTableNames dt(table->s->normalized_path.str);
+  const std::string sequence= autoinc_sequence_of(thd, dt.db_name, dt.table_name);
+  if (sequence.empty())
+    return;
+  auto &con= get_duckdb_context(thd)->get_connection();
+  mysql_mutex_lock(&share->autoinc_refill_mutex);
+  ulonglong next= 0;
+  std::vector<ulonglong> ids;
+  if (!sequence_position(con, dt.db_name, sequence, next))
+  {
+    /* Keep some for the next rows, as get_auto_increment() does */
+    const ulonglong last_id= highest_possible_id(table->found_next_number_field);
+    const ulonglong more=
+        std::min(autoinc_cache_size, last_id > id ? (last_id - id) / 100 : 0);
+    if (next <= id &&
+        !query_ids(con,
+                   "SELECT setval(" + sequence_literal(dt.db_name, sequence) +
+                       ", " + std::to_string(id + more) + ", true)",
+                   ids))
+    {
+      next= id + more + 1;
+      share->autoinc_range.store({id + 1, next});
+    }
+    share->sequence_next.store(next);
+  }
+  mysql_mutex_unlock(&share->autoinc_refill_mutex);
+}
+
+void ha_duckdb::start_bulk_insert(ha_rows, uint)
+{
+  m_in_bulk_insert= true;
+}
+
+int ha_duckdb::end_bulk_insert()
+{
+  m_in_bulk_insert= false;
+  move_sequence();
   return 0;
 }
 
@@ -1030,6 +1297,10 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
     *nb_reserved_values= 0;
     DBUG_VOID_RETURN;
   }
+
+  const uint64_t loaded= myduck::loaded_files.load();
+  if (share->loaded_files.exchange(loaded) != loaded)
+    share->autoinc_range.store({0, 0});
 
   Duckdb_share::Autoinc_range cur= share->autoinc_range.load();
   for (;;)
@@ -1058,8 +1329,11 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
 
     ulonglong want= std::max(need, autoinc_cache_size);
     DatabaseTableNames dt(table->s->normalized_path.str);
-    ulonglong first= reserve_autoinc_block(ha_thd(), dt.db_name.c_str(),
-                                           dt.table_name.c_str(), want);
+    const ulonglong given= share->highest_given_id.load();
+    const Duckdb_share::Autoinc_range block= reserve_autoinc_block(
+        ha_thd(), dt.db_name, dt.table_name, table->found_next_number_field,
+        given, increment, need, want);
+    const ulonglong first= block.next;
     if (first == 0)
     {
       mysql_mutex_unlock(&share->autoinc_refill_mutex);
@@ -1076,7 +1350,12 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
       two blocks may already belong to a DuckDB-side writer. The unused ids
       become gaps, which AUTO_INCREMENT permits.
     */
-    share->autoinc_range.store({first + need, first + want});
+    share->autoinc_range.store({first + need, block.end});
+    share->sequence_next.store(block.end);
+    /* An id given meanwhile may lie in the new block. */
+    const ulonglong given_now= share->highest_given_id.load();
+    if (given_now != given)
+      share->note_given_id(given_now);
     mysql_mutex_unlock(&share->autoinc_refill_mutex);
 
     *first_value= first;
@@ -1147,6 +1426,10 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     }
   }
 
+  if (ret == 0 && table->found_next_number_field &&
+      bitmap_is_set(table->write_set,
+                    table->found_next_number_field->field_index))
+    note_given_id();
   DBUG_RETURN(ret);
 }
 
@@ -1229,6 +1512,8 @@ int ha_duckdb::index_last(uchar *)
 int ha_duckdb::rnd_init(bool)
 {
   DBUG_ENTER("ha_duckdb::rnd_init");
+  m_in_bulk_insert= false;
+  m_highest_written_id= 0;
   rnd_end();
   THD *thd= ha_thd();
   std::string schema_name;
@@ -1658,6 +1943,9 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
 
   *update_rows= affected;
   *found_rows= affected;
+
+  if (affected)
+    note_highest_id();
 
   srv_duckdb_status.duckdb_rows_update+= affected;
 
@@ -2281,9 +2569,35 @@ int ha_duckdb::create(const char *name, TABLE *form,
   /* The FK lookups of the transaction, see table_in_foreign_key() */
   get_duckdb_context(thd)->fk_tables().clear();
 
+  auto *ctx= get_duckdb_context(thd);
+  if (find_autoinc_field(form))
+  {
+    std::string error;
+    try
+    {
+      bool replace= false;
+      const std::string sequence= myduck::choose_autoinc_sequence(
+          ctx->get_connection(), dt.db_name, dt.table_name, &replace);
+      convertor.set_autoinc_sequence(sequence, replace);
+    }
+    catch (const std::exception &e)
+    {
+      error= duckdb::ErrorData(e).Message();
+    }
+    catch (...)
+    {
+      error= "unknown exception";
+    }
+    if (!error.empty())
+    {
+      push_duckdb_query_error(error);
+      report_leftover_keys(duckdb::ExceptionType::INVALID);
+      DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+    }
+  }
+
   std::string query= convertor.translate();
 
-  auto *ctx= get_duckdb_context(thd);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
   if (query_result->HasError())
@@ -2489,6 +2803,13 @@ int ha_duckdb::delete_table(const char *name)
                      quote_duckdb_identifier(dt.table_name);
 
   auto *ctx= get_duckdb_context(thd);
+  std::string sequence, seq_error;
+  if (find_table_sequence(ctx->get_connection(), dt.db_name, dt.table_name,
+                          sequence, seq_error))
+  {
+    push_duckdb_query_error(seq_error);
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
   if (query_result == nullptr)
@@ -2525,11 +2846,12 @@ int ha_duckdb::delete_table(const char *name)
   }
 
   /* The AUTO_INCREMENT sequence goes after the table, see the helper. */
-  std::string seq_query= drop_sequence_query(dt.db_name, dt.table_name);
-  auto seq_result= myduck::duckdb_query(ctx->get_connection(), seq_query);
-
-  if (seq_result == nullptr || seq_result->HasError())
+  if (drop_table_sequence(ctx->get_connection(), dt.db_name, dt.table_name,
+                          sequence, seq_error))
+  {
+    push_duckdb_query_error(seq_error);
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
 
   DBUG_RETURN(0);
 }
@@ -2711,6 +3033,21 @@ int ha_duckdb::truncate()
     my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_TRUNCATE_TABLE_ERROR, query_result->GetError().c_str(), "DuckDB");
     DBUG_RETURN(HA_DUCKDB_TRUNCATE_TABLE_ERROR);
   }
+
+  const std::string sequence=
+      autoinc_sequence_of(thd, schema_name, table_name);
+  if (!sequence.empty())
+    query_result= myduck::duckdb_query(
+        ctx->get_connection(),
+        "SELECT setval(" + sequence_literal(schema_name, sequence) +
+            ", 1, false)");
+  if (query_result->HasError())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_TRUNCATE_TABLE_ERROR,
+             query_result->GetError().c_str(), "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_TRUNCATE_TABLE_ERROR);
+  }
+  share->forget_ids();
 
   DBUG_RETURN(0);
 }
@@ -2908,6 +3245,13 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
   }
 
   if (convertors.empty())
+  const HA_CREATE_INFO *create_info= ha_alter_info->create_info;
+  const Field *autoinc_field= find_autoinc_field(altered_table);
+  const bool sets_next_id=
+      (create_info->used_fields & HA_CREATE_USED_AUTO) &&
+      create_info->auto_increment_value && autoinc_field;
+
+  if (convertors.empty() && !renames && !sets_next_id)
     DBUG_RETURN(false);
 
   std::vector<std::string> statements;
@@ -2922,6 +3266,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
   }
 
   if (statements.empty())
+  if (statements.empty() && !renames && !sets_next_id)
     DBUG_RETURN(false);
 
   /* A single MariaDB ALTER TABLE can produce multiple DuckDB statements.
@@ -2945,6 +3290,41 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
                                               pk_index_exprs(altered_table)));
   }
 
+  const bool drops_autoinc=
+      find_autoinc_field(table) && !find_autoinc_field(altered_table);
+  std::string sequence, seq_error;
+  if (drops_autoinc &&
+      find_table_sequence(*con, schema_name, table_name, sequence, seq_error))
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, seq_error.c_str(),
+             "DuckDB");
+    DBUG_RETURN(true);
+  }
+
+  if (sets_next_id)
+  {
+    if (create_info->auto_increment_value > (ulonglong) LONGLONG_MAX)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+               "AUTO_INCREMENT is limited to 9223372036854775807", "DuckDB");
+      DBUG_RETURN(true);
+    }
+    if (find_table_sequence(*con, schema_name, table_name, sequence, seq_error))
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, seq_error.c_str(),
+               "DuckDB");
+      DBUG_RETURN(true);
+    }
+    if (!sequence.empty())
+      statements.push_back(
+          "SELECT setval(" + sequence_literal(schema_name, sequence) +
+          ", least(9223372036854775807, greatest(" +
+          std::to_string(create_info->auto_increment_value) + ", (" +
+          highest_id_query(schema_name, table_name, autoinc_field) +
+          ") + 1))::BIGINT, false)");
+    share->forget_ids();
+  }
+
   auto query_result= myduck::duckdb_query(*con, "BEGIN");
   if (query_result->HasError())
   {
@@ -2963,6 +3343,15 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
       DBUG_RETURN(true);
     }
+  }
+
+  if (drops_autoinc &&
+      drop_table_sequence(*con, schema_name, table_name, sequence, seq_error))
+  {
+    myduck::duckdb_query(*con, "ROLLBACK");
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, seq_error.c_str(),
+             "DuckDB");
+    DBUG_RETURN(true);
   }
 
   query_result= myduck::duckdb_query(*con, "COMMIT");

@@ -37,6 +37,7 @@
 */
 
 #define MYSQL_SERVER
+#include "duckdb_autoinc.h"
 #include "mariadb.h"
 #include "item.h"
 #include <mysql/plugin_function.h>
@@ -460,6 +461,8 @@ bool fn_transfer(THD *thd, const Args &a, FnResult &out)
   if (run_sql(thd, sql, &count))
     return true;
   out.num= count.IsNull() ? 0 : count.GetValue<int64_t>();
+  if (!WRITE)
+    myduck::loaded_files++;
   return false;
 }
 
