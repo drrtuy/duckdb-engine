@@ -218,6 +218,10 @@ while ($n)
   insert into o with c as (select id from i where id<3) select c.id+500,1 from c join d on d.id=c.id;
   insert into o select d.id+600,(select max(id) from i) from d where d.id<3;
   select * from o order by id;
+  create table tb(id int) engine=innodb;
+  create trigger tt after insert on tb for each row insert into w values(new.id+900,1);
+  insert into tb select id from i where id<3;
+  select * from w where id>900 order by id;
   set duckdb_cross_engine_ryow=1;
   insert into o select o.id+1000,o.v from o join d on d.id+400=o.id;
   set duckdb_cross_engine_ryow=default;

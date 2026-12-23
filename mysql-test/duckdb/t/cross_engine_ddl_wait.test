@@ -1,0 +1,114 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # A query that joins a DuckDB table with another table must not wait for
+--echo # a statement that itself waits for this session
+--echo #
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO d VALUES (1), (2);
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO i VALUES (1, 1), (2, 2);
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+INSERT INTO a SELECT seq, seq FROM seq_1_to_1000;
+CREATE TABLE m (id INT PRIMARY KEY) ENGINE=MyISAM;
+INSERT INTO m VALUES (1), (2);
+CREATE TABLE mg (id INT PRIMARY KEY) ENGINE=MERGE UNION=(m);
+
+connect (other,localhost,root,,);
+let $n= 3;
+while ($n)
+{
+  let $table= `SELECT ELT($n, 'mg', 'a', 'i')`;
+  let $altered= `SELECT ELT($n, 'm', 'a', 'i')`;
+  connection default;
+  BEGIN;
+  eval SELECT COUNT(*) FROM $table;
+  connection other;
+  send_eval ALTER TABLE $altered ADD COLUMN z INT;
+  connection default;
+  let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+    WHERE state = 'Waiting for table metadata lock';
+  --source include/wait_condition.inc
+  eval SELECT COUNT(*) FROM d JOIN $table ON d.id = $table.id;
+  COMMIT;
+  connection other;
+  reap;
+  dec $n;
+}
+
+--echo # The same with a table lock
+connection default;
+LOCK TABLES d READ, a READ;
+connection other;
+send UPDATE a SET v = v + 1;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE info LIKE 'UPDATE a%' AND state LIKE 'Waiting for table%';
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+UNLOCK TABLES;
+connection other;
+reap;
+
+--echo # Aria tables read by the session itself
+connection default;
+SET duckdb_cross_engine_ryow = 1;
+--disable_query_log
+--disable_result_log
+let $n= 50;
+while ($n)
+{
+  SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+  dec $n;
+}
+--enable_result_log
+--enable_query_log
+SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+SET duckdb_cross_engine_ryow = DEFAULT;
+
+--echo # A failed online ALTER marks the table as old while this query has it open
+CREATE TABLE f (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO f VALUES (1, 1), (2, 1);
+let $id= `SELECT CONNECTION_ID()`;
+send SELECT COUNT(*) FROM f WHERE id >
+  (SELECT MIN(d.id) - 1 FROM d JOIN seq_1_to_4000000 s ON d.id = s.seq
+   WHERE s.seq % 7 < 9);
+connection other;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $id AND state = 'Executing';
+--source include/wait_condition.inc
+--error ER_DUP_ENTRY
+ALTER TABLE f ADD UNIQUE u (v), ALGORITHM=COPY, LOCK=NONE;
+connection default;
+reap;
+DROP TABLE f;
+
+--echo # MERGE tables: a self-join, and the reader finds rows by key
+CREATE TABLE mg2 (id INT PRIMARY KEY, z INT) ENGINE=MERGE UNION=(m);
+SELECT x.id, y.id FROM d JOIN mg2 x ON x.id = d.id JOIN mg2 y ON y.id = x.id
+  WHERE x.id = 2;
+
+--echo # The reader ignores server-wide limits that the session does not have
+SET GLOBAL max_statement_time= 0.001, GLOBAL sql_big_selects= 0,
+  GLOBAL max_join_size= 10, GLOBAL sql_select_limit= 5;
+SELECT COUNT(*) FROM d JOIN seq_1_to_3000000 s ON d.id = s.seq WHERE s.seq % 7 < 9;
+SET GLOBAL max_statement_time= DEFAULT, GLOBAL sql_big_selects= DEFAULT,
+  GLOBAL max_join_size= DEFAULT, GLOBAL sql_select_limit= DEFAULT;
+
+--echo # KILL stops the scan of the other table
+send SELECT COUNT(*) FROM d JOIN seq_1_to_100000000000 s ON d.id = s.seq
+  WHERE s.seq + 0 = -1;
+connection other;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $id AND state = 'Executing' AND time_ms > 200;
+--source include/wait_condition.inc
+--replace_result $id ID
+eval KILL QUERY $id;
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+
+disconnect other;
+DROP TABLE d, i, a, mg, mg2, m;

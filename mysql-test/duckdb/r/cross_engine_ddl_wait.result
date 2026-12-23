@@ -1,0 +1,107 @@
+#
+# A query that joins a DuckDB table with another table must not wait for
+# a statement that itself waits for this session
+#
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO d VALUES (1), (2);
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO i VALUES (1, 1), (2, 2);
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+INSERT INTO a SELECT seq, seq FROM seq_1_to_1000;
+CREATE TABLE m (id INT PRIMARY KEY) ENGINE=MyISAM;
+INSERT INTO m VALUES (1), (2);
+CREATE TABLE mg (id INT PRIMARY KEY) ENGINE=MERGE UNION=(m);
+connect  other,localhost,root,,;
+connection default;
+BEGIN;
+SELECT COUNT(*) FROM i;
+COUNT(*)
+2
+connection other;
+ALTER TABLE i ADD COLUMN z INT;
+connection default;
+SELECT COUNT(*) FROM d JOIN i ON d.id = i.id;
+COUNT(*)
+2
+COMMIT;
+connection other;
+connection default;
+BEGIN;
+SELECT COUNT(*) FROM a;
+COUNT(*)
+1000
+connection other;
+ALTER TABLE a ADD COLUMN z INT;
+connection default;
+SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+COUNT(*)
+2
+COMMIT;
+connection other;
+connection default;
+BEGIN;
+SELECT COUNT(*) FROM mg;
+COUNT(*)
+2
+connection other;
+ALTER TABLE m ADD COLUMN z INT;
+connection default;
+SELECT COUNT(*) FROM d JOIN mg ON d.id = mg.id;
+COUNT(*)
+2
+COMMIT;
+connection other;
+# The same with a table lock
+connection default;
+LOCK TABLES d READ, a READ;
+connection other;
+UPDATE a SET v = v + 1;
+connection default;
+SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+COUNT(*)
+2
+UNLOCK TABLES;
+connection other;
+# Aria tables read by the session itself
+connection default;
+SET duckdb_cross_engine_ryow = 1;
+SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+COUNT(*)
+2
+SET duckdb_cross_engine_ryow = DEFAULT;
+# A failed online ALTER marks the table as old while this query has it open
+CREATE TABLE f (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO f VALUES (1, 1), (2, 1);
+SELECT COUNT(*) FROM f WHERE id >
+(SELECT MIN(d.id) - 1 FROM d JOIN seq_1_to_4000000 s ON d.id = s.seq
+WHERE s.seq % 7 < 9);
+connection other;
+ALTER TABLE f ADD UNIQUE u (v), ALGORITHM=COPY, LOCK=NONE;
+ERROR 23000: Duplicate entry '1' for key 'u'
+connection default;
+COUNT(*)
+2
+DROP TABLE f;
+# MERGE tables: a self-join, and the reader finds rows by key
+CREATE TABLE mg2 (id INT PRIMARY KEY, z INT) ENGINE=MERGE UNION=(m);
+SELECT x.id, y.id FROM d JOIN mg2 x ON x.id = d.id JOIN mg2 y ON y.id = x.id
+WHERE x.id = 2;
+id	id
+2	2
+# The reader ignores server-wide limits that the session does not have
+SET GLOBAL max_statement_time= 0.001, GLOBAL sql_big_selects= 0,
+GLOBAL max_join_size= 10, GLOBAL sql_select_limit= 5;
+SELECT COUNT(*) FROM d JOIN seq_1_to_3000000 s ON d.id = s.seq WHERE s.seq % 7 < 9;
+COUNT(*)
+2
+SET GLOBAL max_statement_time= DEFAULT, GLOBAL sql_big_selects= DEFAULT,
+GLOBAL max_join_size= DEFAULT, GLOBAL sql_select_limit= DEFAULT;
+# KILL stops the scan of the other table
+SELECT COUNT(*) FROM d JOIN seq_1_to_100000000000 s ON d.id = s.seq
+WHERE s.seq + 0 = -1;
+connection other;
+KILL QUERY ID;
+connection default;
+ERROR 70100: Query execution was interrupted
+disconnect other;
+DROP TABLE d, i, a, mg, mg2, m;

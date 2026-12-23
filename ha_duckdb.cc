@@ -529,6 +529,15 @@ static int duckdb_close_connection(handlerton *hton, THD *thd)
   return 0;
 }
 
+void myduck::kill_background_reader(THD *reader)
+{
+  reader->awake(KILL_QUERY);
+  /* awake() spares system threads that wait for a table lock */
+  mysql_mutex_lock(&reader->LOCK_thd_kill);
+  reader->abort_current_cond_wait(true);
+  mysql_mutex_unlock(&reader->LOCK_thd_kill);
+}
+
 static void duckdb_kill_query(handlerton *, THD *thd, enum thd_kill_levels)
 {
   auto *ctx= static_cast<myduck::DuckdbThdContext *>(

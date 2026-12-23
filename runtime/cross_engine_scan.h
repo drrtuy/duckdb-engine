@@ -25,6 +25,7 @@
 #include <string>
 
 struct TABLE;
+class THD;
 
 namespace duckdb
 {
@@ -42,17 +43,17 @@ namespace myduck
 */
 std::string external_table_key(const std::string &db, const std::string &name);
 void set_external_default_db(const std::string &db);
-void register_external_table(TABLE *table, const std::string &where_sql);
+void register_external_table(TABLE *table, const std::string &where_sql,
+                             bool read_by_session);
 void clear_external_tables();
 
 /**
-  Per-query Read-Your-Own-Writes toggle for cross-engine scans.
-  When enabled, external tables are read via a direct handler scan in the
-  parent transaction (RYOW), instead of a fiber running a synthetic SELECT
-  in a separate background transaction.  Set once per query in init_scan.
+  Reads the tables registered with read_by_session through their own handlers.
+  The other tables are read by a fiber running a synthetic SELECT in a separate
+  background transaction.  Called on the session's thread before the query.
+  @return true on error, with its text in @p error.
 */
-void register_cross_engine_ryow(bool enabled);
-bool cross_engine_ryow_enabled();
+bool read_external_tables(THD *thd, std::string &error);
 
 bool external_tables_have_incomplete_dates(THD *thd);
 

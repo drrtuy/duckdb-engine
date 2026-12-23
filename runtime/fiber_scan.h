@@ -108,6 +108,7 @@ struct FiberScanState
 {
   struct fiber_context ctx;
   THD *fiber_thd= nullptr;
+  THD *session= nullptr;
   select_to_duckdb *result= nullptr;
 
   duckdb::DataChunk buffer;

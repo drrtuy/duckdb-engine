@@ -353,7 +353,7 @@ ha_duckdb_select_handler::init_scan()
         → mdb_scan_function():
            • creates FiberScanState
            • in fiber: new THD, synthetic SELECT * FROM table WHERE …,
-             mysql_execute_command()
+             run_synthetic_select()
            • MariaDB result rows → DataChunk via select_to_duckdb interceptor
            • yield() when DataChunk is full, continue() for next chunk
 ```
@@ -373,10 +373,16 @@ outside a derived table or CTE do not reach the tables inside, so such a query
 reads the whole table. `FiberScanState::init()` copies the settings that change
 how the text is read, such as `sql_mode`, from the session.
 
-An `INSERT ... SELECT` that reads its own target is not pushed down if the target
-engine has no transactions, because the scan would wait for the statement's own
-lock, or if the session reads the table itself, because it would read the new
-rows again.
+The server does not know that the background THD works for the session. The
+session already holds its own locks on the table and keeps it open, so
+`run_synthetic_select()` (`runtime/fiber_scan.cc`) opens it, and the children of a
+MERGE table, with `MDL_SHARED_HIGH_PRIO`, `TL_READ_HIGH_PRIORITY` and
+`MYSQL_OPEN_IGNORE_FLUSH`: it does not queue behind an ALTER or an UPDATE that
+waits for the session, nor wait for the session to close a table that a failed
+ALTER marked as old. KILL and
+`max_statement_time` reach the background THD through
+`DuckdbThdContext::interrupt()`.
+
 
 A text column of an external table compares by its own collation, as a column of
 a DuckDB table does. The exception is a `_bin` or non-UTF-8 column: DuckDB cannot
@@ -398,21 +404,23 @@ was not pushed down as a whole, is not pushed down.
 For an eligible query, the session variable `duckdb_cross_engine_ryow`
 (default `OFF`) selects how external (non-DuckDB) tables are read; an active
 `LOCK TABLES` / prelocked mode (`thd->locked_tables_mode != LTM_NONE`) also
-forces the direct handler scan so the fiber's background THD does not block on
-locks held by the session. The flag is captured by
-`ha_duckdb_select_handler::init_scan()` in `ha_duckdb_pushdown.cc`, which calls
-`register_cross_engine_ryow()`; `mdb_scan_bind()` then picks the kind of scan.
-Eligibility is checked first: when the direct scan is used, an external table
+makes the session read the tables itself, so the fiber's background THD does not
+block on locks held by the session. `is_read_by_session()`
 (`ha_duckdb_pushdown.cc`) decides this per table: temporary tables, the target
 of an `INSERT ... SELECT` in an engine without transactions, and tables of an engine
 that the transaction has already written to are always read this way. The server
 knows the engine only, so a write to one InnoDB table makes the joins with all of
 them read completely until the transaction ends, also after ROLLBACK TO SAVEPOINT. `read_external_tables()` (`runtime/cross_engine_scan.cc`) reads such tables
+completely, on the session's own thread and before DuckDB starts, into a
+`ColumnDataCollection`, which DuckDB can move to disk. DuckDB may scan a table
+from several threads and more often than the query names it, and a handler and its
+transaction allow neither.
+Eligibility is checked first: when the session reads the tables itself, an external table
 containing any invisible column makes the factory decline pushdown.
 
 | Aspect | `duckdb_cross_engine_ryow = OFF` (default) | `duckdb_cross_engine_ryow = ON` |
 |---|---|---|
-| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `mysql_execute_command()` | direct `ha_rnd_init` / `ha_rnd_next` on the parent handler |
+| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `run_synthetic_select()` | `ha_rnd_init` / `ha_rnd_next` on the parent handler, all rows and the used columns before the query starts |
 | Transaction | separate background-THD transaction | parent THD's transaction |
 | Visibility | committed data only — the fiber runs in a *separate transaction* (background THD), with a snapshot of its own: with REPEATABLE READ it also shows what others have committed since the parent's snapshot. After a write of the parent transaction to the engine its tables are read as with `ON` | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
 | MariaDB optimizer for the external table | yes — range/index access, ICP (`idx_cond_push`), range-filter pushdown, index choice | no — plain full table scan |
@@ -421,44 +429,20 @@ containing any invisible column makes the factory decline pushdown.
 
 `_mdb_scan` sets `filter_pushdown = false`: with `true` DuckDB would take the
 conditions out of the plan and rely on the scan alone, and neither kind of scan
-applies DuckDB's `input.filters`. Projection pushdown is on in both modes (the
-direct path honors `column_ids` through the read set).
+applies DuckDB's `input.filters`. Projection pushdown is on in both modes; the
+session reads the columns in the table's read set.
 
 Tradeoffs of `ON`: RYOW at the cost of losing the external engine's range/index
 access and `idx_cond_push` for that table (it becomes a full scan). Note that
 `cond_push` (engine condition pushdown) is unavailable for InnoDB/Aria/MyISAM/
 RocksDB regardless of mode — only ICP is, and only in the `OFF` (fiber) path.
 
-#### Future: index access / `idx_cond_push` in the RYOW path
+#### Future: conditions and index access in the RYOW path
 
-The RYOW path currently loses row-count reduction because it does a full
-`ha_rnd_next` scan. This can be improved without giving up RYOW or correctness:
-
-1. `input.filters` (a DuckDB `TableFilterSet`) is already available in
-   `mdb_scan_init_global`. Inspect it for sargable predicates
-   (`CONSTANT_COMPARISON`, `IS NULL`, `IN`) on a key prefix of some index of
-   the external `TABLE`.
-2. Replace `ha_rnd_init` with `ha_index_init(keyno)` + `ha_index_read_map()`
-   and an `end_range`, iterating with `ha_index_next()`. This recovers range
-   access — the larger win — and needs no server `Item` tree.
-3. Optionally, for residual index-column predicates, synthesize an `Item`
-   expression from the `TableFilter`s over the table's `Field*` and call
-   `tbl->file->idx_cond_push(keyno, item)`, so the engine checks them at the
-   index level.
-
-Key constraint: keep `filter_pushdown = false` even after this work. In DuckDB's
-model the function must apply pushed filters *entirely* (no re-check), so a
-partial/best-effort translation would be unsafe. Treating `input.filters` purely
-as a seek/ICP *hint* — while DuckDB's `Filter` stays the source of truth — keeps
-correctness independent of translation quality.
-
-Caveats: `Item` synthesis needs a THD + memory root (use `tbl->in_use`);
-constant/collation coercion between the DuckDB value and the MariaDB `Field`;
-only AND-of-per-column predicates are sargable (OR is not); the parent handler
-is mid-statement (opened and RDLCK-locked), so switch cleanly between rnd/index
-scans and keep a single active scan; InnoDB refuses ICP on indexes with virtual
-columns (`idx_cond_push` returns the condition), leaving a residual that must
-fall back to DuckDB's `Filter`.
+`read_rows_by_session()` reads the whole table. It runs on the session's thread
+with the statement's own `Item` tree at hand, so it could check the conditions
+that `external_scan_condition()` finds and use an index range for them. Keep
+`filter_pushdown = false`: DuckDB must stay the one that applies all conditions.
 
 ### Path 2: DDL via Handler API
 

@@ -33,6 +33,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/valid_checker.hpp"
 
+#include <algorithm>
 #include <vector>
 
 extern handlerton *duckdb_hton;
@@ -155,6 +156,24 @@ void DuckdbThdContext::interrupt()
   std::lock_guard<std::mutex> guard(m_interrupt_mutex);
   if (m_interruptible)
     m_interruptible->Interrupt();
+  for (THD *reader : m_background_readers)
+    kill_background_reader(reader);
+}
+
+void DuckdbThdContext::add_background_reader(THD *thd, THD *reader)
+{
+  std::lock_guard<std::mutex> guard(m_interrupt_mutex);
+  m_background_readers.push_back(reader);
+  if (thd->killed)
+    kill_background_reader(reader);
+}
+
+void DuckdbThdContext::remove_background_reader(THD *reader)
+{
+  std::lock_guard<std::mutex> guard(m_interrupt_mutex);
+  m_background_readers.erase(std::remove(m_background_readers.begin(),
+                                         m_background_readers.end(), reader),
+                             m_background_readers.end());
 }
 
 static std::string quote_sql_string(const std::string &str);

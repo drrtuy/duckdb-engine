@@ -303,6 +303,13 @@ static TABLE_LIST *first_source_table(THD *thd)
              : first;
 }
 
+/* Not a derived table, a child of a MERGE table or a table of a trigger */
+static bool is_source_table(const TABLE_LIST *table)
+{
+  return table->table && !table->derived && !table->parent_l &&
+         !table->prelocking_placeholder;
+}
+
 /**
   Check whether the tables of a statement can be read by DuckDB.
 
@@ -318,7 +325,7 @@ static bool can_pushdown_to_duckdb(THD *thd,
 {
   for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
   {
-    if (tbl->derived || !tbl->table)
+    if (!is_source_table(tbl))
       continue;
 
     if (tbl->table->file->ht == duckdb_hton)
@@ -1053,22 +1060,32 @@ static bool has_uncommitted_writes(THD *thd, const handlerton *engine)
   return false;
 }
 
-static bool reads_locked_insert_target(THD *thd)
+/*
+  Tables that the session must read itself: with LOCK TABLES or RYOW all of
   them, else those of an engine that its transaction has written to, its
   temporary tables and the target of an INSERT ... SELECT in an
+  engine without transactions, which the statement keeps locked.
+*/
+static bool is_read_by_session(THD *thd, const TABLE_LIST *table)
 {
-  if (thd->lex->sql_command != SQLCOM_INSERT_SELECT)
-    return false;
-  const TABLE_LIST *target= thd->lex->query_tables;
-  if (!target || !target->table ||
-      (target->table->file->has_transactions() &&
-       !use_direct_cross_engine_scan(thd)))
+  if (use_direct_cross_engine_scan(thd) ||
       table->table->s->tmp_table != NO_TMP_TABLE ||
       has_uncommitted_writes(thd, table->table->file->partition_ht()))
+    return true;
+  const TABLE_LIST *tables= thd->lex->query_tables;
+  if (thd->lex->sql_command != SQLCOM_INSERT_SELECT || !tables->table ||
+      tables->table->file->has_transactions())
     return false;
-  for (TABLE_LIST *tbl= target->next_global; tbl; tbl= tbl->next_global)
-    if (tbl->table && !tbl->derived && tbl->table->s == target->table->s)
-      return true;
+  /* A MERGE table is followed by its children. */
+  auto belongs_to= [](const TABLE_LIST *part, const TABLE_LIST *whole) {
+    return part->table && (part == whole || part->parent_l == whole);
+  };
+  for (const TABLE_LIST *read= tables; read; read= read->next_global)
+    if (belongs_to(read, table))
+      for (const TABLE_LIST *written= tables; written;
+           written= written->next_global)
+        if (belongs_to(written, tables) && written->table->s == read->table->s)
+          return true;
   return false;
 }
 
@@ -1096,12 +1113,10 @@ static bool duckdb_has_table(THD *thd, const TABLE_LIST *table)
 
 static const char *external_name_conflict(THD *thd)
 {
-  if (reads_locked_insert_target(thd))
-    return "INSERT ... SELECT reads its own target";
   TABLE_LIST *first= first_source_table(thd);
   for (TABLE_LIST *tbl= first; tbl; tbl= tbl->next_global)
   {
-    if (tbl->derived || !tbl->table || tbl->table->file->ht == duckdb_hton)
+    if (!is_source_table(tbl) || tbl->table->file->ht == duckdb_hton)
       continue;
     if ((tbl->table->s->tmp_table != NO_TMP_TABLE || !lower_case_table_names) &&
         duckdb_has_table(thd, tbl))
@@ -1362,18 +1377,17 @@ int ha_duckdb_select_handler::init_scan()
    */
   if (has_cross_engine)
   {
-    myduck::register_cross_engine_ryow(use_direct_cross_engine_scan(thd));
-
     myduck::set_external_default_db(
         thd->db.str ? std::string(thd->db.str, thd->db.length) : std::string());
     for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
-      if (!tbl->derived && tbl->table && tbl->table->file->ht != duckdb_hton)
+      if (is_source_table(tbl) && tbl->table->file->ht != duckdb_hton)
       {
         const std::string where= external_scan_condition(tbl);
         if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
           sql_print_information("CROSS-ENGINE: WHERE for '%s': %s",
                                 tbl->table_name.str, where.c_str());
-        myduck::register_external_table(tbl->table, where);
+        myduck::register_external_table(tbl->table, where,
+                                        is_read_by_session(thd, tbl));
       }
   }
 
@@ -1382,8 +1396,9 @@ int ha_duckdb_select_handler::init_scan()
   interruptible_ctx= myduck::get_thd_context(thd);
 
   std::string error;
-  query_stream= myduck::duckdb_stream_mariadb_query(
-      thd, sql, error, true, std::move(user_variable_statement));
+  if (!has_cross_engine || !myduck::read_external_tables(thd, error))
+    query_stream= myduck::duckdb_stream_mariadb_query(
+        thd, sql, error, true, std::move(user_variable_statement));
 
   if (!query_stream)
   {
