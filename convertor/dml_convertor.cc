@@ -369,6 +369,26 @@ bool hides_row_id(const TABLE *table)
   return false;
 }
 
+std::string DMLConvertor::key_of(const uchar *row)
+{
+  if (m_table->s->primary_key == MAX_KEY)
+    return {};
+  String query;
+  query.append(STRING_WITH_LEN("SELECT "));
+  const KEY &key= m_table->key_info[m_table->s->primary_key];
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+  {
+    Field *field= key.key_part[i].field;
+    if (i)
+      query.append(STRING_WITH_LEN(", "));
+    append_row_value(query, field, row);
+    query.append(STRING_WITH_LEN(" AS "));
+    append_quoted_identifier(query, field->field_name.str,
+                             field->field_name.length);
+  }
+  return std::string(query.ptr(), query.length());
+}
+
 void DMLConvertor::append_key_condition(String &query, const Field *field,
                                         const String &value)
 {

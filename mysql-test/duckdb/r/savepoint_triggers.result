@@ -1,0 +1,485 @@
+#
+# A statement with triggers or functions fails after a SAVEPOINT
+#
+create table t(id int primary key,v int) engine=innodb;
+create table l(id int auto_increment primary key,m int) engine=innodb;
+create table i(a int,b int) engine=innodb;
+insert into t values(1,1),(2,2);
+create trigger ta after update on t for each row insert into i values(old.id,new.id);
+create trigger tb before insert on t for each row insert into l(m) values(new.id);
+create function f(n int) returns int deterministic begin savepoint z; insert into t values(n,1); rollback to z; insert into t values(n+1,1); insert into t values(1,1); return 1; end|
+create function g(n int) returns int deterministic begin insert into l(m) values(n); return n; end|
+create function h(n int) returns int deterministic begin savepoint z; insert into l(m) values(n); rollback to z; insert into l(m) values(n+1); return n; end|
+begin;
+insert into t values(3,3);
+savepoint a;
+update t set id=2 where id=1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+insert into t values(4,4);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+select m from l order by m,id;
+m
+3
+4
+select * from i order by a,b;
+a	b
+begin;
+savepoint a;
+update t set id=id+10;
+insert into t values(5,5);
+rollback to a;
+update t set id=id+20 where id=1;
+commit;
+select * from t order by id;
+id	v
+2	2
+3	3
+4	4
+21	1
+select m from l order by m,id;
+m
+3
+4
+select * from i order by a,b;
+a	b
+1	21
+begin;
+insert into t values(6,2);
+savepoint a;
+insert into t values(7,3);
+do f(30);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+3
+4
+6
+7
+31
+select * from i order by a,b;
+a	b
+1	21
+begin;
+savepoint a;
+insert into t values(2,9);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+insert into t values(8,g(5));
+insert into t values(2,g(6));
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+3
+4
+5
+6
+7
+8
+31
+select * from i order by a,b;
+a	b
+1	21
+begin;
+savepoint a;
+do g(1);
+do h(20);
+rollback to a;
+do h(30);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+do h(1);
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+2
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+begin;
+do h(1);
+savepoint q;
+do h(5);
+rollback to q;
+do g(2);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+2
+2
+2
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+drop trigger tb;
+begin;
+savepoint a;
+insert into t select if(seq=3000,2900,seq),5 from seq_100_to_3000;
+ERROR 23000: Duplicate entry '2900' for key 'PRIMARY'
+insert into t values(9,9);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+9	9
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+2
+2
+2
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+drop function f;
+drop function g;
+drop function h;
+drop table t,l,i;
+create table t(id int primary key,v int) engine=duckdb;
+create table l(id int auto_increment primary key,m int) engine=duckdb;
+create table i(a int,b int) engine=innodb;
+insert into t values(1,1),(2,2);
+create trigger ta after update on t for each row insert into i values(old.id,new.id);
+create trigger tb before insert on t for each row insert into l(m) values(new.id);
+create function f(n int) returns int deterministic begin savepoint z; insert into t values(n,1); rollback to z; insert into t values(n+1,1); insert into t values(1,1); return 1; end|
+create function g(n int) returns int deterministic begin insert into l(m) values(n); return n; end|
+create function h(n int) returns int deterministic begin savepoint z; insert into l(m) values(n); rollback to z; insert into l(m) values(n+1); return n; end|
+begin;
+insert into t values(3,3);
+savepoint a;
+update t set id=2 where id=1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+insert into t values(4,4);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+select m from l order by m,id;
+m
+3
+4
+select * from i order by a,b;
+a	b
+begin;
+savepoint a;
+update t set id=id+10;
+insert into t values(5,5);
+rollback to a;
+update t set id=id+20 where id=1;
+commit;
+select * from t order by id;
+id	v
+2	2
+3	3
+4	4
+21	1
+select m from l order by m,id;
+m
+3
+4
+select * from i order by a,b;
+a	b
+1	21
+begin;
+insert into t values(6,2);
+savepoint a;
+insert into t values(7,3);
+do f(30);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+3
+4
+6
+7
+31
+select * from i order by a,b;
+a	b
+1	21
+begin;
+savepoint a;
+insert into t values(2,9);
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+insert into t values(8,g(5));
+insert into t values(2,g(6));
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+3
+4
+5
+6
+7
+8
+31
+select * from i order by a,b;
+a	b
+1	21
+begin;
+savepoint a;
+do g(1);
+do h(20);
+rollback to a;
+do h(30);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+do h(1);
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+2
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+begin;
+do h(1);
+savepoint q;
+do h(5);
+rollback to q;
+do g(2);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+2
+2
+2
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+drop trigger tb;
+begin;
+savepoint a;
+insert into t select if(seq=3000,2900,seq),5 from seq_100_to_3000;
+ERROR 23000: Duplicate entry '2900' for key 'PRIMARY'
+insert into t values(9,9);
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+6	2
+7	3
+8	5
+9	9
+21	1
+31	1
+select m from l order by m,id;
+m
+1
+2
+2
+2
+3
+4
+5
+6
+7
+8
+31
+31
+select * from i order by a,b;
+a	b
+1	21
+drop function f;
+drop function g;
+drop function h;
+drop table t,l,i;

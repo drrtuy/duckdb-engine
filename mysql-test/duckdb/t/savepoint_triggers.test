@@ -1,0 +1,100 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # A statement with triggers or functions fails after a SAVEPOINT
+--echo #
+
+--disable_abort_on_error
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval create table t(id int primary key,v int) engine=$e;
+  eval create table l(id int auto_increment primary key,m int) engine=$e;
+  create table i(a int,b int) engine=innodb;
+  insert into t values(1,1),(2,2);
+  create trigger ta after update on t for each row insert into i values(old.id,new.id);
+  create trigger tb before insert on t for each row insert into l(m) values(new.id);
+  delimiter |;
+  create function f(n int) returns int deterministic begin savepoint z; insert into t values(n,1); rollback to z; insert into t values(n+1,1); insert into t values(1,1); return 1; end|
+  create function g(n int) returns int deterministic begin insert into l(m) values(n); return n; end|
+  create function h(n int) returns int deterministic begin savepoint z; insert into l(m) values(n); rollback to z; insert into l(m) values(n+1); return n; end|
+  delimiter ;|
+  begin;
+  insert into t values(3,3);
+  savepoint a;
+  update t set id=2 where id=1;
+  insert into t values(4,4);
+  commit;
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  begin;
+  savepoint a;
+  update t set id=id+10;
+  insert into t values(5,5);
+  rollback to a;
+  update t set id=id+20 where id=1;
+  commit;
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  begin;
+  insert into t values(6,2);
+  savepoint a;
+  insert into t values(7,3);
+  do f(30);
+  commit;
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  begin;
+  savepoint a;
+  insert into t values(2,9);
+  insert into t values(8,g(5));
+  insert into t values(2,g(6));
+  commit;
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  begin;
+  savepoint a;
+  do g(1);
+  do h(20);
+  rollback to a;
+  do h(30);
+  commit;
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  do h(1);
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  begin;
+  do h(1);
+  savepoint q;
+  do h(5);
+  rollback to q;
+  do g(2);
+  commit;
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  drop trigger tb;
+  begin;
+  savepoint a;
+  insert into t select if(seq=3000,2900,seq),5 from seq_100_to_3000;
+  insert into t values(9,9);
+  commit;
+  select * from t order by id;
+  select m from l order by m,id;
+  select * from i order by a,b;
+  drop function f;
+  drop function g;
+  drop function h;
+  drop table t,l,i;
+  dec $n;
+}

@@ -63,6 +63,20 @@ public:
 
   void set_key_rule(KeyRule rule) { m_key_rule= rule; }
 
+  const TABLE *table() const { return m_table; }
+
+  /** The condition that finds the old row, empty for an INSERT */
+  std::string old_row_condition()
+  {
+    String query;
+    generate_where_clause(query);
+    return std::string(query.ptr(), query.length());
+  }
+  /** A query for the primary key of the new row */
+  std::string new_key() { return key_of(m_table->record[0]); }
+  virtual bool changes_a_row() const { return true; }
+  virtual bool adds_a_row() const { return true; }
+
 protected:
   virtual void generate_prefix(String &query)= 0;
 
@@ -75,6 +89,8 @@ protected:
   virtual void generate_where_clause(String &query);
 
   virtual void append_where_value(String &query, Field *field) {}
+
+  std::string key_of(const uchar *row);
 
   void append_row_value(String &query, Field *field, const uchar *row)
   {
@@ -98,6 +114,8 @@ public:
       : DMLConvertor(table), idempotent_flag(flag)
   {
   }
+
+  bool changes_a_row() const override { return false; }
 
 protected:
   void generate_prefix(String &query) override;
@@ -202,6 +220,8 @@ public:
       : DMLConvertor(table, row_id), m_old_row(old_row)
   {
   }
+
+  bool adds_a_row() const override { return false; }
 
 protected:
   void generate_prefix(String &query) override;

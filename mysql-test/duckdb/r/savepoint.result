@@ -1,0 +1,1743 @@
+#
+# SAVEPOINT
+#
+set names utf8mb4;
+create table a(id int primary key,v int,s varchar(20)) engine=innodb;
+insert into a select seq,seq,concat('r',seq) from seq_1_to_1000;
+begin;
+insert into a values(2000,1,'x');
+savepoint s1;
+insert into a values(2001,1,'y');
+update a set v=v+1000 where id<5;
+delete from a where id between 10 and 20;
+update a set v=0 where id=2000;
+rollback to s1;
+select count(*),sum(v),sum(id) from a;
+count(*)	sum(v)	sum(id)
+1001	500501	502500
+insert into a values(2001,2,'z');
+commit;
+select count(*),sum(v),sum(id) from a;
+count(*)	sum(v)	sum(id)
+1002	500503	504501
+select * from a where id<3 or id>1999 order by id;
+id	v	s
+1	1	r1
+2	2	r2
+2000	1	x
+2001	2	z
+drop table a;
+create table b(id int primary key,v int) engine=innodb;
+insert into b values(1,1),(2,2),(3,3);
+begin;
+savepoint a;
+update b set v=10 where id=1;
+savepoint b;
+update b set v=20 where id=1;
+delete from b where id=2;
+savepoint c;
+insert into b values(2,99);
+update b set v=30 where id=1;
+rollback to c;
+select * from b order by id;
+id	v
+1	20
+3	3
+rollback to b;
+select * from b order by id;
+id	v
+1	10
+2	2
+3	3
+rollback to a;
+select * from b order by id;
+id	v
+1	1
+2	2
+3	3
+update b set v=7;
+rollback to a;
+select * from b order by id;
+id	v
+1	1
+2	2
+3	3
+commit;
+select * from b order by id;
+id	v
+1	1
+2	2
+3	3
+drop table b;
+create table c(id int primary key,v int) engine=innodb;
+insert into c values(1,1),(2,2),(3,3);
+begin;
+savepoint a;
+update c set v=10 where id=1;
+savepoint b;
+update c set v=20 where id in(1,2);
+release savepoint b;
+update c set v=33 where id=3;
+rollback to a;
+select * from c order by id;
+id	v
+1	1
+2	2
+3	3
+savepoint x;
+delete from c;
+savepoint x;
+insert into c values(5,5);
+rollback to x;
+select count(*) from c;
+count(*)
+0
+rollback to a;
+select * from c order by id;
+id	v
+1	1
+2	2
+3	3
+rollback;
+select * from c order by id;
+id	v
+1	1
+2	2
+3	3
+drop table c;
+create table d(id int primary key,v int) engine=innodb;
+insert into d values(1,1);
+begin;
+insert into d values(2,2);
+savepoint a;
+insert into d values(1,5);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+insert into d values(3,3);
+rollback to a;
+insert into d values(4,4);
+commit;
+select * from d order by id;
+id	v
+1	1
+2	2
+4	4
+drop table d;
+create table e(k varchar(20) collate utf8mb4_uca1400_ai_ci primary key,v int) engine=innodb;
+insert into e values('a',1),('Б',2),('c',3);
+begin;
+savepoint a;
+update e set k='A' where k='a';
+delete from e where k='б';
+insert into e values('б ',9);
+replace into e values('C',7);
+insert into e values('D',1) on duplicate key update v=5;
+insert into e values('d',1) on duplicate key update v=5;
+select * from e order by k;
+k	v
+A	1
+C	7
+D	5
+б 	9
+rollback to a;
+select * from e order by k;
+k	v
+a	1
+c	3
+Б	2
+commit;
+select hex(k),v from e order by k;
+hex(k)	v
+61	1
+63	3
+D091	2
+insert into e values('B',1),('б',1);
+ERROR 23000: Duplicate entry 'б' for key 'PRIMARY'
+drop table e;
+create table f(id int primary key,v int) engine=innodb;
+insert into f select seq,seq from seq_1_to_50;
+begin;
+savepoint a;
+update f set id=id+1 order by id desc;
+select sum(id),count(*) from f;
+sum(id)	count(*)
+1325	50
+rollback to a;
+select sum(id),count(*),sum(v) from f;
+sum(id)	count(*)	sum(v)
+1275	50	1275
+insert into f select seq,1 from seq_51_to_3000;
+savepoint b;
+insert into f select seq,2 from seq_3001_to_9000;
+delete from f where id%2;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+4500	8125
+rollback to b;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+3000	4225
+rollback to a;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+50	1275
+commit;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+50	1275
+drop table f;
+create table g(a int,b varchar(10),c decimal(10,2),d datetime(6),e enum('x','y'),f blob,g int generated always as (a+1) stored,h int as (a*2) virtual,primary key(b,a)) engine=innodb;
+insert into g(a,b,c,d,e,f) values(1,'q',1.5,'2020-01-01 10:00:00.123456','y',x'00ff'),(2,'w',null,null,null,null);
+begin;
+savepoint a;
+update g set c=9,e='x',f='zz',d=now(6);
+delete from g where b='w';
+insert into g(a,b) values(3,'n');
+rollback to a;
+select a,b,c,d,e,hex(f),g,h from g order by a;
+a	b	c	d	e	hex(f)	g	h
+1	q	1.50	2020-01-01 10:00:00.123456	y	00FF	2	2
+2	w	NULL	NULL	NULL	NULL	3	4
+commit;
+select a,b,c,d,e,hex(f),g,h from g order by a;
+a	b	c	d	e	hex(f)	g	h
+1	q	1.50	2020-01-01 10:00:00.123456	y	00FF	2	2
+2	w	NULL	NULL	NULL	NULL	3	4
+drop table g;
+create table h(id int primary key,v int) engine=innodb;
+create table h2(id int primary key,v int) engine=innodb;
+begin;
+savepoint a;
+insert into h values(1,1);
+insert into h2 values(1,1);
+savepoint b;
+insert into h values(2,2);
+insert into h2 values(2,2);
+rollback to b;
+insert into h select id+10,v from h2;
+commit;
+select * from h order by id;
+id	v
+1	1
+11	1
+select * from h2 order by id;
+id	v
+1	1
+drop table h2;
+drop table h;
+create table i(id int primary key,v int) engine=innodb;
+insert into i values(1,1);
+begin;
+select * from i;
+id	v
+1	1
+savepoint sp;
+select * from i;
+id	v
+1	1
+rollback to sp;
+release savepoint sp;
+rollback to sp;
+ERROR 42000: SAVEPOINT sp does not exist
+commit;
+drop table i;
+create table j(id int primary key,v int) engine=innodb;
+begin;
+savepoint a;
+insert into j values(1,1),(2,2),(1,3);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+insert into j values(5,5);
+rollback to a;
+insert into j values(1,1);
+commit;
+select * from j;
+id	v
+1	1
+begin;
+insert into j values(9,9);
+savepoint b;
+insert into j values(10,1/0);
+ERROR 22012: Division by 0
+update j set id=9 where id=1;
+ERROR 23000: Duplicate entry '9' for key 'PRIMARY'
+rollback to b;
+commit;
+select * from j order by id;
+id	v
+1	1
+9	9
+drop table j;
+create table p(id int primary key,v int) engine=innodb;
+create table q(id int primary key,p int,foreign key(p) references p(id)) engine=innodb;
+insert into p values(1,1),(2,2);
+insert into q values(1,1);
+begin;
+savepoint a;
+insert into p values(3,3);
+insert into q values(2,3);
+update p set v=5 where id=1;
+delete from q where id=1;
+rollback to a;
+select * from p order by id;
+id	v
+1	1
+2	2
+select * from q order by id;
+id	p
+1	1
+commit;
+select * from p order by id;
+id	v
+1	1
+2	2
+select * from q order by id;
+id	p
+1	1
+drop table q;
+drop table p;
+create table k(id int auto_increment primary key,v int) engine=innodb;
+begin;
+insert into k(v) values(1);
+savepoint a;
+insert into k(v) values(2),(3);
+rollback to a;
+insert into k(v) values(4);
+commit;
+select v from k order by id;
+v
+1
+4
+set autocommit=0;
+insert into k(v) values(5);
+savepoint z;
+insert into k(v) values(6);
+rollback to z;
+commit;
+set autocommit=1;
+select v from k order by id;
+v
+1
+4
+5
+drop table k;
+create table l(id int primary key,v int) engine=innodb;
+insert into l values(1,1);
+begin;
+savepoint a;
+update l set v=2;
+savepoint b;
+update l set v=3;
+savepoint a;
+update l set v=4;
+rollback to a;
+select * from l;
+id	v
+1	3
+rollback to b;
+select * from l;
+id	v
+1	2
+rollback;
+select * from l;
+id	v
+1	1
+drop table l;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=innodb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into k values('b',1,22);
+rollback to s0;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=innodb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into k values('E',2,82);
+replace into k values('b',1,22);
+rollback to s0;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=innodb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into k values('b',1,22);
+savepoint b;
+replace into k values('B',1,23);
+rollback to b;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+b	1	22
+é	2	3
+rollback to s0;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=innodb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+insert into k values('b',2,63);
+savepoint c;
+insert into k values('A',1,9);
+ERROR 23000: Duplicate entry 'A-1' for key 'PRIMARY'
+replace into k values('E',2,10);
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+E	2	10
+rollback to c;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=innodb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+insert into k values('b',2,63);
+savepoint c;
+insert into k values('A',1,9);
+ERROR 23000: Duplicate entry 'A-1' for key 'PRIMARY'
+replace into k values('E',2,10);
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+E	2	10
+rollback to c;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=innodb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into t values(1,5);
+replace into t values(1,6);
+replace into t values(1,7);
+rollback to s0;
+replace into t values(1,8);
+replace into t values(1,9);
+rollback to s0;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=innodb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+delete from t where id=1;
+insert into t values(1,6);
+savepoint b;
+delete from t where id=1;
+insert into t values(1,7);
+rollback to b;
+select * from t order by id;
+id	v
+1	6
+2	2
+3	3
+rollback to s0;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+delete from t where id=1;
+rollback to s0;
+insert into t values(4,4);
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+drop table t;
+drop table k;
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2);
+begin;
+insert into t values(3,3);
+savepoint a;
+delete from t;
+select count(*) from t;
+count(*)
+0
+rollback to a;
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+drop table t;
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(1,1),(2,2);
+begin;
+savepoint a;
+update t set v=5;
+delete from t;
+insert into t values(1,9);
+rollback to a;
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+drop table t;
+create table t(id int primary key,v int) engine=innodb;
+create table i(a int primary key) engine=innodb;
+begin;
+insert into i values(5);
+savepoint a;
+insert into t values(3,3);
+savepoint b;
+insert into t values(4,4);
+rollback to a;
+insert into t values(6,6);
+commit;
+select * from t order by id;
+id	v
+6	6
+select * from i;
+a
+5
+drop table i;
+drop table t;
+create table t(id int primary key,v int) engine=innodb;
+create table i(a int primary key) engine=innodb;
+begin;
+insert into i values(5);
+savepoint a;
+savepoint b;
+insert into t values(3,3);
+release savepoint b;
+savepoint c;
+insert into t values(4,4);
+rollback to c;
+commit;
+select * from t order by id;
+id	v
+3	3
+drop table i;
+drop table t;
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(3,3);
+insert into t values(2,2);
+begin;
+savepoint a;
+update t set id=id-1;
+select * from t order by id;
+id	v
+1	2
+2	3
+commit;
+select * from t order by id;
+id	v
+1	2
+2	3
+drop table t;
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(2,3);
+insert into t values(1,2);
+begin;
+savepoint a;
+update t set id=id+1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+insert into t values(9,9);
+commit;
+select * from t order by id;
+id	v
+1	2
+2	3
+9	9
+drop table t;
+create table t(id int primary key,v int) engine=innodb;
+insert into t values(2,3);
+insert into t values(1,2);
+begin;
+savepoint a;
+update t set id=id+1 order by id desc;
+update t set id=2 where id=3;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+update t set id=7 where id=3;
+rollback to a;
+update t set id=8 where id=2;
+commit;
+select * from t order by id;
+id	v
+1	2
+8	3
+drop table t;
+create table p(id int primary key,v int) engine=innodb;
+create table q(id int primary key,p int,foreign key(p) references p(id)) engine=innodb;
+insert into p values(1,1),(2,2);
+insert into q values(1,1);
+begin;
+insert into p values(5,5);
+insert into q values(5,5);
+savepoint a;
+update p set v=9 where id=2;
+delete from q where id=5;
+delete from p where id=5;
+rollback to a;
+commit;
+select * from p order by id;
+id	v
+1	1
+2	2
+5	5
+select * from q order by id;
+id	p
+1	1
+5	5
+drop table q;
+drop table p;
+create table p(id int primary key,v int) engine=innodb;
+create table q(id int primary key,p int,foreign key(p) references p(id)) engine=innodb;
+insert into p values(1,1),(2,2);
+insert into q values(1,1);
+begin;
+savepoint a;
+insert into p values(7,7);
+update q set p=7 where id=1;
+insert into q values(8,7);
+update p set v=0;
+rollback to a;
+commit;
+select * from p order by id;
+id	v
+1	1
+2	2
+select * from q order by id;
+id	p
+1	1
+drop table q;
+drop table p;
+create table a(id int primary key,v int) engine=innodb;
+create table b(id int primary key,a int,v int,foreign key(a) references a(id)) engine=innodb;
+create table c(id int primary key,b int,a int,foreign key(b) references b(id),foreign key(a) references a(id)) engine=innodb;
+insert into a values(1,1),(2,2);
+insert into b values(1,1,1);
+insert into c values(1,1,1);
+begin;
+insert into a values(5,5),(6,6);
+insert into b values(5,5,5),(6,5,6);
+insert into c values(5,5,5);
+savepoint s;
+insert into a values(7,7);
+insert into b values(7,7,7);
+insert into c values(7,7,6),(8,7,7);
+savepoint r;
+delete from c where id in(5,7,8);
+delete from b where id in(5,6,7);
+delete from a where id in(5,6);
+update a set v=v+1;
+update b set v=v+1;
+insert into a values(5,55);
+rollback to r;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+6	6
+7	7
+select * from b order by 1;
+id	a	v
+1	1	1
+5	5	5
+6	5	6
+7	7	7
+select * from c order by 1;
+id	b	a
+1	1	1
+5	5	5
+7	7	6
+8	7	7
+delete from c where id=5;
+insert into b values(5,1,1) on duplicate key update v=9;
+rollback to s;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+6	6
+select * from b order by 1;
+id	a	v
+1	1	1
+5	5	5
+6	5	6
+select * from c order by 1;
+id	b	a
+1	1	1
+5	5	5
+commit;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+6	6
+select * from b order by 1;
+id	a	v
+1	1	1
+5	5	5
+6	5	6
+select * from c order by 1;
+id	b	a
+1	1	1
+5	5	5
+drop table c;
+drop table b;
+drop table a;
+create table a(id int primary key,v int) engine=innodb;
+create table b(id int primary key,a int,v int,foreign key(a) references a(id)) engine=innodb;
+create table c(id int primary key,b int,foreign key(b) references b(id)) engine=innodb;
+insert into a values(1,1),(2,2);
+insert into b values(1,1,1);
+insert into c values(1,1);
+begin;
+insert into a values(5,5);
+savepoint s;
+update b set v=9;
+select * from b;
+id	a	v
+1	1	9
+rollback to s;
+select * from b;
+id	a	v
+1	1	1
+commit;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+drop table c;
+drop table b;
+drop table a;
+create table t(id int primary key,v int) engine=innodb;
+create table l(n int auto_increment primary key,m int) engine=innodb;
+create trigger tr after update on t for each row insert into l(m) values(new.id);
+insert into t values(2,2);
+insert into t values(1,1);
+begin;
+insert into t values(9,9);
+savepoint a;
+update t set id=id+1 where id<9;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+select * from t order by 1;
+id	v
+1	1
+2	2
+9	9
+commit;
+drop table l;
+drop table t;
+create table t(id int primary key,v int) engine=innodb;
+create table l(n int auto_increment primary key,m int) engine=innodb;
+create trigger tr after update on t for each row insert into l(m) values(new.id);
+insert into t values(3,3);
+insert into t values(2,2);
+begin;
+insert into t values(9,9);
+savepoint a;
+update t set id=id-1 where id<9;
+select * from t order by 1;
+id	v
+1	2
+2	3
+9	9
+commit;
+drop table l;
+drop table t;
+create table p(x int,y int,v int,primary key(x,y)) engine=innodb;
+create table q(id int primary key,x int,y int,v int,foreign key(x,y) references p(x,y)) engine=innodb;
+insert into p values(1,1,1),(2,2,2);
+insert into q values(1,1,1,1);
+begin;
+insert into p values(3,3,3);
+savepoint a;
+update q set x=2,y=2,v=5;
+rollback to a;
+select * from q;
+id	x	y	v
+1	1	1	1
+commit;
+select * from q;
+id	x	y	v
+1	1	1	1
+drop table q;
+drop table p;
+create table t(id int,v int,primary key(id desc)) engine=innodb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+insert into t values(50,50);
+savepoint a;
+update t set id=id+1 where id<9;
+select * from t order by id;
+id	v
+2	1
+3	2
+4	3
+50	50
+commit;
+drop table t;
+create table t(k set('a','b','c'),n int,v int,primary key(k,n)) engine=innodb;
+insert into t values('c',1,1),('a,b',1,2),('a',1,3);
+begin;
+savepoint a;
+update t set k=k-1 where k>1;
+select k+0,v from t order by k;
+k+0	v
+1	3
+2	2
+3	1
+commit;
+drop table t;
+set names utf8mb4;
+create table a(id int primary key,v int,s varchar(20)) engine=duckdb;
+insert into a select seq,seq,concat('r',seq) from seq_1_to_1000;
+begin;
+insert into a values(2000,1,'x');
+savepoint s1;
+insert into a values(2001,1,'y');
+update a set v=v+1000 where id<5;
+delete from a where id between 10 and 20;
+update a set v=0 where id=2000;
+rollback to s1;
+select count(*),sum(v),sum(id) from a;
+count(*)	sum(v)	sum(id)
+1001	500501	502500
+insert into a values(2001,2,'z');
+commit;
+select count(*),sum(v),sum(id) from a;
+count(*)	sum(v)	sum(id)
+1002	500503	504501
+select * from a where id<3 or id>1999 order by id;
+id	v	s
+1	1	r1
+2	2	r2
+2000	1	x
+2001	2	z
+drop table a;
+create table b(id int primary key,v int) engine=duckdb;
+insert into b values(1,1),(2,2),(3,3);
+begin;
+savepoint a;
+update b set v=10 where id=1;
+savepoint b;
+update b set v=20 where id=1;
+delete from b where id=2;
+savepoint c;
+insert into b values(2,99);
+update b set v=30 where id=1;
+rollback to c;
+select * from b order by id;
+id	v
+1	20
+3	3
+rollback to b;
+select * from b order by id;
+id	v
+1	10
+2	2
+3	3
+rollback to a;
+select * from b order by id;
+id	v
+1	1
+2	2
+3	3
+update b set v=7;
+rollback to a;
+select * from b order by id;
+id	v
+1	1
+2	2
+3	3
+commit;
+select * from b order by id;
+id	v
+1	1
+2	2
+3	3
+drop table b;
+create table c(id int primary key,v int) engine=duckdb;
+insert into c values(1,1),(2,2),(3,3);
+begin;
+savepoint a;
+update c set v=10 where id=1;
+savepoint b;
+update c set v=20 where id in(1,2);
+release savepoint b;
+update c set v=33 where id=3;
+rollback to a;
+select * from c order by id;
+id	v
+1	1
+2	2
+3	3
+savepoint x;
+delete from c;
+savepoint x;
+insert into c values(5,5);
+rollback to x;
+select count(*) from c;
+count(*)
+0
+rollback to a;
+select * from c order by id;
+id	v
+1	1
+2	2
+3	3
+rollback;
+select * from c order by id;
+id	v
+1	1
+2	2
+3	3
+drop table c;
+create table d(id int primary key,v int) engine=duckdb;
+insert into d values(1,1);
+begin;
+insert into d values(2,2);
+savepoint a;
+insert into d values(1,5);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+insert into d values(3,3);
+rollback to a;
+insert into d values(4,4);
+commit;
+select * from d order by id;
+id	v
+1	1
+2	2
+4	4
+drop table d;
+create table e(k varchar(20) collate utf8mb4_uca1400_ai_ci primary key,v int) engine=duckdb;
+insert into e values('a',1),('Б',2),('c',3);
+begin;
+savepoint a;
+update e set k='A' where k='a';
+delete from e where k='б';
+insert into e values('б ',9);
+replace into e values('C',7);
+insert into e values('D',1) on duplicate key update v=5;
+insert into e values('d',1) on duplicate key update v=5;
+select * from e order by k;
+k	v
+A	1
+C	7
+D	5
+б 	9
+rollback to a;
+select * from e order by k;
+k	v
+a	1
+c	3
+Б	2
+commit;
+select hex(k),v from e order by k;
+hex(k)	v
+61	1
+63	3
+D091	2
+insert into e values('B',1),('б',1);
+ERROR 23000: Duplicate entry '<k>' for key 'PRIMARY'
+drop table e;
+create table f(id int primary key,v int) engine=duckdb;
+insert into f select seq,seq from seq_1_to_50;
+begin;
+savepoint a;
+update f set id=id+1 order by id desc;
+select sum(id),count(*) from f;
+sum(id)	count(*)
+1325	50
+rollback to a;
+select sum(id),count(*),sum(v) from f;
+sum(id)	count(*)	sum(v)
+1275	50	1275
+insert into f select seq,1 from seq_51_to_3000;
+savepoint b;
+insert into f select seq,2 from seq_3001_to_9000;
+delete from f where id%2;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+4500	8125
+rollback to b;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+3000	4225
+rollback to a;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+50	1275
+commit;
+select count(*),sum(v) from f;
+count(*)	sum(v)
+50	1275
+drop table f;
+create table g(a int,b varchar(10),c decimal(10,2),d datetime(6),e enum('x','y'),f blob,g int generated always as (a+1) stored,h int as (a*2) virtual,primary key(b,a)) engine=duckdb;
+insert into g(a,b,c,d,e,f) values(1,'q',1.5,'2020-01-01 10:00:00.123456','y',x'00ff'),(2,'w',null,null,null,null);
+begin;
+savepoint a;
+update g set c=9,e='x',f='zz',d=now(6);
+delete from g where b='w';
+insert into g(a,b) values(3,'n');
+rollback to a;
+select a,b,c,d,e,hex(f),g,h from g order by a;
+a	b	c	d	e	hex(f)	g	h
+1	q	1.50	2020-01-01 10:00:00.123456	y	00FF	2	2
+2	w	NULL	NULL	NULL	NULL	3	4
+commit;
+select a,b,c,d,e,hex(f),g,h from g order by a;
+a	b	c	d	e	hex(f)	g	h
+1	q	1.50	2020-01-01 10:00:00.123456	y	00FF	2	2
+2	w	NULL	NULL	NULL	NULL	3	4
+drop table g;
+create table h(id int primary key,v int) engine=duckdb;
+create table h2(id int primary key,v int) engine=innodb;
+begin;
+savepoint a;
+insert into h values(1,1);
+insert into h2 values(1,1);
+savepoint b;
+insert into h values(2,2);
+insert into h2 values(2,2);
+rollback to b;
+insert into h select id+10,v from h2;
+commit;
+select * from h order by id;
+id	v
+1	1
+11	1
+select * from h2 order by id;
+id	v
+1	1
+drop table h2;
+drop table h;
+create table i(id int primary key,v int) engine=duckdb;
+insert into i values(1,1);
+begin;
+select * from i;
+id	v
+1	1
+savepoint sp;
+select * from i;
+id	v
+1	1
+rollback to sp;
+release savepoint sp;
+rollback to sp;
+ERROR 42000: SAVEPOINT sp does not exist
+commit;
+drop table i;
+create table j(id int primary key,v int) engine=duckdb;
+begin;
+savepoint a;
+insert into j values(1,1),(2,2),(1,3);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+insert into j values(5,5);
+rollback to a;
+insert into j values(1,1);
+commit;
+select * from j;
+id	v
+1	1
+begin;
+insert into j values(9,9);
+savepoint b;
+insert into j values(10,1/0);
+ERROR 22012: Division by 0
+update j set id=9 where id=1;
+ERROR 23000: Duplicate entry '9' for key 'PRIMARY'
+rollback to b;
+commit;
+select * from j order by id;
+id	v
+1	1
+9	9
+drop table j;
+create table p(id int primary key,v int) engine=duckdb;
+create table q(id int primary key,p int,foreign key(p) references p(id)) engine=duckdb;
+insert into p values(1,1),(2,2);
+insert into q values(1,1);
+begin;
+savepoint a;
+insert into p values(3,3);
+insert into q values(2,3);
+update p set v=5 where id=1;
+delete from q where id=1;
+rollback to a;
+select * from p order by id;
+id	v
+1	1
+2	2
+select * from q order by id;
+id	p
+1	1
+commit;
+select * from p order by id;
+id	v
+1	1
+2	2
+select * from q order by id;
+id	p
+1	1
+drop table q;
+drop table p;
+create table k(id int auto_increment primary key,v int) engine=duckdb;
+begin;
+insert into k(v) values(1);
+savepoint a;
+insert into k(v) values(2),(3);
+rollback to a;
+insert into k(v) values(4);
+commit;
+select v from k order by id;
+v
+1
+4
+set autocommit=0;
+insert into k(v) values(5);
+savepoint z;
+insert into k(v) values(6);
+rollback to z;
+commit;
+set autocommit=1;
+select v from k order by id;
+v
+1
+4
+5
+drop table k;
+create table l(id int primary key,v int) engine=duckdb;
+insert into l values(1,1);
+begin;
+savepoint a;
+update l set v=2;
+savepoint b;
+update l set v=3;
+savepoint a;
+update l set v=4;
+rollback to a;
+select * from l;
+id	v
+1	3
+rollback to b;
+select * from l;
+id	v
+1	2
+rollback;
+select * from l;
+id	v
+1	1
+drop table l;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=duckdb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into k values('b',1,22);
+rollback to s0;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=duckdb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into k values('E',2,82);
+replace into k values('b',1,22);
+rollback to s0;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=duckdb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into k values('b',1,22);
+savepoint b;
+replace into k values('B',1,23);
+rollback to b;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+b	1	22
+é	2	3
+rollback to s0;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=duckdb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+insert into k values('b',2,63);
+savepoint c;
+insert into k values('A',1,9);
+ERROR 23000: Duplicate entry 'A-1' for key 'PRIMARY'
+replace into k values('E',2,10);
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+E	2	10
+rollback to c;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=duckdb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+insert into k values('b',2,63);
+savepoint c;
+insert into k values('A',1,9);
+ERROR 23000: Duplicate entry 'A-1' for key 'PRIMARY'
+replace into k values('E',2,10);
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+E	2	10
+rollback to c;
+select * from k order by k,n;
+k	n	v
+a	1	1
+a	2	4
+B	1	2
+b	2	63
+é	2	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=duckdb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+replace into t values(1,5);
+replace into t values(1,6);
+replace into t values(1,7);
+rollback to s0;
+replace into t values(1,8);
+replace into t values(1,9);
+rollback to s0;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+rollback;
+drop table t;
+drop table k;
+drop table if exists k,t;
+create table k(k varchar(10) collate utf8mb4_uca1400_ai_ci,n int,v int,primary key(k,n)) engine=duckdb;
+insert into k values('a',1,1),('B',1,2),('é',2,3),('a',2,4);
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+savepoint s0;
+delete from t where id=1;
+insert into t values(1,6);
+savepoint b;
+delete from t where id=1;
+insert into t values(1,7);
+rollback to b;
+select * from t order by id;
+id	v
+1	6
+2	2
+3	3
+rollback to s0;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+delete from t where id=1;
+rollback to s0;
+insert into t values(4,4);
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+4	4
+drop table t;
+drop table k;
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2);
+begin;
+insert into t values(3,3);
+savepoint a;
+delete from t;
+select count(*) from t;
+count(*)
+0
+rollback to a;
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+3	3
+drop table t;
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(1,1),(2,2);
+begin;
+savepoint a;
+update t set v=5;
+delete from t;
+insert into t values(1,9);
+rollback to a;
+commit;
+select * from t order by id;
+id	v
+1	1
+2	2
+drop table t;
+create table t(id int primary key,v int) engine=duckdb;
+create table i(a int primary key) engine=innodb;
+begin;
+insert into i values(5);
+savepoint a;
+insert into t values(3,3);
+savepoint b;
+insert into t values(4,4);
+rollback to a;
+insert into t values(6,6);
+commit;
+select * from t order by id;
+id	v
+6	6
+select * from i;
+a
+5
+drop table i;
+drop table t;
+create table t(id int primary key,v int) engine=duckdb;
+create table i(a int primary key) engine=innodb;
+begin;
+insert into i values(5);
+savepoint a;
+savepoint b;
+insert into t values(3,3);
+release savepoint b;
+savepoint c;
+insert into t values(4,4);
+rollback to c;
+commit;
+select * from t order by id;
+id	v
+3	3
+drop table i;
+drop table t;
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(3,3);
+insert into t values(2,2);
+begin;
+savepoint a;
+update t set id=id-1;
+select * from t order by id;
+id	v
+1	2
+2	3
+commit;
+select * from t order by id;
+id	v
+1	2
+2	3
+drop table t;
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(2,3);
+insert into t values(1,2);
+begin;
+savepoint a;
+update t set id=id+1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+insert into t values(9,9);
+commit;
+select * from t order by id;
+id	v
+1	2
+2	3
+9	9
+drop table t;
+create table t(id int primary key,v int) engine=duckdb;
+insert into t values(2,3);
+insert into t values(1,2);
+begin;
+savepoint a;
+update t set id=id+1 order by id desc;
+update t set id=2 where id=3;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+update t set id=7 where id=3;
+rollback to a;
+update t set id=8 where id=2;
+commit;
+select * from t order by id;
+id	v
+1	2
+8	3
+drop table t;
+create table p(id int primary key,v int) engine=duckdb;
+create table q(id int primary key,p int,foreign key(p) references p(id)) engine=duckdb;
+insert into p values(1,1),(2,2);
+insert into q values(1,1);
+begin;
+insert into p values(5,5);
+insert into q values(5,5);
+savepoint a;
+update p set v=9 where id=2;
+delete from q where id=5;
+delete from p where id=5;
+rollback to a;
+commit;
+select * from p order by id;
+id	v
+1	1
+2	2
+5	5
+select * from q order by id;
+id	p
+1	1
+5	5
+drop table q;
+drop table p;
+create table p(id int primary key,v int) engine=duckdb;
+create table q(id int primary key,p int,foreign key(p) references p(id)) engine=duckdb;
+insert into p values(1,1),(2,2);
+insert into q values(1,1);
+begin;
+savepoint a;
+insert into p values(7,7);
+update q set p=7 where id=1;
+insert into q values(8,7);
+update p set v=0;
+rollback to a;
+commit;
+select * from p order by id;
+id	v
+1	1
+2	2
+select * from q order by id;
+id	p
+1	1
+drop table q;
+drop table p;
+create table a(id int primary key,v int) engine=duckdb;
+create table b(id int primary key,a int,v int,foreign key(a) references a(id)) engine=duckdb;
+create table c(id int primary key,b int,a int,foreign key(b) references b(id),foreign key(a) references a(id)) engine=duckdb;
+insert into a values(1,1),(2,2);
+insert into b values(1,1,1);
+insert into c values(1,1,1);
+begin;
+insert into a values(5,5),(6,6);
+insert into b values(5,5,5),(6,5,6);
+insert into c values(5,5,5);
+savepoint s;
+insert into a values(7,7);
+insert into b values(7,7,7);
+insert into c values(7,7,6),(8,7,7);
+savepoint r;
+delete from c where id in(5,7,8);
+delete from b where id in(5,6,7);
+delete from a where id in(5,6);
+update a set v=v+1;
+update b set v=v+1;
+insert into a values(5,55);
+rollback to r;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+6	6
+7	7
+select * from b order by 1;
+id	a	v
+1	1	1
+5	5	5
+6	5	6
+7	7	7
+select * from c order by 1;
+id	b	a
+1	1	1
+5	5	5
+7	7	6
+8	7	7
+delete from c where id=5;
+insert into b values(5,1,1) on duplicate key update v=9;
+rollback to s;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+6	6
+select * from b order by 1;
+id	a	v
+1	1	1
+5	5	5
+6	5	6
+select * from c order by 1;
+id	b	a
+1	1	1
+5	5	5
+commit;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+6	6
+select * from b order by 1;
+id	a	v
+1	1	1
+5	5	5
+6	5	6
+select * from c order by 1;
+id	b	a
+1	1	1
+5	5	5
+drop table c;
+drop table b;
+drop table a;
+create table a(id int primary key,v int) engine=duckdb;
+create table b(id int primary key,a int,v int,foreign key(a) references a(id)) engine=duckdb;
+create table c(id int primary key,b int,foreign key(b) references b(id)) engine=duckdb;
+insert into a values(1,1),(2,2);
+insert into b values(1,1,1);
+insert into c values(1,1);
+begin;
+insert into a values(5,5);
+savepoint s;
+update b set v=9;
+select * from b;
+id	a	v
+1	1	9
+rollback to s;
+select * from b;
+id	a	v
+1	1	1
+commit;
+select * from a order by 1;
+id	v
+1	1
+2	2
+5	5
+drop table c;
+drop table b;
+drop table a;
+create table t(id int primary key,v int) engine=duckdb;
+create table l(n int auto_increment primary key,m int) engine=duckdb;
+create trigger tr after update on t for each row insert into l(m) values(new.id);
+insert into t values(2,2);
+insert into t values(1,1);
+begin;
+insert into t values(9,9);
+savepoint a;
+update t set id=id+1 where id<9;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+select * from t order by 1;
+id	v
+1	1
+2	2
+9	9
+commit;
+drop table l;
+drop table t;
+create table t(id int primary key,v int) engine=duckdb;
+create table l(n int auto_increment primary key,m int) engine=duckdb;
+create trigger tr after update on t for each row insert into l(m) values(new.id);
+insert into t values(3,3);
+insert into t values(2,2);
+begin;
+insert into t values(9,9);
+savepoint a;
+update t set id=id-1 where id<9;
+select * from t order by 1;
+id	v
+1	2
+2	3
+9	9
+commit;
+drop table l;
+drop table t;
+create table p(x int,y int,v int,primary key(x,y)) engine=duckdb;
+create table q(id int primary key,x int,y int,v int,foreign key(x,y) references p(x,y)) engine=duckdb;
+insert into p values(1,1,1),(2,2,2);
+insert into q values(1,1,1,1);
+begin;
+insert into p values(3,3,3);
+savepoint a;
+update q set x=2,y=2,v=5;
+rollback to a;
+select * from q;
+id	x	y	v
+1	1	1	1
+commit;
+select * from q;
+id	x	y	v
+1	1	1	1
+drop table q;
+drop table p;
+create table t(id int,v int,primary key(id desc)) engine=duckdb;
+insert into t values(1,1),(2,2),(3,3);
+begin;
+insert into t values(50,50);
+savepoint a;
+update t set id=id+1 where id<9;
+select * from t order by id;
+id	v
+2	1
+3	2
+4	3
+50	50
+commit;
+drop table t;
+create table t(k set('a','b','c'),n int,v int,primary key(k,n)) engine=duckdb;
+insert into t values('c',1,1),('a,b',1,2),('a',1,3);
+begin;
+savepoint a;
+update t set k=k-1 where k>1;
+select k+0,v from t order by k;
+k+0	v
+1	3
+2	2
+3	1
+commit;
+drop table t;

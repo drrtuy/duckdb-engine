@@ -295,6 +295,7 @@ private:
     std::string set, changed, misfits, where;
   } m_direct_update;
   int find_updated_rows(std::string *conflict);
+  std::string m_direct_where;
   ha_rows m_direct_found_rows= 0;
   bool prepare_direct_dml(std::string &where);
   /** DuckDB row id of the row in record[0], -1 if not known */
@@ -302,6 +303,10 @@ private:
   bool m_looked_for_key= false;
   longlong ambiguous_row_id();
   void find_matching_rows(NativeScan &scan);
+  std::string matching_rows();
+  void read_in_key_order(NativeScan &scan);
+  /** For this statement, see changes_keys_one_by_one() */
+  bool m_read_in_key_order= false;
   void find_row_of_event(NativeScan &scan);
   void read_by_row_ids(NativeScan &scan, uint64_t count,
                        const std::string &query);

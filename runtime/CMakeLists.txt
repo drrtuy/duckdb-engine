@@ -17,6 +17,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_time_cast.cc
   duckdb_write_conflicts.cc
   duckdb_query.cc
+  duckdb_savepoints.cc
   mariadb_dialect.cc
   mariadb_dialect_expression.cc
   mariadb_dialect_select.cc

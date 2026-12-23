@@ -28,6 +28,7 @@
 #include "duckdb_change_log.h"
 #include "duckdb_key_locks.h"
 #include "delta_appender.h"
+#include "duckdb_savepoints.h"
 
 #include <my_global.h>
 #include <my_bitmap.h>
@@ -212,6 +213,7 @@ public:
       if (m_con->HasActiveTransaction())
         return false;
 
+      forget_old_savepoints();
       pause_after_conflicts();
       m_ended_before= ended_transactions.count();
       const uint64_t replaced_before= replaced_tables();
@@ -262,6 +264,8 @@ public:
     {
       if (m_con->HasActiveTransaction())
       {
+        if (m_savepoints.drop_all(*m_con, error_msg))
+          return true;
         const bool changed= changes_data();
         auto result= duckdb_query(*m_con, "COMMIT");
         if (changed)
@@ -327,6 +331,8 @@ public:
           return true;
         }
       }
+      m_savepoints.forget_changes();
+      m_savepoints.release(m_statement_savepoint);
       set_batch_state(BatchState::UNDEFINED);
       m_fk_tables.clear();
       m_earlier_changes= false;
@@ -548,18 +554,44 @@ public:
     m_earlier_changes|= changed;
     m_earlier_statements= true;
     m_statement_started= m_statement_wrote= false;
+    m_statement_savepoint= 0;
     m_inserted_keys.end_statement();
   }
 
   /**
+    A statement after a SAVEPOINT is about to write: if it fails, only its own
+    changes are undone. The next two functions belong to it.
+  */
+  bool begin_undoable_statement(std::string &error_msg);
+  /** If the statement has ended without a write, nobody has released it */
+  void forget_statement_savepoint()
+  {
+    if (m_statement_savepoint)
+      m_savepoints.release(m_statement_savepoint);
+    m_statement_savepoint= 0;
+  }
+  /** A SAVEPOINT was there when the outermost statement started */
+  void set_has_savepoint(bool has) { m_has_savepoint= has; }
+  bool has_savepoint() const { return m_has_savepoint; }
+  bool end_undoable_statement(std::string &error_msg);
+
+  /**
     Undo a failed statement of a longer transaction. DuckDB has no savepoints:
-    rows that are not in the buffer only can go with the whole transaction. If
-    earlier statements changed something, the transaction becomes invalid and
-    its COMMIT fails.
+    without a SAVEPOINT of the transaction, rows that are not in the buffer only
+    can go with the whole transaction. If earlier statements changed something,
+    the transaction becomes invalid and its COMMIT fails.
   */
   bool undo_statement(std::string &error_msg);
 
+  Savepoints &savepoints() { return m_savepoints; }
+
+  /** See Savepoints::before_change(); fills in the table of the change */
+  bool save_rows(const TABLE *table, RowChange change, std::string &error_msg);
+  bool rollback_to_savepoint(unsigned number, std::string &error_msg);
+  /** Those of an earlier transaction of the session */
+  void forget_old_savepoints();
   bool rollback_and_go_on(std::string &error_msg, bool wakes_others= true);
+
 private:
   bool start_again(std::string &error_msg);
   void pause_after_conflicts();
@@ -642,6 +674,10 @@ private:
   bool m_select_fallback_warned= false;
   std::map<std::string, bool> m_fk_tables;
   DdlStatement m_ddl_statement;
+  Savepoints m_savepoints;
+  /** The one of the running statement, or 0 */
+  unsigned m_statement_savepoint= 0;
+  bool m_has_savepoint= false;
 
   /* Cached session variable values — propagated to DuckDB on change */
   ulonglong m_merge_join_threshold= 4611686018427387904ULL;

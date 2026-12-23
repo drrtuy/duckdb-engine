@@ -479,6 +479,15 @@ bool DuckdbThdContext::undo_statement(std::string &error_msg)
   {
     if (!m_statement_started && !m_statement_wrote && !duckdb_trans_invalidated())
       return false;
+    if (m_statement_savepoint && !duckdb_trans_invalidated())
+    {
+      const unsigned number= m_statement_savepoint;
+      end_statement(false);
+      if (rollback_to_savepoint(number, error_msg))
+        return true;
+      m_savepoints.release(number);
+      return false;
+    }
     if (m_statement_wrote || duckdb_trans_invalidated() ||
         (m_appenders && m_appenders->undo_statement()))
     {
@@ -621,7 +630,63 @@ bool DuckdbThdContext::begin_in_duckdb(std::string &error_msg)
   return false;
 }
 
+bool DuckdbThdContext::begin_undoable_statement(std::string &error_msg)
+{
+  if (m_statement_savepoint)
+    return false;
+  if (has_buffered_rows() && flush_appenders(error_msg))
+    return true;
+  m_statement_savepoint= m_savepoints.set();
+  return false;
+}
+
+bool DuckdbThdContext::end_undoable_statement(std::string &error_msg)
+{
+  if (!m_statement_savepoint)
+    return false;
+  if (has_buffered_rows() && flush_appenders(error_msg))
+    return true;
+  m_savepoints.release(m_statement_savepoint);
+  m_statement_savepoint= 0;
+  return false;
+}
+
+bool DuckdbThdContext::save_rows(const TABLE *table, RowChange change,
+                                 std::string &error_msg)
+{
+  if (!m_savepoints.are_set())
+    return false;
+  const DatabaseTableNames names(table->s->normalized_path.str);
+  change.db= names.db_name;
+  change.table= names.table_name;
+  change.key= key_columns(table);
+  return m_savepoints.before_change(*m_con, change, error_msg);
+}
+
+void DuckdbThdContext::forget_old_savepoints()
+{
+  const THD *thd= current_thd;
+  if (!thd || (!thd->transaction->savepoints && !thd->in_sub_stmt))
+    m_savepoints.forget_all();
+}
+
+/* Rows in the buffer are younger: SAVEPOINT writes the ones before it */
+bool DuckdbThdContext::rollback_to_savepoint(unsigned number,
+                                             std::string &error_msg)
+{
   m_inserted_keys.may_have_lost_rows();
+  /* DuckDB was not in the transaction yet when the server set it */
+  if (!number)
+  {
+    m_savepoints.forget_all();
+    return rollback_and_go_on(error_msg);
+  }
+  if (m_appenders)
+    m_appenders->discard_all();
+  set_batch_state(BatchState::UNDEFINED);
+  return m_savepoints.rollback_to(*m_con, number, error_msg);
+}
+
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 {
   if (!m_con)
@@ -629,14 +694,15 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
   try
   {
     if (!m_appenders)
-      m_appenders= std::make_unique<DeltaAppenders>(m_con);
+      m_appenders= std::make_unique<DeltaAppenders>(m_con, m_savepoints);
 
     DatabaseTableNames dt(table->s->normalized_path.str);
     std::string db= dt.db_name;
     std::string tb= dt.table_name;
 
     return m_appenders->get_appender(
-        db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH,
+        db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH &&
+            !m_savepoints.are_set(),
         m_rows_in_order, table);
   }
   catch (const std::exception &e)

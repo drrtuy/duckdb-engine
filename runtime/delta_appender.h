@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "duckdb_savepoints.h"
 #include <algorithm>
 #include <map>
 #include <string>
@@ -54,6 +55,9 @@ private:
   uint64_t m_flushes= 0;
 };
 
+/** What MariaDB orders and compares a column of a primary key by, as SQL */
+std::string key_order(const Field *field);
+
 class DeltaAppender
 {
 public:
@@ -87,7 +91,7 @@ public:
 
   ~DeltaAppender() { cleanup(); }
 
-  bool flush(bool idempotent_flag);
+  bool flush(bool idempotent_flag, myduck::Savepoints &savepoints);
 
   /** The rows from here on belong to a new statement */
   void start_statement()
@@ -114,6 +118,7 @@ private:
   void generateQuery(std::stringstream &ss, bool delete_flag);
 
   bool takes_key_too_early();
+  bool takes_known_key();
 
   bool m_use_tmp_table;
   /**
@@ -132,6 +137,7 @@ private:
   MY_BITMAP m_pk_bitmap{};
   std::string m_pk_list{""};
   std::vector<std::string> m_pk_names;
+  std::vector<myduck::KeyColumn> m_pk_columns;
   /** What MariaDB compares, see KeyRule */
   std::string m_pk_values;
   std::string m_col_list{""};
@@ -160,8 +166,9 @@ private:
 class DeltaAppenders
 {
 public:
-  DeltaAppenders(std::shared_ptr<duckdb::Connection> con)
-      : m_con(con), m_append_infos()
+  DeltaAppenders(std::shared_ptr<duckdb::Connection> con,
+                 myduck::Savepoints &savepoints)
+      : m_con(con), m_savepoints(savepoints), m_append_infos()
   {
   }
 
@@ -197,6 +204,7 @@ public:
 
 private:
   std::shared_ptr<duckdb::Connection> m_con;
+  myduck::Savepoints &m_savepoints;
 
   std::map<std::pair<std::string, std::string>, std::unique_ptr<DeltaAppender>>
       m_append_infos;

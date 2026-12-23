@@ -402,6 +402,9 @@ static bool duckdb_transaction_invalid(THD *thd)
 static int undo_statement(THD *thd)
 {
   auto *ctx= get_duckdb_context(thd);
+  const bool reads= !thd->ha_data[duckdb_hton->slot].ha_info[0].is_trx_read_write();
+  if (reads)
+    ctx->forget_statement_savepoint();
   /* A failed query costs DuckDB only the snapshot if nothing has changed yet */
   if ((reads && !ctx->has_lost_snapshot()) ||
       ctx->ddl_statement().query_id == thd->query_id ||
@@ -625,6 +628,59 @@ static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
   return 0;
 }
 
+/* ----- SAVEPOINT ----- */
+
+static int savepoint_error(THD *thd, const std::string &error)
+{
+  report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
+  return 1;
+}
+
+#if MYSQL_VERSION_ID >= 110800
+static int duckdb_savepoint_set(THD *thd, void *savepoint)
+#else
+static int duckdb_savepoint_set(handlerton *, THD *thd, void *savepoint)
+#endif
+{
+  auto *ctx= get_duckdb_context(thd);
+  std::string error;
+  if (!thd->in_sub_stmt)
+    ctx->forget_statement_savepoint();
+  /* In a stored function the statement around it can still fail as a whole */
+  if ((thd->in_sub_stmt && ctx->begin_undoable_statement(error)) ||
+      (ctx->has_buffered_rows() && ctx->flush_appenders(error)))
+    return savepoint_error(thd, error);
+  *static_cast<unsigned *>(savepoint)= ctx->savepoints().set();
+  return 0;
+}
+
+#if MYSQL_VERSION_ID >= 110800
+static int duckdb_savepoint_rollback(THD *thd, void *savepoint)
+#else
+static int duckdb_savepoint_rollback(handlerton *, THD *thd, void *savepoint)
+#endif
+{
+  std::string error;
+  if (get_duckdb_context(thd)->rollback_to_savepoint(
+          *static_cast<unsigned *>(savepoint), error))
+    return savepoint_error(thd, error);
+  return 0;
+}
+
+#if MYSQL_VERSION_ID >= 110800
+static int duckdb_savepoint_release(THD *thd, void *savepoint)
+#else
+static int duckdb_savepoint_release(handlerton *, THD *thd, void *savepoint)
+#endif
+{
+  auto *ctx= get_duckdb_context(thd);
+  std::string error;
+  if (ctx->has_buffered_rows() && ctx->flush_appenders(error))
+    return savepoint_error(thd, error);
+  ctx->savepoints().release(*static_cast<unsigned *>(savepoint));
+  return 0;
+}
+
 static void push_duckdb_query_error(const std::string &err)
 {
   if (err.find("Parser Error") != std::string::npos ||
@@ -697,8 +753,18 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
     end_ddl_unless_undoable(thd);
   }
   else
-    get_duckdb_context(thd)->end_statement(
+  {
+    auto *ctx= get_duckdb_context(thd);
+    std::string error;
+    if (ctx->end_undoable_statement(error))
+    {
+      report_duckdb_error(thd, error, HA_DUCKDB_APPEND_ERROR);
+      undo_statement(thd);
+      return 1;
+    }
+    ctx->end_statement(
         thd->ha_data[duckdb_hton->slot].ha_info[0].is_trx_read_write());
+  }
   return 0;
 }
 
@@ -729,9 +795,15 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
   return 0;
 }
 
-static bool duckdb_savepoint_can_release_mdl(HTON_ARGUMENT THD *)
+/*
+  DDL of other sessions may go on with the tables that were only read since the
+  savepoint. DuckDB would refuse it for one that this transaction has changed,
+  although ROLLBACK TO has put its rows back.
+*/
+static bool duckdb_savepoint_can_release_mdl(HTON_ARGUMENT THD *thd)
 {
-  return true;
+  auto *ctx= get_duckdb_context(thd);
+  return !ctx->has_buffered_rows() &&
          !(ctx->has_transaction() && ctx->changes_data());
 }
 
@@ -921,6 +993,12 @@ static void register_with_server(THD *thd)
 
   if (thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
   {
+    /* The server asks for these savepoints, too, because of move_to_end() */
+    if (!thd->ha_data[duckdb_hton->slot].ha_info[1].is_started())
+      for (auto *savepoint= thd->transaction->savepoints; savepoint;
+           savepoint= savepoint->prev)
+        *reinterpret_cast<unsigned *>(reinterpret_cast<uchar *>(savepoint) +
+                                      duckdb_hton->savepoint_offset)= 0;
     trans_register_ha(thd, true, duckdb_hton, 0);
     move_to_end(thd->transaction->all);
   }
@@ -947,6 +1025,8 @@ static int duckdb_register_trx(THD *thd)
     myduck::let_checkpoint_go_first();
     ctx->set_began_in_program(thd->spcont && !thd->transaction->all.ha_list);
   }
+  if (!thd->in_sub_stmt)
+    ctx->set_has_savepoint(thd->transaction->savepoints);
   std::string error_msg;
   if (ctx->duckdb_trans_begin(error_msg))
   {
@@ -1422,6 +1502,10 @@ static int duckdb_init_func(void *p)
   duckdb_hton->prepare= duckdb_prepare;
   duckdb_hton->commit= duckdb_commit;
   duckdb_hton->rollback= duckdb_rollback;
+  duckdb_hton->savepoint_offset= sizeof(unsigned);
+  duckdb_hton->savepoint_set= duckdb_savepoint_set;
+  duckdb_hton->savepoint_rollback= duckdb_savepoint_rollback;
+  duckdb_hton->savepoint_release= duckdb_savepoint_release;
   duckdb_hton->recover= duckdb_recover;
   duckdb_hton->commit_by_xid= duckdb_commit_by_xid;
   duckdb_hton->rollback_by_xid= duckdb_rollback_by_xid;
@@ -1514,6 +1598,8 @@ struct ha_duckdb::NativeScan
   /** Row ids of all rows that can match, in order; used if filtered is set */
   std::vector<int64_t> row_ids;
   bool filtered= false;
+  /** An ORDER BY for the rows, or empty */
+  std::string order;
   /** If the rows are few, how many to read by row id at a time; else 0 */
   size_t rows_at_a_time= 0;
   size_t rows_read= 0;
@@ -1669,6 +1755,23 @@ static int execute_dml(THD *thd, DMLConvertor *convertor,
 
   auto query= convertor->translate();
   auto *ctx= get_duckdb_context(thd);
+  if (ctx->savepoints().are_set())
+  {
+    std::string error;
+    if (ctx->save_rows(convertor->table(),
+                       {{},
+                        {},
+                        {},
+                        convertor->changes_a_row(),
+                        convertor->old_row_condition(),
+                        convertor->adds_a_row(),
+                        convertor->new_key()},
+                       error))
+    {
+      report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
+      return HA_DUCKDB_DML_ERROR;
+    }
+  }
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
   if (query_result->HasError())
@@ -1777,6 +1880,26 @@ static bool calc_pk_difference(const uchar *old_row, const uchar *new_row,
 
 static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk);
 
+static bool has_savepoint(THD *thd)
+{
+  if (myduck::thd_is_row_injection(thd) || myduck::CdcStage::Active())
+    return false;
+  /* The server hides the savepoints from a trigger or stored function */
+  auto *ctx= get_duckdb_context(thd);
+  return thd->transaction->savepoints || ctx->savepoints().are_set() ||
+         (thd->in_sub_stmt && ctx->has_savepoint());
+}
+
+static int begin_undoable_statement(THD *thd)
+{
+  std::string error;
+  if (!has_savepoint(thd) ||
+      !get_duckdb_context(thd)->begin_undoable_statement(error))
+    return 0;
+  report_duckdb_error(thd, error, HA_DUCKDB_APPEND_ERROR);
+  return HA_DUCKDB_APPEND_ERROR;
+}
+
 /*
   A table that takes part in a FOREIGN KEY is never batched. DuckDB checks the
   constraint when the row reaches it, and the buffered rows are flushed in
@@ -1822,11 +1945,15 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
                           HA_DUCKDB_APPEND_ERROR);
       return HA_DUCKDB_APPEND_ERROR;
     }
+    if (int error= begin_undoable_statement(thd))
+      return error;
     ctx->start_statement();
     *batch_state= myduck::BatchState::NOT_IN_BATCH;
     return 0;
   }
 
+  if (int error= begin_undoable_statement(thd))
+    return error;
   *batch_state= ctx->get_batch_state();
 
   const bool in_order=
@@ -2469,22 +2596,31 @@ int ha_duckdb::write_row(const uchar *buf)
     m_errors_checked= thd->query_id;
     m_may_handle_errors= may_handle_errors(thd);
   }
+  /*
+    An INSERT that fails after a SAVEPOINT must leave the transaction as it is,
+    and the statement that writes its batch would be too late
+  */
   get_duckdb_context(thd)->key_use().needs_free= true;
+  const bool reports_duplicates=
+      m_reports_duplicates ||
+      ((has_savepoint(thd) ||
+        (m_may_handle_errors && has_checked_primary_key(thd))) &&
+       !has_generated_key());
   ret= lock_new_keys(thd);
   if (!ret)
     ret= check_inserted_keys(thd);
-  if (!ret && m_reports_duplicates)
+  if (!ret && reports_duplicates)
     ret= check_key_filter(thd, &may_be_taken);
   if (!ret)
     ret= get_batch_state(thd, true, table, &batch_state,
                          may_be_taken || m_looks_for_padded_key ||
                              inserts_between_changes(thd, table));
-  if (!ret && m_looks_for_padded_key && !m_reports_duplicates)
+  if (!ret && m_looks_for_padded_key && !reports_duplicates)
     ret= find_duplicate(thd, true);
   if (!ret && may_be_taken)
   {
     const ulonglong start= microsecond_interval_timer();
-    ret= find_duplicate(thd);
+    ret= find_duplicate(thd, !m_reports_duplicates);
     m_key_filter->query_microseconds+= microsecond_interval_timer() - start;
   }
   if (ret)
@@ -2530,7 +2666,7 @@ int ha_duckdb::write_row(const uchar *buf)
   if (ret == 0)
   {
     note_given_id();
-    if (m_reports_duplicates && !m_key_filter->bits.empty())
+    add_to_key_filter(thd);
   }
   else
     get_duckdb_context(thd)->inserted_keys().undo_last();
@@ -2952,12 +3088,11 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
   }
 }
 
-static int gives_taken_key(THD *thd, const uchar *old_row,
-                           const uchar *new_row, TABLE *table,
-                           KeyRule rule)
+static bool changes_key(const uchar *old_row, const uchar *new_row,
+                        TABLE *table)
 {
-  if (table->s->primary_key == MAX_KEY || myduck::thd_is_row_injection(thd))
-    return 0;
+  if (table->s->primary_key == MAX_KEY)
+    return false;
   const KEY &key= table->key_info[table->s->primary_key];
   bool changed= false, same_key= true;
   for (uint i= 0; i < key.user_defined_key_parts; i++)
@@ -2966,7 +3101,15 @@ static int gives_taken_key(THD *thd, const uchar *old_row,
     changed|= calc_field_difference(old_row, new_row, table, field);
     same_key&= !field->cmp_offset(old_row - new_row);
   }
-  if (!changed || same_key)
+  return changed && !same_key;
+}
+
+static int gives_taken_key(THD *thd, const uchar *old_row,
+                           const uchar *new_row, TABLE *table,
+                           KeyRule rule)
+{
+  if (myduck::thd_is_row_injection(thd) ||
+      !changes_key(old_row, new_row, table))
     return 0;
 
   FindKeyConvertor convertor(table);
@@ -3039,7 +3182,13 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   m_looks_for_padded_key= may_have_padded_key(thd);
   ret= get_batch_state(thd, false, table, &batch_state,
                        m_reports_duplicates || m_looks_for_padded_key ||
-                           finds_row_of_event(thd, table));
+                           finds_row_of_event(thd, table) ||
+                           /*
+                             The end of the statement would find a taken key
+                             only after the server has logged it
+                           */
+                           (has_savepoint(thd) &&
+                            changes_key(old_row, new_row, table)));
   if (ret)
     DBUG_RETURN(ret);
   const longlong row_id= ambiguous_row_id();
@@ -3444,6 +3593,7 @@ int ha_duckdb::reset()
   m_in_bulk_insert= false;
   m_highest_written_id= 0;
   m_reports_duplicates= false;
+  m_read_in_key_order= false;
   m_duplicate.reset();
   m_key_filter.reset();
   m_saved_rows.reset();
@@ -3522,6 +3672,78 @@ static Item *own_condition(THD *thd, const TABLE *table)
   return plan ? plan->where_cond : nullptr;
 }
 
+/** The condition of the statement as far as DuckDB can check it, or empty */
+std::string ha_duckdb::matching_rows()
+{
+  THD *thd= ha_thd();
+  Item *condition= own_condition(thd, table);
+  if (!condition || !condition->fixed() || hides_row_id(table))
+    return {};
+  return myduck::build_duckdb_condition(thd, table, condition,
+                                        key_has_weights(thd))
+      .sql;
+}
+
+/** How many rows to read by their row ids at a time */
+static size_t rows_in_slice(const TABLE *table)
+{
+  static const size_t SLICE_BYTES= 16 << 20, SLICE_ROWS= 10000,
+                      SLICE_ROWS_WITH_BLOBS= 100;
+  return table->s->blob_fields
+             ? SLICE_ROWS_WITH_BLOBS
+             : std::min<size_t>(SLICE_ROWS,
+                                SLICE_BYTES / table->s->reclength + 1);
+}
+
+/*
+  UPDATE t SET id= id - 1 works in the order of the keys only, if each row is
+  written before the next one is read. That is the order of InnoDB.
+*/
+static bool changes_keys_one_by_one(THD *thd, const TABLE *table)
+{
+  const int command= thd_sql_command(thd);
+  if ((command != SQLCOM_UPDATE && command != SQLCOM_UPDATE_MULTI) ||
+      table->s->primary_key == MAX_KEY || hides_row_id(table) ||
+      (dml_in_batch && !thd->lex->ignore && !has_savepoint(thd)))
+    return false;
+  const KEY &key= table->key_info[table->s->primary_key];
+  List_iterator_fast<Item> items(thd->lex->first_select_lex()->item_list);
+  while (Item *item= items++)
+  {
+    item= item->real_item();
+    if (item->type() != Item::FIELD_ITEM)
+      continue;
+    const Field *field= static_cast<Item_field *>(item)->field;
+    for (uint i= 0; i < key.user_defined_key_parts; i++)
+      if (field == key.key_part[i].field)
+        return true;
+  }
+  return false;
+}
+
+/** Let the scan read the rows that can match in the order of the primary key */
+void ha_duckdb::read_in_key_order(NativeScan &scan)
+{
+  const KEY &key= table->key_info[table->s->primary_key];
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+    scan.order+= (i ? ", " : " ORDER BY ") + key_order(key.key_part[i].field) +
+                 (key.key_part[i].key_part_flag & HA_REVERSE_SORT ? " DESC"
+                                                                  : "");
+  const std::string where= matching_rows();
+  auto ids= query_rows(ha_thd(), "SELECT rowid FROM " + qualified_name(table) +
+                                     (where.empty() ? "" : " WHERE " + where) +
+                                     scan.order);
+  while (auto part= ids->Fetch())
+  {
+    if (!part->size())
+      break;
+    for (size_t i= 0; i < part->size(); i++)
+      scan.row_ids.push_back(part->GetValue(0, i).GetValue<int64_t>());
+  }
+  scan.rows_at_a_time= rows_in_slice(table);
+  scan.filtered= true;
+}
+
 /**
   Let DuckDB find the rows that can satisfy the condition, so that MariaDB does
   not have to read the whole table to change a few of them.
@@ -3529,12 +3751,14 @@ static Item *own_condition(THD *thd, const TABLE *table)
 void ha_duckdb::find_matching_rows(NativeScan &scan)
 {
   THD *thd= ha_thd();
-  Item *condition= own_condition(thd, table);
-  if (!condition || !condition->fixed() || hides_row_id(table))
+  /* A join reads its inner tables again and again, but does not change them */
+  if (!m_read_in_key_order && changes_keys_one_by_one(thd, table))
+  {
+    m_read_in_key_order= true;
+    read_in_key_order(scan);
     return;
-  const std::string where=
-      myduck::build_duckdb_condition(thd, table, condition, key_has_weights(thd))
-          .sql;
+  }
+  const std::string where= matching_rows();
   if (where.empty())
     return;
 
@@ -3551,8 +3775,6 @@ void ha_duckdb::read_by_row_ids(NativeScan &scan, uint64_t count,
                                 const std::string &query)
 {
   static const uint64_t FEW_ROWS= 100000;
-  static const size_t SLICE_BYTES= 16 << 20, SLICE_ROWS= 10000,
-                      SLICE_ROWS_WITH_BLOBS= 100;
   auto ids= query_rows(ha_thd(), query);
   scan.row_ids.reserve(count);
   while (auto part= ids->Fetch())
@@ -3564,11 +3786,7 @@ void ha_duckdb::read_by_row_ids(NativeScan &scan, uint64_t count,
   }
   if (scan.row_ids.size() <= FEW_ROWS &&
       scan.row_ids.size() * 20 <= scan.storage->GetTotalRows())
-    scan.rows_at_a_time=
-        table->s->blob_fields
-            ? SLICE_ROWS_WITH_BLOBS
-            : std::min<size_t>(SLICE_ROWS,
-                               SLICE_BYTES / table->s->reclength + 1);
+    scan.rows_at_a_time= rows_in_slice(table);
   std::sort(scan.row_ids.begin(), scan.row_ids.end());
   scan.filtered= true;
 }
@@ -3865,7 +4083,8 @@ bool ha_duckdb::fetch_matching_rows(NativeScan &scan)
             std::to_string(scan.row_ids[scan.rows_read]);
     scan.matches= query_rows(ha_thd(), "SELECT " + columns + "rowid FROM " +
                                            qualified_name(table) +
-                                           " WHERE rowid IN (" + ids + ")");
+                                           " WHERE rowid IN (" + ids + ")" +
+                                           scan.order);
   }
 }
 
@@ -4388,6 +4607,23 @@ repeat_after_conflicts(THD *thd,
   }
 }
 
+/** For ROLLBACK TO SAVEPOINT, see DuckdbThdContext::save_rows() */
+static int save_direct_rows(THD *thd, const TABLE *table,
+                            const std::string &where)
+{
+  if (int error= begin_undoable_statement(thd))
+    return error;
+  auto *ctx= get_duckdb_context(thd);
+  if (!ctx->savepoints().are_set())
+    return 0;
+  ctx->start_statement();
+  std::string error;
+  if (!ctx->flush_appenders(error) && !ctx->save_rows(table, {{}, {}, {}, true, where, false, {}}, error))
+    return 0;
+  report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
+  return HA_DUCKDB_DML_ERROR;
+}
+
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
@@ -4395,6 +4631,7 @@ int ha_duckdb::direct_delete_rows_init()
   if (prepare_direct_dml(where))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   m_direct_statement= "DELETE FROM " + qualified_name(table) + where;
+  m_direct_where= where;
   DBUG_RETURN(0);
 }
 
@@ -4405,6 +4642,10 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   get_duckdb_context(thd)->key_use()= {true, true, false};
   get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
   *delete_rows= 0;
+  if (int ret= duckdb_register_trx(thd))
+    DBUG_RETURN(ret);
+  if (int ret= save_direct_rows(thd, table, m_direct_where))
+    DBUG_RETURN(ret);
   if (int ret= repeat_after_conflicts(
           thd, [&](bool, std::string *conflict) {
             return run_direct_dml(thd, m_direct_statement, *delete_rows,
@@ -4506,12 +4747,12 @@ int ha_duckdb::find_updated_rows(std::string *conflict)
   if (by_row_id && !changed_rows)
     DBUG_RETURN(0);
   if (by_row_id && changed_rows <= FEW_ROWS)
-    m_direct_statement= update + (changed_rows == 1 ? " WHERE rowid = ("
-                                                     : " WHERE rowid IN (") +
-                        changed_ids + ")";
+    m_direct_where= (changed_rows == 1 ? " WHERE rowid = ("
+                                       : " WHERE rowid IN (") +
+                    changed_ids + ")";
   else
-    m_direct_statement= update +
-                        (where.empty() ? " WHERE " : where + " AND ") + changed;
+    m_direct_where= (where.empty() ? " WHERE " : where + " AND ") + changed;
+  m_direct_statement= update + m_direct_where;
   DBUG_RETURN(0);
 }
 
@@ -4529,6 +4770,9 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   }
   get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
   *update_rows= 0;
+  if (!m_direct_statement.empty())
+    if (int ret= save_direct_rows(thd, table, m_direct_where))
+      DBUG_RETURN(ret);
   const int ret= repeat_after_conflicts(
       thd, [&](bool again, std::string *conflict) {
         const std::string last_conflict= m_direct_conflict;

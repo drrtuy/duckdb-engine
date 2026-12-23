@@ -671,6 +671,28 @@ lost then, with a warning. If it had earlier changes, it is marked
 invalid: later statements and COMMIT return an error
 (`DuckdbThdContext::undo_statement()`).
 
+### SAVEPOINT
+
+DuckDB has no savepoints, so `Savepoints` (`runtime/duckdb_savepoints.cc`) keeps
+what is needed to undo later changes. Before a statement after a SAVEPOINT writes,
+the old versions of the rows that it changes and the primary keys that it adds go
+into two temporary tables of the same DuckDB transaction, with the number of the
+last savepoint. ROLLBACK TO takes the oldest entry of each key since the savepoint:
+it deletes the rows that were not there, sets the changed ones back and adds the
+deleted ones again, in the order that FOREIGN KEYs need. If DuckDB joined the
+transaction only after the savepoint, all of its part is rolled back, and its row
+locks go, as in InnoDB. RELEASE only forgets the number. A table without a primary key in
+DuckDB is copied as a whole before each statement that changes it, and refused with
+more than a million rows.
+
+Every statement after a SAVEPOINT has one of its own, so a statement that fails is
+undone alone, with what its triggers and functions have written. For the same reason
+it writes its batch before it ends, looks for taken keys first, as INSERT IGNORE does,
+and changes keys row by row in their order: DuckDB's own error for a duplicate key
+would end the transaction. A FOREIGN KEY error, a write conflict and an error at the limits of a
+type still do, and then ROLLBACK TO returns an error. A statement that writes one row
+takes about a millisecond more; transactions without a SAVEPOINT do not pay for it.
+
 ### Path 3a: Row-Based Replication Apply
 
 A replica applies `Update_rows`/`Delete_rows` events through the same
@@ -950,7 +972,8 @@ MariaDB THD
        └─ DuckdbThdContext::duckdb_trans_rollback()
 ```
 
-XA transactions are rejected (`reject_xa_if_active`).
+XA transactions are rejected (`reject_xa_if_active`). See
+[SAVEPOINT](#savepoint).
 
 #### Two-phase commit and crash recovery
 
