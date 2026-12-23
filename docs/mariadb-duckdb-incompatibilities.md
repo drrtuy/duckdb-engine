@@ -38,7 +38,8 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations |
 | `mid(s, p [, n])` | Not in DuckDB | SQL macro delegating to `substr()` |
 | `addtime(TIMESTAMP/TIME, VARCHAR)` | DuckDB INTERVAL doesn't parse MariaDB `'D H:M:S.us'` format | Custom implementation parsing MariaDB interval strings |
-| `subtime(TIMESTAMP/TIME, VARCHAR)` | Same as addtime | Custom implementation |
+| `subtime(TIMESTAMP/TIME, VARCHAR)` | Same as addtime | Custom implementation; TIME results are limited to ±838:59:59 like in MariaDB |
+| TIME as text | DuckDB fails on a negative TIME or one over 24 hours, and shuts the database down | `duckdb_time_cast.cc` replaces the two DuckDB functions that print a TIME (linked with `--wrap`) and the cast from text |
 | `rtrim(VARCHAR, VARCHAR)` | DuckDB removes individual chars from set; MariaDB removes substring | Overridden for substring semantics |
 | `ltrim(VARCHAR, VARCHAR)` | Same as rtrim | Overridden for substring semantics |
 | `regexp_instr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |

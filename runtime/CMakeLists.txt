@@ -7,6 +7,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_change_log.cc
   duckdb_checkpoint.cc
   duckdb_macro.cc
+  duckdb_time_cast.cc
   duckdb_query.cc
   mariadb_dialect.cc
   mariadb_dialect_expression.cc
@@ -34,6 +35,10 @@ TARGET_INCLUDE_DIRECTORIES(duckdb_runtime PRIVATE
   ${DUCKDB_SUBMODULE_DIR}/extension/icu/datetime/include)
 TARGET_LINK_LIBRARIES(duckdb_runtime PUBLIC duckdb_convertor duckdb_common)
 TARGET_LINK_LIBRARIES(duckdb_runtime PUBLIC quack_guard)
+TARGET_LINK_LIBRARIES(duckdb_runtime INTERFACE
+  -Wl,--wrap=_ZN6duckdb10StringCast9OperationINS_12dtime_base_tILl1000000EEEEENS_8string_tET_RNS_10StringHeapE
+  -Wl,--wrap=_ZN6duckdb4Time8ToStringB5cxx11ENS_12dtime_base_tILl1000000EEE
+  -Wl,--wrap=_ZN6duckdb29ThrowNonFallibleFunctionErrorERKNS_10IdentifierERSt9exception)
 
 ADD_EXECUTABLE(mariadb_dialect_test EXCLUDE_FROM_ALL
   mariadb_dialect_test.cc mariadb_dialect_expression_test.cc

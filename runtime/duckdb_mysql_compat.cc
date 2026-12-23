@@ -33,6 +33,7 @@
 #undef UNKNOWN
 
 #include "duckdb_mysql_compat.h"
+#include "duckdb_time_cast.h"
 #include "mariadb_dialect.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -473,35 +474,6 @@ static void WriteOctBytes(uint64_t x, char *&output, idx_t buffer_size)
   }
 }
 
-template <class T>
-static void WriteHugeIntOctBytes(T x, char *&output, idx_t buffer_size)
-{
-  idx_t offset= buffer_size * 3;
-  auto upper= x.upper;
-  auto lower= x.lower;
-
-  for (; offset >= 69; offset -= 3)
-  {
-    uint8_t byte= (upper >> (offset - 66)) & 0x07;
-    *output= Blob::HEX_TABLE[byte];
-    output++;
-  }
-
-  {
-    uint8_t byte= ((upper & 0x03) << 1) + ((lower >> offset) & 0x01);
-    *output= Blob::HEX_TABLE[byte];
-    output++;
-    offset -= 3;
-  }
-
-  for (; offset >= 3; offset -= 3)
-  {
-    uint8_t byte= (lower >> (offset - 3)) & 0x07;
-    *output= Blob::HEX_TABLE[byte];
-    output++;
-  }
-}
-
 /* ================================================================
    Hex operator structs
    ================================================================ */
@@ -661,32 +633,22 @@ struct OctIntegralOperator {
   }
 };
 
+/* MariaDB works in 64 bits here and limits larger numbers */
 struct OctHugeIntOperator {
   template <class INPUT_TYPE, class RESULT_TYPE>
   static RESULT_TYPE Operation(INPUT_TYPE input, StringHeap &heap)
   {
-    idx_t num_leading_zero=
-        CountZeros<hugeint_t>::Leading(UnsafeNumericCast<hugeint_t>(input));
-    idx_t buffer_size=
-        (sizeof(INPUT_TYPE) * 2 - num_leading_zero + 2) / 3;
-
-    if (buffer_size == 0)
+    uint64_t bits= UINT64_MAX;
+    if (input >= INPUT_TYPE(0))
     {
-      auto target= heap.EmptyString(1);
-      auto output= target.GetDataWriteable();
-      *output= '0';
-      target.Finalize();
-      return target;
+      if (input <= INPUT_TYPE(0, UINT64_MAX))
+        bits= static_cast<uint64_t>(input);
     }
-
-    D_ASSERT(buffer_size > 0);
-    auto target= heap.EmptyString(buffer_size);
-    auto output= target.GetDataWriteable();
-
-    WriteHugeIntOctBytes<hugeint_t>(input, output, buffer_size);
-
-    target.Finalize();
-    return target;
+    else if (input >= INPUT_TYPE(INT64_MIN))
+      bits= static_cast<uint64_t>(static_cast<int64_t>(input));
+    else
+      bits= static_cast<uint64_t>(INT64_MIN);
+    return OctIntegralOperator::Operation<uint64_t, RESULT_TYPE>(bits, heap);
   }
 };
 
@@ -694,28 +656,10 @@ struct OctUhugeIntOperator {
   template <class INPUT_TYPE, class RESULT_TYPE>
   static RESULT_TYPE Operation(INPUT_TYPE input, StringHeap &heap)
   {
-    idx_t num_leading_zero=
-        CountZeros<uhugeint_t>::Leading(UnsafeNumericCast<uhugeint_t>(input));
-    idx_t buffer_size=
-        (sizeof(INPUT_TYPE) * 2 - num_leading_zero + 2) / 3;
-
-    if (buffer_size == 0)
-    {
-      auto target= heap.EmptyString(1);
-      auto output= target.GetDataWriteable();
-      *output= '0';
-      target.Finalize();
-      return target;
-    }
-
-    D_ASSERT(buffer_size > 0);
-    auto target= heap.EmptyString(buffer_size);
-    auto output= target.GetDataWriteable();
-
-    WriteHugeIntOctBytes<uhugeint_t>(input, output, buffer_size);
-
-    target.Finalize();
-    return target;
+    return OctIntegralOperator::Operation<uint64_t, RESULT_TYPE>(
+        input <= INPUT_TYPE(UINT64_MAX) ? static_cast<uint64_t>(input)
+                                        : UINT64_MAX,
+        heap);
   }
 };
 
@@ -1417,6 +1361,16 @@ static void mariadb_datetime_varchar_func(duckdb::DataChunk &args,
       });
 }
 
+static duckdb::optional<duckdb::timestamp_t> midnight_plus(duckdb::date_t date,
+                                                          duckdb::dtime_t time)
+{
+  duckdb::timestamp_t out;
+  if (!duckdb::Value::IsFinite(date) ||
+      !duckdb::Timestamp::TryFromDatetime(date, time, out))
+    return duckdb::optional<duckdb::timestamp_t>();
+  return out;
+}
+
 static void mariadb_datetime_time_func(duckdb::DataChunk &args,
                                        duckdb::ExpressionState &,
                                        duckdb::Vector &result)
@@ -1425,7 +1379,7 @@ static void mariadb_datetime_time_func(duckdb::DataChunk &args,
                                   duckdb::timestamp_t>(
       args.data[0], args.data[1], result, args.size(),
       [](duckdb::dtime_t t, duckdb::date_t today) {
-        return duckdb::Timestamp::FromDatetime(today, t);
+        return midnight_plus(today, t);
       });
 }
 
@@ -1437,7 +1391,7 @@ static void mariadb_datetime_date_func(duckdb::DataChunk &args,
                                   duckdb::timestamp_t>(
       args.data[0], args.data[1], result, args.size(),
       [](duckdb::date_t d, duckdb::date_t) {
-        return duckdb::Timestamp::FromDatetime(d, duckdb::dtime_t(0));
+        return midnight_plus(d, duckdb::dtime_t(0));
       });
 }
 
@@ -1474,6 +1428,7 @@ static void register_mariadb_datetime_function(
   set.AddFunction(duckdb::ScalarFunction(
       {LogicalType::VARCHAR, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_varchar_func));
+  set.SetFallible();
   duckdb::CreateScalarFunctionInfo info(std::move(set));
   info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
   catalog.CreateFunction(transaction, info);
@@ -1884,6 +1839,7 @@ static void register_date_number_arith_functions(
     set.AddFunction(duckdb::ScalarFunction(
         {LogicalType::INTEGER, LogicalType::DATE}, LogicalType::BIGINT,
         mariadb_number_plus_date_func<int32_t>));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -1896,6 +1852,7 @@ static void register_date_number_arith_functions(
     set.AddFunction(duckdb::ScalarFunction(
         {LogicalType::DATE, LogicalType::DATE}, LogicalType::BIGINT,
         mariadb_date_minus_date_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2021,6 +1978,7 @@ static void register_length_functions(duckdb::Catalog &catalog,
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
          duckdb::LogicalType::VARCHAR},
         duckdb::LogicalType::BOOLEAN, json_contains_3arg_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2183,6 +2141,7 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
                 return 0;
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2198,6 +2157,7 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
          duckdb::LogicalType::VARCHAR},
         duckdb::LogicalType::VARCHAR, regexp_replace_global_func,
         regexp_replace_bind, nullptr, duckdb::RegexInitLocalState));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2230,6 +2190,7 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
                 return duckdb::nullopt;
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2282,10 +2243,18 @@ static void register_json_unquote_function(duckdb::Catalog &catalog,
                 return duckdb::StringVector::AddString(result, out);
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   }
+}
+
+static duckdb::dtime_t limited_time(int64_t us)
+{
+  const int64_t limit=
+      us % 1000000 ? max_mariadb_time_us : max_mariadb_time_us / 1000000 * 1000000;
+  return duckdb::dtime_t(std::min(std::max(us, -limit), limit));
 }
 
 static void mariadb_time_from_micros_func(duckdb::DataChunk &args,
@@ -2294,7 +2263,22 @@ static void mariadb_time_from_micros_func(duckdb::DataChunk &args,
 {
   duckdb::UnaryExecutor::Execute<int64_t, duckdb::dtime_t>(
       args.data[0], result, args.size(),
-      [](int64_t micros) { return duckdb::dtime_t(micros); });
+      [](int64_t micros) { return limited_time(micros); });
+}
+
+template <class TIME, int64_t UNIT, int64_t COUNT>
+static void time_part_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
+                           duckdb::Vector &result)
+{
+  duckdb::UnaryExecutor::Execute<TIME, int64_t>(
+      args.data[0], result, args.size(), [](TIME time) {
+        int64_t us= time.value;
+        if (std::is_same<TIME, duckdb::dtime_t>::value)
+          us= std::abs(us);
+        else if (us < 0)
+          us= 1000000 - -(us % 1000000);
+        return us / UNIT % COUNT;
+      });
 }
 
 static void register_time_arith_functions(duckdb::Catalog &catalog,
@@ -2305,10 +2289,35 @@ static void register_time_arith_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::BIGINT}, duckdb::LogicalType::TIME,
         mariadb_time_from_micros_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   }
+
+  /* The parts of a negative TIME are positive, MICROSECOND leaves out seconds */
+  auto add_part= [&](const char *name, const duckdb::LogicalType &type,
+                     duckdb::scalar_function_t function) {
+    duckdb::ScalarFunctionSet set{duckdb::Identifier(name)};
+    set.AddFunction(duckdb::ScalarFunction({type}, duckdb::LogicalType::BIGINT,
+                                           std::move(function)));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  };
+  using duckdb::LogicalType;
+  add_part("hour", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 3600000000LL, INT64_MAX>);
+  add_part("minute", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 60000000, 60>);
+  add_part("second", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 1000000, 60>);
+  add_part("microsecond", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 1, 1000000>);
+  add_part("microsecond", LogicalType::TIMESTAMP,
+           time_part_func<duckdb::timestamp_t, 1, 1000000>);
+  add_part("microsecond", LogicalType::TIMESTAMP_TZ,
+           time_part_func<duckdb::timestamp_tz_t, 1, 1000000>);
 
   /* addtime(TIMESTAMP/TIME, VARCHAR) → TIMESTAMP/TIME */
   {
@@ -2327,13 +2336,10 @@ static void register_time_arith_functions(duckdb::Catalog &catalog,
               [](duckdb::dtime_t t, duckdb::string_t s) -> duckdb::dtime_t {
                 int64_t us= parse_mariadb_interval_us(s.GetData(),
                                                       s.GetSize());
-                /* Wrap around 24h for DuckDB TIME range */
-                int64_t r= t.value + us;
-                const int64_t day_us= 86400LL * 1000000;
-                r= ((r % day_us) + day_us) % day_us;
-                return duckdb::dtime_t(r);
+                return limited_time(t.value + us);
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2356,12 +2362,10 @@ static void register_time_arith_functions(duckdb::Catalog &catalog,
               [](duckdb::dtime_t t, duckdb::string_t s) -> duckdb::dtime_t {
                 int64_t us= parse_mariadb_interval_us(s.GetData(),
                                                       s.GetSize());
-                int64_t r= t.value - us;
-                const int64_t day_us= 86400LL * 1000000;
-                r= ((r % day_us) + day_us) % day_us;
-                return duckdb::dtime_t(r);
+                return limited_time(t.value - us);
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2406,6 +2410,7 @@ static void register_week_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP, duckdb::LogicalType::INTEGER},
         duckdb::LogicalType::BIGINT, week_2arg_ts_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2420,6 +2425,7 @@ static void register_week_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP, duckdb::LogicalType::INTEGER},
         duckdb::LogicalType::BIGINT, yearweek_2arg_ts_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2434,6 +2440,7 @@ static void register_week_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::VARCHAR}, duckdb::LogicalType::BIGINT,
         to_days_varchar_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2452,6 +2459,7 @@ static void register_dow_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP}, duckdb::LogicalType::BIGINT,
         dayofweek_ts_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2466,6 +2474,7 @@ static void register_dow_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP}, duckdb::LogicalType::BIGINT,
         weekday_ts_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);

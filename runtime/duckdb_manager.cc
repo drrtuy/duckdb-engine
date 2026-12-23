@@ -32,6 +32,7 @@
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
 #include "duckdb_macro.h"
+#include "duckdb_time_cast.h"
 #include "duckdb_mariadb_tz.h"
 #include "mariadb_dialect.h"
 #include "duckdb/main/attached_database.hpp"
@@ -100,6 +101,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   auto &instance= *empty->instance;
   register_mariadb_compat_functions(instance);
   register_mariadb_time_zone_functions(instance);
+  register_mariadb_time_casts(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);
   duckdb::Connection con(instance);

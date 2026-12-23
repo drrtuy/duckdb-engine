@@ -1058,6 +1058,7 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
     set.AddFunction(duckdb::ScalarFunction(
         {LogicalType::TIMESTAMP}, LogicalType::BIGINT,
         unix_timestamp_local_func, session_zone_bind));
+    set.SetFallible();
     register_function(db, std::move(set));
   }
   {
@@ -1069,6 +1070,7 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
         {LogicalType::TIMESTAMP_TZ, LogicalType::VARCHAR,
          LogicalType::VARCHAR},
         LogicalType::TIMESTAMP, convert_tz_instant_func, session_zone_bind));
+    set.SetFallible();
     register_function(db, std::move(set));
   }
 
