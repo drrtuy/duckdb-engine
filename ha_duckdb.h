@@ -115,6 +115,9 @@ public:
 
   const char *index_type(uint) override { return "BTREE"; }
 
+  /* Row events and other DuckDB clients do not invalidate the query cache */
+  uint8 table_cache_type() override { return HA_CACHE_TBL_NOCACHE; }
+
   ulonglong table_flags() const override
   {
     return (HA_BINLOG_STMT_CAPABLE | HA_BINLOG_ROW_CAPABLE |

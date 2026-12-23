@@ -1,0 +1,49 @@
+#
+# The query cache does not keep results of DuckDB tables
+#
+CREATE DATABASE db_cache;
+USE db_cache;
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO d VALUES (1,1);
+INSERT INTO i VALUES (1),(2);
+CREATE VIEW v AS SELECT v FROM d;
+FLUSH STATUS;
+RESET QUERY CACHE;
+SELECT v FROM d;
+v
+1
+SELECT d.v FROM d JOIN i USING (id);
+v
+1
+SELECT COUNT(*) FROM i WHERE id IN (SELECT v FROM d);
+COUNT(*)
+1
+SELECT * FROM v;
+v
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references a view)
+SELECT run_in_duckdb('UPDATE db_cache.d SET v = 2');
+SELECT v FROM d;
+v
+2
+SELECT d.v FROM d JOIN i USING (id);
+v
+2
+SELECT * FROM v;
+v
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references a view)
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+Variable_name	Value
+Qcache_queries_in_cache	0
+# InnoDB tables are still cached
+SELECT COUNT(*) FROM i;
+COUNT(*)
+2
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+Variable_name	Value
+Qcache_queries_in_cache	1
+DROP DATABASE db_cache;

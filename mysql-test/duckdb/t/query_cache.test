@@ -1,0 +1,34 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # The query cache does not keep results of DuckDB tables
+--echo #
+
+CREATE DATABASE db_cache;
+USE db_cache;
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO d VALUES (1,1);
+INSERT INTO i VALUES (1),(2);
+CREATE VIEW v AS SELECT v FROM d;
+FLUSH STATUS;
+RESET QUERY CACHE;
+
+SELECT v FROM d;
+SELECT d.v FROM d JOIN i USING (id);
+SELECT COUNT(*) FROM i WHERE id IN (SELECT v FROM d);
+SELECT * FROM v;
+--disable_result_log
+SELECT run_in_duckdb('UPDATE db_cache.d SET v = 2');
+--enable_result_log
+SELECT v FROM d;
+SELECT d.v FROM d JOIN i USING (id);
+SELECT * FROM v;
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+
+--echo # InnoDB tables are still cached
+SELECT COUNT(*) FROM i;
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+
+DROP DATABASE db_cache;
