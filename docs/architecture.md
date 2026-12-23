@@ -1035,6 +1035,8 @@ under its name, or altered it, as
 compaction replaces tables too, but with the same rows, so it does not disturb a
 long read. After `TRUNCATE` a transaction still reads the rows of its snapshot.
 
+What a transaction only reads is not compared. An `INSERT ... SELECT` can copy
+rows as they were before another session changed them, where InnoDB locks the
 rows that it reads. `SELECT ... FOR UPDATE` and `LOCK IN SHARE MODE` are refused
 (inside another statement, such as `INSERT ... SELECT`, they lock nothing), and all isolation levels, also `SERIALIZABLE`, read one snapshot without locks.
 
@@ -1108,7 +1110,7 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
 Translate MariaDB DDL → DuckDB DDL:
 - Data type mapping (MariaDB types → DuckDB types)
 - Expression defaults (read from `TABLE_SHARE::vcol_defs` binary blob, since the Item tree is invalid at `ha_duckdb::create()` time)
-- PRIMARY KEY → a DuckDB PRIMARY KEY constraint by default; `duckdb_ignore_pk=ON` omits it while retaining column NOT NULL declarations (unless a FOREIGN KEY child adds one, see [FOREIGN KEY constraints](#foreign-key-constraints)). This affects newly created or rebuilt tables, not existing storage. Primary key changes use ALGORITHM=COPY. DuckDB compares PRIMARY KEY values by bytes, so a key with a `NOCASE`/`NOACCENT` column gets a unique index over `lower()`/`strip_accents()` of those columns instead (`pk_index_exprs()` in `convertor/ddl_convertor.cc`). DuckDB refuses most ALTER TABLE operations while an index depends on the table, so `ha_duckdb::rename_table()` and `ha_duckdb::commit_inplace_alter_table()` (`ha_duckdb.cc`) drop the index and create it again in the same DuckDB transaction. DuckDB indexes address columns by position, so it cannot drop a column that stands before an indexed one; `ha_duckdb::check_if_supported_inplace_alter()` sends such a DROP COLUMN to ALGORITHM=COPY, judging by the MariaDB primary key alone.
+- PRIMARY KEY → a DuckDB PRIMARY KEY constraint by default; `duckdb_ignore_pk=ON` omits it while retaining column NOT NULL declarations (unless a FOREIGN KEY child adds one, see [FOREIGN KEY constraints](#foreign-key-constraints)). This affects newly created or rebuilt tables, not existing storage. Primary key changes use ALGORITHM=COPY. DuckDB compares PRIMARY KEY values by bytes, so a key with text that is not of a `_bin` collation gets a unique index over MariaDB's sort keys instead (`pk_index_exprs()` in `convertor/ddl_convertor.cc`). DuckDB refuses most ALTER TABLE operations while an index depends on the table, so `ha_duckdb::rename_table()` and `ha_duckdb::commit_inplace_alter_table()` (`ha_duckdb.cc`) drop the index and create it again in the same DuckDB transaction. DuckDB indexes address columns by position, so it cannot drop a column that stands before an indexed one; `ha_duckdb::check_if_supported_inplace_alter()` sends such a DROP COLUMN to ALGORITHM=COPY, judging by the MariaDB primary key alone.
 - ADD/DROP/CHANGE COLUMN, RENAME TABLE
 
 ### DML Convertors (`convertor/dml_convertor.cc`)

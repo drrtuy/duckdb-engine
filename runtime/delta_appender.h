@@ -132,6 +132,8 @@ private:
   MY_BITMAP m_pk_bitmap{};
   std::string m_pk_list{""};
   std::vector<std::string> m_pk_names;
+  /** What MariaDB compares, see KeyRule */
+  std::string m_pk_values;
   std::string m_col_list{""};
 
   uint64_t m_row_count{0};

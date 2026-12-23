@@ -69,6 +69,37 @@ static inline bool is_inet_type(const Type_handler *type)
          (collection == collections[0] || collection == collections[1]);
 }
 
+/* In a _bin collation of utf8 the bytes of a text sort as it says */
+static inline bool compares_text_bytes(const CHARSET_INFO *collation)
+{
+  return collation->state & MY_CS_BINSORT &&
+         collation->state & MY_CS_UNICODE && collation->mbminlen == 1;
+}
+
+static inline bool is_text_key(const Field *field)
+{
+  return (field->real_type() == MYSQL_TYPE_STRING ||
+          field->real_type() == MYSQL_TYPE_VARCHAR ||
+          field->real_type() == MYSQL_TYPE_BLOB) &&
+         field->has_charset() && !is_uuid_field(field);
+}
+
+/*
+  Text whose keys are unique by mariadb_text_key(text, collation), made of
+  the sort key of MariaDB (runtime/duckdb_mariadb_collation.cc)
+*/
+static inline bool has_weights_as_key(const Field *field)
+{
+  return is_text_key(field) && !compares_text_bytes(field->charset());
+}
+
+/* A _bin key is unique by its bytes in DuckDB, but 'a' is 'a ' in MariaDB */
+static inline bool has_padded_key(const Field *field)
+{
+  return is_text_key(field) && compares_text_bytes(field->charset()) &&
+         !(field->charset()->state & MY_CS_NOPAD);
+}
+
 /*
   More digits than a DECIMAL of DuckDB has. With a scale up to 18 the column is
   a DECIMAL(38, scale) there, which refuses larger numbers. Otherwise it is text
@@ -111,9 +142,10 @@ Field *find_autoinc_field(const TABLE *table);
 
 /**
   DuckDB checks PRIMARY KEY uniqueness on the stored bytes and ignores the
-  column collation. A primary key with a case- or accent-insensitive string
-  column is therefore enforced by a unique index over the expressions DuckDB
-  compares for that collation, named after the table. DuckDB refuses most
+  column collation. A primary key with a text column that is not of a _bin
+  collation is therefore enforced by a unique index over the sort keys of
+  MariaDB, named after the table. Tables of older versions have
+  lower(strip_accents(column)) there. DuckDB refuses most
   ALTER TABLE operations while an index depends on the table, so the index
   is dropped and created again around them.
 
@@ -122,6 +154,9 @@ Field *find_autoinc_field(const TABLE *table);
   @param[out] collated  set if a key column needs the index
 */
 std::string pk_index_exprs(const TABLE *table, bool *collated= nullptr);
+
+/** What has_weights_as_key() means, for a text in SQL */
+std::string weights_of(const std::string &text, const Field *field);
 
 /**
   Statements creating the index. The expressions are also stored as the

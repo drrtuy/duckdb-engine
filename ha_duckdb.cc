@@ -1661,7 +1661,8 @@ int ha_duckdb::close(void)
 /* ----- DML helpers ----- */
 
 static int execute_dml(THD *thd, DMLConvertor *convertor,
-                       bool must_change_a_row= false)
+                       bool must_change_a_row= false,
+                       bool returns_duplicate= false)
 {
   if (convertor->check())
     return HA_DUCKDB_DML_ERROR;
@@ -1672,6 +1673,9 @@ static int execute_dml(THD *thd, DMLConvertor *convertor,
 
   if (query_result->HasError())
   {
+    /* The server prints the key of the row, DuckDB what it compares */
+    if (returns_duplicate && is_duplicate_key_error(query_result->GetError()))
+      return HA_ERR_FOUND_DUPP_KEY;
     report_duckdb_error(current_thd, query_result->GetError(),
                         HA_DUCKDB_DML_ERROR);
     return HA_DUCKDB_DML_ERROR;
@@ -1907,7 +1911,7 @@ static uint64_t hash_bytes(const void *data, size_t length)
   MariaDB, and a DECIMAL with more than 38 digits can be a DOUBLE there. The
   hash of MariaDB has 32 bits only.
 */
-static void hash_key_part(Field *field, Hasher *hasher)
+static uint64_t hash_key_part(Field *field, bool has_weights, bool is_exact)
 {
   if (is_long_decimal(field))
   {
@@ -1923,6 +1927,13 @@ static void hash_key_part(Field *field, Hasher *hasher)
   if (type == MYSQL_TYPE_BIT)
     return duckdb::Hash<uint64_t>((uint64_t) field->val_int());
   StringBuffer<MAX_FIELD_WIDTH> buffer;
+  if (has_weights && is_text_key(field))
+  {
+    const String *value= field->val_str(&buffer);
+    const std::string weights= myduck::weights_of_text(
+        field->charset(), value->ptr(), value->length());
+    return hash_bytes(weights.data(), weights.size());
+  }
   const bool binary= field->charset() == &my_charset_bin ||
                      is_uuid_field(field) || is_inet_field(field);
   if (type == MYSQL_TYPE_VARCHAR && binary)
@@ -1936,9 +1947,13 @@ static void hash_key_part(Field *field, Hasher *hasher)
   if (!text)
     return hash_bytes(field->ptr, field->pack_length());
   const String *value= field->val_str(&buffer);
+  size_t length= value->length();
+  /* 'a' and 'a ' are one key */
+  while (has_padded_key(field) && length && value->ptr()[length - 1] == ' ')
+    length--;
   std::string unused;
   const std::string key= myduck::collation_key(
-      value->ptr(), value->length(),
+      value->ptr(), length,
       myduck::get_duckdb_collation(field->charset(), unused));
   return hash_bytes(key.data(), key.size());
 }
@@ -1988,6 +2003,7 @@ struct myduck::KeyFilter
   ulonglong capacity= 0;
   ulonglong table_rows= ULONGLONG_MAX;
   ulonglong query_microseconds= 0;
+  bool primary_has_weights= false;
 
   /* Calls the visitor for each bit of each key in record[0] until it fails */
   template <typename VISITOR>
@@ -1996,7 +2012,6 @@ struct myduck::KeyFilter
     const uint64_t mask= bits.size() * 64 - 1;
     for (uint64_t hash : hash_keys(table, primary_has_weights))
     {
-        hash_key_part(key.key_part[i].field, &hasher);
       const uint64_t step= duckdb::Hash<uint64_t>(hash) | 1;
       bool in_filter= true;
       for (uint i= 0; i < PROBES; i++, hash+= step)
@@ -2111,6 +2126,16 @@ int ha_duckdb::check_key_filter(THD *thd, bool *may_be_taken)
 {
   *may_be_taken= true;
   if (!m_key_filter)
+  {
+    auto &known=
+        get_duckdb_context(thd)->key_filters()[table->s->normalized_path.str];
+    if (!known)
+    {
+      known= std::make_shared<myduck::KeyFilter>();
+      known->primary_has_weights= key_has_weights(thd);
+    }
+    m_key_filter= known;
+  }
   if (std::none_of(table->key_info, table->key_info + table->s->keys,
                    is_checked_key))
   {
@@ -2167,7 +2192,7 @@ int ha_duckdb::check_key_filter(THD *thd, bool *may_be_taken)
   DuckDB transaction. All unique keys are checked, although DuckDB itself only
   enforces the primary key.
 */
-int ha_duckdb::find_duplicate(THD *thd)
+int ha_duckdb::find_duplicate(THD *thd, bool only_primary)
 {
   m_duplicate.reset();
   if (thd_killed(thd))
@@ -2180,9 +2205,11 @@ int ha_duckdb::find_duplicate(THD *thd)
   for (uint index= 0; index < table->s->keys; index++)
   {
     const KEY &key= table->key_info[index];
-    if (!is_checked_key(key) || has_null_part(key))
+    if (!is_checked_key(key) || has_null_part(key) ||
+        (only_primary && index != table->s->primary_key))
       continue;
     ReadByKeyConvertor convertor(table, key, fields);
+    convertor.set_key_rule(key_rule(thd, index));
     auto result= myduck::duckdb_query(
         get_duckdb_context(thd)->get_connection(), convertor.translate());
     if (result->HasError())
@@ -2410,6 +2437,7 @@ int ha_duckdb::write_row(const uchar *buf)
 
   myduck::BatchState batch_state;
   bool may_be_taken= false;
+  m_looks_for_padded_key= may_have_padded_key(thd);
   if (m_errors_checked != thd->query_id)
   {
     m_errors_checked= thd->query_id;
@@ -2422,7 +2450,10 @@ int ha_duckdb::write_row(const uchar *buf)
   if (!ret && m_reports_duplicates)
     ret= check_key_filter(thd, &may_be_taken);
   if (!ret)
-    ret= get_batch_state(thd, true, table, &batch_state, may_be_taken);
+    ret= get_batch_state(thd, true, table, &batch_state,
+                         may_be_taken || m_looks_for_padded_key);
+  if (!ret && m_looks_for_padded_key && !m_reports_duplicates)
+    ret= find_duplicate(thd, true);
   if (!ret && may_be_taken)
   {
     const ulonglong start= microsecond_interval_timer();
@@ -2439,7 +2470,9 @@ int ha_duckdb::write_row(const uchar *buf)
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
     InsertConvertor convertor(table, false);
-    ret= execute_dml(thd, &convertor);
+    ret= execute_dml(thd, &convertor, false, !m_reports_duplicates);
+    if (ret == HA_ERR_FOUND_DUPP_KEY)
+      m_duplicate_key= table->s->primary_key;
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_insert++;
   }
@@ -2892,7 +2925,8 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
 }
 
 static int gives_taken_key(THD *thd, const uchar *old_row,
-                           const uchar *new_row, TABLE *table)
+                           const uchar *new_row, TABLE *table,
+                           KeyRule rule)
 {
   if (table->s->primary_key == MAX_KEY || myduck::thd_is_row_injection(thd))
     return 0;
@@ -2908,6 +2942,7 @@ static int gives_taken_key(THD *thd, const uchar *old_row,
     return 0;
 
   FindKeyConvertor convertor(table);
+  convertor.set_key_rule(rule);
   auto result= myduck::duckdb_query(
       get_duckdb_context(thd)->get_connection(), convertor.translate());
   if (result->HasError())
@@ -2957,7 +2992,9 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     DBUG_RETURN(ret);
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, false, table, &batch_state, m_reports_duplicates);
+  m_looks_for_padded_key= may_have_padded_key(thd);
+  ret= get_batch_state(thd, false, table, &batch_state,
+                       m_reports_duplicates || m_looks_for_padded_key);
   if (ret)
     DBUG_RETURN(ret);
   const longlong row_id= ambiguous_row_id();
@@ -2974,7 +3011,8 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   compute_virtual_columns(table);
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
-    ret= gives_taken_key(thd, old_row, new_row, table);
+    const auto rule= key_rule(thd, table->s->primary_key);
+    ret= gives_taken_key(thd, old_row, new_row, table, rule);
     if (ret == HA_ERR_FOUND_DUPP_KEY)
       m_duplicate_key= table->s->primary_key;
     if (ret)
@@ -2987,6 +3025,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     bitmap_clear_all(&table->tmp_set);
 
     UpdateConvertor update_convertor(table, old_row, row_id);
+    update_convertor.set_key_rule({rule.weights});
     ret= execute_dml(thd, &update_convertor);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_update++;
@@ -3001,6 +3040,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       UpdateConvertor update_convertor(table, old_row, row_id);
+      update_convertor.set_key_rule({key_has_weights(thd)});
       ret= execute_dml(thd, &update_convertor);
       if (ret == 0)
         srv_duckdb_status.duckdb_rows_update++;
@@ -3016,15 +3056,84 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   DBUG_RETURN(ret);
 }
 
-/** A column of this name takes the place of DuckDB's row id in a statement */
-static bool hides_row_id(const TABLE *table)
+/* Tables of an older version have another index, see pk_index_exprs() */
+bool ha_duckdb::key_has_weights(THD *thd)
 {
-  for (Field **field= table->field; *field; field++)
-    if (duckdb::StringUtil::CIEquals(
-            std::string((*field)->field_name.str, (*field)->field_name.length),
-            "rowid"))
+  int known= share->key_has_weights;
+  if (known >= 0)
+    return known;
+  bool weights= false;
+  if (table->s->primary_key != MAX_KEY)
+  {
+    const KEY &key= table->key_info[table->s->primary_key];
+    for (uint i= 0; i < key.user_defined_key_parts; i++)
+      weights|= has_weights_as_key(key.key_part[i].field);
+  }
+  if (weights)
+  {
+    DatabaseTableNames names(table->s->normalized_path.str);
+    auto result= myduck::duckdb_query(
+        get_duckdb_context(thd)->get_connection(),
+        pk_index_lookup_stmt(names.db_name, names.table_name));
+    auto chunk= result->HasError() ? nullptr : result->Fetch();
+    if (!chunk)
       return true;
-  return false;
+    weights= !chunk->size() || chunk->GetValue(0, 0).ToString().find(
+                                   "mariadb_text_key(") != std::string::npos;
+  }
+  share->key_has_weights= weights;
+  return weights;
+}
+
+/*
+  'a' and 'a ' are one key of a _bin collation with PAD SPACE, and two for
+  DuckDB. A row needs a look into the table if its key or any key there ends
+  with a space, which is rare.
+*/
+bool ha_duckdb::may_have_padded_key(THD *thd)
+{
+  if (table->s->primary_key == MAX_KEY || myduck::ignore_pk ||
+      myduck::thd_is_row_injection(thd))
+    return false;
+  const KEY &key= table->key_info[table->s->primary_key];
+  std::string padded;
+  bool is_padded= false;
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+  {
+    Field *field= key.key_part[i].field;
+    if (!has_padded_key(field) || field->real_type() == MYSQL_TYPE_STRING)
+      continue;
+    StringBuffer<MAX_FIELD_WIDTH> buffer;
+    const String *value= field->val_str(&buffer);
+    is_padded|= value->length() && value->end()[-1] == ' ';
+    padded+= (padded.empty() ? " WHERE " : " OR ") + std::string("ends_with(") +
+             quote_duckdb_identifier(field->field_name.str,
+                                     field->field_name.length) +
+             ", ' ')";
+  }
+  if (padded.empty())
+    return false;
+  if (is_padded)
+    share->has_padded_keys= 1;
+  if (share->has_padded_keys < 0)
+  {
+    DatabaseTableNames names(table->s->normalized_path.str);
+    auto result= myduck::duckdb_query(
+        get_duckdb_context(thd)->get_connection(),
+        "SELECT 1 FROM " + quote_duckdb_identifier(names.db_name) + "." +
+            quote_duckdb_identifier(names.table_name) + padded + " LIMIT 1");
+    auto chunk= result->HasError() ? nullptr : result->Fetch();
+    share->has_padded_keys= chunk && chunk->size();
+  }
+  return share->has_padded_keys;
+}
+
+KeyRule ha_duckdb::key_rule(THD *thd, uint index)
+{
+  /* DuckDB has no index for the other keys */
+  if (index != table->s->primary_key)
+    return {true, true};
+  return {key_has_weights(thd), m_looks_for_padded_key};
 }
 
 static bool has_key_in_duckdb(THD *thd, const TABLE *table)
@@ -3093,6 +3202,7 @@ int ha_duckdb::delete_row(const uchar *buf)
   {
     /* REPLACE deletes the row that find_duplicate() has read into record[1] */
     DeleteConvertor convertor(table, buf, row_id);
+    convertor.set_key_rule({key_has_weights(thd)});
     ret= execute_dml(thd, &convertor, m_reports_duplicates);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_delete++;
@@ -3107,6 +3217,7 @@ int ha_duckdb::delete_row(const uchar *buf)
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       DeleteConvertor convertor(table, buf, row_id);
+      convertor.set_key_rule({key_has_weights(thd)});
       ret= execute_dml(thd, &convertor);
       if (ret == 0)
         srv_duckdb_status.duckdb_rows_delete++;
@@ -3369,7 +3480,8 @@ void ha_duckdb::find_matching_rows(NativeScan &scan)
   if (!condition || !condition->fixed() || hides_row_id(table))
     return;
   const std::string where=
-      myduck::build_duckdb_condition(thd, table, condition).sql;
+      myduck::build_duckdb_condition(thd, table, condition, key_has_weights(thd))
+          .sql;
   if (where.empty())
     return;
 
@@ -4061,7 +4173,8 @@ bool ha_duckdb::prepare_direct_dml(std::string &where)
       return true;
   if (!condition)
     return false;
-  const auto built= myduck::build_duckdb_condition(thd, table, condition);
+  const auto built= myduck::build_duckdb_condition(thd, table, condition,
+                                                    key_has_weights(thd));
   if (built.sql.empty() || !built.exact)
     return true;
   where= " WHERE " + built.sql;
@@ -4951,8 +5064,7 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
     {
       my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
                       "DuckDB: FOREIGN KEY on '%s' references '%s.%s', whose "
-                      "PRIMARY KEY uses a case- or accent-insensitive "
-                      "collation",
+                      "PRIMARY KEY has text of a collation other than _bin",
                       MYF(0), table_name.c_str(), ref_db.c_str(),
                       ref_table.c_str());
       return true;

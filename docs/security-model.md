@@ -378,7 +378,7 @@ exist only in DuckDB, without MariaDB table definitions.
   AUTO_INCREMENT bookkeeping.
 - Loads and inserts enforce primary-key uniqueness only when the physical
   DuckDB table has that constraint (or the unique index that replaces it
-  for case-insensitive keys). New or rebuilt tables include it by
+  for text keys that are not `_bin`). New or rebuilt tables include it by
   default (`duckdb_ignore_pk=OFF`), as does the parent of a FOREIGN KEY
   ([details](architecture.md#foreign-key-constraints)); tables created with
   `ON` or before this DDL support do not acquire a constraint merely by

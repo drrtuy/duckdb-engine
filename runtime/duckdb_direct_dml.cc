@@ -316,10 +316,20 @@ static std::string range_of_equal_text(const std::string &column,
          duckdb_string_literal(high.data(), high.size());
 }
 
+static bool is_only_key(const Field *field)
+{
+  const TABLE *table= field->table;
+  if (table->s->primary_key == MAX_KEY || !has_weights_as_key(field))
+    return false;
+  const KEY &key= table->key_info[table->s->primary_key];
+  return key.user_defined_key_parts == 1 && key.key_part[0].field == field;
+}
+
 struct ConditionBuilder
 {
   THD *thd;
   TABLE *table;
+  bool key_has_weights;
 
   DuckdbCondition build(Item *item);
   DuckdbCondition build_list(Item_cond *list);
@@ -505,11 +515,25 @@ bool ConditionBuilder::compare_constant(Field *field, Item *value,
   result.sql= std::string(TEXT_COMPARE) + "(" + column + "," +
               blob_literal(*text) + "," + std::to_string(cs->number) + ") " +
               op + " 0";
-  if (op[0] == '=' && (cs->state & MY_CS_BINSORT) && cs == field->charset() &&
+  if (op[0] == '=' && cs == field->charset() &&
       !memchr(text->ptr(), 0, text->length()) &&
       duckdb::Value::StringIsValid(text->ptr(), text->length()))
-    result.sql= "(" + range_of_equal_text(column, *text) + " AND " +
-                result.sql + ")";
+  {
+    /*
+      These can use the index of the primary key. DuckDB does not use it if
+      the column alone has another condition, too.
+    */
+    if (cs->state & MY_CS_BINSORT)
+      result.sql= "(" + range_of_equal_text(column, *text) + " AND " +
+                  (hides_row_id(field->table) ? result.sql
+                                              : "(" + result.sql +
+                                                    " OR rowid < 0)") +
+                  ")";
+    else if (key_has_weights && is_only_key(field))
+      result.sql= weights_of(column, field) + " = " +
+                  weights_of(duckdb_string_literal(text->ptr(), text->length()),
+                             field);
+  }
   return true;
 }
 
@@ -729,11 +753,11 @@ DuckdbCondition ConditionBuilder::build(Item *item)
 }
 
 DuckdbCondition build_duckdb_condition(THD *thd, TABLE *table,
-                                       Item *condition)
+                                       Item *condition, bool key_has_weights)
 {
   if (!condition)
     return {};
-  return ConditionBuilder{thd, table}.build(condition);
+  return ConditionBuilder{thd, table, key_has_weights}.build(condition);
 }
 
 /* ----- Assignments ----- */

@@ -3272,15 +3272,24 @@ void ha_duckdb_select_handler::end_interruptible()
 /* The values in a text as "id: 1, name: a", joined as MariaDB does: 1-a */
 static std::string values_of_key(const std::string &key)
 {
+  static const std::string weights= "mariadb_text_key(";
   std::string values;
   size_t begin= 0;
   while (true)
   {
     const size_t value= key.find(": ", begin);
     if (value == std::string::npos)
-      return key;
+      return key.find("\\x") == std::string::npos ? key : "<text>";
     const size_t end= key.find(", ", value);
-    values+= key.substr(value + 2, end - value - 2);
+    const std::string name= key.substr(begin, value - begin);
+    /* Of a text key the error has the sort key only */
+    if (duckdb::StringUtil::StartsWith(name, weights))
+      values+= "<" +
+               name.substr(weights.size(),
+                           name.rfind(", ") - weights.size()) +
+               ">";
+    else
+      values+= key.substr(value + 2, end - value - 2);
     if (end == std::string::npos)
       return values;
     values+= "-";
@@ -3288,19 +3297,46 @@ static std::string values_of_key(const std::string &key)
   }
 }
 
+/* The message of DuckDB without what the engine puts before it */
+static std::string error_of_duckdb(const std::string &error)
+{
+  static const std::string flush= "DeltaAppender flush failed: ";
+  std::string text= error.substr(0, error.find('\n'));
+  if (duckdb::StringUtil::StartsWith(text, flush))
+    text.erase(0, flush.size());
+  return text;
+}
+
+/* A value of the user can be in the text, but not before the first quote */
+static std::string phrase_of_error(const std::string &text)
+{
+  const size_t quote= text.find('"');
+  return text.substr(0, quote == std::string::npos ? quote : quote + 1);
+}
+
+static bool is_constraint_error(const std::string &text)
+{
+  return duckdb::StringUtil::StartsWith(text, "Constraint Error: ") ||
+         duckdb::StringUtil::StartsWith(text, "TransactionContext Error: ");
+}
+
+bool is_duplicate_key_error(const std::string &error)
+{
+  const std::string text= error_of_duckdb(error);
+  return is_constraint_error(text) &&
+         duckdb::StringUtil::EndsWith(phrase_of_error(text),
+                                      "uplicate key \"");
+}
+
 void report_duckdb_error(THD *thd, const std::string &error, int number)
 {
   using duckdb::StringUtil;
-  static const std::string flush= "DeltaAppender flush failed: ",
-                           duplicate= "uplicate key \"",
-                           foreign_key= "foreign key constraint because key \"";
-  std::string text= error.substr(0, error.find('\n'));
-  if (StringUtil::StartsWith(text, flush))
-    text.erase(0, flush.size());
+  static const std::string foreign_key=
+      "foreign key constraint because key \"";
+  const std::string text= error_of_duckdb(error);
   const std::string type= text.substr(0, text.find(':'));
   const size_t quote= text.find('"');
-  const std::string phrase= text.substr(
-      0, quote == std::string::npos ? std::string::npos : quote + 1);
+  const std::string phrase= phrase_of_error(text);
   const bool is_conflict= type == "TransactionContext Error",
              is_number= StringUtil::StartsWith(text, type + ": Type ") &&
                         (type == "Invalid Input Error" ||
@@ -3316,7 +3352,7 @@ void report_duckdb_error(THD *thd, const std::string &error, int number)
                     "transaction",
                     MYF(0), text.c_str());
   }
-  else if (is_constraint && StringUtil::EndsWith(phrase, duplicate))
+  else if (is_duplicate_key_error(error))
   {
     const std::string values= values_of_key(
         text.substr(phrase.size(), text.rfind('"') - phrase.size()));

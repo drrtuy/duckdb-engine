@@ -30,6 +30,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/crypto/md5.hpp"
 #include "duckdb/common/vector_operations/generic_executor.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
@@ -51,6 +52,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 
@@ -73,6 +75,7 @@ using ExprPtr= duckdb::unique_ptr<Expression>;
 using Collation= CHARSET_INFO *;
 
 static const char *const WEIGHTS= "mariadb_weights";
+static const char *const TEXT_KEY= "mariadb_text_key";
 static const char *const LIKE= "mariadb_like";
 static const char *const LOCATE= "mariadb_locate";
 
@@ -99,10 +102,52 @@ static duckdb::string_t in_charset(Collation collation, duckdb::string_t text,
   return duckdb::string_t(buffer.data(), (uint32_t) size);
 }
 
-/* The number of a collation is the last argument, always a constant */
-struct CollationBindData : public duckdb::FunctionData
+/*
+  The weights of ASCII characters in one level of a collation, if those of a
+  text are the ones of its characters: 'ch' is one letter in Czech
+*/
+struct AsciiWeights
 {
-  explicit CollationBindData(Collation collation) : collation(collation)
+  static constexpr uchar FIRST= ' ', LAST= '~';
+  static constexpr size_t MAX_LENGTH= 6;
+
+  explicit AsciiWeights(Collation level)
+  {
+    auto weigh= [&](const uchar *text, uint length) {
+      uchar buffer[128];
+      return std::string((char *) buffer,
+                         weights_length(level->strnxfrm(
+                             buffer, sizeof(buffer), 64, text, length, 0)));
+    };
+    std::vector<std::string> all;
+    for (uint c= FIRST; c <= LAST; c++)
+    {
+      const uchar text= (uchar) c;
+      all.push_back(weigh(&text, 1));
+      is_known&= all.back().size() <= MAX_LENGTH;
+    }
+    for (size_t a= 0; a < all.size() && is_known; a++)
+      for (size_t b= 0; b < all.size() && is_known; b++)
+      {
+        const uchar text[]= {(uchar) (FIRST + a), (uchar) (FIRST + b)};
+        is_known= weigh(text, 2) == all[a] + all[b];
+      }
+    for (size_t i= 0; i < all.size() && is_known; i++)
+    {
+      lengths[i]= (uchar) all[i].size();
+      memcpy(weights[i], all[i].data(), all[i].size());
+    }
+  }
+
+  bool is_known= true;
+  uchar lengths[LAST - FIRST + 1]= {};
+  uchar weights[LAST - FIRST + 1][MAX_LENGTH]= {};
+};
+
+/* The levels of a collation: letters, accents, case */
+struct CollationLevels
+{
+  explicit CollationLevels(Collation collation)
   {
     for (uint order= collation->levels_for_order, level= 0; order;
          order>>= 1, level++)
@@ -124,7 +169,36 @@ struct CollationBindData : public duckdb::FunctionData
                               weight, sizeof(weight), 1,
                               (const uchar *) text.GetData(), text.GetSize(),
                               0)));
+      if (is_utf8(collation))
+        ascii.emplace_back(&level);
+      has_ascii= has_ascii && !ascii.empty() && ascii.back().is_known;
     }
+  }
+
+  static const CollationLevels &of(Collation collation)
+  {
+    static std::mutex mutex;
+    static std::map<uint, std::unique_ptr<const CollationLevels>> known;
+    std::lock_guard<std::mutex> guard(mutex);
+    auto &entry= known[collation->number];
+    if (!entry)
+      entry= std::make_unique<const CollationLevels>(collation);
+    return *entry;
+  }
+
+  std::vector<charset_info_st> levels;
+  /* The weight of a space in each */
+  std::vector<std::string> spaces;
+  std::vector<AsciiWeights> ascii;
+  bool has_ascii= true;
+};
+
+/* The number of a collation is the last argument, always a constant */
+struct CollationBindData : public duckdb::FunctionData
+{
+  explicit CollationBindData(Collation collation)
+      : collation(collation), levels(CollationLevels::of(collation))
+  {
   }
   duckdb::unique_ptr<duckdb::FunctionData> Copy() const override
   {
@@ -137,10 +211,7 @@ struct CollationBindData : public duckdb::FunctionData
   }
 
   Collation collation;
-  /* The collation once for each of its levels: letters, accents, case */
-  std::vector<charset_info_st> levels;
-  /* The weight of a space in each */
-  std::vector<std::string> spaces;
+  const CollationLevels &levels;
   int escape= '\\';
 };
 
@@ -194,12 +265,71 @@ static size_t append_weights(Collation collation, duckdb::string_t text,
   texts do. With PAD SPACE 'a' is 'a' and any number of spaces: one of them
   stays, so that 'a' sorts after 'a' and a tab, but before 'ab'.
 */
+class WeightsMaker
+{
+public:
+  explicit WeightsMaker(const CollationBindData &data)
+      : m_collation(data.collation), m_levels(data.levels),
+        m_pad(!(data.collation->state & MY_CS_NOPAD)), m_buffer(256, 0)
+  {
+  }
+
+  duckdb::string_t make(duckdb::string_t text)
+  {
+    size_t length= text.GetSize();
+    if (m_pad)
+      while (length && text.GetData()[length - 1] == ' ')
+        length--;
+    size_t size= 0;
     if (m_levels.has_ascii &&
+        is_printable_ascii(text.GetData(), length))
+    {
+      const size_t limit=
+          (length + 1) * AsciiWeights::MAX_LENGTH * m_levels.levels.size() + 16;
+      if (m_buffer.size() < limit)
+        m_buffer.resize(limit);
+      for (size_t level= 0; level < m_levels.levels.size(); level++)
+      {
+        const auto &ascii= m_levels.ascii[level];
+        const size_t begin= size;
+        for (size_t i= 0; i < length; i++)
+        {
+          const uchar c= (uchar) text.GetData()[i] - AsciiWeights::FIRST;
+          memcpy(&m_buffer[size], ascii.weights[c], AsciiWeights::MAX_LENGTH);
+          size+= ascii.lengths[c];
+        }
         size= end_level(level, begin, size);
+      }
+      return result(size);
+    }
+    const duckdb::string_t source= in_charset(
+        m_collation, duckdb::string_t(text.GetData(), (uint32_t) length),
+        m_converted);
+    for (size_t level= 0; level < m_levels.levels.size(); level++)
+    {
+      const size_t begin= size;
+      size= append_weights(&m_levels.levels[level], source, m_buffer, size);
+      size= end_level(level, begin, size);
+    }
+    return result(size);
+  }
+
+private:
+  static bool is_printable_ascii(const char *text, size_t length)
+  {
+    bool printable= true;
+    for (size_t i= 0; i < length; i++)
+      printable&= text[i] >= (char) AsciiWeights::FIRST &&
+                  text[i] <= (char) AsciiWeights::LAST;
+    return printable;
+  }
+
   /*
     Without PAD SPACE that counts for the first level only, which 0 ends: it is
     less than all weights. See strnncollsp_nopad_multilevel() in MariaDB.
   */
+  size_t end_level(size_t level, size_t begin, size_t size)
+  {
     if (!m_pad && !level)
     {
       if (m_levels.levels.size() == 1)
@@ -209,41 +339,68 @@ static size_t append_weights(Collation collation, duckdb::string_t text,
       m_buffer[size]= m_buffer[size + 1]= 0;
       return size + 2;
     }
+    const std::string &space= m_levels.spaces[level];
+    while (size >= begin + space.size() &&
+           !memcmp(&m_buffer[size - space.size()], space.data(), space.size()))
+      size-= space.size();
+    memcpy(&m_buffer[size], space.data(), space.size());
+    return size + space.size();
+  }
+
+  duckdb::string_t result(size_t size) const
+  {
+    return duckdb::string_t(m_buffer.data(), (uint32_t) size);
+  }
+
+  Collation m_collation;
+  const CollationLevels &m_levels;
+  const bool m_pad;
+  std::string m_buffer, m_converted;
+};
+
+std::string weights_of_text(const charset_info_st *collation, const char *text,
+                            size_t length)
+{
+  WeightsMaker weights((CollationBindData(collation)));
+  return weights.make(duckdb::string_t(text, (uint32_t) length)).GetString();
+}
+
 static void weights_func(duckdb::DataChunk &args,
                          duckdb::ExpressionState &state,
                          duckdb::Vector &result)
 {
-  const auto &data= bound_collation(state);
-  Collation collation= data.collation;
-  const bool pad= !(collation->state & MY_CS_NOPAD);
-  std::string buffer(256, 0), converted;
+  WeightsMaker weights(bound_collation(state));
   duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
       args.data[0], result, args.size(),
       [&](duckdb::string_t text) {
-        size_t length= text.GetSize();
-        if (pad)
-          while (length && text.GetData()[length - 1] == ' ')
-            length--;
-        const duckdb::string_t source= in_charset(
-            collation, duckdb::string_t(text.GetData(), (uint32_t) length),
-            converted);
-        size_t size= 0;
-        if (!pad)
-          size= append_weights(collation, source, buffer, size);
-        for (size_t level= 0; pad && level < data.levels.size(); level++)
-        {
-          const size_t begin= size;
-          const std::string &space= data.spaces[level];
-          size= append_weights(&data.levels[level], source, buffer, size);
-          while (size >= begin + space.size() &&
-                 !memcmp(&buffer[size - space.size()], space.data(),
-                         space.size()))
-            size-= space.size();
-          memcpy(&buffer[size], space.data(), space.size());
-          size+= space.size();
-        }
-        return duckdb::StringVector::AddStringOrBlob(result, buffer.data(),
-                                                     size);
+        return duckdb::StringVector::AddStringOrBlob(result,
+                                                     weights.make(text));
+      },
+      duckdb::FunctionErrors::CANNOT_ERROR);
+}
+
+/*
+  What a unique index has: the weights, or their MD5 if that is shorter. Files
+  have it, so it must stay as it is.
+*/
+static void text_key_func(duckdb::DataChunk &args,
+                          duckdb::ExpressionState &state,
+                          duckdb::Vector &result)
+{
+  static constexpr size_t LONGEST= duckdb::MD5Context::MD5_HASH_LENGTH_BINARY;
+  WeightsMaker weights(bound_collation(state));
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::string_t text) {
+        const duckdb::string_t key= weights.make(text);
+        if (key.GetSize() < LONGEST)
+          return duckdb::StringVector::AddStringOrBlob(result, key);
+        duckdb::MD5Context md5;
+        md5.Add(key);
+        duckdb::data_t digest[LONGEST];
+        md5.Finish(digest);
+        return duckdb::StringVector::AddStringOrBlob(
+            result, (const char *) digest, LONGEST);
       },
       duckdb::FunctionErrors::CANNOT_ERROR);
 }
@@ -678,6 +835,14 @@ ExprPtr collation_key(duckdb::ClientContext &context, const Expression &text,
   return call(context, WEIGHTS, std::move(arguments), collation);
 }
 
+ExprPtr text_key(duckdb::ClientContext &context, const Expression &text,
+                 const charset_info_st *collation)
+{
+  duckdb::vector<ExprPtr> arguments;
+  arguments.push_back(collated_text(text).Copy());
+  return call(context, TEXT_KEY, std::move(arguments), collation);
+}
+
 ExprPtr collated_case(duckdb::ClientContext &context,
                       const Expression &function,
                       const charset_info_st *collation)
@@ -906,6 +1071,8 @@ void register_mariadb_collation_functions(duckdb::DatabaseInstance &db)
   for (auto function :
        {duckdb::ScalarFunction(WEIGHTS, {TEXT, NUMBER}, LogicalType::BLOB,
                                weights_func, bind_collation),
+        duckdb::ScalarFunction(TEXT_KEY, {TEXT, NUMBER}, LogicalType::BLOB,
+                               text_key_func, bind_collation),
         duckdb::ScalarFunction(LIKE, {TEXT, TEXT, NUMBER, NUMBER},
                                LogicalType::BOOLEAN, like_func, bind_like),
         duckdb::ScalarFunction(LOCATE,

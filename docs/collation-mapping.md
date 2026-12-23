@@ -16,7 +16,6 @@ The mapping is implemented in `duckdb_charset_collation.cc` (`get_duckdb_collati
 1. **DDL** (`ddl_convertor.cc`) — VARCHAR columns get `COLLATE <collation>` appended based on the column's `CHARSET_INFO`.
 2. **Session context** (`duckdb_context.cc`) — each DuckDB connection's `default_collation` is set from the MariaDB session's `collation_connection`.
 
-DuckDB applies a column collation to comparisons but not to `PRIMARY KEY`/`UNIQUE` checks, which compare bytes. For a primary key with a `NOCASE` or `NOCASE.NOACCENT` column, `ddl_convertor.cc` (`pk_index_exprs()`) therefore creates a unique index over `lower(col)` or `lower(strip_accents(col))` — the expressions DuckDB itself compares for these collations — instead of the constraint.
 DuckDB applies a column collation to comparisons but not to `PRIMARY KEY`/`UNIQUE` checks, which compare bytes. For a primary key with text that is not of a `_bin` collation of utf8, `ddl_convertor.cc` (`pk_index_exprs()`) therefore creates a unique index over `mariadb_text_key(column, collation)` instead of the constraint: the sort key of MariaDB, or its MD5 if that is shorter. Other DuckDB programs do not have this function. They can open the file and read the table, but for a table with this index a condition on the key, `INSERT` and `UPDATE` fail there, and so does `CHECKPOINT` if the WAL has changes to the index, until `DROP INDEX mdb_pk_<table>`. Online compaction leaves such a table out, as every table with an index. A `_bin` key with PAD SPACE keeps the constraint, and `ha_duckdb::may_have_padded_key()` looks for `'a'` and `'a '` when a key ends with a space, which is rare. Two sessions that insert `'a'` and `'a '` at the same moment do not see each other's key, and both rows stay.
 
 ### Supported charsets
@@ -57,11 +56,13 @@ The mapping above only says whether case and accents count. A SELECT that DuckDB
 - For a `_bin` collation of utf8 with PAD SPACE the trailing spaces are removed.
 - `LIKE` and `LOCATE()` become `mariadb_like()` and `mariadb_locate()`, which call `wildcmp()` and `instr()` of the collation.
 
-`key = 'constant'` and `LIKE 'constant'` keep DuckDB's own functions, and so the index of the key, if the collation has no letters like the Czech `ch`, the constant is ASCII and the statistics of the column say that it has only ASCII text. Then both compare alike.
+A comparison of a key with a constant uses that index. In a table of an older version `key = 'constant'` keeps DuckDB's own functions, and so the index of the key, if the collation has no letters like the Czech `ch`, the constant is ASCII and the statistics of the column say that it has only ASCII text. Then both compare alike.
 
 ## Known Gaps
 
-- A `PRIMARY KEY` compares by DuckDB's mapped collation: it takes `'ß'` and `'ss'`, which are equal in `utf8mb4_uca1400_ai_ci`, as two keys, and refuses `'й'` next to `'и'`.
+- The unique index of a text key holds the sort keys of MariaDB. If a new version of MariaDB changed the sort keys of a collation, `ALTER TABLE ... FORCE` would be needed. Another DuckDB program can read the file, but cannot write to such a table, because it does not have the function.
+- Tables that an older version of the engine made keep their index over `lower(strip_accents(column))` until `ALTER TABLE ... FORCE`: it takes `'ß'` and `'ss'` as two keys and refuses `'й'` next to `'и'`.
 - Spaces followed by a control character in the middle of a text, such as `'a  \t'`, sort by their bytes, while `'a\t'` sorts before `'a'` as in MariaDB.
-- A lookup by a key without case does not find a key that has control characters, which MariaDB ignores, such as `'e\0'` for `'e'`.
+- In such an older table a lookup by a key without case does not find a key that has control characters, which MariaDB ignores, such as `'e\0'` for `'e'`.
+- `x IN (SELECT y ...)` with columns of different collations of one charset gets an answer in some cases where MariaDB refuses with an "Illegal mix of collations" error.
 - Quack sessions compare text by the mapped collation only.

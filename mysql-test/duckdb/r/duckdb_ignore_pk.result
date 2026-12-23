@@ -167,11 +167,9 @@ SET NAMES utf8mb4;
 CREATE TABLE pk_ci (id VARCHAR(20) PRIMARY KEY, v INT) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 INSERT INTO pk_ci VALUES ('a', 1);
 INSERT INTO pk_ci VALUES ('A', 2);
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
 INSERT INTO pk_ci VALUES ('á', 3);
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'á' for key 'PRIMARY'
 SELECT * FROM pk_ci;
 id	v
 a	1
@@ -180,8 +178,7 @@ run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb
 index_name	table_name	is_unique	expressions	
 VARCHAR	VARCHAR	BOOLEAN	VARCHAR	
 [ Rows: 1]
-mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
-mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
+mdb_pk_pk_ci	pk_ci	true	['(mariadb_text_key(id, 45))']
 
 
 SELECT run_in_duckdb("SELECT count(*) AS pk_count FROM duckdb_constraints() WHERE schema_name='test' AND table_name='pk_ci' AND constraint_type='PRIMARY KEY'");
@@ -209,16 +206,14 @@ BIGINT
 CREATE TABLE pk_ci_composite (`na"me` VARCHAR(20) COLLATE utf8mb4_uca1400_as_ci, n INT, v INT, PRIMARY KEY (n, `na"me`)) ENGINE=DuckDB CHARSET=utf8mb4;
 INSERT INTO pk_ci_composite VALUES ('a', 1, 0), ('a', 2, 0), ('á', 1, 0);
 INSERT INTO pk_ci_composite VALUES ('A', 1, 0);
-ERROR 23000: Duplicate entry '1-a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry '1-a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry '1-A' for key 'PRIMARY'
 # In-place ALTER keeps the index
 ALTER TABLE pk_ci_composite RENAME COLUMN `na"me` TO name2, ALGORITHM=INPLACE;
 ALTER TABLE pk_ci_composite DROP COLUMN v, ALGORITHM=INPLACE;
 ALTER TABLE pk_ci_composite ADD COLUMN w INT NOT NULL DEFAULT 5, ALGORITHM=INPLACE;
 ALTER TABLE pk_ci_composite ADD INDEX w_index (w);
 INSERT INTO pk_ci_composite VALUES ('A', 1, 5);
-ERROR 23000: Duplicate entry '1-a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry '1-a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry '1-A' for key 'PRIMARY'
 SELECT * FROM pk_ci_composite ORDER BY n, name2;
 name2	n	w
 a	1	5
@@ -227,40 +222,33 @@ a	2	5
 # RENAME TABLE moves the index
 RENAME TABLE pk_ci TO pk_ci_renamed;
 INSERT INTO pk_ci_renamed VALUES ('A', 2);
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
 CREATE TABLE pk_ci (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 SELECT run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb_indexes() WHERE schema_name='test' ORDER BY index_name");
 run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb_indexes() WHERE schema_name='test' ORDER BY index_name")
 index_name	table_name	is_unique	expressions	
 VARCHAR	VARCHAR	BOOLEAN	VARCHAR	
 [ Rows: 3]
-mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
-mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
-mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))']
-mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
-mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
-mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))']
+mdb_pk_pk_ci	pk_ci	true	['(mariadb_text_key(id, 45))']
+mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(mariadb_text_key(name2, 2306))']
+mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(mariadb_text_key(id, 45))']
 
 
 # ALGORITHM=COPY rebuilds the index
 ALTER TABLE pk_ci_renamed FORCE, ALGORITHM=COPY;
 INSERT INTO pk_ci_renamed VALUES ('A', 2);
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
 ALTER TABLE pk_ci_renamed DROP PRIMARY KEY, ADD PRIMARY KEY (id, v);
 INSERT INTO pk_ci_renamed VALUES ('A', 2);
 INSERT INTO pk_ci_renamed VALUES ('á', 2);
-ERROR 23000: Duplicate entry 'a-2' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a-2' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'á-2' for key 'PRIMARY'
 SELECT * FROM pk_ci_renamed ORDER BY v;
 id	v
 a	1
 A	2
 # Changing the key collation switches between the index and the constraint
 ALTER TABLE pk_bin MODIFY id VARCHAR(20) COLLATE utf8mb4_general_ci;
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
 ALTER TABLE pk_ci MODIFY id VARCHAR(20) COLLATE utf8mb4_bin;
 INSERT INTO pk_ci VALUES ('a'), ('A');
 SELECT run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb_indexes() WHERE schema_name='test' ORDER BY index_name");
@@ -268,10 +256,8 @@ run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb
 index_name	table_name	is_unique	expressions	
 VARCHAR	VARCHAR	BOOLEAN	VARCHAR	
 [ Rows: 2]
-mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
-mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))', v]
-mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
-mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))', v]
+mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(mariadb_text_key(name2, 2306))']
+mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(mariadb_text_key(id, 45))', v]
 
 
 SELECT run_in_duckdb("SELECT count(*) AS pk_count FROM duckdb_constraints() WHERE schema_name='test' AND table_name='pk_ci' AND constraint_type='PRIMARY KEY'");
@@ -306,8 +292,7 @@ SELECT * FROM pk_ci_drop;
 id
 a
 INSERT INTO pk_ci_drop VALUES ('A');
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
 # duckdb_ignore_pk=ON creates no index, and a later ALTER does not add one
 SET GLOBAL duckdb_ignore_pk= ON;
 CREATE TABLE pk_ci_ignored (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -323,8 +308,7 @@ BIGINT
 
 
 ALTER TABLE pk_ci_ignored FORCE, ALGORITHM=COPY;
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
 SELECT COUNT(*) FROM pk_ci_ignored;
 COUNT(*)
 2
@@ -359,8 +343,7 @@ COUNT(*)
 SET GLOBAL duckdb_ignore_pk= OFF;
 CREATE TABLE pk_ci_batch (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 INSERT INTO pk_ci_batch VALUES ('a'), ('A');
-ERROR HY000: Got error 168 'Constraint Error: Failed to append: PRIMARY KEY or UNIQUE constraint violation: duplicate key "a"' from DuckDB
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry '<text>' for key 'PRIMARY'
 SELECT COUNT(*) FROM pk_ci_batch;
 COUNT(*)
 0
@@ -394,8 +377,7 @@ CREATE TABLE pk_ci_copy (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8m
 INSERT INTO pk_ci_copy VALUES ('a'), ('b');
 ALTER TABLE pk_ci_copy FORCE, ALGORITHM=COPY;
 INSERT INTO pk_ci_copy VALUES ('A');
-ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "lower(strip_accents(id)): a" violates unique constraint.' from DuckDB
-ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+ERROR 23000: Duplicate entry '<id>' for key 'PRIMARY'
 SELECT id FROM pk_ci_copy ORDER BY id;
 id
 a
@@ -412,8 +394,7 @@ DROP TABLE pk_autoinc;
 CREATE TABLE pk_fk_parent (code VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 CREATE TABLE pk_fk_child (id INT PRIMARY KEY, code VARCHAR(20),
 FOREIGN KEY (code) REFERENCES pk_fk_parent(code)) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
-ERROR 0A000: DuckDB: FOREIGN KEY on 'pk_fk_child' references 'test.pk_fk_parent', whose PRIMARY KEY uses a case- or accent-insensitive collation
-ERROR 0A000: DuckDB: FOREIGN KEY on 'pk_fk_child' references 'test.pk_fk_parent', whose PRIMARY KEY uses a case- or accent-insensitive collation
+ERROR 0A000: DuckDB: FOREIGN KEY on 'pk_fk_child' references 'test.pk_fk_parent', whose PRIMARY KEY has text of a collation other than _bin
 DROP TABLE pk_fk_parent;
 CREATE TABLE pk_fk_parent (code VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 CREATE TABLE pk_fk_child (id INT PRIMARY KEY, code VARCHAR(20),

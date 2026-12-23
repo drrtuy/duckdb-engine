@@ -53,6 +53,8 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/execution/index/bound_index.hpp"
+#include "duckdb/execution/index/unbound_index.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/storage/index.hpp"
@@ -1229,7 +1231,37 @@ private:
     return nullptr;
   }
 
+  /* Another version has another index, see pk_index_exprs() */
+  static bool has_weights(const duckdb::Index &index)
+  {
+    std::string expressions;
+    if (index.IsBound())
+    {
+      const auto &bound= index.Cast<duckdb::BoundIndex>();
+      for (duckdb::idx_t i= 0; i < bound.UnboundExpressionCount(); i++)
+        expressions+= bound.CopyUnboundExpression(i)->ToString();
+    }
+    else
+      for (const auto &expression :
+           index.Cast<duckdb::UnboundIndex>().GetParsedExpressions())
+        expressions+= expression->ToString();
+    return expressions.find("mariadb_text_key(") != std::string::npos;
+  }
+
   bool is_indexed(const duckdb::Expression &text) const
+  {
+    return find_index(text, false);
+  }
+
+  /* A comparison of this column in its own collation can use the index */
+  bool has_text_key(const ExprPtr &text, Collation collation)
+  {
+    const auto &column= collated_text(*text);
+    return !compares_bytes(collation) && find_index(column, true) &&
+           collations_->common({&column}, *op_) == collation;
+  }
+
+  bool find_index(const duckdb::Expression &text, bool of_text_keys) const
   {
     duckdb::column_t column;
     auto table= table_of(text, column);
@@ -1243,8 +1275,9 @@ private:
     {
       const auto index= entry->GetReadHandle<duckdb::Index>();
       const auto &columns= index->GetColumnIds();
-      if (std::find(columns.begin(), columns.end(), physical) != columns.end())
-        return true;
+      if (std::find(columns.begin(), columns.end(), physical) !=
+          columns.end())
+        return has_weights(*index.operator->()) == of_text_keys;
     }
     return false;
   }
@@ -1349,6 +1382,14 @@ private:
     if (flipped)
       type= duckdb::FlipComparisonExpression(type);
     const bool binary= compares_bytes(collation);
+    if (type == duckdb::ExpressionType::COMPARE_EQUAL &&
+        has_text_key(key, collation))
+    {
+      expression= duckdb::BoundComparisonExpression::Create(
+          type, text_key(context_, *key, collation),
+          text_key(context_, flipped ? *left : *right, collation));
+      return true;
+    }
     if (binary && &collated_text(*key) == key.get() &&
         !(collation->state & MY_CS_NOPAD) &&
         compare_with_spaces(expression, key, type, text))
@@ -2451,6 +2492,20 @@ private:
       for (auto &child :
            expr.Cast<duckdb::BoundOperatorExpression>().GetChildrenMutable())
         operands.push_back(&child);
+      if (is_text(**operands[0]) &&
+          std::all_of(operands.begin() + 1, operands.end(),
+                      [](const ExprPtr *value) {
+                        return (*value)->IsFoldable();
+                      }))
+      {
+        Collation collation= collation_of(operands);
+        if (has_text_key(*operands[0], collation))
+        {
+          for (auto *operand : operands)
+            *operand= text_key(context_, **operand, collation);
+          return;
+        }
+      }
       compare_texts(operands, false);
       return;
     }

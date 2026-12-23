@@ -349,6 +349,23 @@ int DeltaAppender::append_row_delete(TABLE *table, longlong row_id,
   return 0;
 }
 
+/* An ENUM sorts by its number, and DuckDB has the text */
+static std::string number_of_enum(const Field *field, const std::string &name)
+{
+  const TYPELIB *labels= myduck::labels_of(static_cast<const Field_enum *>(field));
+  std::string list;
+  for (uint i= 0; i < labels->count; i++)
+  {
+    String label;
+    uint errors;
+    label.copy(labels->type_names[i], labels->type_lengths[i], field->charset(),
+               &my_charset_utf8mb4_bin, &errors);
+    list+= (i ? ", " : "") +
+           duckdb::SQLString::ToString(std::string(label.ptr(), label.length()));
+  }
+  return "list_position([" + list + "], " + name + "::VARCHAR)";
+}
+
 bool DeltaAppender::Initialize(TABLE *table)
 {
   if (m_use_tmp_table)
@@ -430,13 +447,21 @@ bool DeltaAppender::Initialize(TABLE *table)
          i++, key_part++)
     {
       if (i)
+      {
         m_pk_list+= ", ";
+        m_pk_values+= ", ";
+      }
       const Field *field= key_part->field;
       const auto name= quote_duckdb_identifier(field->field_name.str,
                                                field->field_name.length);
       const bool text= !m_stage && m_appender->GetActiveTypes().at(field->field_index).id() ==
                                       duckdb::LogicalTypeId::VARCHAR;
       m_pk_list+= text ? "encode(" + name + ")" : name;
+      m_pk_values+= has_weights_as_key(field) ? weights_of(name, field)
+                    : has_padded_key(field)   ? "rtrim(" + name + ", ' ')"
+                    : field->real_type() == MYSQL_TYPE_ENUM
+                        ? number_of_enum(field, name)
+                                              : name;
       m_pk_names.emplace_back(field->field_name.str, field->field_name.length);
       bitmap_set_bit(&m_pk_bitmap, key_part->field->field_index);
     }
@@ -696,7 +721,7 @@ bool DeltaAppender::takes_key_too_early()
   for (const auto &name : m_pk_names)
     names+= (names.empty() ? "" : ", ") + quote_duckdb_identifier(name);
   auto rows= [&](const char *flag) {
-    return "(SELECT row(" + m_pk_list + ") AS k, \"#mdb_row_no\" AS n, " +
+    return "(SELECT row(" + m_pk_values + ") AS k, \"#mdb_row_no\" AS n, " +
            names + " FROM " + table + " WHERE " + flag +
            "\"#mdb_delete_flag\")";
   };

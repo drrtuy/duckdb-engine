@@ -47,8 +47,9 @@ struct DuckdbCondition
   bool exact= true;
 };
 
+/** @param key_has_weights  see ha_duckdb::key_has_weights() */
 DuckdbCondition build_duckdb_condition(THD *thd, TABLE *table,
-                                       Item *condition);
+                                       Item *condition, bool key_has_weights);
 
 struct DuckdbAssignments
 {

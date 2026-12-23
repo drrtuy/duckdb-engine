@@ -360,6 +360,54 @@ bool is_changing_column(THD *thd, const Field *field)
          depends_on_session(thd, expression);
 }
 
+bool hides_row_id(const TABLE *table)
+{
+  for (Field **field= table->field; *field; field++)
+    if ((*field)->field_name.length == 5 &&
+        !strncasecmp((*field)->field_name.str, "rowid", 5))
+      return true;
+  return false;
+}
+
+void DMLConvertor::append_key_condition(String &query, const Field *field,
+                                        const String &value)
+{
+  std::string column= quote_duckdb_identifier(field->field_name.str,
+                                              field->field_name.length);
+  std::string text(value.ptr(), value.length());
+  if (m_key_rule.weights && has_weights_as_key(field))
+  {
+    column= weights_of(column, field);
+    text= weights_of(text, field);
+  }
+  else if (m_key_rule.padded && has_padded_key(field))
+  {
+    /*
+      From 'a' to 'a!', which DuckDB finds in the index of the primary key,
+      unless the column alone has another condition, too
+    */
+    const std::string same= "rtrim(" + column + ", ' ') = rtrim(" + text +
+                            ", ' ')";
+    text= "rtrim(" + text + ", ' ')";
+    query.append(column.data(), column.size());
+    query.append(STRING_WITH_LEN(" >= "));
+    query.append(text.data(), text.size());
+    query.append(STRING_WITH_LEN(" AND "));
+    query.append(column.data(), column.size());
+    query.append(STRING_WITH_LEN(" < "));
+    query.append(text.data(), text.size());
+    query.append(STRING_WITH_LEN(" || '!' AND ("));
+    query.append(same.data(), same.size());
+    if (!hides_row_id(m_table))
+      query.append(STRING_WITH_LEN(" OR rowid < 0"));
+    query.append(STRING_WITH_LEN(")"));
+    return;
+  }
+  query.append(column.data(), column.size());
+  query.append(STRING_WITH_LEN(" = "));
+  query.append(text.data(), text.size());
+}
+
 void DMLConvertor::generate_where_clause(String &query)
 {
   if (m_row_id >= 0)
@@ -384,10 +432,9 @@ void DMLConvertor::generate_where_clause(String &query)
   {
     if (!may_be_null)
     {
-      append_quoted_identifier(query, field->field_name.str,
-                               field->field_name.length);
-      query.append(STRING_WITH_LEN(" = "));
-      append_where_value(query, field);
+      String value;
+      append_where_value(value, field);
+      append_key_condition(query, field, value);
     }
     else
     {
@@ -497,10 +544,9 @@ void ReadByKeyConvertor::generate_where_clause(String &query)
       query.append(STRING_WITH_LEN(" AND "));
     else
       query.append(STRING_WITH_LEN(" WHERE "));
-    append_quoted_identifier(query, field->field_name.str,
-                             field->field_name.length);
-    query.append(STRING_WITH_LEN(" = "));
-    append_field_value_to_sql(query, field);
+    String value;
+    append_field_value_to_sql(value, field);
+    append_key_condition(query, field, value);
   }
   query.append(STRING_WITH_LEN(" LIMIT 1"));
 }

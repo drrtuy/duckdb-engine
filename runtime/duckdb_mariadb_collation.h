@@ -122,6 +122,15 @@ duckdb::unique_ptr<duckdb::Expression>
 collation_key(duckdb::ClientContext &context, const duckdb::Expression &text,
               const charset_info_st *collation);
 
+/* The same for the unique index of a key, see pk_index_exprs() */
+duckdb::unique_ptr<duckdb::Expression>
+text_key(duckdb::ClientContext &context, const duckdb::Expression &text,
+         const charset_info_st *collation);
+
+/* Of utf8 text: the same bytes for all texts that are one key */
+std::string weights_of_text(const charset_info_st *collation, const char *text,
+                            size_t length);
+
 /* The functions of a query that depend on the collation: LIKE and LOCATE() */
 duckdb::unique_ptr<duckdb::Expression>
 collated_function(duckdb::ClientContext &context,

@@ -1,0 +1,381 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Keys of text are unique as the collation says
+--echo #
+
+set names utf8mb4;
+set @saved_batch= @@global.duckdb_dml_in_batch;
+let $n= 3;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'duckdb', 'innodb')`;
+  let $batch= `SELECT $n = 2`;
+  eval set global duckdb_dml_in_batch= $batch;
+  --disable_warnings
+  eval create table u(k varchar(30) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=$e;
+  eval create table g(k varchar(30) collate utf8mb4_general_ci, n int, v int, primary key(k,n)) engine=$e;
+  eval create table b(k varchar(30) collate utf8mb4_bin primary key, v int) engine=$e;
+  eval create table s(k varchar(30) collate utf8mb4_uca1400_as_cs primary key, v int) engine=$e;
+  eval create table c(k char(10) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=$e;
+  eval create table q(id int primary key, k varchar(30) collate utf8mb4_uca1400_ai_ci, v int, unique(k)) engine=$e;
+  insert into u values('чай',1),('чаи',2),('straße',3),('a',4),('zz ',5);
+  insert into g values('чай',1,1),('чаи',1,2),('a',1,3),('a ',2,4);
+  insert into b values('чай',1),('a',2),('A',3),('b ',4),('straße',5),('strasse',6);
+  insert into s values('a',1),('A',2),('ß',3),('ss',4),('é',5);
+  insert into c values('a',1),('й',2),('и',3);
+  insert into q values(1,'a',1),(2,'й',2),(3,'и',3);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('a ',50);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into u values('a ',60);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('a ',70) on duplicate key update v=v+100;
+  select hex(k),v from u order by v,hex(k);
+  insert ignore into u values('a ',80);
+  select hex(k),v from u order by v,hex(k);
+  select v from u where k='a ';
+  select v from u where k in ('a ','чай') order by v;
+  select v from u where k like 'a %' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set v=v+1000 where k='a ';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='a ' where v>1000 limit 1;
+  select hex(k),v from u order by v,hex(k);
+  delete from u where k='a ';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('STRASSE',50);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into u values('STRASSE',60);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('STRASSE',70) on duplicate key update v=v+100;
+  select hex(k),v from u order by v,hex(k);
+  insert ignore into u values('STRASSE',80);
+  select hex(k),v from u order by v,hex(k);
+  select v from u where k='STRASSE';
+  select v from u where k in ('STRASSE','чай') order by v;
+  select v from u where k like 'STRASSE%' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set v=v+1000 where k='STRASSE';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='STRASSE' where v>1000 limit 1;
+  select hex(k),v from u order by v,hex(k);
+  delete from u where k='STRASSE';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('ЧАЙ',50);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into u values('ЧАЙ',60);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('ЧАЙ',70) on duplicate key update v=v+100;
+  select hex(k),v from u order by v,hex(k);
+  insert ignore into u values('ЧАЙ',80);
+  select hex(k),v from u order by v,hex(k);
+  select v from u where k='ЧАЙ';
+  select v from u where k in ('ЧАЙ','чай') order by v;
+  select v from u where k like 'ЧАЙ%' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set v=v+1000 where k='ЧАЙ';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='ЧАЙ' where v>1000 limit 1;
+  select hex(k),v from u order by v,hex(k);
+  delete from u where k='ЧАЙ';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('new',50);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into u values('new',60);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('new',70) on duplicate key update v=v+100;
+  select hex(k),v from u order by v,hex(k);
+  insert ignore into u values('new',80);
+  select hex(k),v from u order by v,hex(k);
+  select v from u where k='new';
+  select v from u where k in ('new','чай') order by v;
+  select v from u where k like 'new%' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set v=v+1000 where k='new';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='new' where v>1000 limit 1;
+  select hex(k),v from u order by v,hex(k);
+  delete from u where k='new';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into b values('a ',50);
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into b values('a ',60);
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into b values('a ',70) on duplicate key update v=v+100;
+  select hex(k),v from b order by v,hex(k);
+  insert ignore into b values('a ',80);
+  select hex(k),v from b order by v,hex(k);
+  select v from b where k='a ';
+  select v from b where k in ('a ','чай') order by v;
+  select v from b where k like 'a %' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update b set v=v+1000 where k='a ';
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update b set k='a ' where v>1000 limit 1;
+  select hex(k),v from b order by v,hex(k);
+  delete from b where k='a ';
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into b values('b',50);
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into b values('b',60);
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into b values('b',70) on duplicate key update v=v+100;
+  select hex(k),v from b order by v,hex(k);
+  insert ignore into b values('b',80);
+  select hex(k),v from b order by v,hex(k);
+  select v from b where k='b';
+  select v from b where k in ('b','чай') order by v;
+  select v from b where k like 'b%' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update b set v=v+1000 where k='b';
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update b set k='b' where v>1000 limit 1;
+  select hex(k),v from b order by v,hex(k);
+  delete from b where k='b';
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into b values('new2 ',50);
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into b values('new2 ',60);
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into b values('new2 ',70) on duplicate key update v=v+100;
+  select hex(k),v from b order by v,hex(k);
+  insert ignore into b values('new2 ',80);
+  select hex(k),v from b order by v,hex(k);
+  select v from b where k='new2 ';
+  select v from b where k in ('new2 ','чай') order by v;
+  select v from b where k like 'new2 %' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update b set v=v+1000 where k='new2 ';
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update b set k='new2 ' where v>1000 limit 1;
+  select hex(k),v from b order by v,hex(k);
+  delete from b where k='new2 ';
+  select hex(k),v from b order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into s values('a ',50);
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into s values('a ',60);
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into s values('a ',70) on duplicate key update v=v+100;
+  select hex(k),v from s order by v,hex(k);
+  insert ignore into s values('a ',80);
+  select hex(k),v from s order by v,hex(k);
+  select v from s where k='a ';
+  select v from s where k in ('a ','чай') order by v;
+  select v from s where k like 'a %' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update s set v=v+1000 where k='a ';
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update s set k='a ' where v>1000 limit 1;
+  select hex(k),v from s order by v,hex(k);
+  delete from s where k='a ';
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into s values('SS',50);
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into s values('SS',60);
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into s values('SS',70) on duplicate key update v=v+100;
+  select hex(k),v from s order by v,hex(k);
+  insert ignore into s values('SS',80);
+  select hex(k),v from s order by v,hex(k);
+  select v from s where k='SS';
+  select v from s where k in ('SS','чай') order by v;
+  select v from s where k like 'SS%' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update s set v=v+1000 where k='SS';
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update s set k='SS' where v>1000 limit 1;
+  select hex(k),v from s order by v,hex(k);
+  delete from s where k='SS';
+  select hex(k),v from s order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into c values('Й ',50);
+  select hex(k),v from c order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into c values('Й ',60);
+  select hex(k),v from c order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into c values('Й ',70) on duplicate key update v=v+100;
+  select hex(k),v from c order by v,hex(k);
+  insert ignore into c values('Й ',80);
+  select hex(k),v from c order by v,hex(k);
+  select v from c where k='Й ';
+  select v from c where k in ('Й ','чай') order by v;
+  select v from c where k like 'Й %' order by v;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update c set v=v+1000 where k='Й ';
+  select hex(k),v from c order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update c set k='Й ' where v>1000 limit 1;
+  select hex(k),v from c order by v,hex(k);
+  delete from c where k='Й ';
+  select hex(k),v from c order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into u values('чай',1),('чаи',2),('a',4);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='A' where k='a';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='a ' where k='a';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='á' where k='a';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='a' where k='a';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  begin;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='tmp' where k='чай';
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='чай' where k='чаи';
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='чаи' where k='tmp';
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  commit;
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  begin;
+  delete from u where k='a';
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('A ',9);
+  delete from u where k='a';
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('á',10);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  commit;
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k=concat(k,'x');
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k=upper(k);
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set k='same';
+  select hex(k),v from u order by v,hex(k);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into g values('A',1,9);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into g values('A ',2,9);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into g values('A',3,9);
+  select hex(k),n,v from g order by v,n;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update g set n=n+1 where k='a';
+  select hex(k),n,v from g order by v,n;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update g set v=v+1 where k='ЧАЙ';
+  delete from g where k='чаи' and n=1;
+  select hex(k),n,v from g order by v,n;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into g select k,n,v*2 from g;
+  select hex(k),n,v from g order by v,n;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  update u set v=v+1 where k between 'k100' and 'K110';
+  select count(*),sum(v) from u;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  alter table u add x int default 5;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('K100',1,1);
+  select count(*),sum(x) from u;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  alter table u rename column k to kk;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('K100',1,1);
+  select v from u where kk='K100';
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  alter table u modify kk varchar(40) collate utf8mb4_uca1400_ai_ci;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('K100',1,1);
+  select v from u where kk='K100 ';
+  rename table u to u2;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u2 values('K100',1,1);
+  select v from u2 where kk='K100 ';
+  rename table u2 to u;
+  create table u3 like u;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u3 values('a',1,1),('чай',1,1),('чаи',1,1);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u3 values('A',1,1);
+  select count(*) from u3;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  truncate u3;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u3 values('a',1,1);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u3 values('A',1,1);
+  select count(*) from u3;
+  drop table u3;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  alter table u force;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into u values('K100',1,1);
+  select count(*) from u;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  alter table b modify k varchar(30) collate utf8mb4_general_ci;
+  select count(*) from b;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  alter table u drop primary key, add primary key(v,kk);
+  select count(*) from u;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into q values(4,'ы',4);
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  replace into q values(5,'ы',5);
+  select id,hex(k),v from q order by id;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  insert into q values(6,'A',6) on duplicate key update v=66;
+  select id,hex(k),v from q order by id;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  truncate g;
+  select count(*) from g;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  truncate s;
+  select count(*) from s;
+  --error 0,ER_DUP_ENTRY,ER_GET_ERRMSG,ER_WRONG_VALUE_COUNT_ON_ROW
+  truncate c;
+  select count(*) from c;
+  drop table u,g,b,s,c,q;
+  --enable_warnings
+  dec $n;
+}
+set global duckdb_dml_in_batch= @saved_batch;

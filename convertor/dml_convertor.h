@@ -32,6 +32,16 @@ void trim_char(const Field *field, String &value);
 */
 bool is_changing_column(THD *thd, const Field *field);
 
+/** A column of this name takes the place of DuckDB's row id in a statement */
+bool hides_row_id(const TABLE *table);
+
+/** How a key is unique, see has_weights_as_key() and has_padded_key() */
+struct KeyRule
+{
+  bool weights= false;
+  bool padded= false;
+};
+
 class DMLConvertor : public BaseConvertor
 {
 public:
@@ -51,8 +61,14 @@ public:
 
   std::string translate() override;
 
+  void set_key_rule(KeyRule rule) { m_key_rule= rule; }
+
 protected:
   virtual void generate_prefix(String &query)= 0;
+
+  /** column = value */
+  void append_key_condition(String &query, const Field *field,
+                            const String &value);
 
   virtual void generate_fields_and_values(String &query) {}
 
@@ -70,6 +86,7 @@ protected:
 
   TABLE *m_table;
   longlong m_row_id;
+  KeyRule m_key_rule;
 
 private:
   void fill_index_fields_for_where(std::vector<Field *> &fields);

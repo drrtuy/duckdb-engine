@@ -269,6 +269,12 @@ Field *find_autoinc_field(const TABLE *table)
   return nullptr;
 }
 
+std::string weights_of(const std::string &text, const Field *field)
+{
+  return "mariadb_text_key(" + text + ", " +
+         std::to_string(field->charset()->number) + ")";
+}
+
 std::string pk_index_exprs(const TABLE *table, bool *collated)
 {
   std::string exprs;
@@ -295,7 +301,9 @@ std::string pk_index_exprs(const TABLE *table, bool *collated)
       };
 
       /* The functions DuckDB itself applies to compare such columns. */
-      if (has_collation(myduck::COLLATION_NOCASE_NOACCENT))
+      if (has_weights_as_key(field))
+        expr= weights_of(column, field);
+      else if (has_collation(myduck::COLLATION_NOCASE_NOACCENT))
         expr= "lower(strip_accents(" + column + "))";
       else if (has_collation(myduck::COLLATION_NOCASE))
         expr= "lower(" + column + ")";

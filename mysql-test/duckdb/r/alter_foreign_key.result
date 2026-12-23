@@ -301,7 +301,7 @@ ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("
 DELETE FROM a WHERE a_key = 3;
 ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("parent_id: 3")
 INSERT INTO d VALUES (1, 'P', 1);
-ERROR 23000: Duplicate entry 'p' for key 'PRIMARY'
+ERROR 23000: Duplicate entry 'P' for key 'PRIMARY'
 INSERT INTO a (d) VALUES (NULL);
 INSERT INTO b (parent_id) VALUES (4);
 SELECT * FROM a ORDER BY a_key;

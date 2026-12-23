@@ -61,6 +61,8 @@ void duckdb_mark_side_effect_call(THD *thd);
   of range as ER_DATA_OUT_OF_RANGE, a conflict with another transaction as
   ER_LOCK_DEADLOCK, else ER_GET_ERRMSG with the given number.
 */
+bool is_duplicate_key_error(const std::string &error);
+bool has_exact_decimals(const TABLE *table);
 void report_duckdb_error(THD *thd, const std::string &error,
                          int number= HA_ERR_INTERNAL_ERROR);
 
@@ -95,6 +97,10 @@ public:
   std::atomic<uint64_t> loaded_files{0};
   void note_given_id(ulonglong id);
   void forget_ids();
+  /** The index of the primary key is over sort keys: 1, or -1 if not known */
+  std::atomic<int> key_has_weights{-1};
+  /** Some key of a _bin collation ends with a space: 1, -1 if not known */
+  std::atomic<int> has_padded_keys{-1};
   /** DuckDB is known to enforce the primary key */
   std::atomic<bool> has_enforced_key{false};
   /** Its DECIMALs with more than 38 digits are no DOUBLE or text in DuckDB */
@@ -111,6 +117,13 @@ public:
 /** @brief
   Class definition for the DuckDB storage engine (MariaDB port)
 */
+struct KeyRule;
+
+namespace myduck
+{
+struct KeyFilter;
+}
+
 class ha_duckdb : public handler
 {
   THR_LOCK_DATA lock;        ///< MariaDB lock
@@ -120,6 +133,9 @@ class ha_duckdb : public handler
 public:
   ha_duckdb(handlerton *hton, TABLE_SHARE *table_arg);
   ~ha_duckdb();
+
+  /** The primary key is unique as weights_of() says */
+  bool key_has_weights(THD *thd);
 
   const char *table_type() const override { return "DUCKDB"; }
 
@@ -292,10 +308,13 @@ private:
   std::unique_ptr<DuplicateRow> m_duplicate;
   bool m_reports_duplicates= false;
   uint m_duplicate_key= MAX_KEY;
-  int find_duplicate(THD *thd);
+  int find_duplicate(THD *thd, bool only_primary= false);
+  bool may_have_padded_key(THD *thd);
   bool has_checked_primary_key(THD *thd) const;
   int lock_new_keys(THD *thd);
   int check_inserted_keys(THD *thd);
+  KeyRule key_rule(THD *thd, uint index);
+  bool m_looks_for_padded_key= false;
   std::shared_ptr<myduck::KeyFilter> m_key_filter;
   int fill_key_filter(THD *thd);
   int check_key_filter(THD *thd, bool *may_be_taken);
