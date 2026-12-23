@@ -266,6 +266,8 @@ decline pushdown for:
 - an explicit reference to an invisible column, including references in the
   select list, `WHERE`, `HAVING`, `GROUP BY`, `ORDER BY`, join conditions, and
   window `PARTITION BY` / `ORDER BY` specifications;
+- a DuckDB table with an `INVISIBLE` column, because DuckDB knows no such
+  attribute and `SELECT *` would return the column;
 - an external table where a visible column follows an invisible column, because
   `_mdb_scan` can expose only a visible prefix while preserving MariaDB field
   indexes;

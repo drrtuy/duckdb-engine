@@ -2996,6 +2996,18 @@ duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
   return result;
 }
 
+static bool has_invisible_column(THD *thd)
+{
+  for (const TABLE_LIST *used= thd->lex->query_tables; used;
+       used= used->next_global)
+    if (used->table && used->table->file &&
+        used->table->file->ht == duckdb_hton)
+      for (Field **field= used->table->field; *field; field++)
+        if ((*field)->invisible == INVISIBLE_USER)
+          return true;
+  return false;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -3018,6 +3030,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (has_unsupported_insert_select_clauses(thd))
       return reject_select_pushdown(
           thd, "INSERT ... SELECT clauses are not supported for pushdown");
+    if (has_invisible_column(thd))
+      return reject_select_pushdown(thd, "a table has an INVISIBLE column");
     if (query_has_explicit_system_time(thd))
       return reject_select_pushdown(thd, "explicit system-time clause");
     if (thd->variables.sql_mode & (MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL))
@@ -3119,6 +3133,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     if (has_unsupported_insert_select_clauses(thd))
       return reject_select_pushdown(
           thd, "INSERT ... SELECT clauses are not supported for pushdown");
+    if (has_invisible_column(thd))
+      return reject_select_pushdown(thd, "a table has an INVISIBLE column");
     if (query_has_explicit_system_time(thd))
       return reject_select_pushdown(thd, "explicit system-time clause");
     if (thd->variables.sql_mode & (MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL))

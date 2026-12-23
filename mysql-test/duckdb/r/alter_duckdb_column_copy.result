@@ -714,10 +714,6 @@ db_alter_col	t	id	NULL	NO	int
 #
 DROP TABLE t;
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT) ENGINE = DuckDB;
-CREATE TABLE t1(id INT PRIMARY KEY, a INT INVISIBLE) ENGINE = DuckDB;
-ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
-ALTER TABLE t ADD COLUMN d INT INVISIBLE, ALGORITHM = COPY;
-ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
 ALTER TABLE t ALTER COLUMN b SET INVISIBLE, ALGORITHM = COPY;
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'INVISIBLE, ALGORITHM = COPY' at line 1
 CREATE TABLE t1(id INT PRIMARY KEY, a INT) ENGINE = DuckDB ENGINE_ATTRIBUTE='{"KEY":"VALUE"}';

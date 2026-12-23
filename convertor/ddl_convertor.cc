@@ -18,6 +18,7 @@
 */
 
 #include "ddl_convertor.h"
+#include "dml_convertor.h"
 
 #include <algorithm>
 #include <cassert>
@@ -471,6 +472,7 @@ static std::string get_field_default_for_duckdb(Field *field,
     String *val= field->val_str(&str);
     if (val)
     {
+      trim_char(field, *val);
       /*
         Escape the literal by doubling any embedded single quote so a crafted
         DEFAULT string cannot terminate the generated DuckDB literal and inject
@@ -666,7 +668,7 @@ bool FieldConvertor::check()
         m_field->field_name.str, m_ctx);
 
   /* No support for INVISIBLE columns. */
-  if (m_field->invisible >= INVISIBLE_USER)
+  if (m_field->invisible > INVISIBLE_USER)
     return report_duckdb_table_struct_error("INVISIBLE column",
                                             "removing INVISIBLE from column",
                                             m_field->field_name.str, m_ctx);

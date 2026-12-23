@@ -714,10 +714,6 @@ db_alter_col	t	id	NULL	NO	int
 #
 DROP TABLE t;
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT) ENGINE = DuckDB;
-CREATE TABLE t1(id INT PRIMARY KEY, a INT INVISIBLE) ENGINE = DuckDB;
-ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
-ALTER TABLE t ADD COLUMN d INT INVISIBLE, ALGORITHM = INSTANT;
-ERROR HY000: Got error 168 'INVISIBLE column is not supported. Try removing INVISIBLE from column 'd'' from DuckDB
 ALTER TABLE t ALTER COLUMN b SET INVISIBLE, ALGORITHM = INSTANT;
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'INVISIBLE, ALGORITHM = INSTANT' at line 1
 ALTER TABLE t MODIFY COLUMN id INT AUTO_INCREMENT, ALGORITHM = INSTANT;
@@ -1595,10 +1591,6 @@ db_alter_col	t	id	NULL	NO	int
 #
 DROP TABLE t;
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT) ENGINE = DuckDB;
-CREATE TABLE t1(id INT PRIMARY KEY, a INT INVISIBLE) ENGINE = DuckDB;
-ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
-ALTER TABLE t ADD COLUMN d INT INVISIBLE, ALGORITHM = INPLACE;
-ERROR HY000: Got error 168 'INVISIBLE column is not supported. Try removing INVISIBLE from column 'd'' from DuckDB
 ALTER TABLE t ALTER COLUMN b SET INVISIBLE, ALGORITHM = INPLACE;
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'INVISIBLE, ALGORITHM = INPLACE' at line 1
 ALTER TABLE t MODIFY COLUMN id INT AUTO_INCREMENT, ALGORITHM = INPLACE;
