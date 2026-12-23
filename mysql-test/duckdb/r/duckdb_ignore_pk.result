@@ -13,14 +13,13 @@ INSERT INTO pk_single VALUES (1, 10);
 INSERT INTO pk_single VALUES (1, 20);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
 REPLACE INTO pk_single VALUES (1, 11);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
 INSERT IGNORE INTO pk_single VALUES (1, 12);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
+Warnings:
+Warning	1062	Duplicate entry '1' for key 'PRIMARY'
 INSERT INTO pk_single VALUES (1, 13) ON DUPLICATE KEY UPDATE v= 99;
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
 SELECT * FROM pk_single;
 id	v
-1	10
+1	99
 # Concurrent sessions inserting the same primary key
 connect  con_pk,localhost,root,,test;
 BEGIN;
@@ -116,24 +115,24 @@ INSERT INTO pk_single VALUES (1, 20);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "id: 1, v: 20" violates primary key constraint.' from DuckDB
 SELECT * FROM pk_single ORDER BY id, v;
 id	v
-1	10
 1	20
+1	99
 SET GLOBAL duckdb_ignore_pk= ON;
 ALTER TABLE pk_single DROP PRIMARY KEY, ADD PRIMARY KEY (id);
 INSERT INTO pk_single VALUES (1, 30);
 SELECT * FROM pk_single ORDER BY id, v;
 id	v
-1	10
 1	20
 1	30
+1	99
 SET GLOBAL duckdb_ignore_pk= OFF;
 ALTER TABLE pk_single FORCE, ALGORITHM=COPY;
 ERROR HY000: Got error 168 'Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "1"' from DuckDB
 SELECT * FROM pk_single ORDER BY id, v;
 id	v
-1	10
 1	20
 1	30
+1	99
 CREATE TABLE pk_converted (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
 INSERT INTO pk_converted VALUES (1, 10);
 ALTER TABLE pk_converted ENGINE=DuckDB;
@@ -335,17 +334,16 @@ INSERT INTO pk_batch VALUES (1, 10), (2, 20);
 INSERT INTO pk_batch VALUES (2, 30), (3, 40);
 ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
 REPLACE INTO pk_batch VALUES (1, 11);
-ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
 INSERT IGNORE INTO pk_batch VALUES (1, 12);
-ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
+Warnings:
+Warning	1062	Duplicate entry '1' for key 'PRIMARY'
 INSERT INTO pk_batch VALUES (1, 13) ON DUPLICATE KEY UPDATE v= 99;
-ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
 CREATE TABLE pk_audit (n INT) ENGINE=InnoDB;
 CREATE TRIGGER pk_batch_bu BEFORE UPDATE ON pk_batch FOR EACH ROW INSERT INTO pk_audit VALUES (1);
 UPDATE pk_batch SET v= v + 1 WHERE id= 1;
 SELECT id, v FROM pk_batch ORDER BY id;
 id	v
-1	11
+1	100
 2	20
 SELECT COUNT(*) FROM pk_audit;
 COUNT(*)

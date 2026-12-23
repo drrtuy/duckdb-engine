@@ -460,14 +460,15 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
 
 bool DuckdbThdContext::undo_statement(std::string &error_msg)
 {
-  if (!m_earlier_changes)
-    return duckdb_trans_rollback(error_msg);
   try
   {
-    if (!m_statement_started && !m_statement_wrote)
+    if (!m_statement_started && !m_statement_wrote && !duckdb_trans_invalidated())
       return false;
-    if (m_statement_wrote || (m_appenders && m_appenders->undo_statement()))
+    if (m_statement_wrote || duckdb_trans_invalidated() ||
+        (m_appenders && m_appenders->undo_statement()))
     {
+      if (!m_earlier_changes)
+        return start_again(error_msg);
       if (!duckdb_trans_invalidated())
         duckdb::ValidChecker::Invalidate(
             m_con->context->ActiveTransaction(),
@@ -485,6 +486,84 @@ bool DuckdbThdContext::undo_statement(std::string &error_msg)
     error_msg= e.what();
     return true;
   }
+}
+
+/** Without changes only the snapshot is lost with the transaction */
+bool DuckdbThdContext::start_again(std::string &error_msg)
+{
+  const bool has_read= m_earlier_statements;
+  THD *thd= current_thd;
+  if (duckdb_trans_rollback(error_msg))
+    return true;
+  if (has_read && thd->tx_isolation >= ISO_REPEATABLE_READ)
+    push_warning(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                 "DuckDB: the transaction sees changes of other sessions from "
+                 "now on, because this statement failed");
+  return false;
+}
+
+int DuckdbThdContext::lock_keys(THD *thd, const std::vector<uint64_t> &keys,
+                                bool waits)
+{
+  m_repeats_duplicates|= waits;
+  if (m_locked_keys.size() + keys.size() > KeyLocks::MOST)
+    return 0;
+  waits= waits && m_locked_keys.empty() && !m_earlier_statements &&
+         !m_statement_wrote && !has_buffered_rows() && has_transaction();
+  /* Another session could wait for a row that this one has locked in InnoDB */
+  for (const auto *list : {&thd->transaction->all, &thd->transaction->stmt})
+    for (auto *engine= list->ha_list; waits && engine; engine= engine->next())
+      if (engine->ht() != duckdb_hton &&
+          !(engine->ht()->flags & HTON_NO_ROLLBACK))
+        waits= false;
+
+  const auto end= std::chrono::steady_clock::now() +
+                  std::chrono::seconds(get_thd_lock_wait_timeout(thd));
+  while (const uint64_t *taken= key_locks.lock(keys, this, m_locked_keys))
+  {
+    if (!waits)
+      return 0;
+    if (thd->killed)
+      return HA_ERR_ABORTED_BY_USER;
+    if (std::chrono::steady_clock::now() >= end)
+      return HA_ERR_LOCK_WAIT_TIMEOUT;
+    key_locks.wait(*taken, std::chrono::milliseconds(100));
+  }
+  if (!waits || ended_transactions.count() == m_ended_before)
+    return 0;
+
+  /* The row of another transaction can be newer than the snapshot */
+  std::string error;
+  m_restarting= true;
+  const bool failed= duckdb_trans_rollback(error, false);
+  m_restarting= false;
+  m_repeats_duplicates= true;
+  if (!failed && !duckdb_trans_begin(error))
+    return 0;
+  my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
+  return HA_ERR_GENERIC;
+}
+
+/**
+  BEGIN without a plan, which would take longer than a query of one row. The
+  statement itself gives the error if the database cannot be used any more.
+*/
+bool DuckdbThdContext::begin_in_duckdb(std::string &error_msg)
+{
+  auto &context= *m_con->context;
+  if (duckdb::ValidChecker::IsInvalidated(
+          duckdb::DatabaseInstance::GetDatabase(context)))
+  {
+    error_msg= duckdb_query(*m_con, "BEGIN")->GetError();
+    return true;
+  }
+  if (duckdb_log_options & LOG_DUCKDB_QUERY)
+    sql_print_information("DuckDB query: BEGIN");
+  context.transaction.SetAutoCommit(false);
+  context.transaction.SetInvalidationPolicy(
+      duckdb::TransactionInvalidationPolicy::STANDARD_POLICY);
+  context.transaction.SetAutoRollback(false);
+  return false;
 }
 
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)

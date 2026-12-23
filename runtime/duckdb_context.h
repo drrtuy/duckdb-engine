@@ -24,6 +24,7 @@
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
 #include "duckdb_change_log.h"
+#include "duckdb_key_locks.h"
 #include "delta_appender.h"
 
 #include <my_global.h>
@@ -200,6 +201,7 @@ public:
       if (m_con->HasActiveTransaction())
         return false;
 
+      m_ended_before= ended_transactions.count();
       auto result= duckdb_query(*m_con, "BEGIN");
       if (result->HasError())
       {
@@ -249,6 +251,7 @@ public:
         auto result= duckdb_query(*m_con, "COMMIT");
         if (changed)
           ended_transactions.add();
+        key_locks.unlock(m_locked_keys);
         if (result->HasError())
         {
           error_msg= result->GetError().c_str();
@@ -259,6 +262,7 @@ public:
       m_fk_tables.clear();
       m_earlier_changes= false;
       end_statement(false);
+      m_earlier_statements= m_repeats_duplicates= false;
       return false;
     }
     catch (const std::exception &e)
@@ -276,6 +280,8 @@ public:
   /** @param wakes_others  see EndedTransactions */
   bool duckdb_trans_rollback(std::string &error_msg, bool wakes_others= true)
   {
+    if (!m_restarting)
+      key_locks.unlock(m_locked_keys);
     try
     {
       if (m_appenders)
@@ -303,6 +309,7 @@ public:
       m_fk_tables.clear();
       m_earlier_changes= false;
       end_statement(false);
+      m_earlier_statements= m_repeats_duplicates= false;
       return false;
     }
     catch (const std::exception &e)
@@ -427,6 +434,36 @@ public:
     return waits || m_locked_keys.size() < KeyLocks::MOST;
   }
 
+  /**
+    Lock keys that the statement inserts.
+    @param waits  wait for other transactions that insert them, if that cannot
+                  cause a deadlock, and see their rows then
+    @return a handler error, 0 also if not all could be locked
+  */
+  int lock_keys(THD *thd, const std::vector<uint64_t> &keys, bool waits);
+
+  /**
+    Whether a duplicate key is new since the transaction began, although the
+    statement asks MariaDB to find such rows: it should be repeated.
+  */
+  bool lost_race_for_key()
+  {
+    return m_repeats_duplicates && ended_transactions.count() != m_ended_before;
+  }
+
+  void note_written_table(const std::string &name)
+  {
+    m_written_tables.insert(name);
+  }
+  /** Those that the last transaction has written to */
+  std::string committed_tables() const
+  {
+    std::string names;
+    for (const auto &name : m_committed_tables)
+      names+= (names.empty() ? "" : ", ") + name;
+    return names;
+  }
+
   /** The statement changed a table in DuckDB, not only the buffer */
   void statement_wrote() { m_statement_wrote= true; }
 
@@ -441,6 +478,7 @@ public:
   void end_statement(bool changed)
   {
     m_earlier_changes|= changed;
+    m_earlier_statements= true;
     m_statement_started= m_statement_wrote= false;
   }
 
@@ -451,6 +489,11 @@ public:
     its COMMIT fails.
   */
   bool undo_statement(std::string &error_msg);
+
+private:
+  bool start_again(std::string &error_msg);
+
+public:
 
   DeltaAppender *get_appender(TABLE *table);
 
@@ -505,6 +548,12 @@ private:
   bool m_statement_started= false;
   bool m_statement_wrote= false;
   bool m_earlier_changes= false;
+  bool m_earlier_statements= false;
+  /** A statement of the transaction handles duplicate keys itself */
+  bool m_repeats_duplicates= false;
+  bool m_restarting= false;
+  uint64_t m_ended_before= 0;
+  std::vector<uint64_t> m_locked_keys;
   ulonglong m_select_rejection_query_id= 0;
   std::string m_select_rejection_reason;
   ulonglong m_select_fallback_warning_query_id= 0;

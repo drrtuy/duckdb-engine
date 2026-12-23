@@ -603,6 +603,29 @@ events): the WHERE clause then lists every column, and
 
 Keep `duckdb_require_primary_key=ON` (the default) for such workloads.
 
+INSERT IGNORE, REPLACE, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA` with
+IGNORE or REPLACE and UPDATE IGNORE must hear about a taken key before DuckDB does,
+because a violated constraint would end the DuckDB transaction. The server announces
+them with `HA_EXTRA_IGNORE_DUP_KEY`, and `find_duplicate()` looks for a row with the
+same unique key before each insert. This costs about a millisecond per row, and more
+for a unique key that is not the primary key: DuckDB has no index for it. Once these
+queries have taken as long as reading all keys of the table would, `fill_key_filter()`
+puts the keys into a Bloom filter, about 10 MB for a million rows and at most 50
+million keys, which `duckdb_memory_limit` does not include. A row whose keys are not in it goes to the batch
+without a query, so a load of new rows is about as fast as a plain INSERT; each row
+that does meet a taken key is still written on its own.
+
+Another transaction can insert the same key at the same time. `KeyLocks`
+(`runtime/duckdb_key_locks.h`) remembers the keys that open transactions have
+inserted. A statement of the kind above waits for them, up to
+`duckdb_lock_wait_timeout` seconds, and then reads with a new snapshot. It does so
+only for its first row and as the first statement of a transaction, so that two
+transactions never wait for each other. If a key is taken all the same, the error is
+1213 and not 1062, for the statement would succeed the next time.
+
+A plain INSERT in a stored program or trigger looks for its primary key first, too:
+from the batch the error would come too late for a handler.
+
 The rows of a batch are written set by set: first the old keys of the statement
 go, then its new rows come. Rows of row events are valid one after another
 instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
@@ -614,7 +637,8 @@ INSERTs of one transaction share a batch. If one fails, its rows are taken out
 of the batch again. DuckDB has no savepoints: if a failed statement has already
 changed DuckDB (a batch of more than 204800 rows, `duckdb_dml_in_batch=OFF`, a
 duplicate key, a DuckDB table read row by row while the statement writes), the
-whole DuckDB transaction is undone. If it had earlier changes, it is marked
+whole DuckDB transaction is undone. Without earlier changes only its snapshot is
+lost then, with a warning. If it had earlier changes, it is marked
 invalid: later statements and COMMIT return an error
 (`DuckdbThdContext::undo_statement()`).
 

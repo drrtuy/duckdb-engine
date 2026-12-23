@@ -92,6 +92,25 @@ protected:
   }
 };
 
+/* Reads the row whose key equals the one in the record */
+class ReadByKeyConvertor : public DMLConvertor
+{
+public:
+  ReadByKeyConvertor(TABLE *table, const KEY &key,
+                     const std::vector<Field *> &fields)
+      : DMLConvertor(table), m_key(key), m_fields(fields)
+  {
+  }
+
+protected:
+  void generate_prefix(String &query) override;
+  void generate_where_clause(String &query) override;
+
+private:
+  const KEY &m_key;
+  const std::vector<Field *> &m_fields;
+};
+
 class UpdateConvertor : public DMLConvertor
 {
 public:

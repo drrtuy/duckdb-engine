@@ -48,10 +48,13 @@
 #include "dt_stage.h"
 #include "duckdb_context.h"
 #include "duckdb_query.h"
+#include "duckdb_mysql_compat.h"
+#include "duckdb_charset_collation.h"
 #include "duckdb_config.h"
 #include "duckdb_foreign_key.h"
 #include "duckdb_autoinc.h"
 #include "duckdb_foreign_key_tables.h"
+#include "sql_update.h"
 #include "duckdb_change_log.h"
 #include "duckdb_checkpoint.h"
 #include "duckdb_types.h"
@@ -1005,6 +1008,15 @@ struct ha_duckdb::NativeScan
   std::vector<Field *> fields;
 };
 
+/* The row that kept the last row of INSERT IGNORE, REPLACE or the like out */
+struct ha_duckdb::DuplicateRow
+{
+  uint key;
+  std::vector<Field *> fields;
+  duckdb::unique_ptr<duckdb::DataChunk> row;
+  std::vector<String> blobs;
+};
+
 struct ha_duckdb::SavedRows
 {
   SavedRows(duckdb::ClientContext &context,
@@ -1136,7 +1148,8 @@ int ha_duckdb::close(void)
 
 /* ----- DML helpers ----- */
 
-static int execute_dml(THD *thd, DMLConvertor *convertor)
+static int execute_dml(THD *thd, DMLConvertor *convertor,
+                       bool must_change_a_row= false)
 {
   if (convertor->check())
     return HA_DUCKDB_DML_ERROR;
@@ -1152,6 +1165,13 @@ static int execute_dml(THD *thd, DMLConvertor *convertor)
   }
 
   ctx->statement_wrote();
+  if (must_change_a_row)
+  {
+    auto changed= query_result->Fetch();
+    if (!changed || !changed->size() ||
+        changed->GetValue(0, 0).GetValue<int64_t>() == 0)
+      return HA_ERR_KEY_NOT_FOUND;
+  }
   return 0;
 }
 
@@ -1248,7 +1268,8 @@ static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk);
   have been flushed. The other tables of the transaction are buffered anew.
 */
 static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
-                           myduck::BatchState *batch_state)
+                           myduck::BatchState *batch_state,
+                           bool one_by_one= false)
 {
   auto *ctx= get_duckdb_context(thd);
 
@@ -1275,7 +1296,7 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
              "DuckDB");
     return HA_DUCKDB_DML_ERROR;
   }
-  if (in_fk)
+  if (in_fk || one_by_one)
   {
     std::string error_msg;
     if (ctx->flush_appenders(error_msg))
@@ -1347,6 +1368,414 @@ static void build_duckdb_blob_map(Field **field_list, MY_BITMAP *map)
 
 /* ----- DML operations ----- */
 
+static bool is_checked_key(const KEY &key)
+{
+  bool checked= key.flags & HA_NOSAME;
+  for (uint i= 0; checked && i < key.user_defined_key_parts; i++)
+    checked= !(key.key_part[i].key_part_flag & HA_PART_KEY_SEG);
+  return checked;
+}
+
+static bool has_null_part(const KEY &key)
+{
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+    if (key.key_part[i].field->is_null())
+      return true;
+  return false;
+}
+
+static uint64_t hash_bytes(const void *data, size_t length)
+{
+  return duckdb::Hash(static_cast<const char *>(data), length);
+}
+
+/*
+  Hash value of what DuckDB compares. For text that is not the same as in
+  MariaDB, and a DECIMAL with more than 38 digits can be a DOUBLE there. The
+  hash of MariaDB has 32 bits only.
+*/
+static void hash_key_part(Field *field, Hasher *hasher)
+{
+  if (is_long_decimal(field))
+  {
+    if (is_exact)
+    {
+      const std::string text= long_decimal_text(field);
+      return hash_bytes(text.data(), text.size());
+    }
+    const double value= field->val_real();
+    return hash_bytes(&value, sizeof(value));
+  }
+  const auto type= field->real_type();
+  if (type == MYSQL_TYPE_BIT)
+    return duckdb::Hash<uint64_t>((uint64_t) field->val_int());
+  StringBuffer<MAX_FIELD_WIDTH> buffer;
+                    field->real_type() == MYSQL_TYPE_VARCHAR) &&
+  {
+    const String *value= field->val_str(&buffer);
+    return hash_bytes(value->ptr(), value->length());
+  }
+  const bool text= (type == MYSQL_TYPE_STRING || type == MYSQL_TYPE_VARCHAR ||
+                    type == MYSQL_TYPE_ENUM || type == MYSQL_TYPE_SET) &&
+                   !binary;
+  if (!text)
+    return hash_bytes(field->ptr, field->pack_length());
+  const String *value= field->val_str(&buffer);
+  std::string unused;
+  const std::string key= myduck::collation_key(
+      value->ptr(), value->length(),
+      myduck::get_duckdb_collation(field->charset(), unused));
+  return hash_bytes(key.data(), key.size());
+}
+
+/** Hash values of the unique keys in record[0] */
+static std::vector<uint64_t> hash_keys(const TABLE *table,
+                                       bool primary_has_weights)
+{
+  std::vector<uint64_t> hashes;
+  for (uint index= 0; index < table->s->keys; index++)
+  {
+    const KEY &key= table->key_info[index];
+    if (!is_checked_key(key) || has_null_part(key))
+      continue;
+    Hasher hasher(my_hasher_crc32c());
+    for (uint i= 0; i < key.user_defined_key_parts; i++)
+      hash_key_part(key.key_part[i].field,
+                    index != table->s->primary_key || primary_has_weights,
+                    &hasher);
+    hashes.push_back(duckdb::Hash<uint64_t>(hasher.finalize() + index));
+  }
+  return hashes;
+}
+
+/*
+  A Bloom filter over the unique keys of the table. A key that is not in it is
+  free, so most rows of a load need no query and can go to DuckDB in batches.
+*/
+struct myduck::KeyFilter
+{
+  static constexpr size_t BITS_PER_KEY= 24;
+  static constexpr uint PROBES= 4;
+  /* Filling takes about this long for a row of the table */
+  static constexpr double FILL_MICROSECONDS= 0.5;
+  static constexpr ulonglong MAX_ROWS= 50 * 1000 * 1000;
+
+  std::vector<uint64_t> bits;
+  ulonglong rows= 0;
+  ulonglong capacity= 0;
+  ulonglong table_rows= ULONGLONG_MAX;
+  ulonglong query_microseconds= 0;
+
+  /* Calls the visitor for each bit of each key in record[0] until it fails */
+  template <typename VISITOR>
+  bool visit(const TABLE *table, VISITOR visitor)
+  {
+    const uint64_t mask= bits.size() * 64 - 1;
+    for (uint64_t hash : hash_keys(table, primary_has_weights))
+    {
+        hash_key_part(key.key_part[i].field, &hasher);
+      const uint64_t step= duckdb::Hash<uint64_t>(hash) | 1;
+      bool in_filter= true;
+      for (uint i= 0; i < PROBES; i++, hash+= step)
+        in_filter&= visitor(bits[(hash & mask) / 64],
+                            uint64_t(1) << ((hash & mask) % 64));
+      if (in_filter)
+        return true;
+    }
+    return false;
+  }
+
+  bool may_have(const TABLE *table)
+  {
+    return visit(table, [](uint64_t word, uint64_t bit) {
+      return (word & bit) != 0;
+    });
+  }
+
+  void add(const TABLE *table)
+  {
+    visit(table, [](uint64_t &word, uint64_t bit) {
+      word|= bit;
+      return false;
+    });
+    rows++;
+  }
+};
+
+int ha_duckdb::fill_key_filter(THD *thd)
+{
+  auto &filter= *m_key_filter;
+  uint keys= 0;
+  std::vector<Field *> fields;
+  std::string columns;
+  for (uint index= 0; index < table->s->keys; index++)
+  {
+    const KEY &key= table->key_info[index];
+    if (!is_checked_key(key))
+      continue;
+    keys++;
+    for (uint i= 0; i < key.user_defined_key_parts; i++)
+    {
+      Field *field= key.key_part[i].field;
+      if (std::find(fields.begin(), fields.end(), field) != fields.end())
+        continue;
+      fields.push_back(field);
+      columns+= (columns.empty() ? "" : ", ") +
+                quote_duckdb_identifier(std::string(field->field_name.str,
+                                                    field->field_name.length));
+    }
+  }
+  if (!keys)
+    return 0;
+
+  filter.capacity= std::max<ulonglong>(filter.rows, filter.table_rows) * 2;
+  filter.capacity= std::max<ulonglong>(filter.capacity, 100000);
+  size_t words= 1;
+  while (words * 64 < filter.capacity * keys * myduck::KeyFilter::BITS_PER_KEY)
+    words*= 2;
+  filter.bits.assign(words, 0);
+  filter.rows= 0;
+
+  DatabaseTableNames names(table->s->normalized_path.str);
+  auto result= get_duckdb_context(thd)->get_connection().Submit(
+      "SELECT " + columns + " FROM " + quote_duckdb_identifier(names.db_name) +
+      "." + quote_duckdb_identifier(names.table_name));
+  if (result->HasError())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+             result->GetError().c_str(), "DuckDB");
+    return HA_DUCKDB_DML_ERROR;
+  }
+  auto stream=
+      std::make_unique<myduck::DuckdbChunkStream>(std::move(result));
+  const std::string new_row(reinterpret_cast<const char *>(table->record[0]),
+                            table->s->reclength);
+  for (Field **field= table->field; *field; ++field)
+    bitmap_set_bit(table->write_set, (*field)->field_index);
+  int error= 0;
+  while (!error && !stream->HasError())
+  {
+    auto chunk= stream->Fetch();
+    if (!chunk || !chunk->size())
+      break;
+    if (thd_killed(thd))
+      error= HA_ERR_ABORTED_BY_USER;
+    for (size_t row= 0; !error && row < chunk->size(); row++)
+    {
+      for (size_t i= 0; i < fields.size(); i++)
+      {
+        duckdb::Value value= chunk->GetValue(i, row);
+        store_duckdb_field_in_mysql_format(fields[i], value, thd);
+      }
+      filter.add(table);
+    }
+  }
+  memcpy(table->record[0], new_row.data(), new_row.size());
+  if (!error && stream->HasError())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+             stream->GetError().c_str(), "DuckDB");
+    error= HA_DUCKDB_DML_ERROR;
+  }
+  return error;
+}
+
+/*
+  Filling the filter reads all keys of the table, so it waits until the queries
+  of find_duplicate() have taken as long as that.
+*/
+int ha_duckdb::check_key_filter(THD *thd, bool *may_be_taken)
+{
+  *may_be_taken= true;
+  if (!m_key_filter)
+  auto &filter= *m_key_filter;
+  if (filter.bits.empty())
+  {
+    if (filter.query_microseconds < 10000)
+      return 0;
+    if (filter.table_rows == ULONGLONG_MAX)
+    {
+      DatabaseTableNames names(table->s->normalized_path.str);
+      auto result= myduck::duckdb_query(
+          get_duckdb_context(thd)->get_connection(),
+          "SELECT count(*) FROM " + quote_duckdb_identifier(names.db_name) +
+              "." + quote_duckdb_identifier(names.table_name));
+      auto count= result->HasError() ? nullptr : result->Fetch();
+      filter.table_rows= count && count->size()
+                             ? count->GetValue(0, 0).GetValue<uint64_t>()
+                             : ULONGLONG_MAX - 1;
+    }
+    if (filter.table_rows > myduck::KeyFilter::MAX_ROWS ||
+        filter.query_microseconds <
+            filter.table_rows * myduck::KeyFilter::FILL_MICROSECONDS)
+      return 0;
+  }
+  else if (filter.rows < filter.capacity)
+  {
+    *may_be_taken= filter.may_have(table);
+    return 0;
+  }
+  else if (filter.rows > myduck::KeyFilter::MAX_ROWS)
+  {
+    /* Too large for the memory: back to a query for each row */
+    filter.bits= std::vector<uint64_t>();
+    filter.table_rows= filter.rows;
+    return 0;
+  }
+
+  myduck::BatchState unused;
+  int error= get_batch_state(thd, true, table, &unused, true);
+  if (!error)
+    error= fill_key_filter(thd);
+  if (!error && !filter.bits.empty())
+    *may_be_taken= filter.may_have(table);
+  return error;
+}
+
+/*
+  For INSERT IGNORE, REPLACE and INSERT ... ON DUPLICATE KEY UPDATE the server
+  must hear about a taken key before DuckDB does: a violated constraint ends the
+  DuckDB transaction. All unique keys are checked, although DuckDB itself only
+  enforces the primary key.
+*/
+int ha_duckdb::find_duplicate(THD *thd)
+{
+  m_duplicate.reset();
+  if (thd_killed(thd))
+    return HA_ERR_ABORTED_BY_USER;
+  std::vector<Field *> fields;
+  for (Field **field= table->field; *field; field++)
+    if ((*field)->invisible < INVISIBLE_SYSTEM)
+      fields.push_back(*field);
+
+  for (uint index= 0; index < table->s->keys; index++)
+  {
+    const KEY &key= table->key_info[index];
+    if (!is_checked_key(key) || has_null_part(key))
+      continue;
+    ReadByKeyConvertor convertor(table, key, fields);
+    auto result= myduck::duckdb_query(
+        get_duckdb_context(thd)->get_connection(), convertor.translate());
+    if (result->HasError())
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+               result->GetError().c_str(), "DuckDB");
+      return HA_DUCKDB_DML_ERROR;
+    }
+    auto row= result->Fetch();
+    if (!row || !row->size())
+      continue;
+    m_duplicate= std::make_unique<DuplicateRow>();
+    m_duplicate->key= index;
+    m_duplicate->fields= std::move(fields);
+    m_duplicate->row= std::move(row);
+    m_duplicate_key= index;
+    return HA_ERR_FOUND_DUPP_KEY;
+  }
+  return 0;
+}
+
+/* Fills another record than record[0], which holds the new row */
+void ha_duckdb::store_duplicate(uchar *buf)
+{
+  auto &duplicate= *m_duplicate;
+  const std::string new_row(reinterpret_cast<const char *>(table->record[0]),
+                            table->s->reclength);
+  std::vector<Field_blob *> blob_fields;
+  for (uint i= 0; i < table->s->blob_fields; i++)
+    blob_fields.push_back(
+        static_cast<Field_blob *>(table->field[table->s->blob_field[i]]));
+  duplicate.blobs.resize(blob_fields.size());
+  for (size_t i= 0; i < blob_fields.size(); i++)
+    blob_fields[i]->swap(duplicate.blobs[i], false);
+
+  for (Field **field= table->field; *field; ++field)
+    bitmap_set_bit(table->write_set, (*field)->field_index);
+  store_row(*duplicate.row, 0, duplicate.fields, table->record[0]);
+  memcpy(buf, table->record[0], table->s->reclength);
+
+  for (size_t i= 0; i < blob_fields.size(); i++)
+    blob_fields[i]->swap(duplicate.blobs[i], false);
+  memcpy(table->record[0], new_row.data(), new_row.size());
+}
+
+/**
+  Whether an INSERT looks for its key itself. DuckDB reports a taken key only
+  when the batch is written, too late for a handler of a stored program.
+*/
+bool ha_duckdb::has_checked_primary_key(THD *thd) const
+{
+  return table->s->primary_key != MAX_KEY && !myduck::ignore_pk &&
+         !myduck::thd_is_row_injection(thd);
+}
+
+/**
+  Without a handler the late error of a batch does as well, as in a transaction
+  without a program, if the program has started the transaction. The callers of a
+  program are not known here, so only the program of a CALL can be told to have
+  none.
+*/
+static bool may_handle_errors(THD *thd)
+{
+  if (!thd->spcont)
+    return false;
+  sp_head *program= thd->spcont->m_sp;
+  const Query_arena *caller= thd->spcont->callers_arena;
+  if (thd->in_sub_stmt || !program || !caller || !caller->is_conventional() ||
+      !get_duckdb_context(thd)->began_in_program())
+    return true;
+  for (uint i= 0; sp_instr *instruction= program->get_instr(i); i++)
+    if (dynamic_cast<sp_instr_hpush_jump *>(instruction))
+      return true;
+  return false;
+}
+
+/** The primary key of this row is an id of get_auto_increment() */
+bool ha_duckdb::has_generated_key() const
+{
+  if (!insert_id_for_cur_row || insert_id_for_cur_row < m_generated_ids.next ||
+      insert_id_for_cur_row >= m_generated_ids.end ||
+      !table->next_number_field || table->s->primary_key == MAX_KEY)
+    return false;
+  const KEY &key= table->key_info[table->s->primary_key];
+  return key.user_defined_key_parts == 1 &&
+         key.key_part[0].field->field_index ==
+             table->next_number_field->field_index;
+}
+
+/** Also a row that this statement did not have to check */
+void ha_duckdb::add_to_key_filter(THD *thd)
+{
+  if (!m_key_filter)
+  {
+    auto &filters= get_duckdb_context(thd)->key_filters();
+    if (filters.empty())
+      return;
+    const auto known= filters.find(table->s->normalized_path.str);
+    if (known == filters.end())
+      return;
+    m_key_filter= known->second;
+  }
+  if (!m_key_filter->bits.empty())
+    m_key_filter->add(table);
+}
+
+int ha_duckdb::lock_new_keys(THD *thd)
+{
+  if (table->s->primary_key == MAX_KEY || myduck::thd_is_row_injection(thd) ||
+      myduck::CdcStage::Active() ||
+      !get_duckdb_context(thd)->may_lock_keys(m_reports_duplicates) ||
+      (thd_sql_command(thd) == SQLCOM_ALTER_TABLE ||
+       thd_sql_command(thd) == SQLCOM_CREATE_TABLE))
+    return 0;
+  auto keys= hash_keys(table, true);
+  const uint64_t name= duckdb::Hash(table->s->normalized_path.str,
+                                    table->s->normalized_path.length);
+  for (auto &key : keys)
+    key= duckdb::CombineHash(key, name);
+  return get_duckdb_context(thd)->lock_keys(thd, keys, m_reports_duplicates);
+}
+
 int ha_duckdb::write_row(const uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::write_row");
@@ -1377,7 +1806,23 @@ int ha_duckdb::write_row(const uchar *buf)
   }
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, true, table, &batch_state);
+  bool may_be_taken= false;
+  if (m_errors_checked != thd->query_id)
+  {
+    m_errors_checked= thd->query_id;
+    m_may_handle_errors= may_handle_errors(thd);
+  }
+  ret= lock_new_keys(thd);
+  if (!ret && m_reports_duplicates)
+    ret= check_key_filter(thd, &may_be_taken);
+  if (!ret)
+    ret= get_batch_state(thd, true, table, &batch_state, may_be_taken);
+  if (!ret && may_be_taken)
+  {
+    const ulonglong start= microsecond_interval_timer();
+    ret= find_duplicate(thd);
+    m_key_filter->query_microseconds+= microsecond_interval_timer() - start;
+  }
   if (ret)
   {
     dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
@@ -1415,7 +1860,10 @@ int ha_duckdb::write_row(const uchar *buf)
   }
 
   if (ret == 0)
+  {
     note_given_id();
+    if (m_reports_duplicates && !m_key_filter->bits.empty())
+  }
   dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
   DBUG_RETURN(ret);
 }
@@ -1850,11 +2298,12 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
   }
 }
 
-static bool gives_taken_key(THD *thd, const uchar *old_row,
-                            const uchar *new_row, TABLE *table)
+static int gives_taken_key(THD *thd, const uchar *old_row,
+                           const uchar *new_row, TABLE *table,
+                           bool report_duplicate)
 {
   if (table->s->primary_key == MAX_KEY || myduck::thd_is_row_injection(thd))
-    return false;
+    return 0;
   const KEY &key= table->key_info[table->s->primary_key];
   bool changed= false, same_key= true;
   for (uint i= 0; i < key.user_defined_key_parts; i++)
@@ -1864,7 +2313,7 @@ static bool gives_taken_key(THD *thd, const uchar *old_row,
     same_key&= !field->cmp_offset(old_row - new_row);
   }
   if (!changed || same_key)
-    return false;
+    return 0;
 
   FindKeyConvertor convertor(table);
   auto result= myduck::duckdb_query(
@@ -1876,10 +2325,12 @@ static bool gives_taken_key(THD *thd, const uchar *old_row,
   {
     auto chunk= result->Fetch();
     if (!chunk || !chunk->size())
-      return false;
+      return 0;
+    if (report_duplicate)
+      return HA_ERR_FOUND_DUPP_KEY;
   }
   my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error.c_str(), "DuckDB");
-  return true;
+  return HA_DUCKDB_DML_ERROR;
 }
 
 int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
@@ -1895,6 +2346,11 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     MINIMAL or NOBLOB master the missing columns would silently get
     defaults. Reject such events instead.
   */
+  const int command= thd_sql_command(thd);
+  if ((command == SQLCOM_REPLACE || command == SQLCOM_REPLACE_SELECT) &&
+      !compare_record(table))
+    DBUG_RETURN(HA_ERR_RECORD_IS_THE_SAME);
+
   if (myduck::thd_is_row_injection(thd) &&
       !bitmap_is_set_all(table->write_set))
   {
@@ -1910,14 +2366,17 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     DBUG_RETURN(ret);
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, false, table, &batch_state);
+  ret= get_batch_state(thd, false, table, &batch_state, m_reports_duplicates);
   if (ret)
     DBUG_RETURN(ret);
 
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
-    if (gives_taken_key(thd, old_row, new_row, table))
-      DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+    ret= gives_taken_key(thd, old_row, new_row, table, m_reports_duplicates);
+    if (ret == HA_ERR_FOUND_DUPP_KEY)
+      m_duplicate_key= table->s->primary_key;
+    if (ret)
+      DBUG_RETURN(ret);
     if (update_modified_column_only &&
         calc_row_difference(old_row, new_row, table))
     {
@@ -1950,10 +2409,12 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
       bitmap_is_set(table->write_set,
                     table->found_next_number_field->field_index))
     note_given_id();
+  if (ret == 0)
+    add_to_key_filter(thd);
   DBUG_RETURN(ret);
 }
 
-int ha_duckdb::delete_row(const uchar *)
+int ha_duckdb::delete_row(const uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::delete_row");
   int ret= 0;
@@ -1964,14 +2425,15 @@ int ha_duckdb::delete_row(const uchar *)
     DBUG_RETURN(ret);
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, false, table, &batch_state);
+  ret= get_batch_state(thd, false, table, &batch_state, m_reports_duplicates);
   if (ret)
     DBUG_RETURN(ret);
 
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
-    DeleteConvertor convertor(table);
-    ret= execute_dml(thd, &convertor);
+    /* REPLACE deletes the row that find_duplicate() has read into record[1] */
+    DeleteConvertor convertor(table, buf);
+    ret= execute_dml(thd, &convertor, m_reports_duplicates);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_delete++;
   }
@@ -2012,6 +2474,12 @@ int ha_duckdb::index_read_map(uchar *buf, const uchar *key,
                               enum ha_rkey_function find_flag)
 {
   DBUG_ENTER("ha_duckdb::index_read_map");
+  if (find_flag == HA_READ_KEY_EXACT && buf == table->record[1] &&
+      m_duplicate && m_duplicate->key == active_index)
+  {
+    store_duplicate(buf);
+    DBUG_RETURN(0);
+  }
   if (find_flag != HA_READ_KEY_EXACT || !key || buf != table->record[0])
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
 
@@ -2149,6 +2617,9 @@ int ha_duckdb::reset()
   m_direct_statement.reset();
   m_in_bulk_insert= false;
   m_highest_written_id= 0;
+  m_reports_duplicates= false;
+  m_duplicate.reset();
+  m_key_filter.reset();
   m_saved_rows.reset();
   m_last_lookup_place= duckdb::DConstants::INVALID_INDEX;
   DBUG_RETURN(0);
@@ -2466,6 +2937,8 @@ int ha_duckdb::rnd_pos_by_record(uchar *)
 int ha_duckdb::info(uint flag)
 {
   DBUG_ENTER("ha_duckdb::info");
+  if (flag & HA_STATUS_ERRKEY)
+    errkey= m_duplicate_key;
   if ((flag & HA_STATUS_AUTO) && table->found_next_number_field)
     stats.auto_increment_value= next_id();
   if (flag & HA_STATUS_VARIABLE)
@@ -2544,6 +3017,14 @@ int ha_duckdb::extra(enum ha_extra_function operation)
     DBUG_RETURN(commit_created_rows(thd, table));
   case HA_EXTRA_ABORT_COPY:
     ctx->set_in_copy_ddl(false);
+    break;
+  case HA_EXTRA_IGNORE_DUP_KEY:
+    m_reports_duplicates= !myduck::thd_is_row_injection(thd) &&
+                          !myduck::CdcStage::Active();
+    break;
+  case HA_EXTRA_NO_IGNORE_DUP_KEY:
+    m_reports_duplicates= false;
+    m_key_filter.reset();
     break;
   default:
     break;

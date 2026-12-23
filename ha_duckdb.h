@@ -255,6 +255,17 @@ private:
     std::string set, changed, misfits, where;
   } m_direct_update;
   int find_updated_rows(std::string *conflict);
+  struct DuplicateRow;
+  std::unique_ptr<DuplicateRow> m_duplicate;
+  bool m_reports_duplicates= false;
+  uint m_duplicate_key= MAX_KEY;
+  int find_duplicate(THD *thd);
+  bool has_checked_primary_key(THD *thd) const;
+  int lock_new_keys(THD *thd);
+  std::shared_ptr<myduck::KeyFilter> m_key_filter;
+  int fill_key_filter(THD *thd);
+  int check_key_filter(THD *thd, bool *may_be_taken);
+  void store_duplicate(uchar *buf);
   void store_row(const duckdb::DataChunk &chunk, size_t row,
                  const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;

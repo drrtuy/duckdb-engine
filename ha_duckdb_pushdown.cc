@@ -2752,6 +2752,15 @@ void report_duckdb_error(THD *thd, const std::string &error)
 {
   if (thd->killed)
     thd->send_kill_message();
+  else if (is_duplicate_key_error(error) &&
+           myduck::get_thd_context(thd)->lost_race_for_key())
+  {
+    thd->mark_transaction_to_rollback(true);
+    my_printf_error(ER_LOCK_DEADLOCK,
+                    "%s: another transaction has inserted it; try restarting "
+                    "transaction",
+                    MYF(0), text.c_str());
+  }
   else
     my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR, error.c_str(),
              "DuckDB");

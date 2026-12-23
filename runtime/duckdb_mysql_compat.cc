@@ -36,6 +36,7 @@
 #include "duckdb_mariadb_date.h"
 #include "duckdb_mariadb_enum.h"
 #include "duckdb_time_cast.h"
+#include "duckdb_charset_collation.h"
 #include "mariadb_dialect.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -80,6 +81,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "re2/re2.h"
 #include "utf8proc_wrapper.hpp"
+#include "utf8proc.hpp"
 
 namespace myduck
 {
@@ -2845,6 +2847,28 @@ static void register_dow_functions(duckdb::Catalog &catalog,
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   }
+}
+
+std::string collation_key(const char *text, size_t length,
+                          const std::string &collation)
+{
+  std::string key(text, length);
+  if (collation == COLLATION_NOCASE_NOACCENT)
+  {
+    auto stripped= utf8proc_remove_accents(
+        reinterpret_cast<const utf8proc_uint8_t *>(key.data()),
+        (utf8proc_ssize_t) key.size());
+    if (stripped)
+    {
+      key= reinterpret_cast<const char *>(stripped);
+      free(stripped);
+    }
+  }
+  if (collation != COLLATION_NOCASE && collation != COLLATION_NOCASE_NOACCENT)
+    return key;
+  std::string lower(duckdb::LowerLength(key.data(), key.size()), 0);
+  duckdb::LowerCase(key.data(), key.size(), lower.data());
+  return lower;
 }
 
 void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
