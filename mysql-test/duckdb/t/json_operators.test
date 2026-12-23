@@ -1,0 +1,43 @@
+--source ../include/have_duckdb.inc
+--source ../include/min_mariadb_13.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # -> and ->>, JSON_TYPE(), JSON_VALID() and JSON_UNQUOTE() as in MariaDB
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, j json, l longtext collate utf8mb4_uca1400_ai_ci) engine=$e;
+  insert into t values(1,'{"a":1e2,"s":"Red","p":"10.5","n":1.50,"o":{"x":[1,2]},"t":true}','{"s":"Red","padding":"of the document"}'),(2,'{"a":2,"s":"blue","p":10,"n":3,"t":false}','{"s":"red","padding":"of the document"}'),(3,'[1.50,{"a":7},"padding of the document"]','a text that is broken'),(4,'"a text that is quoted"',null),(5,null,'["a list that ends with a comma",]'),(6,'5','1.'),(7,'true','null');
+  --disable_warnings
+  select id,j->'$.a',j->>'$.a',j->>'$.s',j->'$.n',j->'$.o' from t order by id;
+  select id,j->'$[0]',j->>'$[0]' from t where id<5 order by id;
+  select id,j->'$[*].a' from t where id<5 order by id;
+  select id,l->'$.s',l->>'$.s' from t order by id;
+  select id from t where j->>'$.s'='Red';
+  select id from t where j->>'$.s'='red';
+  select id from t where l->>'$.s'='red';
+  select id from t where j->'$.s'='Red';
+  select id from t where j->'$.a'>5;
+  select id from t where t.j->>'$.a'>5 and t.j->>'$.s' like 'R%';
+  select 1+j->'$.a' from t order by id;
+  select concat(j->>'$.s','x') from t order by id;
+  select l->>'$.s' k,count(*) from t group by k order by k;
+  select sum(j->>'$.n') from t;
+  select id,json_type(j),json_type(l) from t order by id;
+  select json_type(json_extract(j,'$.a')) from t where id<3 order by id;
+  select id,json_valid(j),json_valid(l) from t order by id;
+  select id from t where json_unquote(json_extract(l,'$.s'))='red';
+  select json_unquote(json_extract(l,'$.s')) k,count(*) from t group by k order by k;
+  select count(distinct json_unquote(l)) from t;
+  select sum(case json_extract(j,'$.s') when 'Red' then 1 else 0 end) from t;
+  select sum(case json_extract(j,'$.s') when '"Red"' then 1 else 0 end) from t;
+  select sum(case when json_extract(j,'$.s')='Red' then 1 else 0 end) from t;
+  --enable_warnings
+  drop table t;
+  dec $n;
+}

@@ -692,7 +692,9 @@ static void resolve_with_scale(duckdb::ResolveScalarFunctionTypesInput &input)
   uint8_t width, scale;
   const auto digits= input.TryGetConstant(1);
   if (digits && !digits->IsNull() &&
-      (type.IsIntegral() || type.id() == duckdb::LogicalTypeId::DECIMAL) &&
+      /* A sum of integers is a DECIMAL in MariaDB */
+      (type.id() == duckdb::LogicalTypeId::HUGEINT ||
+       type.id() == duckdb::LogicalTypeId::DECIMAL) &&
       type.GetDecimalProperties(width, scale))
   {
     const int wanted= std::min(digits->GetValue<int32_t>(), 38);
@@ -759,7 +761,7 @@ template <class OPERATION>
 static bool calculate_as_double(duckdb::ResolveScalarFunctionTypesInput &input,
                                 bool is_product)
 {
-  static constexpr int ENOUGH_INTEGER_DIGITS= 18;
+  static constexpr int ENOUGH_INTEGER_DIGITS= 14;
   uint8_t width[2]= {0, 0}, scale[2]= {0, 0};
   bool quotients= false;
   for (int i= 0; i < 2; i++)

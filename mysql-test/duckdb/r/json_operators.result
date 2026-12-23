@@ -1,0 +1,241 @@
+#
+# -> and ->>, JSON_TYPE(), JSON_VALID() and JSON_UNQUOTE() as in MariaDB
+#
+# innodb
+create table t(id int primary key, j json, l longtext collate utf8mb4_uca1400_ai_ci) engine=innodb;
+insert into t values(1,'{"a":1e2,"s":"Red","p":"10.5","n":1.50,"o":{"x":[1,2]},"t":true}','{"s":"Red","padding":"of the document"}'),(2,'{"a":2,"s":"blue","p":10,"n":3,"t":false}','{"s":"red","padding":"of the document"}'),(3,'[1.50,{"a":7},"padding of the document"]','a text that is broken'),(4,'"a text that is quoted"',null),(5,null,'["a list that ends with a comma",]'),(6,'5','1.'),(7,'true','null');
+select id,j->'$.a',j->>'$.a',j->>'$.s',j->'$.n',j->'$.o' from t order by id;
+id	j->'$.a'	j->>'$.a'	j->>'$.s'	j->'$.n'	j->'$.o'
+1	1e2	1e2	Red	1.50	{"x": [1, 2]}
+2	2	2	blue	3	NULL
+3	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL	NULL
+6	NULL	NULL	NULL	NULL	NULL
+7	NULL	NULL	NULL	NULL	NULL
+select id,j->'$[0]',j->>'$[0]' from t where id<5 order by id;
+id	j->'$[0]'	j->>'$[0]'
+1	{"a": 1e2, "s": "Red", "p": "10.5", "n": 1.50, "o": {"x": [1, 2]}, "t": true}	{"a": 1e2, "s": "Red", "p": "10.5", "n": 1.50, "o": {"x": [1, 2]}, "t": true}
+2	{"a": 2, "s": "blue", "p": 10, "n": 3, "t": false}	{"a": 2, "s": "blue", "p": 10, "n": 3, "t": false}
+3	1.50	1.50
+4	"a text that is quoted"	a text that is quoted
+select id,j->'$[*].a' from t where id<5 order by id;
+id	j->'$[*].a'
+1	NULL
+2	NULL
+3	[7]
+4	NULL
+select id,l->'$.s',l->>'$.s' from t order by id;
+id	l->'$.s'	l->>'$.s'
+1	"Red"	Red
+2	"red"	red
+3	NULL	NULL
+4	NULL	NULL
+5	NULL	NULL
+6	NULL	NULL
+7	NULL	NULL
+select id from t where j->>'$.s'='Red';
+id
+1
+select id from t where j->>'$.s'='red';
+id
+select id from t where l->>'$.s'='red';
+id
+2
+select id from t where j->'$.s'='Red';
+id
+1
+select id from t where j->'$.a'>5;
+id
+1
+select id from t where t.j->>'$.a'>5 and t.j->>'$.s' like 'R%';
+id
+1
+select 1+j->'$.a' from t order by id;
+1+j->'$.a'
+101
+3
+NULL
+NULL
+NULL
+NULL
+NULL
+select concat(j->>'$.s','x') from t order by id;
+concat(j->>'$.s','x')
+Redx
+bluex
+NULL
+NULL
+NULL
+NULL
+NULL
+select l->>'$.s' k,count(*) from t group by k order by k;
+k	count(*)
+NULL	5
+Red	1
+red	1
+select sum(j->>'$.n') from t;
+sum(j->>'$.n')
+4.5
+select id,json_type(j),json_type(l) from t order by id;
+id	json_type(j)	json_type(l)
+1	OBJECT	OBJECT
+2	OBJECT	OBJECT
+3	ARRAY	NULL
+4	STRING	NULL
+5	NULL	NULL
+6	INTEGER	DOUBLE
+7	BOOLEAN	NULL
+select json_type(json_extract(j,'$.a')) from t where id<3 order by id;
+json_type(json_extract(j,'$.a'))
+INTEGER
+INTEGER
+select id,json_valid(j),json_valid(l) from t order by id;
+id	json_valid(j)	json_valid(l)
+1	1	1
+2	1	1
+3	1	0
+4	1	NULL
+5	NULL	0
+6	1	1
+7	1	1
+select id from t where json_unquote(json_extract(l,'$.s'))='red';
+id
+2
+select json_unquote(json_extract(l,'$.s')) k,count(*) from t group by k order by k;
+k	count(*)
+NULL	5
+Red	1
+red	1
+select count(distinct json_unquote(l)) from t;
+count(distinct json_unquote(l))
+6
+select sum(case json_extract(j,'$.s') when 'Red' then 1 else 0 end) from t;
+sum(case json_extract(j,'$.s') when 'Red' then 1 else 0 end)
+0
+select sum(case json_extract(j,'$.s') when '"Red"' then 1 else 0 end) from t;
+sum(case json_extract(j,'$.s') when '"Red"' then 1 else 0 end)
+1
+select sum(case when json_extract(j,'$.s')='Red' then 1 else 0 end) from t;
+sum(case when json_extract(j,'$.s')='Red' then 1 else 0 end)
+1
+drop table t;
+# duckdb
+create table t(id int primary key, j json, l longtext collate utf8mb4_uca1400_ai_ci) engine=duckdb;
+insert into t values(1,'{"a":1e2,"s":"Red","p":"10.5","n":1.50,"o":{"x":[1,2]},"t":true}','{"s":"Red","padding":"of the document"}'),(2,'{"a":2,"s":"blue","p":10,"n":3,"t":false}','{"s":"red","padding":"of the document"}'),(3,'[1.50,{"a":7},"padding of the document"]','a text that is broken'),(4,'"a text that is quoted"',null),(5,null,'["a list that ends with a comma",]'),(6,'5','1.'),(7,'true','null');
+select id,j->'$.a',j->>'$.a',j->>'$.s',j->'$.n',j->'$.o' from t order by id;
+id	j->'$.a'	j->>'$.a'	j->>'$.s'	j->'$.n'	j->'$.o'
+1	1e2	1e2	Red	1.50	{"x": [1, 2]}
+2	2	2	blue	3	NULL
+3	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL	NULL
+6	NULL	NULL	NULL	NULL	NULL
+7	NULL	NULL	NULL	NULL	NULL
+select id,j->'$[0]',j->>'$[0]' from t where id<5 order by id;
+id	j->'$[0]'	j->>'$[0]'
+1	{"a": 1e2, "s": "Red", "p": "10.5", "n": 1.50, "o": {"x": [1, 2]}, "t": true}	{"a": 1e2, "s": "Red", "p": "10.5", "n": 1.50, "o": {"x": [1, 2]}, "t": true}
+2	{"a": 2, "s": "blue", "p": 10, "n": 3, "t": false}	{"a": 2, "s": "blue", "p": 10, "n": 3, "t": false}
+3	1.50	1.50
+4	"a text that is quoted"	a text that is quoted
+select id,j->'$[*].a' from t where id<5 order by id;
+id	j->'$[*].a'
+1	NULL
+2	NULL
+3	[7]
+4	NULL
+select id,l->'$.s',l->>'$.s' from t order by id;
+id	l->'$.s'	l->>'$.s'
+1	"Red"	Red
+2	"red"	red
+3	NULL	NULL
+4	NULL	NULL
+5	NULL	NULL
+6	NULL	NULL
+7	NULL	NULL
+select id from t where j->>'$.s'='Red';
+id
+1
+select id from t where j->>'$.s'='red';
+id
+select id from t where l->>'$.s'='red';
+id
+2
+select id from t where j->'$.s'='Red';
+id
+1
+select id from t where j->'$.a'>5;
+id
+1
+select id from t where t.j->>'$.a'>5 and t.j->>'$.s' like 'R%';
+id
+1
+select 1+j->'$.a' from t order by id;
+1+j->'$.a'
+101
+3
+NULL
+NULL
+NULL
+NULL
+NULL
+select concat(j->>'$.s','x') from t order by id;
+concat(j->>'$.s','x')
+Redx
+bluex
+NULL
+NULL
+NULL
+NULL
+NULL
+select l->>'$.s' k,count(*) from t group by k order by k;
+k	count(*)
+NULL	5
+Red	1
+red	1
+select sum(j->>'$.n') from t;
+sum(j->>'$.n')
+4.5
+select id,json_type(j),json_type(l) from t order by id;
+id	json_type(j)	json_type(l)
+1	OBJECT	OBJECT
+2	OBJECT	OBJECT
+3	ARRAY	NULL
+4	STRING	NULL
+5	NULL	NULL
+6	INTEGER	DOUBLE
+7	BOOLEAN	NULL
+select json_type(json_extract(j,'$.a')) from t where id<3 order by id;
+json_type(json_extract(j,'$.a'))
+INTEGER
+INTEGER
+select id,json_valid(j),json_valid(l) from t order by id;
+id	json_valid(j)	json_valid(l)
+1	1	1
+2	1	1
+3	1	0
+4	1	NULL
+5	NULL	0
+6	1	1
+7	1	1
+select id from t where json_unquote(json_extract(l,'$.s'))='red';
+id
+2
+select json_unquote(json_extract(l,'$.s')) k,count(*) from t group by k order by k;
+k	count(*)
+NULL	5
+Red	1
+red	1
+select count(distinct json_unquote(l)) from t;
+count(distinct json_unquote(l))
+6
+select sum(case json_extract(j,'$.s') when 'Red' then 1 else 0 end) from t;
+sum(case json_extract(j,'$.s') when 'Red' then 1 else 0 end)
+0
+select sum(case json_extract(j,'$.s') when '"Red"' then 1 else 0 end) from t;
+sum(case json_extract(j,'$.s') when '"Red"' then 1 else 0 end)
+1
+select sum(case when json_extract(j,'$.s')='Red' then 1 else 0 end) from t;
+sum(case when json_extract(j,'$.s')='Red' then 1 else 0 end)
+1
+drop table t;

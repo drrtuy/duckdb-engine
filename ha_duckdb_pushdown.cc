@@ -1069,6 +1069,13 @@ static bool is_long_quotient(THD *thd, Item *dividend)
          38;
 }
 
+static bool is_json_extract(Item *item)
+{
+  item= item->real_item();
+  return item->type() == Item::FUNC_ITEM &&
+         !strcmp(static_cast<Item_func *>(item)->func_name(), "json_extract");
+}
+
 /* MariaDB says that ROUND(1000, 1) has four digits, too few for 1000.0 */
 static bool uses_short_round(const Item_func *function)
 {
@@ -1584,6 +1591,8 @@ static bool query_has_other_functions(THD *thd)
                type == MYSQL_TYPE_DATETIME || type == MYSQL_TYPE_TIMESTAMP ||
                is_plain_datetime_constant(time);
       });
+    else if (dynamic_cast<Item_func_case_simple *>(function))
+      found= is_json_extract(arguments[0]);
     else if (is_year_comparison(function) || compares_two_collations(function))
       found= true;
     /* Another character set has other bytes */

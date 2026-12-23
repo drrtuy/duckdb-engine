@@ -268,10 +268,10 @@ SELECT SUM(user_variable_side_effect()) FROM user_variable_rows WHERE id>@cut;
 SUM(user_variable_side_effect())
 1
 Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 SHOW WARNINGS;
 Level	Code	Message
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 SELECT @assigned;
 @assigned
 1

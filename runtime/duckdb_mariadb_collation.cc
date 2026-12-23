@@ -585,6 +585,8 @@ TextOrder PlanCollations::find(const Expression &expression,
                               "sha256", "to_base64", "bin", "oct", "conv"})
       if (name == duckdb::Identifier(other))
         return {m_collations.session, true};
+    if (name == duckdb::Identifier("json_unquote"))
+      return {&my_charset_utf8mb4_bin, true};
     break;
   }
   case duckdb::ExpressionClass::BOUND_AGGREGATE: {

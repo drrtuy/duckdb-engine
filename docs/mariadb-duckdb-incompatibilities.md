@@ -26,7 +26,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 
 | Function | Issue | Fix |
 |---|---|---|
-| `concat(...)` | DuckDB skips NULL arguments | Wraps the native function: any NULL argument yields NULL; type resolution and non-NULL behavior stay native. The override is global and independent of `sql_mode`: it applies to SELECT pushdown, direct UPDATE/DELETE and `run_in_duckdb()`, including list arguments (`concat([1,2], NULL)` is NULL; `list_concat` is unchanged). Under `sql_mode=ORACLE` MariaDB's `CONCAT` skips NULLs, so a pushed-down `CONCAT` returns NULL where MariaDB returns a value — a known wrong result. Binary/charset compatibility is not addressed. `concat_ws` and `||` are unchanged. |
+| `concat(...)` | DuckDB skips NULL arguments | Wraps the native function: any NULL argument yields NULL; type resolution and non-NULL behavior stay native. The override is global and independent of `sql_mode`: it applies to SELECT pushdown, direct UPDATE/DELETE and `run_in_duckdb()`, including list arguments (`concat([1,2], NULL)` is NULL; `list_concat` is unchanged). Under `sql_mode=ORACLE`, where `CONCAT` skips NULLs, SELECTs run in MariaDB. Binary/charset compatibility is not addressed. `concat_ws` and `||` are unchanged. |
 | `greatest(...)`, `least(...)` | DuckDB skips NULL arguments | Same wrapper as `concat`: any NULL argument yields NULL |
 | `std`, `stddev`, `variance` | DuckDB computes the sample value, MariaDB the population value | Replaced by `stddev_pop` and `var_pop`; the `_pop` and `_samp` functions are unchanged |
 | `ln`, `log`, `log2`, `log10`, `sqrt` | DuckDB fails outside the domain; `log(x)` is base 10 | NULL outside the domain; `log(x)` is the natural logarithm |
@@ -37,7 +37,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `ord(VARCHAR)` | DuckDB returns Unicode codepoint; MariaDB returns multibyte byte-value | Overridden for MariaDB semantics |
 | `hex()` | DuckDB builtin missing several type overloads | Full overload set (VARCHAR, BLOB, BIGINT, UBIGINT, HUGEINT, UHUGEINT, DOUBLE, FLOAT) |
 | `oct()` | Not in DuckDB | Full implementation with all numeric + string overloads |
-| `round()`, `floor()`, `ceil()` of a quotient or average, cast of DOUBLE to DECIMAL | DuckDB divides and averages integers and DECIMAL in DOUBLE, so `ROUND(2.01/2, 2)` is 1.00 | `duckdb_mariadb_round.cc` takes a DOUBLE for the short decimal number it is a few units in the last place away from, unless MariaDB rounds a FLOAT or DOUBLE there, whose halves go to the even number. Quotients still have 15 to 17 digits |
+| `round()`, `floor()`, `ceil()` of a DOUBLE, cast of DOUBLE to DECIMAL | A DOUBLE that is made of quotients is a few units in the last place off, so `ROUND(2.01/2, 2)` was 1.00 | `duckdb_mariadb_round.cc` takes such a DOUBLE for the short decimal number next to it, unless MariaDB rounds a FLOAT or DOUBLE there, whose halves go to the even number |
 | `sum()`, `avg()` of DOUBLE | Loses digits with many rows | The implementation of `fsum()` and `favg()` |
 | `+`, `-`, `*`, `abs()` of integers | In the type of the operands, so 100 + 100 of a TINYINT is an error | In BIGINT (`duckdb_mariadb_integer.cc`) |
 | `&`, `\|`, `~`, `<<`, `>>`, `bit_count()`, `bit_and()`, `bit_or()`, `bit_xor()` | In the type of the operands | In BIGINT UNSIGNED (`duckdb_mariadb_integer.cc`) |
@@ -45,7 +45,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `bin()` | Not in DuckDB | Full implementation with all numeric + string overloads |
 | `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations that ignore case if the collation does, and count characters; `instr()` and `position()` use them too |
 | `substring_index(str, delim, count)` | Not in DuckDB | Custom implementation |
-| `json_value(doc, path)` | Returns JSON, so a string has quotes | SQL macro that returns the text, and 1 or 0 for `true` and `false`. A number is printed anew: 1.50 becomes 1.5 |
+| `json_value()`, `json_extract()`, `json_exists()` | Print numbers and lists anew, and fail for a text that is no JSON | `duckdb_mariadb_json.cc` reads the document with MariaDB's parser. Paths that are not constant, several paths, wildcards, ranges and `last` are left to MariaDB, and so are comparisons of `JSON_EXTRACT()` with anything but a constant |
 | Condition as text, e.g. `CONCAT(a > 1)` | `true` or `false` | 1 or 0: the cast from BOOLEAN to VARCHAR is replaced |
 | `now()`, `current_date` and the like | The start of the transaction | The start of the statement; `SET timestamp` counts |
 | `date_format()`, `from_unixtime()`, `date_sub()` | Not in DuckDB | `duckdb_mariadb_date.cc` and SQL macros. A format that is not constant and other `lc_time_names` are left to MariaDB |
@@ -66,6 +66,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `regexp_instr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |
 | `regexp_replace(VARCHAR, VARCHAR, VARCHAR)` | DuckDB has it but with different overload set | Custom 3-arg implementation using RE2 |
 | `regexp_substr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |
+| `json_type()`, `json_valid()`, `->`, `->>` | Other names of types, other rules, numbers printed anew | `duckdb_mariadb_json.cc` for the functions; the operators become `JSON_EXTRACT()` and `JSON_UNQUOTE()`. Next to an operator that binds tighter in DuckDB, as in `1 + j->'$.a'`, the query runs in MariaDB. There are no warnings about broken documents |
 | `json_unquote(VARCHAR)` | Not in DuckDB | Custom implementation (strip quotes + unescape, including `\u`) |
 | `json_contains(VARCHAR, VARCHAR, VARCHAR)` | DuckDB only has 2-arg form | 3-arg placeholder (returns false — needs proper implementation) |
 | `week(x)`, `yearweek(x)`, `EXTRACT(WEEK FROM x)` | DuckDB returns ISO weeks | Mode from `default_week_format` for `week` and `EXTRACT`, mode 0 for `yearweek`. `run_in_duckdb()` does not see `default_week_format` and uses mode 0 |
@@ -82,8 +83,14 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | What | DuckDB default | In the engine |
 |---|---|---|
 | NULL in `ORDER BY`, window and aggregate order | Last | First with ASC, last with DESC (`default_null_order`). This also applies to `run_in_duckdb()`, `SUMMARIZE` and `list_sort`. The first N rows of each group (`row_number() ... <= N`) of a nullable column with ASC take up to three times longer than with NULLs last; NOT NULL columns keep the faster order (`duckdb_null_order.cc`) |
-| Division by zero | Infinity for `/`, an error or NULL for integers | NULL (`ieee_floating_point_ops` and `error_on_division_by_zero` are off). A strict `sql_mode` makes MariaDB fail an UPDATE that divides by zero; DuckDB stores NULL |
-| `a / b` and `AVG()` | Calculated in DOUBLE | A quotient or average of integers and DECIMALs in the select list, also inside `ROUND()`, `FLOOR()` or `CEIL()`, and in a derived table that MariaDB stores (with GROUP BY, DISTINCT, LIMIT or UNION) is a DECIMAL with exactly the digits of MariaDB. The columns of a derived table with a UNION have more digits than they show. Inside another calculation it is a DOUBLE that is cut after 9, 18, ... digits as in MariaDB, and right in the first 15 digits. `adapt_mariadb_statement()` (`runtime/mariadb_statement.cc`) and `duckdb_mariadb_round.cc` do this |
+| Division by zero | Infinity for `/`, an error or NULL for integers | NULL (`ieee_floating_point_ops` and `error_on_division_by_zero` are off). A strict `sql_mode` makes MariaDB fail an UPDATE that divides by zero; DuckDB stores NULL. `INSERT ... SELECT` into a table of another engine fails as in MariaDB, also for a date after 9999 (`runtime/mariadb_checks.cc`) |
+| `SELECT *` of a join with `USING` or `NATURAL` | The columns in the order of the tables | The common columns first, as in MariaDB (`runtime/mariadb_names.cc`). In a derived table, CTE or UNION where the order counts, the query runs in MariaDB |
+| `OVER (ORDER BY name)` | A column before a name of the select list | The name of the select list first. `PARTITION BY` takes the column first in both |
+| `WITH RECURSIVE` | Runs until it finds no more rows | `max_recursive_iterations` ends it with a warning. DuckDB counts the steps of a CTE with `UNION ALL` that reads itself once |
+| `USER()`, `CURRENT_USER`, `CURRENT_ROLE`, `VERSION()` | Those of DuckDB | Those of MariaDB |
+| `a / b` and `AVG()` | Calculated in DOUBLE | A quotient or average of integers and DECIMALs is a DECIMAL. A result, a group, a part of a UNION and an operand of a comparison are rounded to the digits that MariaDB shows, so `p/3*3 = p` is true. A part of a calculation keeps 18 digits, cut as in MariaDB, and up to 38 in all; it becomes a DOUBLE if that leaves fewer than 14 digits before the point. `adapt_mariadb_statement()` (`runtime/mariadb_statement.cc`), `duckdb_mariadb_round.cc` and `duckdb_mariadb_tz.cc` do this. Known differences: a product of several quotients is exact in the first 15 to 17 digits; with GROUP BY and in window functions MariaDB rounds a quotient before it adds it up, DuckDB after; `CASE p/3*3 WHEN p` is true |
+| Product of DECIMALs | Up to 18 digits if both factors have up to 18, an error for a larger number | As many as it can need, up to 38. If the statistics of the tables say that 18 are enough, the product stays a 64-bit number, which is faster (`duckdb_plan_bounds.cc`) |
+| Common type of two DECIMALs, as in `CASE` or `UNION` | Takes digits after the point off if both do not fit into 38 | Keeps them; a number that does not fit is an error |
 | `GROUP BY ... WITH ROLLUP` without ORDER BY | Any order | Sorted, with the totals after their groups |
 | `CAST()` of a number that does not fit | An error | The largest or smallest number that fits; an UNSIGNED number becomes a SIGNED one of the same bits. There is no warning |
 | UNSIGNED numbers | A difference can be negative | Error 1690, unless `sql_mode` has `NO_UNSIGNED_SUBTRACTION`. Not in a condition, where the difference is negative: DuckDB may calculate it for rows that another condition excludes |
@@ -154,6 +161,26 @@ says why, if
 - it reads a DECIMAL column with more than 38 digits and a scale above 18, or puts a VARBINARY or BLOB column
   into `CONCAT()`;
 - it calculates with INET4, INET6 or BIT columns, which DuckDB has as text or BLOB;
+- it reads a table of another engine that has a date such as `0000-00-00` or `2024-01-00`
+  among the rows and columns that the query needs. A query reads the DATE, DATETIME and
+  TIMESTAMP columns of such tables once before it starts to look for one;
+- it has `ROUND()` or `TRUNCATE()` of a constant with more digits than the constant,
+  such as `ROUND(1000, 1)`, inside another function, or `ROUND(integer, -1)`;
+- it takes `TO_DAYS()` or `YEARWEEK()` of a text column, `UNHEX()`, `FROM_BASE64()`,
+  `ACOS()` or `ASIN()` of a column, `FORMAT()` of text, `BIN()` or `OCT()` of anything
+  but an integer, `STRCMP()` or `JSON_QUOTE()` of a number, `UNIX_TIMESTAMP()` or
+  `TIME_TO_SEC()` with a fraction of a second, or `AVG()` of `YEARWEEK()`, `HOUR()`,
+  `BIT_COUNT()` or `ORD()`;
+- it compares a UUID column with text that is no UUID, or a number with `b'1'` or `x'01'`;
+- it compares two constants inside a function that are equal only by the collation, as in
+  `NULLIF('A ', 'a')`;
+- `sql_mode` has `PAD_CHAR_TO_FULL_LENGTH`, and it shows a CHAR column or calculates with one;
+- it calls a stored function or UDF, or `sql_mode` has `ORACLE` or `EMPTY_STRING_IS_NULL`;
+- it takes a DATE, DATETIME or TIME as a condition, or a TIME as a date;
+- it has a recursive CTE with `UNION DISTINCT`, or one that reads itself twice, in a
+  subquery or on the outer side of a join;
+- it is an `INSERT ... SELECT` with a strict `sql_mode` that divides by a column, or adds
+  an INTERVAL to one, in another place than the select list, or with a LIMIT;
 - it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
 
 This is slower on large tables.

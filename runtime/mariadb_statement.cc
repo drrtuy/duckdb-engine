@@ -19,11 +19,14 @@
 
 #include "mariadb_statement.h"
 #include "mariadb_checks.h"
+#include "duckdb_mariadb_json.h"
 #include "duckdb_mariadb_round.h"
 
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
@@ -72,11 +75,19 @@ public:
         node, [&](ParsedPtr &expression) { adapt(expression); },
         [&](duckdb::TableRef &table) {
           if (table.type == duckdb::TableReferenceType::SUBQUERY)
-            adapt_table(*table.Cast<duckdb::SubqueryRef>().subquery->node);
+          {
+            auto &derived= *table.Cast<duckdb::SubqueryRef>().subquery->node;
+            check_json_columns(derived, false);
+            adapt_table(derived);
+          }
         });
     for (auto &cte : node.cte_map.map)
       if (cte.second->query_node)
+      {
+        check_json_columns(*cte.second->query_node, false);
         adapt_table(*cte.second->query_node);
+      }
+    check_json_columns(node, true);
     adapt_groups(node);
     adapt_limits(node);
   }
@@ -232,6 +243,13 @@ private:
       ParsedExpressionIterator::EnumerateQueryNodeModifiers(
           select, [&](ParsedPtr &key) { replace(key, *old, *exact); });
     }
+  }
+
+  static bool is_operator(const ParsedExpression &expression,
+                          std::initializer_list<duckdb::ExpressionType> types)
+  {
+    return std::find(types.begin(), types.end(),
+                     expression.GetExpressionType()) != types.end();
   }
 
   static bool is_function(const ParsedExpression &expression,
@@ -460,6 +478,335 @@ private:
                                                  std::move(arguments));
   }
 
+  /*
+    JSON_EXTRACT(doc, '$.a') = 'x' finds "x", too. In other comparisons what it
+    means depends on the type of the other operand.
+  */
+  void compare_json(ParsedExpression &expression)
+  {
+    bool numbers= true, texts= true;
+    std::vector<ParsedPtr *> json;
+    ParsedExpressionIterator::EnumerateChildren(
+        expression, [&](ParsedPtr &child) {
+          if (is_function(*child, {MARIADB_JSON_EXTRACT}))
+          {
+            json.push_back(&child);
+            return;
+          }
+          const bool constant=
+              child->GetExpressionClass() == ExpressionClass::CONSTANT;
+          const std::string value= constant ? child->ToString() : "";
+          const bool text= constant && value[0] == '\'';
+          /* A longer integer is not exact as a DOUBLE */
+          numbers&= constant && !text && value.size() <= 15;
+          texts&= text;
+        });
+    if (json.empty() || takes_json_as_text(expression))
+      return;
+    if (expression.GetExpressionClass() == ExpressionClass::COMPARISON &&
+        json.size() == 1 && numbers != texts)
+      (*json[0])->Cast<FunctionExpression>().SetFunctionName(
+          texts ? MARIADB_JSON_TEXT : MARIADB_JSON_NUMBER);
+    else
+      m_refusal= "JSON_EXTRACT() as an operand";
+  }
+
+  static bool takes_json_as_text(const ParsedExpression &expression)
+  {
+    return is_function(expression,
+                       {"json_unquote", "concat", "concat_ws", "length",
+                        "octet_length", "char_length", "character_length",
+                        "lower", "upper", "lcase", "ucase", "left", "right",
+                        "substr", "substring", "replace", "trim", "ifnull",
+                        "coalesce", "min", "max", "count", MARIADB_LOWER,
+                        MARIADB_UPPER, MARIADB_JSON_VALUE, MARIADB_JSON_EXTRACT,
+                        MARIADB_JSON_EXISTS}) ||
+           is_operator(expression,
+                       {duckdb::ExpressionType::OPERATOR_IS_NULL,
+                        duckdb::ExpressionType::OPERATOR_IS_NOT_NULL,
+                        duckdb::ExpressionType::OPERATOR_COALESCE});
+  }
+
+  /* CASE JSON_EXTRACT() WHEN ... compares with a type of its own */
+  void check_json_case(const ParsedExpression &expression)
+  {
+    if (expression.GetExpressionClass() != ExpressionClass::CASE)
+      return;
+    const auto &checks= expression.Cast<duckdb::CaseExpression>().CaseChecks();
+    size_t comparisons= 0;
+    for (const auto &check : checks)
+      ParsedExpressionIterator::EnumerateChildren(
+          *check.when_expr, [&](const ParsedExpression &child) {
+            comparisons+=
+                is_function(child, {MARIADB_JSON_TEXT, MARIADB_JSON_NUMBER});
+          });
+    if (comparisons > 1)
+      m_refusal= "CASE with JSON_EXTRACT()";
+  }
+
+  /* WHERE takes true and "1" as true. A column hides that it is JSON. */
+  void check_json_columns(duckdb::QueryNode &node, bool is_result)
+  {
+    if (node.type != duckdb::QueryNodeType::SELECT_NODE)
+      return;
+    const auto &select= node.Cast<duckdb::SelectNode>();
+    auto is_json= [](const ParsedPtr &expression) {
+      return expression && is_function(*expression, {MARIADB_JSON_EXTRACT});
+    };
+    if (is_json(select.where_clause) || is_json(select.having) ||
+        (!is_result && std::any_of(select.select_list.begin(),
+                                   select.select_list.end(), is_json)))
+      m_refusal= "JSON_EXTRACT() as an operand";
+  }
+
+  /*
+    DuckDB copies the first argument of NULLIF(), so a chain of them would double
+    it each time: one CASE compares it with all the others
+  */
+  static void flatten_nullif(ParsedPtr &expression)
+  {
+    std::vector<ParsedPtr> others;
+    ParsedPtr *value= &expression;
+    while (is_function(**value, {"nullif"}))
+    {
+      auto &arguments=
+          (*value)->Cast<FunctionExpression>().GetArgumentsMutable();
+      if (arguments.size() != 2)
+        return;
+      others.push_back(arguments[1].GetExpression().Copy());
+      value= &arguments[0].GetExpressionMutable();
+    }
+    if (others.size() < 2)
+      return;
+    auto choice= duckdb::make_uniq<duckdb::CaseExpression>();
+    for (auto other= others.rbegin(); other != others.rend(); other++)
+    {
+      duckdb::CaseCheck check;
+      check.when_expr= duckdb::make_uniq<duckdb::ComparisonExpression>(
+          duckdb::ExpressionType::COMPARE_EQUAL, (*value)->Copy(),
+          std::move(*other));
+      check.then_expr= duckdb::ConstantExpression::Null();
+      choice->CaseChecksMutable().push_back(std::move(check));
+    }
+    choice->ElseMutable()= (*value)->Copy();
+    choice->SetAlias(expression->GetAlias());
+    choice->SetQueryLocation(expression->GetQueryLocation());
+    expression= std::move(choice);
+  }
+
+  /* GREATEST(a, b): the first one if they are equal, NULL if one is NULL */
+  static void compare_texts(ParsedPtr &expression)
+  {
+    const auto &arguments=
+        expression->Cast<FunctionExpression>().GetArguments();
+    if (arguments.size() != 2)
+      return;
+    const auto &first= arguments[0].GetExpression(),
+               &second= arguments[1].GetExpression();
+    auto choice= duckdb::make_uniq<duckdb::CaseExpression>();
+    auto add= [&](ParsedPtr when, ParsedPtr then) {
+      duckdb::CaseCheck check;
+      check.when_expr= std::move(when);
+      check.then_expr= std::move(then);
+      choice->CaseChecksMutable().push_back(std::move(check));
+    };
+    for (const auto *value : {&first, &second})
+      add(duckdb::make_uniq<duckdb::OperatorExpression>(
+              duckdb::ExpressionType::OPERATOR_IS_NULL, value->Copy()),
+          duckdb::ConstantExpression::Null());
+    add(duckdb::make_uniq<duckdb::ComparisonExpression>(
+            is_function(*expression, {"greatest"})
+                ? duckdb::ExpressionType::COMPARE_LESSTHAN
+                : duckdb::ExpressionType::COMPARE_GREATERTHAN,
+            first.Copy(), second.Copy()),
+        second.Copy());
+    choice->ElseMutable()= first.Copy();
+    choice->SetAlias(expression->GetAlias());
+    choice->SetQueryLocation(expression->GetQueryLocation());
+    expression= std::move(choice);
+  }
+
+  static bool may_escape(const ParsedExpression &pattern)
+  {
+    bool found= pattern.GetExpressionClass() == ExpressionClass::CONSTANT &&
+                pattern.ToString().find('\\') != std::string::npos;
+    ParsedExpressionIterator::EnumerateChildren(
+        pattern, [&](const ParsedExpression &child) {
+          found= found || may_escape(child);
+        });
+    return found;
+  }
+
+  /* LIKE '10\%': the backslash is an escape character in every sql_mode */
+  void escape_pattern(ParsedPtr &expression)
+  {
+    auto &arguments=
+        expression->Cast<FunctionExpression>().GetArgumentsMutable();
+    if (arguments.size() != 2 || !may_escape(arguments[1].GetExpression()))
+      return;
+    /* DuckDB has an error for a pattern that ends with an escape character */
+    const std::string text= arguments[1].GetExpression().ToString();
+    const size_t end= text.size() < 2 ? 0 : text.size() - 1;
+    size_t backslashes= 0;
+    while (backslashes < end && text[end - 1 - backslashes] == '\\')
+      backslashes++;
+    if (arguments[1].GetExpression().GetExpressionClass() !=
+            ExpressionClass::CONSTANT ||
+        backslashes % 2)
+      m_refusal= "a pattern that may end with a backslash";
+    duckdb::vector<ParsedPtr> children;
+    for (auto &argument : arguments)
+      children.push_back(std::move(argument.GetExpressionMutable()));
+    children.push_back(duckdb::ConstantExpression::String("\\"));
+    auto like= duckdb::make_uniq<FunctionExpression>(
+        Identifier(is_function(*expression, {"~~"}) ? "like_escape"
+                                                    : "not_like_escape"),
+        std::move(children));
+    like->SetAlias(expression->GetAlias());
+    like->SetQueryLocation(expression->GetQueryLocation());
+    expression= std::move(like);
+  }
+
+  /*
+    MariaDB's \d, \w, \s and [:digit:] take the digits, letters and spaces of all
+    alphabets, those of DuckDB only ASCII. What is not known here stays, and
+    MariaDB runs the query then.
+  */
+  static std::string translate_pattern(const std::string &pattern)
+  {
+    static const char DIGITS[]= "\\p{Nd}", LETTERS[]= "\\p{L}",
+                      WORD[]= "\\p{L}\\p{N}\\p{Mn}\\p{Pc}",
+                      SPACES[]= "\\t-\\r \\x{85}\\p{Z}";
+    static const std::pair<const char *, const char *> CLASSES[]= {
+        {"[:digit:]", DIGITS},
+        {"[:alpha:]", LETTERS},
+        {"[:alnum:]", "\\p{L}\\p{N}"},
+        {"[:space:]", SPACES}};
+    std::string changed;
+    bool in_class= false;
+    for (size_t i= 0; i < pattern.size(); i++)
+    {
+      if (pattern[i] == '\\' && i + 1 < pattern.size())
+      {
+        const char letter= pattern[++i];
+        const char *members= tolower(letter) == 'd'   ? DIGITS
+                             : tolower(letter) == 'w' ? WORD
+                             : tolower(letter) == 's' ? SPACES
+                                                      : nullptr;
+        const bool negated= isupper((unsigned char) letter);
+        if (!members || (in_class && negated))
+          changed+= pattern.substr(i - 1, 2);
+        else if (in_class)
+          changed+= members;
+        else
+          changed+= std::string(negated ? "[^" : "[") + members + "]";
+        continue;
+      }
+      if (!in_class)
+      {
+        changed+= pattern[i];
+        if ((in_class= pattern[i] == '['))
+        {
+          if (i + 1 < pattern.size() && pattern[i + 1] == '^')
+            changed+= pattern[++i];
+          if (i + 1 < pattern.size() && pattern[i + 1] == ']')
+          {
+            changed+= "\\]";
+            i++;
+          }
+        }
+        continue;
+      }
+      bool known= false;
+      for (const auto &[name, members] : CLASSES)
+        if (!pattern.compare(i, strlen(name), name))
+        {
+          changed+= members;
+          i+= strlen(name) - 1;
+          known= true;
+          break;
+        }
+      if (known)
+        continue;
+      if (!pattern.compare(i, 2, "[:"))
+        return pattern;
+      in_class= pattern[i] != ']';
+      changed+= pattern[i];
+    }
+    return changed;
+  }
+
+  static void adapt_regexp(ParsedExpression &expression)
+  {
+    auto &arguments=
+        expression.Cast<FunctionExpression>().GetArgumentsMutable();
+    if (arguments.size() < 2 || arguments[1].GetExpression().GetExpressionClass() !=
+                                    ExpressionClass::CONSTANT)
+      return;
+    const std::string text= arguments[1].GetExpression().ToString();
+    if (text.size() < 2 || text.front() != '\'' || text.back() != '\'')
+      return;
+    const std::string pattern= duckdb::StringUtil::Replace(
+        text.substr(1, text.size() - 2), "''", "'");
+    const std::string changed= translate_pattern(pattern);
+    if (changed != pattern)
+      arguments[1].GetExpressionMutable()=
+          duckdb::ConstantExpression::String(changed);
+  }
+
+  /* Each comparison takes the type of its own constant, see compare_json() */
+  static void split_json_list(ParsedPtr &expression)
+  {
+    static const size_t LONGEST= 50;
+    using duckdb::ExpressionType;
+    const auto type= expression->GetExpressionType();
+    if (expression->GetExpressionClass() != ExpressionClass::OPERATOR ||
+        (type != ExpressionType::COMPARE_IN &&
+         type != ExpressionType::COMPARE_NOT_IN))
+      return;
+    const auto &children=
+        expression->Cast<duckdb::OperatorExpression>().GetChildren();
+    if (!is_function(*children[0], {"json_extract"}) ||
+        children.size() > LONGEST)
+      return;
+    const bool negated= type == ExpressionType::COMPARE_NOT_IN;
+    duckdb::vector<ParsedPtr> parts;
+    for (size_t i= 1; i < children.size(); i++)
+      if (children[i]->GetExpressionClass() != ExpressionClass::CONSTANT ||
+          children[i]->ToString()[0] == '\'')
+        return;
+    for (size_t i= 1; i < children.size(); i++)
+      parts.push_back(compare_parts(negated ? ExpressionType::COMPARE_NOTEQUAL
+                                            : ExpressionType::COMPARE_EQUAL,
+                                    *children[0], *children[i]));
+    auto result= join_parts(negated ? ExpressionType::CONJUNCTION_AND
+                                    : ExpressionType::CONJUNCTION_OR,
+                            std::move(parts));
+    result->SetAlias(expression->GetAlias());
+    result->SetQueryLocation(expression->GetQueryLocation());
+    expression= std::move(result);
+  }
+
+  /* CAST(text AS BINARY): DuckDB takes only ASCII there, and \x41 as one byte */
+  static void use_bytes(ParsedPtr &expression)
+  {
+    if (expression->GetExpressionClass() != ExpressionClass::CAST)
+      return;
+    const auto type=
+        expression->Cast<duckdb::CastExpression>().TargetType().ToString();
+    if (!duckdb::StringUtil::CIEquals(type, "BLOB") &&
+        !duckdb::StringUtil::CIEquals(type, "BINARY"))
+      return;
+    duckdb::vector<ParsedPtr> children;
+    children.push_back(
+        expression->Cast<duckdb::CastExpression>().Child().Copy());
+    auto bytes= duckdb::make_uniq<FunctionExpression>(
+        Identifier(MARIADB_BYTES), std::move(children));
+    bytes->SetAlias(expression->GetAlias());
+    bytes->SetQueryLocation(expression->GetQueryLocation());
+    expression= std::move(bytes);
+  }
+
   void adapt(ParsedPtr &expression)
   {
     split_json_list(expression);
@@ -475,9 +822,13 @@ private:
         *expression, [&](ParsedPtr &child) { adapt(child); });
     use_bytes(expression);
     if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY)
-      adapt(*expression->Cast<duckdb::SubqueryExpression>()
-                 .SubqueryMutable()
-                 ->node);
+    {
+      auto &node= *expression->Cast<duckdb::SubqueryExpression>()
+                       .SubqueryMutable()
+                       ->node;
+      adapt(node);
+      check_json_columns(node, false);
+    }
     if (expression->GetExpressionClass() == ExpressionClass::WINDOW)
     {
       auto &window= expression->Cast<duckdb::WindowExpression>();
@@ -511,6 +862,15 @@ private:
       replacement= null_safe_equal(*expression);
     else if (m_pipes_as_concat && is_function(*expression, {"||"}))
       replacement= concatenation(*expression);
+    else if (is_function(*expression, {"json_value"}))
+      expression->Cast<FunctionExpression>().SetFunctionName(
+          MARIADB_JSON_VALUE);
+    else if (is_function(*expression, {"json_extract"}))
+      expression->Cast<FunctionExpression>().SetFunctionName(
+          MARIADB_JSON_EXTRACT);
+    else if (is_function(*expression, {"json_exists"}))
+      expression->Cast<FunctionExpression>().SetFunctionName(
+          MARIADB_JSON_EXISTS);
     else if (is_function(*expression, {"truncate"}) &&
              !has_quotient(*expression))
       expression->Cast<FunctionExpression>().SetFunctionName(MARIADB_TRUNCATE);
@@ -548,7 +908,15 @@ private:
     else if (is_function(*expression, {"round"}))
       keep_zeros(*expression);
     if (!replacement)
+    {
+      compare_json(*expression);
+      check_json_case(*expression);
+      if (expression->GetExpressionClass() == ExpressionClass::WINDOW &&
+          expression->Cast<duckdb::WindowExpression>().FunctionName() ==
+              Identifier("median"))
+        m_refusal= "MEDIAN() has more digits than its argument";
       return;
+    }
     replacement->SetAlias(expression->GetAlias());
     replacement->SetQueryLocation(expression->GetQueryLocation());
     expression= std::move(replacement);

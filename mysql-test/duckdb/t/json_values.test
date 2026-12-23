@@ -1,0 +1,70 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # JSON functions with the answers of MariaDB
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  set names utf8mb4;
+  eval create table t(id int primary key,j json,v varchar(500),l longtext collate utf8mb4_uca1400_ai_ci,p varchar(20)) engine=$e;
+  insert into t(id,j,p) values(1,'{"a":1.50,"b":[1, 2,3],"c":{"d":"x y","e":null},"f":true,"g":"Hi \\"q\\" \\u00e9 \\/ \\n z","h":1e3,"i":"","k":"10"}','$.a'),(2,'{ "a" : "txt" , "b" : { "x" : 1 , "y":[ ] } , "a" : 2 , "f":false,"g":null,"k":10.0}','$.b'),(3,'[1,{"a":5},"s",[7,8]]','$[0]'),(4,'"str"','$'),(5,'12.0','$'),(6,'null','$.a'),(7,null,'$.a'),(8,'{"A":1,"a b":2,"é":"ü","n":-0.0,"m":12345678901234567890,"o":0.1e-5}','$.A'),(9,'{}','$.a'),(10,'{"a":{"b":{"c":[{"d":1},{"d":2}]}}}','$.a.b');
+  update t set v=j,l=j;
+  insert into t(id,v,l,p) values(20,'not json','{"a":','$.a'),(21,'','{"a":1} x','$.a'),(22,'{a:1}','{"a":"é"}','$.a');
+  select id,json_extract(j,'$.a'),json_extract(j,'$.b'),json_extract(j,'$.c') from t order by id;
+  select id,json_extract(j,'$.g'),json_extract(j,'$.k'),json_extract(j,'$.h'),json_extract(j,'$.f') from t order by id;
+  select id,json_extract(j,'$'),json_extract(j,'$[0]'),json_extract(j,'$[1]') from t order by id;
+  select id,json_extract(j,'$[1].a'),json_extract(j,'$[last]'),json_extract(j,'$[-1]') from t order by id;
+  select id,json_extract(j,'$.*'),json_extract(j,'$**.d'),json_extract(j,'$[*]') from t order by id;
+  select id,json_extract(j,'$.a','$.b') from t order by id;
+  select id,json_extract(j,p),json_value(j,p) from t order by id;
+  select id,json_extract(j,'$."a b"'),json_extract(j,'$.é'),json_extract(j,'$.n'),json_extract(j,'$.m'),json_extract(j,'$.o') from t order by id;
+  select id,json_value(j,'$.a'),json_value(j,'$.b'),json_value(j,'$.c.d'),json_value(j,'$.f'),json_value(j,'$.g'),json_value(j,'$.h'),json_value(j,'$.i') from t order by id;
+  select id,json_value(j,'$'),json_value(j,'$[0]'),json_value(j,'$[3][1]'),json_value(j,'$.n'),json_value(j,'$.m'),json_value(j,'$.o') from t order by id;
+  select id,json_unquote(json_extract(j,'$.a')),json_unquote(json_extract(j,'$.g')),json_unquote(json_extract(j,'$.c.d')),json_unquote(j) from t order by id;
+  select id,json_extract(v,'$.a'),json_value(v,'$.a'),json_extract(l,'$.a'),json_value(l,'$.a'),json_unquote(json_extract(l,'$.a')) from t order by id;
+  select id from t where json_extract(j,'$.a')=1.5 order by id;
+  select id from t where json_extract(j,'$.a')='1.50' order by id;
+  select id from t where json_value(j,'$.a')=1.5 order by id;
+  select id from t where json_value(j,'$.k')=10 order by id;
+  select id from t where json_value(j,'$.k')='10' order by id;
+  select id from t where json_extract(j,'$.k')='10' order by id;
+  select id from t where json_extract(j,'$.k')=10 order by id;
+  select id from t where json_extract(j,'$.c.d')='x y' order by id;
+  select id from t where json_value(j,'$.c.d')='X Y' order by id;
+  select id from t where json_value(l,'$.c.d')='X Y' order by id;
+  select id from t where json_unquote(json_extract(j,'$.c.d'))='x y' order by id;
+  select id from t where json_value(j,'$.a') is null order by id;
+  select id from t where json_extract(j,'$.a') is not null order by id;
+  select sum(json_value(j,'$.k')),sum(json_extract(j,'$.a')),max(json_value(j,'$.a')) from t;
+  select json_value(j,'$.f') x,count(*) from t group by x order by x;
+  select json_extract(j,'$.f') x,count(*) from t group by x order by x;
+  select id,cast(json_value(j,'$.a') as decimal(10,2)),json_value(j,'$.k')+1,json_extract(j,'$.k')*2 from t order by id;
+  select id,json_valid(j),json_valid(v),json_valid(l) from t order by id;
+  select id,json_type(j),json_type(json_extract(j,'$.a')),json_length(j),json_depth(j) from t order by id;
+  select id,json_exists(j,'$.a'),json_exists(j,'$.b.x'),json_exists(j,'$[0]') from t order by id;
+  select id,json_contains(j,'1','$.a'),json_contains(j,'5') from t order by id;
+  select id,json_query(j,'$.b'),json_query(j,'$.a') from t order by id;
+  select id,json_keys(j),json_quote(p),json_compact(j),json_loose(j) from t order by id;
+  select id,json_search(j,'one','x y'),json_contains_path(j,'one','$.a') from t order by id;
+  select json_object('a',id,'b',p),json_array(id,p) from t order by id;
+  select id,json_set(j,'$.a',5),json_remove(j,'$.a'),json_insert(j,'$.zz',1) from t order by id;
+  select id,concat(json_extract(j,'$.a'),'x'),length(json_extract(j,'$.b')),upper(json_value(j,'$.c.d')) from t order by id;
+  select id,j,length(j),j='null' from t order by id;
+  select id from t where j like '%"d":"x%' order by id;
+  select id,json_value(j,'$.a') a from t order by a,id;
+  select id,json_value(j,concat('$.','a')) from t order by id;
+  select id,ifnull(json_value(j,'$.a'),0),coalesce(json_extract(j,'$.a'),'-') from t order by id;
+  select id,json_extract(j,'$.b')=json_extract(j,'$.b') from t order by id;
+  select x.id from t x join t y on json_value(x.j,'$.k')=json_value(y.j,'$.k') order by 1;
+  select id,json_detailed(j) from t where id<3 order by id;
+  drop table t;
+  --enable_warnings
+  dec $n;
+}
+--source ../include/restore_test_db.inc

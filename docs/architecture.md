@@ -382,6 +382,13 @@ outside a derived table or CTE do not reach the tables inside, so such a query
 reads the whole table. `FiberScanState::init()` copies the settings that change
 how the text is read, such as `sql_mode`, from the session.
 
+**Dates without a day or month.** DuckDB has no `0000-00-00` or `2024-01-00`.
+Before a query that reads DATE or DATETIME columns of such a table starts,
+`external_tables_have_incomplete_dates()` (`runtime/cross_engine_scan.cc`) looks
+for one with the same WHERE; if there is one, MariaDB runs the query. The search
+reads the table once more, without converting rows. A date that another session
+adds after it is an error.
+
 The server does not know that the background THD works for the session. The
 session already holds its own locks on the table and keeps it open, so
 `run_synthetic_select()` (`runtime/fiber_scan.cc`) opens it, and the children of a
