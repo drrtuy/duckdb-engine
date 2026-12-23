@@ -180,6 +180,8 @@ duckdb::Connection &DuckdbThdContext::parse_connection()
   return *m_parse_con;
 }
 
+void DuckdbThdContext::config_rounding(THD *thd)
+{
 void DuckdbThdContext::add_background_reader(THD *thd, THD *reader)
 {
   std::lock_guard<std::mutex> guard(m_interrupt_mutex);

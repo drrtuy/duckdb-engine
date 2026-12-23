@@ -1,0 +1,35 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Window functions sort and divide the rows by the digits of a quotient
+--echo # that MariaDB shows
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, p decimal(12,2), q int) engine=$e;
+  insert into t values(1,100000,1),(2,100001,2),(3,3,3),(4,3.01,3),(5,20000,5),(6,20001,5),(7,0,1);
+  --disable_warnings
+  select id,rank() over(order by 1/p) r from t order by id;
+  select id,count(*) over(partition by 1/p) r from t order by id;
+  select id,sum(id) over(partition by 1/p order by q/3 desc) r from t order by id;
+  select id,row_number() over(partition by round(1/p,5) order by id) r from t order by id;
+  select id,rank() over(order by 1/p*100000) r from t order by id;
+  select id,1/p k,rank() over(order by k) r from t order by id;
+  select id,rank() over(order by ifnull(1/p,0)) r from t order by id;
+  select id,lag(id) over(order by 1/p,id) r,first_value(id) over(partition by 1/p order by id) f from t order by id;
+  select id,sum(q) over(order by 1/p) r from t order by id;
+  select id,avg(q) over(order by 1/p) r from t order by id;
+  select q,rank() over(order by avg(p)/1000000) r from t group by q order by r,q;
+  select id,sum(1) over(partition by sum(q)/sum(p)) r from t where id<7 group by id order by r,1;
+  select q,rank() over(order by 1/p) r from t group by p,q order by r,q;
+  select q,rank() over(order by 1/p) r,sum(id) from t group by p,q order by r,q;
+  select q,rank() over(order by avg(p)/1000000) r,1/q from t group by q order by r,q;
+  --enable_warnings
+  drop table t;
+  dec $n;
+}

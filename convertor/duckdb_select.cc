@@ -23,6 +23,7 @@
 #include <cctype>
 
 #include <my_global.h>
+#include <cmath>
 #include "my_time.h"
 #include "sql_class.h"
 #include "sql_time.h"
@@ -202,8 +203,12 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       break;
     }
     case MYSQL_TYPE_DOUBLE: {
-      double v= value.GetValue<double>();
-      field->store(v);
+      /* store() would cut a long number off, and round it before it prints it */
+      const double v= value.GetValue<double>();
+      if (std::isfinite(v))
+        float8store(field->ptr, v);
+      else
+        field->store(v);
       break;
     }
     case MYSQL_TYPE_DATE:

@@ -1,3 +1,250 @@
+/*
+  Copyright (c) 2026, MariaDB Foundation.
+  Copyright (c) 2026, Roman Nozdrin <drrtuy@gmail.com>
+  Copyright (c) 2026, Leonid Fedorov <leontodys@gmail.com>
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; version 2 of the License.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, write to the Free Software
+  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335 USA
+*/
+
+#include "mariadb_statement.h"
+#include "mariadb_checks.h"
+#include "duckdb_mariadb_round.h"
+
+#include "duckdb/parser/expression/case_expression.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace myduck
+{
+
+using duckdb::ExpressionClass;
+using duckdb::FunctionExpression;
+using duckdb::Identifier;
+using duckdb::ParsedExpression;
+using duckdb::ParsedExpressionIterator;
+using ParsedPtr= duckdb::unique_ptr<ParsedExpression>;
+
+namespace
+{
+
+class StatementAdapter
+{
+public:
+  StatementAdapter(unsigned div_precision_increment, bool merges_derived,
+                   bool pipes_as_concat, bool has_text_extremes)
+      : m_increment(div_precision_increment), m_merges_derived(merges_derived),
+        m_pipes_as_concat(pipes_as_concat),
+        m_has_text_extremes(has_text_extremes)
+  {
+  }
+
+  /* Why MariaDB has to run the statement, or an empty text */
+  const std::string &refusal() const { return m_refusal; }
+
+  void adapt(duckdb::QueryNode &node)
+  {
+    ParsedExpressionIterator::EnumerateQueryNodeChildren(
+        node, [&](ParsedPtr &expression) { adapt(expression); },
+        [&](duckdb::TableRef &table) {
+          if (table.type == duckdb::TableReferenceType::SUBQUERY)
+            adapt_table(*table.Cast<duckdb::SubqueryRef>().subquery->node);
+        });
+    for (auto &cte : node.cte_map.map)
+      if (cte.second->query_node)
+        adapt_table(*cte.second->query_node);
+    adapt_groups(node);
+    adapt_limits(node);
+  }
+
+  /*
+    A result: its numbers have the digits that they show. Those of a UNION
+    depend on all its parts.
+  */
+  void adapt_result(duckdb::QueryNode &node, bool in_union= false)
+  {
+    if (node.type == duckdb::QueryNodeType::SET_OPERATION_NODE)
+    {
+      for (auto &child : node.Cast<duckdb::SetOperationNode>().children)
+        adapt_result(*child, true);
+      return;
+    }
+    if (node.type != duckdb::QueryNodeType::SELECT_NODE)
+      return;
+    auto &select= node.Cast<duckdb::SelectNode>();
+    for (auto &expression : select.select_list)
+    {
+      const auto &groups= select.groups.group_expressions;
+      if (std::any_of(groups.begin(), groups.end(), [&](const ParsedPtr &group) {
+            return group->Equals(*expression);
+          }))
+        continue;
+      auto exact= expression->Copy();
+      if (!make_exact(exact, in_union))
+        continue;
+      ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+          select, [&](ParsedPtr &key) {
+            if (key->Equals(*expression))
+              key= exact->Copy();
+          });
+      if (!exact->HasAlias())
+        exact->SetAlias(expression->GetName());
+      expression= std::move(exact);
+    }
+  }
+
+  void sort_rollup(duckdb::QueryNode &node)
+  {
+    if (node.type == duckdb::QueryNodeType::SELECT_NODE)
+      sort_rollup(node.Cast<duckdb::SelectNode>());
+  }
+
+private:
+  /* MariaDB stores a derived table like this, and merges the others */
+  bool is_stored(const duckdb::QueryNode &node) const
+  {
+    if (node.type != duckdb::QueryNodeType::SELECT_NODE || !m_merges_derived)
+      return true;
+    /* ORDER BY without LIMIT has no meaning there */
+    for (const auto &modifier : node.modifiers)
+      if (modifier->type != duckdb::ResultModifierType::ORDER_MODIFIER)
+        return true;
+    const auto &select= node.Cast<duckdb::SelectNode>();
+    return !select.groups.group_expressions.empty() || select.having ||
+           !select.from_table ||
+           select.from_table->type == duckdb::TableReferenceType::EMPTY_FROM ||
+           std::any_of(select.select_list.begin(), select.select_list.end(),
+                       [](const ParsedPtr &expression) {
+                         return is_aggregate(*expression);
+                       });
+  }
+
+  /* Or another function that keeps MariaDB from merging */
+  static bool is_aggregate(const ParsedExpression &expression)
+  {
+    if (expression.GetExpressionClass() == ExpressionClass::WINDOW ||
+        is_function(expression, {"rand", "random", "uuid"}) ||
+        is_function(expression, {"sum", "count", "count_star", "min", "max",
+                                 "group_concat", "string_agg",
+                                 MARIADB_CONCAT_DISTINCT, "stddev",
+                                 "variance", "std", "stddev_pop", "stddev_samp",
+                                 "var_pop", "var_samp", "bit_and", "bit_or",
+                                 "bit_xor"}))
+      return true;
+    bool found= false;
+    ParsedExpressionIterator::EnumerateChildren(
+        expression, [&](const ParsedExpression &child) {
+          found= found || is_aggregate(child);
+        });
+    return found;
+  }
+
+  void adapt_table(duckdb::QueryNode &node)
+  {
+    adapt_groups(node);
+    adapt_limits(node);
+    if (is_stored(node))
+      adapt_result(node);
+    if (!node.modifiers.empty())
+      sort_rollup(node);
+  }
+
+  /* 18446744073709551615 stands for all rows */
+  static void adapt_limits(duckdb::QueryNode &node)
+  {
+    for (auto &modifier : node.modifiers)
+    {
+      if (modifier->type != duckdb::ResultModifierType::LIMIT_MODIFIER)
+        continue;
+      auto &limit= modifier->Cast<duckdb::LimitModifier>().limit;
+      if (limit &&
+          limit->GetExpressionClass() == ExpressionClass::CONSTANT &&
+          std::strtoull(limit->ToString().c_str(), nullptr, 10) > INT64_MAX)
+        limit.reset();
+    }
+  }
+
+  static void replace(ParsedPtr &expression, const ParsedExpression &old,
+                      const ParsedExpression &changed)
+  {
+    if (expression->Equals(old))
+    {
+      auto copy= changed.Copy();
+      copy->SetAlias(expression->GetAlias());
+      expression= std::move(copy);
+      return;
+    }
+    ParsedExpressionIterator::EnumerateChildren(
+        *expression,
+        [&](ParsedPtr &child) { replace(child, old, changed); });
+  }
+
+  /* MariaDB groups by the digits that it shows */
+  void adapt_groups(duckdb::QueryNode &node)
+  {
+    if (node.type == duckdb::QueryNodeType::SET_OPERATION_NODE)
+      for (auto &child : node.Cast<duckdb::SetOperationNode>().children)
+        adapt_groups(*child);
+    if (node.type != duckdb::QueryNodeType::SELECT_NODE)
+      return;
+    auto &select= node.Cast<duckdb::SelectNode>();
+    for (auto &group : select.groups.group_expressions)
+    {
+      auto exact= group->Copy();
+      if (!make_exact(exact, false))
+        continue;
+      const ParsedPtr old= std::move(group);
+      group= exact->Copy();
+      for (auto &expression : select.select_list)
+      {
+        const bool is_named= expression->HasAlias();
+        const auto name= expression->GetName();
+        replace(expression, *old, *exact);
+        if (!is_named)
+          expression->SetAlias(name);
+      }
+      if (select.having)
+        replace(select.having, *old, *exact);
+      ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+          select, [&](ParsedPtr &key) { replace(key, *old, *exact); });
+    }
+  }
+
+  static bool is_function(const ParsedExpression &expression,
+                          std::initializer_list<const char *> names)
+  {
+    if (expression.GetExpressionClass() != ExpressionClass::FUNCTION)
+      return false;
+    const auto &name= expression.Cast<FunctionExpression>().FunctionName();
+    return std::any_of(names.begin(), names.end(), [&](const char *other) {
+      return name == Identifier(other);
+    });
+  }
+
   /* Null if DuckDB counts in another way: Jan 31 to Feb 28 is a month there */
   static ParsedPtr difference_of_times(ParsedExpression &expression)
   {
@@ -202,14 +449,121 @@
                                                  std::move(parts));
   }
 
+  ParsedPtr quotient(ParsedPtr dividend, ParsedPtr divisor) const
+  {
+    duckdb::vector<ParsedPtr> arguments;
+    arguments.push_back(std::move(dividend));
+    arguments.push_back(std::move(divisor));
+    arguments.push_back(duckdb::ConstantExpression::FromValue(
+        duckdb::Value::INTEGER((int32_t) m_increment)));
+    return duckdb::make_uniq<FunctionExpression>(Identifier(MARIADB_QUOTIENT),
+                                                 std::move(arguments));
+  }
+
+  void adapt(ParsedPtr &expression)
+  {
+    split_json_list(expression);
+    if (is_function(*expression, {"regexp_matches", "regexp_replace",
+                                  "regexp_instr", "regexp_substr"}))
+      adapt_regexp(*expression);
+    flatten_nullif(expression);
+    if (m_has_text_extremes && is_function(*expression, {"greatest", "least"}))
+      compare_texts(expression);
+    if (is_function(*expression, {"~~", "!~~"}))
+      escape_pattern(expression);
+    ParsedExpressionIterator::EnumerateChildren(
+        *expression, [&](ParsedPtr &child) { adapt(child); });
+    use_bytes(expression);
+    if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY)
+      adapt(*expression->Cast<duckdb::SubqueryExpression>()
+                 .SubqueryMutable()
+                 ->node);
+    if (expression->GetExpressionClass() == ExpressionClass::WINDOW)
+    {
+      auto &window= expression->Cast<duckdb::WindowExpression>();
+      for (auto &key : window.PartitionsMutable())
+        if (!is_aggregate(*key))
+          make_exact(key, false);
+      for (auto &order : window.OrderByMutable())
+        if (!is_aggregate(*order.expression))
+          make_exact(order.expression, false);
+    }
+    if (is_function(*expression,
+                    {"concat", "concat_ws", "length", "octet_length",
+                     "char_length", "character_length", "lower", "lcase",
+                     "upper", "ucase", "left", "right", "substr", "substring",
+                     "mid", "replace", "trim", "ltrim", "rtrim", "lpad", "rpad",
+                     "reverse", "repeat", "string_agg", "group_concat",
+                     MARIADB_CONCAT_DISTINCT, "hex",
+                     "md5", "locate", "instr", "substring_index"}))
+      ParsedExpressionIterator::EnumerateChildren(
+          *expression, [&](ParsedPtr &child) { print_local_time(child); });
     else if (is_function(*expression, {"+", "-", "date_add", "date_sub",
                                        "adddate", "subdate"}))
       add_to_local_time(*expression);
+    ParsedPtr replacement= split_rows(*expression);
+    if (!replacement &&
+        is_function(*expression, {"lower", "lcase", "upper", "ucase"}))
+      expression->Cast<FunctionExpression>().SetFunctionName(
+          is_function(*expression, {"lower", "lcase"}) ? MARIADB_LOWER
+                                                       : MARIADB_UPPER);
+    else if (is_function(*expression, {"<=>"}))
+      replacement= null_safe_equal(*expression);
+    else if (m_pipes_as_concat && is_function(*expression, {"||"}))
+      replacement= concatenation(*expression);
     else if (is_function(*expression, {"truncate"}) &&
              !has_quotient(*expression))
       expression->Cast<FunctionExpression>().SetFunctionName(MARIADB_TRUNCATE);
     else if (is_function(*expression, {"timestampdiff"}))
       replacement= difference_of_times(*expression);
+    else if (is_function(*expression, {"/"}))
+    {
+      auto &arguments=
+          expression->Cast<FunctionExpression>().GetArgumentsMutable();
+      if (arguments.size() == 2)
+        replacement= quotient(std::move(arguments[0].GetExpressionMutable()),
+                              std::move(arguments[1].GetExpressionMutable()));
+    }
+    else if (is_function(*expression, {"avg"}))
+    {
+      auto sum= expression->Copy(), count= expression->Copy();
+      sum->Cast<FunctionExpression>().SetFunctionName("sum");
+      count->Cast<FunctionExpression>().SetFunctionName("count");
+      replacement= quotient(std::move(sum), std::move(count));
+    }
+    else if (expression->GetExpressionClass() == ExpressionClass::WINDOW &&
+             expression->Cast<duckdb::WindowExpression>().FunctionName() ==
+                 Identifier("avg"))
+    {
+      auto sum= expression->Copy(), count= expression->Copy();
+      sum->Cast<duckdb::WindowExpression>().SetFunctionName("sum");
+      count->Cast<duckdb::WindowExpression>().SetFunctionName("count");
+      replacement= quotient(std::move(sum), std::move(count));
+    }
+    else if (is_function(*expression, {"count"}) &&
+             expression->Cast<FunctionExpression>().Distinct())
+      ParsedExpressionIterator::EnumerateChildren(
+          *expression,
+          [&](ParsedPtr &child) { make_exact(child, false); });
+    else if (is_function(*expression, {"round"}))
+      keep_zeros(*expression);
+    if (!replacement)
+      return;
+    replacement->SetAlias(expression->GetAlias());
+    replacement->SetQueryLocation(expression->GetQueryLocation());
+    expression= std::move(replacement);
+  }
+
+  /* DuckDB makes the text of NOW() with its time zone while it binds */
+  static void print_local_time(ParsedPtr &expression)
+  {
+    if (is_function(*expression,
+                    {"now", "get_current_timestamp", "current_timestamp",
+                     "localtime", "localtimestamp", "sysdate"}))
+      expression= duckdb::make_uniq<duckdb::CastExpression>(
+          duckdb::LogicalType::TIMESTAMP, std::move(expression));
+  }
+
   /* INTERVAL and not TO_DAYS(date) */
   static bool is_interval_of_number(const ParsedExpression &expression)
   {
@@ -255,3 +609,253 @@
       }
   }
 
+  /* ROUND(1.50, 4) is 1.5000, also as a part of another calculation */
+  static void keep_zeros(ParsedExpression &round)
+  {
+    auto &arguments= round.Cast<FunctionExpression>().GetArgumentsMutable();
+    if (arguments.size() != 2 ||
+        arguments[1].GetExpression().GetExpressionClass() !=
+            ExpressionClass::CONSTANT ||
+        is_function(arguments[0].GetExpression(), {MARIADB_QUOTIENT}))
+      return;
+    duckdb::vector<ParsedPtr> children;
+    children.push_back(std::move(arguments[0].GetExpressionMutable()));
+    children.push_back(arguments[1].GetExpression().Copy());
+    arguments[0].GetExpressionMutable()=
+        duckdb::make_uniq<FunctionExpression>(Identifier(MARIADB_WITH_SCALE),
+                                              std::move(children));
+  }
+
+  static void set_name(ParsedExpression &quotient, const char *name)
+  {
+    auto &function= quotient.Cast<FunctionExpression>();
+    function.SetFunctionName(name);
+    /* a / b / c: the first quotient has more digits than it shows */
+    auto &dividend= function.GetArgumentsMutable()[0].GetExpressionMutable();
+    if (is_function(*dividend, {MARIADB_QUOTIENT}))
+      set_name(*dividend, MARIADB_FULL_QUOTIENT);
+  }
+
+  /* IFNULL(a / b, 0) shows the digits of a / b */
+  bool shows_one_quotient(const ParsedExpression &expression) const
+  {
+    size_t quotients= 0, others= 0;
+    auto count= [&](const ParsedExpression &value) {
+      if (is_function(value, {MARIADB_QUOTIENT}))
+        quotients++;
+      else if (value.GetExpressionClass() != ExpressionClass::CONSTANT)
+        others++;
+      else
+      {
+        const std::string text= value.ToString();
+        const size_t point= text.find('.');
+        others+= point != std::string::npos &&
+                 text.size() - point - 1 > m_increment;
+      }
+    };
+    if (expression.GetExpressionClass() == ExpressionClass::CASE)
+    {
+      const auto &choice= expression.Cast<duckdb::CaseExpression>();
+      for (const auto &check : choice.CaseChecks())
+        count(*check.then_expr);
+      count(choice.Else());
+    }
+    else
+      ParsedExpressionIterator::EnumerateChildren(expression, count);
+    return quotients == 1 && !others;
+  }
+
+  static bool has_quotient(const ParsedExpression &expression)
+  {
+    bool found= is_function(expression, {MARIADB_QUOTIENT});
+    ParsedExpressionIterator::EnumerateChildren(
+        expression, [&](const ParsedExpression &child) {
+          found= found || has_quotient(child);
+        });
+    return found;
+  }
+
+  /* With all digits, if what the expression shows depends on others, too */
+  bool make_exact(ParsedPtr &pointer, bool full)
+  {
+    if (!full && is_function(*pointer, {"+", "-", "*", "%", "abs", "greatest",
+                                        "least", "sum"}) &&
+        has_quotient(*pointer))
+    {
+      const auto alias= pointer->GetAlias();
+      duckdb::vector<ParsedPtr> arguments;
+      arguments.push_back(std::move(pointer));
+      pointer= duckdb::make_uniq<FunctionExpression>(Identifier(MARIADB_SHOWN),
+                                                     std::move(arguments));
+      pointer->SetAlias(alias);
+      return true;
+    }
+    ParsedExpression &expression= *pointer;
+    if (is_function(expression, {MARIADB_QUOTIENT}))
+    {
+      set_name(expression,
+               full ? MARIADB_FULL_QUOTIENT : MARIADB_EXACT_QUOTIENT);
+      return true;
+    }
+    bool changed= false;
+    const bool all_digits= full || !shows_one_quotient(expression);
+    auto make_all_exact= [&](ParsedPtr &child) {
+      changed|= make_exact(child, all_digits);
+    };
+    if (is_function(expression, {"ifnull", "coalesce", "nullif", "min", "max"}) ||
+        expression.GetExpressionType() ==
+            duckdb::ExpressionType::OPERATOR_COALESCE)
+    {
+      ParsedExpressionIterator::EnumerateChildren(expression, make_all_exact);
+      return changed;
+    }
+    if (expression.GetExpressionClass() == ExpressionClass::CASE)
+    {
+      auto &choice= expression.Cast<duckdb::CaseExpression>();
+      for (auto &check : choice.CaseChecksMutable())
+        make_all_exact(check.then_expr);
+      if (choice.ElseMutable())
+        make_all_exact(choice.ElseMutable());
+      return changed;
+    }
+    if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY)
+    {
+      auto &subquery= expression.Cast<duckdb::SubqueryExpression>();
+      if (subquery.GetSubqueryType() != duckdb::SubqueryType::SCALAR)
+        return false;
+      const auto old= subquery.Copy();
+      adapt_result(*subquery.SubqueryMutable()->node, true);
+      return !subquery.Equals(*old);
+    }
+    if (!is_function(expression, {"round", "floor", "ceil", "ceiling"}))
+      return false;
+    auto &arguments=
+        expression.Cast<FunctionExpression>().GetArgumentsMutable();
+    if (arguments.empty() ||
+        !is_function(arguments[0].GetExpression(), {MARIADB_QUOTIENT}) ||
+        (arguments.size() > 1 &&
+         arguments[1].GetExpression().GetExpressionClass() !=
+             ExpressionClass::CONSTANT))
+      return false;
+    set_name(*arguments[0].GetExpressionMutable(), MARIADB_FULL_QUOTIENT);
+    return true;
+  }
+
+  /* GROUP BY takes the column, ORDER BY the alias, but not in an expression */
+  static bool hides_column(const duckdb::SelectNode &select,
+                           const ParsedExpression &group)
+  {
+    if (group.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+        group.Cast<duckdb::ColumnRefExpression>().IsQualified())
+      return false;
+    const auto name= group.GetName();
+    return std::any_of(select.select_list.begin(), select.select_list.end(),
+                       [&](const ParsedPtr &expression) {
+                         return expression->HasAlias() &&
+                                Identifier(expression->GetAlias()) ==
+                                    Identifier(name) &&
+                                !expression->Equals(group);
+                       });
+  }
+
+  void sort_rollup(duckdb::SelectNode &select)
+  {
+    using duckdb::OrderByNullType;
+    using duckdb::OrderType;
+    if (select.groups.grouping_sets.size() < 2)
+      return;
+    bool is_distinct= false;
+    for (const auto &modifier : select.modifiers)
+      if (modifier->type == duckdb::ResultModifierType::ORDER_MODIFIER)
+        return;
+      else
+        is_distinct|=
+            modifier->type != duckdb::ResultModifierType::LIMIT_MODIFIER;
+    if (is_distinct)
+    {
+      m_refusal= "DISTINCT and WITH ROLLUP without ORDER BY";
+      return;
+    }
+    auto order= duckdb::make_uniq<duckdb::OrderModifier>();
+    for (const auto &group : select.groups.group_expressions)
+    {
+      auto key= group->Copy();
+      if (key->GetExpressionClass() == ExpressionClass::CONSTANT)
+      {
+        /* GROUP BY 1 */
+        const size_t position= std::strtoul(key->ToString().c_str(), nullptr, 10);
+        if (position < 1 || position > select.select_list.size())
+          return;
+        key= select.select_list[position - 1]->Copy();
+      }
+      key->ClearAlias();
+      duckdb::vector<ParsedPtr> arguments;
+      arguments.push_back(key->Copy());
+      order->orders.emplace_back(
+          OrderType::ASCENDING, OrderByNullType::NULLS_FIRST,
+          duckdb::make_uniq<duckdb::OperatorExpression>(
+              duckdb::ExpressionType::GROUPING_FUNCTION, std::move(arguments)));
+      /* SELECT 2, ... GROUP BY 1: the same in all rows, and no position */
+      if (key->GetExpressionClass() == ExpressionClass::CONSTANT)
+        continue;
+      if (hides_column(select, *key))
+      {
+        duckdb::vector<ParsedPtr> column;
+        column.push_back(std::move(key));
+        key= duckdb::make_uniq<duckdb::OperatorExpression>(
+            duckdb::ExpressionType::OPERATOR_COALESCE, std::move(column));
+      }
+      order->orders.emplace_back(OrderType::ASCENDING,
+                                 OrderByNullType::NULLS_FIRST, std::move(key));
+    }
+    select.modifiers.insert(select.modifiers.begin(), std::move(order));
+  }
+
+  const unsigned m_increment;
+  const bool m_merges_derived;
+  const bool m_pipes_as_concat;
+  const bool m_has_text_extremes;
+  std::string m_refusal;
+};
+
+} // namespace
+
+std::string adapt_mariadb_statement(duckdb::SelectStatement &statement,
+                                    unsigned div_precision_increment,
+                                    bool merges_derived, bool pipes_as_concat,
+                                    bool has_text_extremes)
+{
+  StatementAdapter adapter(div_precision_increment, merges_derived,
+                           pipes_as_concat, has_text_extremes);
+  adapter.adapt(*statement.node);
+  adapter.adapt_result(*statement.node);
+  adapter.sort_rollup(*statement.node);
+  return adapter.refusal();
+}
+
+duckdb::unique_ptr<duckdb::SQLStatement>
+count_without_limit(const duckdb::SQLStatement &statement)
+{
+  auto rows= duckdb::unique_ptr_cast<duckdb::SQLStatement,
+                                     duckdb::SelectStatement>(statement.Copy());
+  if (rows->node->type != duckdb::QueryNodeType::SELECT_NODE &&
+      rows->node->type != duckdb::QueryNodeType::SET_OPERATION_NODE)
+    return nullptr;
+  auto &modifiers= rows->node->modifiers;
+  modifiers.erase(
+      std::remove_if(modifiers.begin(), modifiers.end(),
+                     [](const auto &modifier) {
+                       return modifier->type !=
+                              duckdb::ResultModifierType::DISTINCT_MODIFIER;
+                     }),
+      modifiers.end());
+  auto count= duckdb::make_uniq<duckdb::SelectNode>();
+  count->select_list.push_back(duckdb::make_uniq<FunctionExpression>(
+      Identifier("count_star"), duckdb::vector<ParsedPtr>()));
+  count->from_table= duckdb::make_uniq<duckdb::SubqueryRef>(std::move(rows));
+  auto result= duckdb::make_uniq<duckdb::SelectStatement>();
+  result->node= std::move(count);
+  return std::move(result);
+}
+
+} // namespace myduck

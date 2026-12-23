@@ -24,8 +24,11 @@ SET(DUCKDB_RUNTIME_SOURCES
   cross_engine_scan.cc
   duckdb_mysql_compat.cc
   duckdb_mariadb_date.cc
+  mariadb_statement.cc
   duckdb_mariadb_enum.cc
+  duckdb_mariadb_round.cc
   duckdb_mariadb_tz.cc
+  duckdb_plan_bounds.cc
   fiber_context.cpp
   fiber_scan.cc
 )

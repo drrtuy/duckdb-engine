@@ -34,6 +34,8 @@
 #include "duckdb_manager.h"
 #include "duckdb_log.h"
 #include "duckdb_mariadb_tz.h"
+#include "duckdb_plan_bounds.h"
+#include "mariadb_statement.h"
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -256,6 +258,9 @@ duckdb_query(duckdb::Connection &connection, const std::string &query)
   }
 }
 
+/* The statement of the last duckdb_can_bind(), if products_are_short() */
+static thread_local const duckdb::SQLStatement *short_products_of= nullptr;
+
 static duckdb::unique_ptr<DuckdbChunkStream>
 stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
                      std::string &error,
@@ -273,6 +278,8 @@ stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
     */
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
+    const ShortProducts products(statement.get() == short_products_of);
+    short_products_of= nullptr;
     auto res= connection.Submit(std::move(statement));
     if (res->HasError())
       error= res->GetError();
@@ -320,6 +327,7 @@ static duckdb::Connection &prepare_thd_connection(THD *thd, bool need_config)
     ctx->config_duckdb_env(get_thd_schema(thd));
     ctx->config_duckdb_session(thd);
   }
+  ctx->config_rounding(thd);
   /* now() is the start of the DuckDB transaction, in MariaDB of the statement */
   auto &context= *ctx->get_connection().context;
   if (context.transaction.HasActiveTransaction())
@@ -716,6 +724,11 @@ static bool is_not_the_same(const duckdb::Expression &expression)
     if (name == duckdb::Identifier(sum) &&
         function.GetReturnType().id() == duckdb::LogicalTypeId::TIME)
       return true;
+  if (duckdb::BoundCastExpression::IsCast(expression) &&
+      function.GetReturnType().IsNumeric() &&
+      function.GetChildren()[0]->GetReturnType().id() ==
+          duckdb::LogicalTypeId::BLOB)
+    return true;
   /* Bytes that DuckDB prints as '\\x00' */
   if ((name == duckdb::Identifier("concat") ||
        name == duckdb::Identifier("concat_ws") ||
@@ -810,16 +823,27 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
                      const EnumColumns &enums, size_t enum_sort_keys,
                      std::string &error)
 {
+  short_products_of= nullptr;
   try
   {
     auto &connection=
         get_thd_context(thd)->bind_connection(get_thd_schema(thd));
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
+    error= adapt_mariadb_statement(
+        statement->Cast<duckdb::SelectStatement>(),
+        thd->variables.div_precincrement,
+        thd->variables.optimizer_switch & OPTIMIZER_SWITCH_DERIVED_MERGE,
+        thd->variables.sql_mode & MODE_PIPES_AS_CONCAT,
+        names.has_text_extremes);
+    if (!error.empty())
+      return false;
     auto copy= statement->Copy();
     auto &context= *connection.context;
     context.RunFunctionInTransaction([&]() {
       auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
+      short_products_of=
+          products_are_short(context, *bound.plan) ? statement.get() : nullptr;
       if (loses_text(context, *bound.plan))
         error= "a string or operator has another meaning in DuckDB";
       else if (thd->lex->sql_command == SQLCOM_INSERT_SELECT &&

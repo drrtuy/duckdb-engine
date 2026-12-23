@@ -653,6 +653,211 @@ static void text_to_double_func(duckdb::DataChunk &args,
       args.data[0], result, args.size(), text_to_double);
 }
 
+/* Whether MariaDB calculates a number as DOUBLE, and not as DECIMAL */
+class PlanReals : public PlanColumns<bool>
+{
+public:
+  explicit PlanReals(duckdb::LogicalOperator &plan) : PlanColumns(plan) {}
+
+  bool is_real(const duckdb::Expression &expression,
+               const duckdb::LogicalOperator &op) const
+  {
+    return find(expression, op);
+  }
+
+private:
+  bool find(const duckdb::Expression &expression,
+            const duckdb::LogicalOperator &op) const override
+  {
+    const auto &type= expression.GetReturnType();
+    if (type.id() == duckdb::LogicalTypeId::FLOAT)
+      return true;
+    if (type.id() != duckdb::LogicalTypeId::DOUBLE)
+      return type.id() == duckdb::LogicalTypeId::VARCHAR;
+    if (expression.GetExpressionClass() ==
+        duckdb::ExpressionClass::BOUND_COLUMN_REF)
+      return of_column(expression.Cast<duckdb::BoundColumnRefExpression>(), op);
+    if (expression.GetExpressionClass() ==
+        duckdb::ExpressionClass::BOUND_CONSTANT)
+      return true;
+    if (expression.GetExpressionClass() ==
+            duckdb::ExpressionClass::BOUND_FUNCTION &&
+        !duckdb::BoundCastExpression::IsCast(expression))
+    {
+      const auto &name= expression.Cast<duckdb::BoundFunctionExpression>()
+                            .Function()
+                            .GetName();
+      bool passes= false;
+      for (const char *passing :
+           {"+", "-", "*", "/", "%", "mod", "abs", "round", "floor", "ceil",
+            "ceiling", "trunc", "truncate", "greatest", "least",
+            MARIADB_CAST_MARKER, MARIADB_QUOTIENT, MARIADB_FULL_QUOTIENT,
+            MARIADB_EXACT_QUOTIENT, MARIADB_WITH_SCALE, MARIADB_SHOWN})
+        passes|= name == duckdb::Identifier(passing);
+      /* More than one row in a subquery */
+      if (name == duckdb::Identifier("error"))
+        return false;
+      if (!passes)
+        return true;
+    }
+    if (expression.GetExpressionClass() ==
+        duckdb::ExpressionClass::BOUND_WINDOW)
+    {
+      const auto &operands=
+          expression.Cast<duckdb::BoundWindowExpression>().GetChildren();
+      return !operands.empty() && find(*operands[0], op);
+    }
+    bool real= false;
+    duckdb::ExpressionIterator::EnumerateChildren(
+        expression, [&](const duckdb::Expression &child) {
+          real|= child.GetReturnType().IsNumeric() ||
+                         duckdb::BoundCastExpression::IsCast(expression)
+                     ? find(child, op)
+                     : false;
+        });
+    return real;
+  }
+  bool of_table(const duckdb::LogicalGet &, size_t) const override
+  {
+    return true;
+  }
+  bool merge(bool a, bool b) const override { return a || b; }
+};
+
+struct ShownDigits
+{
+  int digits= UNKNOWN_DIGITS;
+};
+
+/* The digits that MariaDB shows of a column, see shown_digits() */
+class PlanDigits : public PlanColumns<ShownDigits>
+{
+public:
+  explicit PlanDigits(duckdb::LogicalOperator &plan) : PlanColumns(plan) {}
+
+  int digits(const duckdb::Expression &expression,
+             const duckdb::LogicalOperator &op) const
+  {
+    return find(expression, op).digits;
+  }
+
+private:
+  ShownDigits find(const duckdb::Expression &expression,
+                   const duckdb::LogicalOperator &op) const override
+  {
+    return {shown_digits(expression, [&](const duckdb::Expression &column) {
+      return of_column(column.Cast<duckdb::BoundColumnRefExpression>(), op)
+          .digits;
+    })};
+  }
+  ShownDigits of_table(const duckdb::LogicalGet &, size_t) const override
+  {
+    return {};
+  }
+  ShownDigits merge(ShownDigits a, ShownDigits b) const override
+  {
+    return {std::max(a.digits, b.digits)};
+  }
+};
+
+/*
+  Whether MariaDB has an integer as UNSIGNED. DuckDB's type does not tell:
+  IFNULL(unsigned, 0) is signed because of the 0.
+*/
+class PlanUnsigned : public PlanColumns<bool>
+{
+public:
+  explicit PlanUnsigned(duckdb::LogicalOperator &plan) : PlanColumns(plan) {}
+
+  bool is_unsigned(const duckdb::Expression &expression,
+                   const duckdb::LogicalOperator &op) const
+  {
+    return find(expression, op);
+  }
+
+private:
+  bool find(const duckdb::Expression &expression,
+            const duckdb::LogicalOperator &op) const override
+  {
+    const auto &type= expression.GetReturnType();
+    if (!type.IsIntegral())
+      return false;
+    auto first= [&](const duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>
+                        &children) {
+      return !children.empty() && find(*children[0], op);
+    };
+    bool any= false, all= true, some= false;
+    auto visit= [&](const duckdb::Expression &child) {
+      if (child.GetReturnType().id() == duckdb::LogicalTypeId::BOOLEAN ||
+          is_null(child))
+        return;
+      const bool is= find(child, op);
+      some= true;
+      any|= is;
+      all&= is;
+    };
+    switch (expression.GetExpressionClass())
+    {
+    case duckdb::ExpressionClass::BOUND_COLUMN_REF:
+      return of_column(expression.Cast<duckdb::BoundColumnRefExpression>(), op);
+    case duckdb::ExpressionClass::BOUND_CONSTANT:
+      return type.id() == duckdb::LogicalTypeId::UBIGINT;
+    case duckdb::ExpressionClass::BOUND_AGGREGATE: {
+      const auto &aggregate= expression.Cast<duckdb::BoundAggregateExpression>();
+      const auto &name= aggregate.Function().GetName();
+      return (name == duckdb::Identifier("min") ||
+              name == duckdb::Identifier("max") ||
+              name == duckdb::Identifier("first")) &&
+             first(aggregate.GetChildren());
+    }
+    case duckdb::ExpressionClass::BOUND_WINDOW: {
+      const auto &window= expression.Cast<duckdb::BoundWindowExpression>();
+      return type.IsUnsigned() && first(window.GetChildren());
+    }
+    case duckdb::ExpressionClass::BOUND_FUNCTION: {
+      const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
+      const auto &name= function.Function().GetName();
+      if (duckdb::BoundCastExpression::IsCast(expression))
+        return first(function.GetChildren());
+      if (name == duckdb::Identifier(MARIADB_CAST_MARKER))
+        return type.IsUnsigned();
+      for (const char *passing : {"+", "-", "*", "%", "//", MARIADB_UNSIGNED})
+        if (name == duckdb::Identifier(passing))
+        {
+          duckdb::ExpressionIterator::EnumerateChildren(expression, visit);
+          return any;
+        }
+      if (name != duckdb::Identifier("greatest") &&
+          name != duckdb::Identifier("least"))
+        return type.id() == duckdb::LogicalTypeId::UBIGINT;
+      break;
+    }
+    default:
+      break;
+    }
+    /* CASE and COALESCE() */
+    duckdb::ExpressionIterator::EnumerateChildren(expression, visit);
+    return some && all;
+  }
+  static bool is_null(const duckdb::Expression &expression)
+  {
+    if (duckdb::BoundCastExpression::IsCast(expression))
+      return is_null(duckdb::BoundCastExpression::Child(
+          expression.Cast<duckdb::BoundFunctionExpression>()));
+    return expression.GetExpressionClass() ==
+               duckdb::ExpressionClass::BOUND_CONSTANT &&
+           expression.Cast<duckdb::BoundConstantExpression>()
+               .GetValue()
+               .IsNull();
+  }
+  bool of_table(const duckdb::LogicalGet &get, size_t column) const override
+  {
+    return column < get.returned_types.size() &&
+           get.returned_types[column].IsUnsigned();
+  }
+  bool merge(bool a, bool b) const override { return a && b; }
+};
+
 static const char *const TEXT_TO_BIGINT= "mariadb_text_to_bigint";
 
 static void text_to_bigint_func(duckdb::DataChunk &args,
@@ -719,11 +924,18 @@ public:
 
   void VisitOperator(duckdb::LogicalOperator &op) override
   {
+      reals_.emplace(op);
+      digits_.emplace(op);
+      unsigneds_.emplace(op);
     /* A strict sql_mode refuses such text when it writes */
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_UPDATE ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_DELETE ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_INSERT)
       text_as_number_= false;
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_UNION ||
+        op.type == duckdb::LogicalOperatorType::LOGICAL_EXCEPT ||
+        op.type == duckdb::LogicalOperatorType::LOGICAL_INTERSECT)
+      unite_shown(op);
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_ASOF_JOIN)
@@ -733,9 +945,16 @@ public:
         {
           compare_as_local({&cond.LeftReference(), &cond.RightReference()});
           compare_as_double({&cond.LeftReference(), &cond.RightReference()});
+          if (cond.GetComparisonType() !=
+              duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM)
+            compare_shown({&cond.LeftReference(), &cond.RightReference()});
         }
     }
     duckdb::LogicalOperatorVisitor::VisitOperator(op);
+    in_condition_= op.type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION &&
+                   op.type != duckdb::LogicalOperatorType::
+                                  LOGICAL_AGGREGATE_AND_GROUP_BY &&
+                   op.type != duckdb::LogicalOperatorType::LOGICAL_WINDOW;
   }
 
   void VisitExpression(duckdb::unique_ptr<duckdb::Expression> *expression)
@@ -743,10 +962,13 @@ public:
   {
     rewrite_comparison(*expression);
     auto &expr= **expression;
+    const bool in_condition= in_condition_;
+    in_condition_|= expr.GetReturnType().id() == duckdb::LogicalTypeId::BOOLEAN;
     duckdb::ExpressionIterator::EnumerateChildren(
         expr, [&](duckdb::unique_ptr<duckdb::Expression> &child) {
           VisitExpression(&child);
         });
+    in_condition_= in_condition;
     rewrite_cast(*expression);
     rewrite_condition(*expression);
     rewrite_text_cast(*expression);
@@ -883,14 +1105,16 @@ private:
                                 collation_of({&arguments_of(expression)[0]}));
   }
 
-  bool is_constant_from(const ExprPtr &expression, int64_t least) const
+  bool is_constant_in(const ExprPtr &expression, int64_t least,
+                      int64_t most) const
   {
     duckdb::Value value;
     return expression->IsFoldable() &&
            duckdb::ExpressionExecutor::TryEvaluateScalar(context_, *expression,
                                                          value) &&
            !value.IsNull() && value.DefaultTryCastAs(LogicalType::BIGINT) &&
-           value.GetValue<int64_t>() >= least;
+           value.GetValue<int64_t>() >= least &&
+           value.GetValue<int64_t>() <= most;
   }
 
   /* DuckDB counts negative positions and lengths in other ways */
@@ -905,7 +1129,7 @@ private:
     auto &arguments= arguments_of(expression);
     if (is_left || is_right)
     {
-      if (is_constant_from(arguments[1], 0))
+      if (is_constant_in(arguments[1], 0, INT32_MAX))
         return;
       if (is_left)
         arguments.insert(arguments.begin() + 1,
@@ -915,8 +1139,8 @@ private:
           call(is_left ? MARIADB_SUBSTR : MARIADB_RIGHT, std::move(arguments));
       return;
     }
-    if (is_constant_from(arguments[1], 1) &&
-        (arguments.size() < 3 || is_constant_from(arguments[2], 0)))
+    if (is_constant_in(arguments[1], 1, INT32_MAX) &&
+        (arguments.size() < 3 || is_constant_in(arguments[2], 0, INT32_MAX)))
       return;
     if (arguments.size() < 3)
       arguments.push_back(duckdb::make_uniq<duckdb::BoundConstantExpression>(
@@ -924,9 +1148,34 @@ private:
     expression= call(MARIADB_SUBSTR, std::move(arguments));
   }
 
+  static bool rounds_long(ExprPtr &round)
+  {
+    const auto &arguments= arguments_of(round);
+    const LogicalType &result= round->GetReturnType();
+    if (arguments.size() != 2 ||
+        result.id() != duckdb::LogicalTypeId::DECIMAL ||
+        arguments[1]->GetExpressionClass() !=
+            duckdb::ExpressionClass::BOUND_CONSTANT)
+      return false;
+    const LogicalType &type= arguments[0]->GetReturnType();
+    const auto &digits=
+        arguments[1]->Cast<duckdb::BoundConstantExpression>().GetValue();
+    return !digits.IsNull() && digits.GetValue<int32_t>() >= 0 &&
+           type.InternalType() == duckdb::PhysicalType::INT128 &&
+           type.id() == duckdb::LogicalTypeId::DECIMAL &&
+           digits.GetValue<int32_t>() < duckdb::DecimalType::GetScale(type) &&
+           result == LogicalType::DECIMAL(duckdb::DecimalType::GetWidth(type),
+                                          digits.GetValue<int32_t>());
+  }
+
   /* A DOUBLE column is not exact, and MariaDB takes it as it is */
   void rewrite_rounding(ExprPtr &expression)
   {
+    if (is_function(expression, "round") && rounds_long(expression))
+    {
+      expression= call(MARIADB_ROUND_LONG, std::move(arguments_of(expression)));
+      return;
+    }
     if (duckdb::BoundCastExpression::IsCast(*expression))
     {
       auto &child= duckdb::BoundCastExpression::ChildMutable(
@@ -952,24 +1201,48 @@ private:
       expression= call(real, std::move(arguments_of(expression)));
   }
 
-  static bool is_unsigned(const duckdb::Expression &expression)
+  /*
+    MariaDB stops at a difference of UNSIGNED numbers below 0, and so does the
+    function, but not in a condition: DuckDB calculates it for rows that
+    another condition excludes.
+  */
+  void rewrite_unsigned(ExprPtr &expression)
   {
-    if (expression.GetReturnType().IsUnsigned())
-      return true;
-    if (expression.GetExpressionClass() !=
-        duckdb::ExpressionClass::BOUND_FUNCTION)
-      return false;
-    const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
-    const auto &name= function.Function().GetName();
-    if (!expression.GetReturnType().IsIntegral() ||
-        (!duckdb::BoundCastExpression::IsCast(expression) &&
-         name != duckdb::Identifier("+") && name != duckdb::Identifier("-") &&
-         name != duckdb::Identifier("*") &&
-         name != duckdb::Identifier(MARIADB_UNSIGNED)))
-      return false;
-    return std::any_of(function.GetChildren().begin(),
-                       function.GetChildren().end(),
-                       [](const ExprPtr &child) { return is_unsigned(*child); });
+    const bool is_difference= is_function(expression, "-");
+    if (!used_collations() || in_condition_ ||
+        (is_difference ? !used_collations()->checks_unsigned
+                       : !is_function(expression, "+") &&
+                             !is_function(expression, "*")) ||
+        arguments_of(expression).size() != 2 ||
+        !expression->GetReturnType().IsIntegral() ||
+        expression->GetReturnType().IsUnsigned() ||
+        !unsigneds_->is_unsigned(*expression, *op_))
+      return;
+    if (!is_difference &&
+        std::all_of(arguments_of(expression).begin(),
+                    arguments_of(expression).end(),
+                    [](const ExprPtr &operand) {
+                      return cannot_be_negative(*operand);
+                    }))
+      return;
+    duckdb::vector<ExprPtr> arguments;
+    arguments.push_back(std::move(expression));
+    expression= call(MARIADB_UNSIGNED, std::move(arguments));
+  }
+
+  static bool cannot_be_negative(const duckdb::Expression &expression)
+  {
+    if (duckdb::BoundCastExpression::IsCast(expression))
+      return cannot_be_negative(duckdb::BoundCastExpression::Child(
+          expression.Cast<duckdb::BoundFunctionExpression>()));
+    if (expression.GetExpressionClass() ==
+        duckdb::ExpressionClass::BOUND_CONSTANT)
+    {
+      const auto &value=
+          expression.Cast<duckdb::BoundConstantExpression>().GetValue();
+      return value.IsNull() || value.GetValue<double>() >= 0;
+    }
+    return expression.GetReturnType().IsUnsigned();
   }
 
   /*
@@ -1069,16 +1342,7 @@ private:
     expression= call(MARIADB_DATE_IN_RANGE, std::move(arguments));
   }
 
-  void rewrite_unsigned(ExprPtr &expression)
-  {
-    if (!used_collations() || !used_collations()->checks_unsigned ||
-        !is_function(expression, "-") || arguments_of(expression).size() != 2 ||
-        !is_unsigned(*expression))
-      return;
-    duckdb::vector<ExprPtr> arguments;
-    arguments.push_back(std::move(expression));
-    expression= call(MARIADB_UNSIGNED, std::move(arguments));
-  }
+
 
   /* ROUND(price, 4) has the 2 digits of the price in DuckDB */
   void add_zeros(ExprPtr &argument)
@@ -1537,10 +1801,130 @@ private:
                      std::move(to));
   }
 
+  /* MariaDB rounds DECIMALs to the digits it shows: p/3*3 = p */
+  void compare_shown(const std::vector<ExprPtr *> &operands)
+  {
+    auto uncast= [](const ExprPtr &operand) -> const duckdb::Expression & {
+      return duckdb::BoundCastExpression::IsCast(*operand)
+                 ? cast_child(*operand)
+                 : *operand;
+    };
+    for (const auto *operand : operands)
+    {
+      const auto &type= uncast(*operand).GetReturnType();
+      if (!type.IsNumeric() || reals_->is_real(uncast(*operand), *op_))
+        return;
+    }
+    bool changed= false, decimals= true;
+    std::vector<ExprPtr> numbers;
+    LogicalType common;
+    for (const auto *operand : operands)
+    {
+      const auto &number= uncast(*operand);
+      const int shown= digits_->digits(number, *op_);
+      const bool hides= hides_digits(number.GetReturnType(), shown);
+      numbers.push_back(hides ? rounded(number, shown) : number.Copy());
+      changed|= hides;
+      const LogicalType type= numbers.back()->GetReturnType();
+      decimals&= type.id() == duckdb::LogicalTypeId::DECIMAL ||
+                 type.IsIntegral();
+      common= numbers.size() == 1
+                  ? type
+                  : LogicalType::MaxLogicalType(context_, common, type);
+    }
+    if (!changed)
+      return;
+    if (!decimals)
+      common= LogicalType::DOUBLE;
+    for (size_t i= 0; i < operands.size(); i++)
+      *operands[i]= duckdb::BoundCastExpression::AddCastToType(
+          context_, std::move(numbers[i]), common);
+  }
+
+  static bool hides_digits(const LogicalType &type, int shown)
+  {
+    return shown != UNKNOWN_DIGITS &&
+           (type.id() == duckdb::LogicalTypeId::DOUBLE ||
+            (type.id() == duckdb::LogicalTypeId::DECIMAL &&
+             shown < duckdb::DecimalType::GetScale(type)));
+  }
+
+  ExprPtr rounded(const duckdb::Expression &number, int digits)
+  {
+    duckdb::vector<ExprPtr> arguments;
+    if (number.GetExpressionClass() ==
+            duckdb::ExpressionClass::BOUND_FUNCTION &&
+        number.Cast<duckdb::BoundFunctionExpression>().Function().GetName() ==
+            duckdb::Identifier(MARIADB_QUOTIENT))
+    {
+      for (const auto &argument :
+           number.Cast<duckdb::BoundFunctionExpression>().GetChildren())
+        arguments.push_back(duckdb::BoundCastExpression::IsCast(*argument)
+                                ? cast_child(*argument).Copy()
+                                : argument->Copy());
+      return call(MARIADB_EXACT_QUOTIENT, std::move(arguments));
+    }
+    arguments.push_back(number.Copy());
+    arguments.push_back(duckdb::make_uniq<duckdb::BoundConstantExpression>(
+        duckdb::Value::INTEGER(digits)));
+    return call("round", std::move(arguments));
+  }
+
+  /* The columns of a UNION have as many digits as the longest part shows */
+  void unite_shown(duckdb::LogicalOperator &op)
+  {
+    for (const auto &child : op.children)
+      if (child->type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION)
+        return;
+    for (size_t i= 0; i < op.children[0]->expressions.size(); i++)
+    {
+      int digits= 0;
+      for (const auto &child : op.children)
+        digits= std::max(digits,
+                         digits_->digits(*child->expressions[i], *child));
+      for (auto &child : op.children)
+      {
+        auto &value= child->expressions[i];
+        const LogicalType type= value->GetReturnType();
+        if (!hides_digits(type, digits))
+          continue;
+        const auto alias= value->GetAlias();
+        value= duckdb::BoundCastExpression::AddCastToType(
+            context_, rounded(*value, digits), type);
+        value->SetAlias(alias);
+      }
+    }
+  }
+
+  void rewrite_shown_comparison(ExprPtr &expression)
+  {
+    const auto type= expression->GetExpressionType();
+    if (duckdb::BoundComparisonExpression::IsComparison(*expression))
+    {
+      auto &comparison= expression->Cast<duckdb::BoundFunctionExpression>();
+      compare_shown({&duckdb::BoundComparisonExpression::LeftMutable(comparison),
+                     &duckdb::BoundComparisonExpression::RightMutable(
+                         comparison)});
+    }
+    else if (expression->GetExpressionClass() ==
+                 duckdb::ExpressionClass::BOUND_OPERATOR &&
+             (type == duckdb::ExpressionType::COMPARE_IN ||
+              type == duckdb::ExpressionType::COMPARE_NOT_IN))
+    {
+      /* A list of more than one it takes as they are */
+      auto &children=
+          expression->Cast<duckdb::BoundOperatorExpression>()
+              .GetChildrenMutable();
+      if (children.size() == 2)
+        compare_shown({&children[0], &children[1]});
+    }
+  }
+
   void rewrite_comparison(ExprPtr &expression)
   {
     rewrite_date_comparison(expression);
     rewrite_text_comparison(expression);
+    rewrite_shown_comparison(expression);
     auto &expr= *expression;
     auto type= expr.GetExpressionType();
 
@@ -1722,6 +2106,11 @@ private:
   duckdb::ClientContext &context_;
   duckdb::unique_ptr<TimeZone> zone_; /* session TimeZone */
   bool text_as_number_= true;
+  std::optional<PlanReals> reals_;
+  std::optional<PlanDigits> digits_;
+  std::optional<PlanUnsigned> unsigneds_;
+  /* Inside a condition or a part of one */
+  bool in_condition_= false;
 };
 
 static void rewrite_casts(duckdb::OptimizerExtensionInput &input,

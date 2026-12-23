@@ -1,0 +1,344 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Prices: products with constant and calculated quotients
+--echo #
+
+set names utf8mb4;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  eval create table t(id int primary key,p decimal(10,2),c decimal(12,4),q int,ui int unsigned,r int unsigned,b bigint,f double,g int,e enum('pending','cancel','done'),n varchar(20),d30 decimal(30,0),d38 decimal(38,10),st char(1),ub bigint unsigned,w double,bl blob) engine=$e;
+  insert into t values(1,0.50,0.0500,1,5,2,10,0.5,1,'done','a',123456789012345678901234567890,1234567890123456789012345678.1234567890,'n',5,1.5,'5'),(2,2.50,1.2345,3,2,5,7,2.5,1,'pending','B',5,1,'x',7,2.5,'7'),(3,4.50,2.5000,5,7,0,-3,1.005,2,'cancel','b',7,2,'n',0,1.5,''),(4,10.05,33.3333,7,null,1,null,3.5,2,'pending','A',null,null,'x',null,null,null),(5,-0.50,-0.0050,-1,1,null,9,-2.5,3,null,null,1,3,'n',1,0,'x');
+  eval create table h(id int primary key,st char(1),rate int) engine=$e;
+  insert into h values(1,'n',5),(2,'x',20),(3,'n',7),(9,'n',1);
+  set @r=5;
+  select id,round(p*5/100,2),
+    round(5/100*p,2),
+    round(q*5/100),
+    round(c*5/100,3) from t order by id;
+  select id,round(p+5/100,2),
+    cast(q*5/100 as signed),
+    cast(p*5/100 as decimal(10,2)),
+    floor(q*5/100*10) from t order by id;
+  select id,ceil(p*5/100),
+    truncate(p*5/100,2),
+    round(p/5/100,2),
+    round(-p*5/100,2) from t order by id;
+  select id,concat(round(p*5/100,2)),
+    round(round(p*5/100,2)*1.2,2),
+    round(p*5/100*q,2),
+    round(p*q*5/100,1) from t order by id;
+  select id,round(ifnull(p,0)*5/100,2),
+    round(case when id>1 then p else c end*5/100,2),
+    round(p*(5/100),2),
+    round((5/100)*p,2) from t order by id;
+  select id,round(q*(5/100)),
+    round(c*(5/100),3),
+    round(p+(5/100),2),
+    cast(q*(5/100) as signed) from t order by id;
+  select id,cast(p*(5/100) as decimal(10,2)),
+    floor(q*(5/100)*10),
+    ceil(p*(5/100)),
+    truncate(p*(5/100),2) from t order by id;
+  select id,round(p/(5/100),2),
+    round(-p*(5/100),2),
+    concat(round(p*(5/100),2)),
+    round(round(p*(5/100),2)*1.2,2) from t order by id;
+  select id,round(p*(5/100)*q,2),
+    round(p*q*(5/100),1),
+    round(ifnull(p,0)*(5/100),2),
+    round(case when id>1 then p else c end*(5/100),2) from t order by id;
+  select id,round(p*(1+5/100),2),
+    round((1+5/100)*p,2),
+    round(q*(1+5/100)),
+    round(c*(1+5/100),3) from t order by id;
+  select id,round(p+(1+5/100),2),
+    cast(q*(1+5/100) as signed),
+    cast(p*(1+5/100) as decimal(10,2)),
+    floor(q*(1+5/100)*10) from t order by id;
+  select id,ceil(p*(1+5/100)),
+    truncate(p*(1+5/100),2),
+    round(p/(1+5/100),2),
+    round(-p*(1+5/100),2) from t order by id;
+  select id,concat(round(p*(1+5/100),2)),
+    round(round(p*(1+5/100),2)*1.2,2),
+    round(p*(1+5/100)*q,2),
+    round(p*q*(1+5/100),1) from t order by id;
+  select id,round(ifnull(p,0)*(1+5/100),2),
+    round(case when id>1 then p else c end*(1+5/100),2),
+    round(p*(1/2),2),
+    round((1/2)*p,2) from t order by id;
+  select id,round(q*(1/2)),
+    round(c*(1/2),3),
+    round(p+(1/2),2),
+    cast(q*(1/2) as signed) from t order by id;
+  select id,cast(p*(1/2) as decimal(10,2)),
+    floor(q*(1/2)*10),
+    ceil(p*(1/2)),
+    truncate(p*(1/2),2) from t order by id;
+  select id,round(p/(1/2),2),
+    round(-p*(1/2),2),
+    concat(round(p*(1/2),2)),
+    round(round(p*(1/2),2)*1.2,2) from t order by id;
+  select id,round(p*(1/2)*q,2),
+    round(p*q*(1/2),1),
+    round(ifnull(p,0)*(1/2),2),
+    round(case when id>1 then p else c end*(1/2),2) from t order by id;
+  select id,round(p*(1-7/100),2),
+    round((1-7/100)*p,2),
+    round(q*(1-7/100)),
+    round(c*(1-7/100),3) from t order by id;
+  select id,round(p+(1-7/100),2),
+    cast(q*(1-7/100) as signed),
+    cast(p*(1-7/100) as decimal(10,2)),
+    floor(q*(1-7/100)*10) from t order by id;
+  select id,ceil(p*(1-7/100)),
+    truncate(p*(1-7/100),2),
+    round(p/(1-7/100),2),
+    round(-p*(1-7/100),2) from t order by id;
+  select id,concat(round(p*(1-7/100),2)),
+    round(round(p*(1-7/100),2)*1.2,2),
+    round(p*(1-7/100)*q,2),
+    round(p*q*(1-7/100),1) from t order by id;
+  select id,round(ifnull(p,0)*(1-7/100),2),
+    round(case when id>1 then p else c end*(1-7/100),2),
+    round(p*1.05,2),
+    round(1.05*p,2) from t order by id;
+  select id,round(q*1.05),
+    round(c*1.05,3),
+    round(p+1.05,2),
+    cast(q*1.05 as signed) from t order by id;
+  select id,cast(p*1.05 as decimal(10,2)),
+    floor(q*1.05*10),
+    ceil(p*1.05),
+    truncate(p*1.05,2) from t order by id;
+  select id,round(p/1.05,2),
+    round(-p*1.05,2),
+    concat(round(p*1.05,2)),
+    round(round(p*1.05,2)*1.2,2) from t order by id;
+  select id,round(p*1.05*q,2),
+    round(p*q*1.05,1),
+    round(ifnull(p,0)*1.05,2),
+    round(case when id>1 then p else c end*1.05,2) from t order by id;
+  select id,round(p*(100/3),2),
+    round((100/3)*p,2),
+    round(q*(100/3)),
+    round(c*(100/3),3) from t order by id;
+  select id,round(p+(100/3),2),
+    cast(q*(100/3) as signed),
+    cast(p*(100/3) as decimal(10,2)),
+    floor(q*(100/3)*10) from t order by id;
+  select id,ceil(p*(100/3)),
+    truncate(p*(100/3),2),
+    round(p/(100/3),2),
+    round(-p*(100/3),2) from t order by id;
+  select id,concat(round(p*(100/3),2)),
+    round(round(p*(100/3),2)*1.2,2),
+    round(p*(100/3)*q,2),
+    round(p*q*(100/3),1) from t order by id;
+  select id,round(ifnull(p,0)*(100/3),2),
+    round(case when id>1 then p else c end*(100/3),2),
+    round(p*(select rate/100 from h where id=1),2),
+    round((select rate/100 from h where id=1)*p,2) from t order by id;
+  select id,round(q*(select rate/100 from h where id=1)),
+    round(c*(select rate/100 from h where id=1),3),
+    round(p+(select rate/100 from h where id=1),2),
+    cast(q*(select rate/100 from h where id=1) as signed) from t order by id;
+  select id,cast(p*(select rate/100 from h where id=1) as decimal(10,2)),
+    floor(q*(select rate/100 from h where id=1)*10),
+    ceil(p*(select rate/100 from h where id=1)),
+    truncate(p*(select rate/100 from h where id=1),2) from t order by id;
+  select id,round(p/(select rate/100 from h where id=1),2),
+    round(-p*(select rate/100 from h where id=1),2),
+    concat(round(p*(select rate/100 from h where id=1),2)),
+    round(round(p*(select rate/100 from h where id=1),2)*1.2,2) from t order by id;
+  select id,round(p*(select rate/100 from h where id=1)*q,2),
+    round(p*q*(select rate/100 from h where id=1),1),
+    round(ifnull(p,0)*(select rate/100 from h where id=1),2),
+    round(case when id>1 then p else c end*(select rate/100 from h where id=1),2) from t order by id;
+  select id,round(p*(q/7),2),
+    round((q/7)*p,2),
+    round(q*(q/7)),
+    round(c*(q/7),3) from t order by id;
+  select id,round(p+(q/7),2),
+    cast(q*(q/7) as signed),
+    cast(p*(q/7) as decimal(10,2)),
+    floor(q*(q/7)*10) from t order by id;
+  select id,ceil(p*(q/7)),
+    truncate(p*(q/7),2),
+    round(p/(q/7),2),
+    round(-p*(q/7),2) from t order by id;
+  select id,concat(round(p*(q/7),2)),
+    round(round(p*(q/7),2)*1.2,2),
+    round(p*(q/7)*q,2),
+    round(p*q*(q/7),1) from t order by id;
+  select id,round(ifnull(p,0)*(q/7),2),
+    round(case when id>1 then p else c end*(q/7),2),
+    round(p*(ui/8),2),
+    round((ui/8)*p,2) from t order by id;
+  select id,round(q*(ui/8)),
+    round(c*(ui/8),3),
+    round(p+(ui/8),2),
+    cast(q*(ui/8) as signed) from t order by id;
+  select id,cast(p*(ui/8) as decimal(10,2)),
+    floor(q*(ui/8)*10),
+    ceil(p*(ui/8)),
+    truncate(p*(ui/8),2) from t order by id;
+  select id,round(p/(ui/8),2),
+    round(-p*(ui/8),2),
+    concat(round(p*(ui/8),2)),
+    round(round(p*(ui/8),2)*1.2,2) from t order by id;
+  select id,round(p*(ui/8)*q,2),
+    round(p*q*(ui/8),1),
+    round(ifnull(p,0)*(ui/8),2),
+    round(case when id>1 then p else c end*(ui/8),2) from t order by id;
+  select id,round(p*@r,2),
+    round(@r*p,2),
+    round(q*@r),
+    round(c*@r,3) from t order by id;
+  select id,round(p+@r,2),
+    cast(q*@r as signed),
+    cast(p*@r as decimal(10,2)),
+    floor(q*@r*10) from t order by id;
+  select id,ceil(p*@r),
+    truncate(p*@r,2),
+    round(p/@r,2),
+    round(-p*@r,2) from t order by id;
+  select id,concat(round(p*@r,2)),
+    round(round(p*@r,2)*1.2,2),
+    round(p*@r*q,2),
+    round(p*q*@r,1) from t order by id;
+  select id,round(ifnull(p,0)*@r,2),
+    round(case when id>1 then p else c end*@r,2),
+    round(p*(@r/100),2),
+    round((@r/100)*p,2) from t order by id;
+  select id,round(q*(@r/100)),
+    round(c*(@r/100),3),
+    round(p+(@r/100),2),
+    cast(q*(@r/100) as signed) from t order by id;
+  select id,cast(p*(@r/100) as decimal(10,2)),
+    floor(q*(@r/100)*10),
+    ceil(p*(@r/100)),
+    truncate(p*(@r/100),2) from t order by id;
+  select id,round(p/(@r/100),2),
+    round(-p*(@r/100),2),
+    concat(round(p*(@r/100),2)),
+    round(round(p*(@r/100),2)*1.2,2) from t order by id;
+  select id,round(p*(@r/100)*q,2),
+    round(p*q*(@r/100),1),
+    round(ifnull(p,0)*(@r/100),2),
+    round(case when id>1 then p else c end*(@r/100),2) from t order by id;
+  select id,round(p*ifnull(5/100,0),2),
+    round(ifnull(5/100,0)*p,2),
+    round(q*ifnull(5/100,0)),
+    round(c*ifnull(5/100,0),3) from t order by id;
+  select id,round(p+ifnull(5/100,0),2),
+    cast(q*ifnull(5/100,0) as signed),
+    cast(p*ifnull(5/100,0) as decimal(10,2)),
+    floor(q*ifnull(5/100,0)*10) from t order by id;
+  select id,ceil(p*ifnull(5/100,0)),
+    truncate(p*ifnull(5/100,0),2),
+    round(p/ifnull(5/100,0),2),
+    round(-p*ifnull(5/100,0),2) from t order by id;
+  select id,concat(round(p*ifnull(5/100,0),2)),
+    round(round(p*ifnull(5/100,0),2)*1.2,2),
+    round(p*ifnull(5/100,0)*q,2),
+    round(p*q*ifnull(5/100,0),1) from t order by id;
+  select id,round(ifnull(p,0)*ifnull(5/100,0),2),
+    round(case when id>1 then p else c end*ifnull(5/100,0),2),
+    round(p*(5/100/3),2),
+    round((5/100/3)*p,2) from t order by id;
+  select id,round(q*(5/100/3)),
+    round(c*(5/100/3),3),
+    round(p+(5/100/3),2),
+    cast(q*(5/100/3) as signed) from t order by id;
+  select id,cast(p*(5/100/3) as decimal(10,2)),
+    floor(q*(5/100/3)*10),
+    ceil(p*(5/100/3)),
+    truncate(p*(5/100/3),2) from t order by id;
+  select id,round(p/(5/100/3),2),
+    round(-p*(5/100/3),2),
+    concat(round(p*(5/100/3),2)),
+    round(round(p*(5/100/3),2)*1.2,2) from t order by id;
+  select id,round(p*(5/100/3)*q,2),
+    round(p*q*(5/100/3),1),
+    round(ifnull(p,0)*(5/100/3),2),
+    round(case when id>1 then p else c end*(5/100/3),2) from t order by id;
+  select id,round(p*if(id>0,5/100,1),2),
+    round(if(id>0,5/100,1)*p,2),
+    round(q*if(id>0,5/100,1)),
+    round(c*if(id>0,5/100,1),3) from t order by id;
+  select id,round(p+if(id>0,5/100,1),2),
+    cast(q*if(id>0,5/100,1) as signed),
+    cast(p*if(id>0,5/100,1) as decimal(10,2)),
+    floor(q*if(id>0,5/100,1)*10) from t order by id;
+  select id,ceil(p*if(id>0,5/100,1)),
+    truncate(p*if(id>0,5/100,1),2),
+    round(p/if(id>0,5/100,1),2),
+    round(-p*if(id>0,5/100,1),2) from t order by id;
+  select id,concat(round(p*if(id>0,5/100,1),2)),
+    round(round(p*if(id>0,5/100,1),2)*1.2,2),
+    round(p*if(id>0,5/100,1)*q,2),
+    round(p*q*if(id>0,5/100,1),1) from t order by id;
+  select id,round(ifnull(p,0)*if(id>0,5/100,1),2),
+    round(case when id>1 then p else c end*if(id>0,5/100,1),2),
+    round(p*(0.5/10),2),
+    round((0.5/10)*p,2) from t order by id;
+  select id,round(q*(0.5/10)),
+    round(c*(0.5/10),3),
+    round(p+(0.5/10),2),
+    cast(q*(0.5/10) as signed) from t order by id;
+  select id,cast(p*(0.5/10) as decimal(10,2)),
+    floor(q*(0.5/10)*10),
+    ceil(p*(0.5/10)),
+    truncate(p*(0.5/10),2) from t order by id;
+  select id,round(p/(0.5/10),2),
+    round(-p*(0.5/10),2),
+    concat(round(p*(0.5/10),2)),
+    round(round(p*(0.5/10),2)*1.2,2) from t order by id;
+  select id,round(p*(0.5/10)*q,2),
+    round(p*q*(0.5/10),1),
+    round(ifnull(p,0)*(0.5/10),2),
+    round(case when id>1 then p else c end*(0.5/10),2) from t order by id;
+  select id,round(sum(p)*5/100,2),
+    sum(round(p*5/100,2)),
+    round(sum(p)*(5/100),2),
+    sum(round(p*(5/100),2)) from t group by id order by id;
+  select id,round(sum(p)*(1+5/100),2),
+    sum(round(p*(1+5/100),2)),
+    round(sum(p)*(1/2),2),
+    sum(round(p*(1/2),2)) from t group by id order by id;
+  select id,round(sum(p)*(1-7/100),2),
+    sum(round(p*(1-7/100),2)),
+    round(sum(p)*1.05,2),
+    sum(round(p*1.05,2)) from t group by id order by id;
+  select id,round(sum(p)*(100/3),2),
+    sum(round(p*(100/3),2)),
+    round(sum(p)*(select rate/100 from h where id=1),2),
+    sum(round(p*(select rate/100 from h where id=1),2)) from t group by id order by id;
+  select id,round(sum(p)*(q/7),2),
+    sum(round(p*(q/7),2)),
+    round(sum(p)*(ui/8),2),
+    sum(round(p*(ui/8),2)) from t group by id order by id;
+  select id,round(sum(p)*@r,2),
+    sum(round(p*@r,2)),
+    round(sum(p)*(@r/100),2),
+    sum(round(p*(@r/100),2)) from t group by id order by id;
+  select id,round(sum(p)*ifnull(5/100,0),2),
+    sum(round(p*ifnull(5/100,0),2)),
+    round(sum(p)*(5/100/3),2),
+    sum(round(p*(5/100/3),2)) from t group by id order by id;
+  select id,round(sum(p)*if(id>0,5/100,1),2),
+    sum(round(p*if(id>0,5/100,1),2)),
+    round(sum(p)*(0.5/10),2),
+    sum(round(p*(0.5/10),2)) from t group by id order by id;
+  --enable_warnings
+  drop table t,h;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

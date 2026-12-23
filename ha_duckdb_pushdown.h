@@ -61,6 +61,13 @@ public:
   void set_cross_engine(std::vector<std::string> &&tables);
   size_t external_table_count() const;
 
+  /* The text of DuckDB's error is reported already */
+  void print_error(int error, myf errflag) override
+  {
+    if (!thd->is_error())
+      select_handler::print_error(error, errflag);
+  }
+
 protected:
   int init_scan() override;
   int next_row() override;

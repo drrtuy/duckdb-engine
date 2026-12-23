@@ -40,6 +40,7 @@
 #include "item_func.h"
 #include "item_cmpfunc.h"
 #include "item_sum.h"
+#include "item_windowfunc.h"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -502,23 +503,37 @@ static bool query_mentions(THD *thd, std::initializer_list<const char *> names)
 static bool hides_unsigned(Item *item)
 {
   item= item->real_item();
-  if (!item->unsigned_flag || item->result_type() != INT_RESULT)
+  if (item->result_type() == STRING_RESULT)
+    return true;
+  if (!item->unsigned_flag || item->result_type() != INT_RESULT ||
+      item->type() == Item::FIELD_ITEM)
     return false;
-  if (item->type() == Item::FIELD_ITEM)
+  if (item->type() == Item::WINDOW_FUNC_ITEM)
+    item= static_cast<Item_window_func *>(item)->window_func();
+  if (item->type() == Item::SUM_FUNC_ITEM)
   {
-    const Field *field= static_cast<Item_field *>(item)->field;
-    return !field || !field->table->pos_in_table_list ||
-           field->table->pos_in_table_list->is_view_or_derived();
+    auto *sum= static_cast<Item_sum *>(item);
+    return !sum->get_arg_count() || hides_unsigned(sum->get_arg(0));
   }
   if (item->type() != Item::FUNC_ITEM)
     return !item->basic_const_item();
   auto *function= static_cast<Item_func *>(item);
+  /* Always 64 bits without a sign in DuckDB, too */
+  for (const char *bits : {"^", "&", "|", "<<", ">>"})
+    if (!strcmp(function->func_name(), bits))
+      return false;
   bool passes= false;
   for (const char *passing : {"+", "-", "*"})
     passes|= !strcmp(function->func_name(), passing);
   for (uint i= 0; passes && i < function->argument_count(); i++)
     passes= !hides_unsigned(function->arguments()[i]);
   return !passes;
+}
+
+static bool is_unsigned_bigint(Item *item)
+{
+  return item->unsigned_flag && item->result_type() == INT_RESULT &&
+         item->max_length > MY_INT32_NUM_DECIMAL_DIGITS;
 }
 
 /* y = 99 is y = 1999 for a YEAR */
@@ -556,11 +571,41 @@ static bool is_year_comparison(Item_func *function)
   return year && small;
 }
 
+/* All rows differ then */
+static bool selects_primary_keys(SELECT_LEX *sl)
+{
+  if (sl->group_list.elements)
+    return false;
+  auto is_selected= [&](const Field *field) {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+    {
+      item= item->real_item();
+      if (item->type() == Item::FIELD_ITEM &&
+          static_cast<Item_field *>(item)->field == field)
+        return true;
+    }
+    return false;
+  };
+  for (const TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_local)
+  {
+    const TABLE *table= tbl->table;
+    if (!table || tbl->nested_join || tbl->is_view_or_derived() ||
+        table->s->primary_key == MAX_KEY)
+      return false;
+    const KEY &key= table->key_info[table->s->primary_key];
+    for (uint i= 0; i < key.user_defined_key_parts; i++)
+      if (!is_selected(key.key_part[i].field))
+        return false;
+  }
+  return true;
+}
+
 /* SELECT DISTINCT a ... ORDER BY b: any b of the rows with this a */
 static bool sorts_distinct_rows_by_others(THD *thd)
 {
   for (SELECT_LEX *sl : resolved_selects(thd))
-    if (sl->options & SELECT_DISTINCT)
+    if ((sl->options & SELECT_DISTINCT) && !selects_primary_keys(sl))
       for (const ORDER *order= sl->order_list.first; order; order= order->next)
         if (!order->in_field_list && !(*order->item)->const_item())
           return true;
@@ -720,6 +765,21 @@ static bool compares_two_collations(Item_func *function)
       return true;
   }
   return false;
+}
+
+/* The quotient of a DECIMAL column can have more than 38 digits */
+static bool is_long_quotient(THD *thd, Item *dividend)
+{
+  dividend= dividend->real_item();
+  if (dividend->type() == Item::SUM_FUNC_ITEM &&
+      static_cast<Item_sum *>(dividend)->get_arg_count())
+    dividend= static_cast<Item_sum *>(dividend)->get_arg(0)->real_item();
+  if (dividend->type() != Item::FIELD_ITEM ||
+      dividend->result_type() != DECIMAL_RESULT)
+    return false;
+  return dividend->decimal_int_part() + dividend->decimals +
+             thd->variables.div_precincrement >
+         38;
 }
 
 static bool compares_values(const Item_func *function)
@@ -1157,6 +1217,11 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
     found|= mixes_sets_of_text(sl);
   found|= shows_zerofill(thd);
   bool calculates= false;
+    if (!found && item->type() == Item::SUM_FUNC_ITEM &&
+        (static_cast<Item_sum *>(item)->sum_func() == Item_sum::AVG_FUNC ||
+         static_cast<Item_sum *>(item)->sum_func() ==
+             Item_sum::AVG_DISTINCT_FUNC))
+      found= is_long_quotient(thd, item);
     if (item->type() == Item::SUM_FUNC_ITEM)
     {
       auto *sum= static_cast<Item_sum *>(item);
@@ -1186,6 +1251,8 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
         needs_constants_compared(function) ||
         compares_with_bits(function) || compares_with_no_uuid(function) ||
         takes_unsuitable_value(thd, function))
+    else if (!strcmp(name, "/"))
+      found= is_long_quotient(thd, arguments[0]);
     else if (!strcmp(name, "timestampdiff"))
       found= !std::all_of(arguments, arguments + 2, [](Item *time) {
         const auto type= time->field_type();
@@ -1203,31 +1270,33 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
              arguments[0]->collation.collation->mbmaxlen < 3 &&
              arguments[0]->collation.collation != &my_charset_bin;
     /* The rewriter of the plan looks for UNSIGNED columns */
-    else if (!strcmp(name, "-") && function->argument_count() == 2)
-      found= hides_unsigned(arguments[0]) || hides_unsigned(arguments[1]);
+    else if (function->argument_count() == 2 &&
+             (!strcmp(name, "-") || !strcmp(name, "+") || !strcmp(name, "*")))
+    {
+      if (arguments[0]->unsigned_flag || arguments[1]->unsigned_flag)
+        found= hides_unsigned(arguments[0]) || hides_unsigned(arguments[1]);
+      if (name[0] == '*')
+        found|= is_long_product(arguments[0], arguments[1]);
+      /* DuckDB calculates with BIGINT UNSIGNED as it is */
+      if (!strcmp(name, "-") &&
+          thd->variables.sql_mode & MODE_NO_UNSIGNED_SUBTRACTION)
+        found|= is_unsigned_bigint(arguments[0]) ||
+                is_unsigned_bigint(arguments[1]);
+    }
 }
 
 /* CONCAT(1/2) is 0.5000 in MariaDB; DuckDB does not know the digits */
 static bool prints_quotient(Item *item)
 {
-  if (!item)
-    return false;
-  item= item->real_item();
-  if (item->type() == Item::COND_ITEM)
-  {
-    List_iterator_fast<Item> arguments(
-        *static_cast<Item_cond *>(item)->argument_list());
-    while (Item *argument= arguments++)
-      if (prints_quotient(argument))
-        return true;
-    return false;
-  }
   Item **arguments= nullptr;
   uint count= 0;
   if (item->type() == Item::FUNC_ITEM)
   {
     arguments= static_cast<Item_func *>(item)->arguments();
     count= static_cast<Item_func *>(item)->argument_count();
+    for (const char *name : {"dayname", "monthname", "date_format"})
+      if (!strcmp(static_cast<Item_func *>(item)->func_name(), name))
+        return false;
   }
   else if (item->type() == Item::SUM_FUNC_ITEM)
   {
@@ -1236,25 +1305,21 @@ static bool prints_quotient(Item *item)
   }
   const bool text= item->result_type() == STRING_RESULT &&
                    item->cmp_type() == STRING_RESULT;
-  for (uint i= 0; i < count; i++)
     if ((text && is_exact_quotient(arguments[i])) ||
-        prints_quotient(arguments[i]))
-      return true;
-  return false;
+  return item->result_type() == STRING_RESULT &&
+         item->cmp_type() == STRING_RESULT &&
+         std::any_of(arguments, arguments + count, has_hidden_digits);
 }
 
 static bool query_prints_quotient(THD *thd)
 {
+  bool found= stores_quotient_as_text(thd);
   for (SELECT_LEX *sl : resolved_selects(thd))
-  {
-    List_iterator_fast<Item> items(sl->item_list);
-    while (Item *item= items++)
-      if (prints_quotient(item))
-        return true;
     if (prints_quotient(sl->where) || prints_quotient(sl->having))
-      return true;
-  }
-  return false;
+    found|= unites_quotient_with_text(sl);
+  auto visitor= [&](Item *item) { found= found || prints_quotient(item); };
+  visit_all_items(thd, visitor);
+  return found;
 }
 
 static bool is_char_column(Item *item, bool only_nopad= false)
@@ -1330,6 +1395,55 @@ static bool query_has_explicit_system_time(THD *thd)
   const SELECT_LEX *last= thd->lex->unit.global_parameters();
   return thd->lex->first_select_lex()->limit_params.explicit_limit ||
          (last && last->limit_params.explicit_limit);
+/* Calls the visitor for an item and all its arguments */
+template <typename VISITOR>
+static void visit_item(Item *item, VISITOR &visitor)
+{
+  if (!item)
+    return;
+  item= item->real_item();
+  visitor(item);
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      visit_item(argument, visitor);
+  }
+  else if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    for (uint i= 0; i < function->argument_count(); i++)
+      visit_item(function->arguments()[i], visitor);
+  }
+  else if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      visit_item(sum->get_arg(i), visitor);
+  }
+  else if (item->type() == Item::WINDOW_FUNC_ITEM)
+    visit_item(static_cast<Item_window_func *>(item)->window_func(), visitor);
+}
+
+  auto visit= [&](Item *item) {
+    visit_item(item, visitor);
+    return false;
+  };
+  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      visit(item);
+    visit(sl->where);
+    visit(sl->having);
+    for (auto *keys : {&sl->group_list, &sl->order_list})
+      for (ORDER *order= keys->first; order; order= order->next)
+        visit(*order->item);
+    any_window_key(sl, visit);
+    any_join_condition(sl, visit);
+  }
   collations.checks_unsigned=
       !(thd->variables.sql_mode & MODE_NO_UNSIGNED_SUBTRACTION);
 static bool query_has_views(THD *thd)
@@ -2761,6 +2875,8 @@ void report_duckdb_error(THD *thd, const std::string &error)
                     "transaction",
                     MYF(0), text.c_str());
   }
+  else if (is_constraint_error(text) &&
+           StringUtil::EndsWith(phrase, foreign_key))
   else
     my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR, error.c_str(),
              "DuckDB");

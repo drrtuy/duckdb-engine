@@ -1,0 +1,268 @@
+#
+# Window functions sort and divide the rows by the digits of a quotient
+# that MariaDB shows
+#
+# innodb
+create table t(id int primary key, p decimal(12,2), q int) engine=innodb;
+insert into t values(1,100000,1),(2,100001,2),(3,3,3),(4,3.01,3),(5,20000,5),(6,20001,5),(7,0,1);
+select id,rank() over(order by 1/p) r from t order by id;
+id	r
+1	2
+2	2
+3	7
+4	6
+5	5
+6	2
+7	1
+select id,count(*) over(partition by 1/p) r from t order by id;
+id	r
+1	3
+2	3
+3	1
+4	1
+5	1
+6	3
+7	1
+select id,sum(id) over(partition by 1/p order by q/3 desc) r from t order by id;
+id	r
+1	9
+2	8
+3	3
+4	4
+5	5
+6	6
+7	7
+select id,row_number() over(partition by round(1/p,5) order by id) r from t order by id;
+id	r
+1	1
+2	2
+3	1
+4	1
+5	1
+6	2
+7	1
+select id,rank() over(order by 1/p*100000) r from t order by id;
+id	r
+1	3
+2	2
+3	7
+4	6
+5	5
+6	4
+7	1
+select id,1/p k,rank() over(order by k) r from t order by id;
+id	k	r
+1	0.0000	2
+2	0.0000	2
+3	0.3333	7
+4	0.3322	6
+5	0.0001	5
+6	0.0000	2
+7	NULL	1
+select id,rank() over(order by ifnull(1/p,0)) r from t order by id;
+id	r
+1	1
+2	1
+3	7
+4	6
+5	5
+6	1
+7	1
+select id,lag(id) over(order by 1/p,id) r,first_value(id) over(partition by 1/p order by id) f from t order by id;
+id	r	f
+1	7	1
+2	1	1
+3	4	3
+4	5	4
+5	6	5
+6	2	1
+7	NULL	7
+select id,sum(q) over(order by 1/p) r from t order by id;
+id	r
+1	9
+2	9
+3	20
+4	17
+5	14
+6	9
+7	1
+select id,avg(q) over(order by 1/p) r from t order by id;
+id	r
+1	2.2500
+2	2.2500
+3	2.8571
+4	2.8333
+5	2.8000
+6	2.2500
+7	1.0000
+select q,rank() over(order by avg(p)/1000000) r from t group by q order by r,q;
+q	r
+3	1
+5	2
+1	3
+2	4
+select id,sum(1) over(partition by sum(q)/sum(p)) r from t where id<7 group by id order by r,1;
+id	r
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+select q,rank() over(order by 1/p) r from t group by p,q order by r,q;
+q	r
+1	1
+1	2
+2	2
+5	2
+5	5
+3	6
+3	7
+select q,rank() over(order by 1/p) r,sum(id) from t group by p,q order by r,q;
+q	r	sum(id)
+1	1	7
+1	2	1
+2	2	2
+5	2	6
+5	5	5
+3	6	4
+3	7	3
+select q,rank() over(order by avg(p)/1000000) r,1/q from t group by q order by r,q;
+q	r	1/q
+3	1	0.3333
+5	2	0.2000
+1	3	1.0000
+2	4	0.5000
+drop table t;
+# duckdb
+create table t(id int primary key, p decimal(12,2), q int) engine=duckdb;
+insert into t values(1,100000,1),(2,100001,2),(3,3,3),(4,3.01,3),(5,20000,5),(6,20001,5),(7,0,1);
+select id,rank() over(order by 1/p) r from t order by id;
+id	r
+1	2
+2	2
+3	7
+4	6
+5	5
+6	2
+7	1
+select id,count(*) over(partition by 1/p) r from t order by id;
+id	r
+1	3
+2	3
+3	1
+4	1
+5	1
+6	3
+7	1
+select id,sum(id) over(partition by 1/p order by q/3 desc) r from t order by id;
+id	r
+1	9
+2	8
+3	3
+4	4
+5	5
+6	6
+7	7
+select id,row_number() over(partition by round(1/p,5) order by id) r from t order by id;
+id	r
+1	1
+2	2
+3	1
+4	1
+5	1
+6	2
+7	1
+select id,rank() over(order by 1/p*100000) r from t order by id;
+id	r
+1	3
+2	2
+3	7
+4	6
+5	5
+6	4
+7	1
+select id,1/p k,rank() over(order by k) r from t order by id;
+id	k	r
+1	0.0000	2
+2	0.0000	2
+3	0.3333	7
+4	0.3322	6
+5	0.0001	5
+6	0.0000	2
+7	NULL	1
+select id,rank() over(order by ifnull(1/p,0)) r from t order by id;
+id	r
+1	1
+2	1
+3	7
+4	6
+5	5
+6	1
+7	1
+select id,lag(id) over(order by 1/p,id) r,first_value(id) over(partition by 1/p order by id) f from t order by id;
+id	r	f
+1	7	1
+2	1	1
+3	4	3
+4	5	4
+5	6	5
+6	2	1
+7	NULL	7
+select id,sum(q) over(order by 1/p) r from t order by id;
+id	r
+1	9
+2	9
+3	20
+4	17
+5	14
+6	9
+7	1
+select id,avg(q) over(order by 1/p) r from t order by id;
+id	r
+1	2.2500
+2	2.2500
+3	2.8571
+4	2.8333
+5	2.8000
+6	2.2500
+7	1.0000
+select q,rank() over(order by avg(p)/1000000) r from t group by q order by r,q;
+q	r
+3	1
+5	2
+1	3
+2	4
+select id,sum(1) over(partition by sum(q)/sum(p)) r from t where id<7 group by id order by r,1;
+id	r
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+select q,rank() over(order by 1/p) r from t group by p,q order by r,q;
+q	r
+1	1
+1	2
+2	2
+5	2
+5	5
+3	6
+3	7
+select q,rank() over(order by 1/p) r,sum(id) from t group by p,q order by r,q;
+q	r	sum(id)
+1	1	7
+1	2	1
+2	2	2
+5	2	6
+5	5	5
+3	6	4
+3	7	3
+select q,rank() over(order by avg(p)/1000000) r,1/q from t group by q order by r,q;
+q	r	1/q
+3	1	0.3333
+5	2	0.2000
+1	3	1.0000
+2	4	0.5000
+drop table t;

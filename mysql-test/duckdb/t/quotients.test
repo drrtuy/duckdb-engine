@@ -1,0 +1,129 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Quotients keep the digits that MariaDB calculates, and are compared,
+--echo # grouped and returned with those that it shows
+--echo #
+
+set names utf8mb4;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  eval create table t(id int primary key,p decimal(10,2),q int,d decimal(12,3),w decimal(38,10),f double,e decimal(12,4)) engine=$e;
+  insert into t select seq,seq/100*7,seq%13,seq/1000*3,seq/7,seq/3,seq*1.2345 from seq_1_to_3000;
+  insert into t values(4000,1.00,0,0.375,null,null,null),(4001,12.50,3,0.375,1,1,1200),(4002,119.00,3,0.375,1,1,1200),(4003,0.06,3,0.375,1,1,1200),(4004,0.35,7,0.375,1,1,1200),(4005,0.05,7,0.375,1,1,1200);
+  eval create table e(id int primary key,p decimal(10,2)) engine=$e;
+  insert into e select seq,seq/100*7*5 from seq_1_to_600;
+  select count(*) from t where p*(1+19/100) >= 1.19*p;
+  select count(*) from t where p*(1-5/100) = p*0.95;
+  select count(*) from t where p/3*3 = p;
+  select count(*) from t where p/1.19*1.19 >= p;
+  select sum(p/1.19*1.19 >= p),sum(p/3*3=p),sum(p/3*3<=>p),sum(p/3*3<p),sum(p/3*3<>p) from t;
+  select count(*) from t join e on e.p=t.p*(5/1);
+  select count(*) from t join e on e.p/5*3=t.p*3;
+  select count(*) from t where p>=q*(5/100);
+  select id from t where p between q*(5/100) and q*(5/100)+0.01 order by id;
+  select count(*) from t where p/3*3 between p and p+1;
+  select sum(p/3*3 in (p)),sum(p/3*3 in (p,0)),sum(p in (p/3*3,0)),sum(p/3*3 not in (p,1)) from t;
+  select count(*) from t where p/3*3=f;
+  select count(*) from t where f*3/3=p/3*3;
+  select count(*) from t where p/3>f/10;
+  select id,floor(p/1.1*1.1*10),round(p/1.4*0.7,1),floor(p/1.1*1.1) from t where id>=4000 order by id;
+  select sum(floor(p/1.1*1.1*10)),sum(round(p/1.4*0.7,1)),sum(floor(p/1.1*1.1)),sum(ceil(p/1.1*1.1)) from t;
+  select round(avg(p)*(1+5/100),2),round(avg(p)*1.05,2),avg(p),avg(p)*3 from t where id between 1 and 7;
+  select sum(round(p/1.19*1.19/2,2)),sum(round(p/1.19,2)),sum(round(p*q/100,2)) from t;
+  select id,round(p*(1+5/60),2),round(d*(1/3)+0,2),round(d/3,2) from t where id>=4000 order by id;
+  select sum(round(p*(1+5/60),2)),sum(round(d*(1/3)+0,2)) from t;
+  select id,round(ifnull(5,1/3)*p/10,2),round(coalesce(null,5,1/3)*p/10,2),round(if(1,5,1/3)*p/10,2) from t where id>=4000 order by id;
+  set @rate=5; select sum(round(ifnull(@rate,1/3)*p/100,2)) from t;
+  select round(sum(q),2)/3,round(sum(q),2)/count(*),round(sum(p),2)/3 from t;
+  select sum(p/3),sum(p*q/100),sum(p/3*3),sum(p/3/7),max(p/3*3),min(p/7*7),avg(p/3),sum(p/3)/count(*) from t;
+  select p/3*3 x,count(*) from t group by x order by x limit 8;
+  select count(*) from (select distinct p/3*3 x from t) y;
+  select count(distinct p/3*3),count(distinct p/3),count(distinct p*(1+5/100)) from t;
+  select x,x*3,x=p from (select p,p/3*3 x from t order by id limit 10) y order by p;
+  select sum(x=p) from (select p,p/3*3 x from t) y;
+  select p/3*3 from t where id<9 union select p from t where id<9 order by 1;
+  select id,p/3*3,p/7*q from t order by p/7*q desc,id limit 8;
+  select stddev(p/3),variance(p/3),sqrt(sum(p/3)),pow(p/3,2) from t where id=33;
+  select id,p/3*f,p/3+f,(p/3)*1e0 from t where id<9 order by id;
+  select id,w/3,w/3*3,w*p/3,round(w/3*3,4),w/3*3=w from t where id<9 order by id;
+  select sum(w/3),sum(w*q/7),sum(w/3*3) from t;
+  select id,e*p*d/3,e*p/1.19*q,round(e*p/1.19*q/7,2),truncate(e/7,3) from t where id<6 or id>=4000 order by id;
+  select id,mod(p/3,1),(p/3)%2,p/3 div 1 from t where id<9 order by id;
+  select id,case when q>3 then p/3 else p end,ifnull(p/3,p),greatest(p/3,1.5),least(p/3,p),coalesce(p/3,q) from t where id<9 order by id;
+  select id,cast(p/3 as decimal(10,2)),cast(p/3*3 as signed),cast(p/3*3 as decimal(20,10)),cast(p/3 as double) from t where id<9 order by id;
+  select round(p/3,q),round(p,q) from t where id<9 order by id;
+  select (select sum(p)/3 from t)*3=(select sum(p) from t),(select sum(p)/3 from t)*3;
+  select id from t where p/3=(select max(p)/3 from t) order by id;
+  select id from t where p in (select p/3*3 from t where id<9) order by id;
+  select q from t group by q having sum(p)/3*3=sum(p) order by q;
+  select id,p from t where id<50 and p/3*3>=p order by p/3 desc;
+  select 1/3*3=1,1/3*3,2/3+1/3,(1/3)*(1/3),1/3/3/3/3/3,5/100*100,100/3*3;
+  select id,format(p/3*3,2),round(p*q/3,1),round(-p/3,2),round(-p*q/8,1) from t where id<9 order by id;
+  select a.id from t a join t b on a.p/2=b.p/2 and a.id=b.id where a.id<9 order by 1;
+  select a.id,(select count(*) from t b where b.p/3*3=a.p) from t a where a.id<9 order by 1;
+  select id from t where q and p/q*q=p and id<9 order by id;
+  select sum(e*q*p*0.19),sum(e*e*p),sum(e*e*e),sum(e*e/3) from t;
+  select p/3,1 from t where id<9 union all select 0.0123456789,q from t where id<4 order by 1,2;
+  select p/3 from t where id<9 union select p/3*3/3 from t where id<9 union select p/7 from t where id<5 order by 1;
+  select p/3 from t where id<9 except select round(p/3,6) from t where id<4 order by 1;
+  select p from t where id<9 intersect select p/3*3 from t order by 1;
+  select round(sum(q),2)/3,round(q,3)/7,round(id,2) from t group by id order by id limit 5;
+  drop table e;
+  drop table t;
+
+  --echo # The common type of two DECIMALs keeps the digits of both
+  eval create table t(id int primary key,b decimal(10,3),p3 decimal(10,3),p4 decimal(12,4),q int,w decimal(38,10),d decimal(20,6)) engine=$e;
+  insert into t values(1,1.005,2.675,10.1234,3,1.2345678901,1.555555),(2,2.675,2.675,7.7777,7,99.9999999999,2.444445),(3,null,1.005,1.0005,1,null,null);
+  select id, round(p4*q/3,2) z from t union all select id+10, 1.005 from t order by 1;
+  select sum(z) from (select id, round(p4*q/3,2) z from t union all select id+10, 1.005 from t) x;
+  select id,case when id=1 then round(b,2) else p3 end from t order by id;
+  select id,case when id=1 then round(p4/q,2) else p3 end from t order by id;
+  select id,case when id=1 then round(w,2) else p3 end from t order by id;
+  select id,coalesce(round(p4/q,2),p3),coalesce(round(w,2),p3),ifnull(round(w,2),p3),ifnull(round(p4/q,2),p3) from t order by id;
+  select id,greatest(round(p4/q,2),p3),least(round(p4/q,2),p3),greatest(round(w,2),p3),least(round(w,2),p3) from t order by id;
+  select id,if(id=1,round(p4/q,2),p3),if(id=1,round(w,2),p3),if(id=1,truncate(w,2),p3),if(id=1,truncate(p4/q,2),p3) from t order by id;
+  select id,if(id=1,cast(w as decimal(10,2)),p3),if(id=1,cast(p4/q as decimal(10,2)),p3),nullif(round(p4/q,2),p3),nullif(p3,round(w,2)) from t order by id;
+  select id,p3 in(round(p4/q,2),2.675),round(p4/q,2) in (p3,3.37),round(w,2) in (p3,1.23),p3 in (round(w,2),1.005) from t order by id;
+  select id,round(p4/q,2)=p3,round(w,2)<p3,round(w,2) between p3 and p3+1,p3 between round(w,2) and round(w,2)+2 from t order by id;
+  select id,if(id=1,round(w),p3),if(id=1,floor(w),p3),if(id=1,ceil(w),p3),if(id=1,round(w,-1),p3),if(id=1,truncate(w,0),p3) from t order by id;
+  select id,if(id=1,round(p4/q),p3),if(id=1,floor(p4/q),p3),if(id=1,ceil(p4/q),p3),if(id=1,round(p4/q,-1),p3) from t order by id;
+  select round(w,2)+p3,round(p4/q,2)*p3,round(w,2)-b,round(w,1)*round(w,2),mod(round(w,2),p3) from t order by id;
+  select sum(round(w,2)),sum(round(p4/q,2)),max(round(w,2)),avg(round(w,2)),sum(if(id=1,round(w,2),p3)) from t;
+  select round(w,2),count(*) from t group by 1 union select p3,1 from t order by 1,2;
+  select round(w,2),p3 from t union select p3,round(w,2) from t order by 1,2;
+  select * from (select round(w,2) a from t intersect select p3 from t) x order by 1;
+  select id,abs(round(w,2)),-round(w,2),if(id=1,abs(round(w,2)),p3),if(id=1,-round(w,2),p3) from t order by id;
+  select t1.id,t2.id from t t1 join t t2 on round(t1.p4/t1.q,2)=t2.p3 or round(t1.w,2)=t2.p3 order by 1,2;
+  select id,(select if(t.id=1,round(x.w,2),x.p3) from t x where x.id=t.id) from t order by id;
+  with recursive c as (select 1 n,cast(1.5 as decimal(20,4)) v union all select n+1,round(v*1.2345,2) from c where n<4) select * from c;
+  select concat(round(w,2),'x'),concat(round(p4/q,2)),concat(if(id=1,round(w,2),p3)) from t order by id;
+  select id,round(d,2),if(id=1,round(d,2),p3),if(id=1,round(d,3),b),if(id=1,truncate(d,2),p3) from t order by id;
+  select id,round(d/3,2),if(id=1,round(d/3,2),p3),if(id=1,round(sum(d) over(),2),p3) from t order by id;
+  select id, p3*q*b*p4, p3*p3*p3, p3*p3*p3*p3, sum(p3*q*b*p4) from t group by id order by id;
+  select 99999.99*100*17.50*1234.5678, sum(99999.99*q*17.50*1234.5678), sum(99999.99*q*17.50*1234.5678*p4) from t;
+  select id, cast(99999999.99 as decimal(12,2))*q*1000000*p3 from t order by id;
+  select id, round(cast(99999999.99 as decimal(12,2))*q*1000000*p3,2),cast(99999999.99 as decimal(12,2))*cast(99999999.99 as decimal(12,2)) from t order by id;
+  select 9999999999999999999999999999999999999999;
+  select 9999999999999999999999999999999999999999+1, 99999999999999999999999999999999999999999.5, 1234567890123456789012345678901234567890.123456789;
+  select 68247876849614182309435372225992135.74;
+  select 68247876849614182309435372225992135.74+0,-68247876849614182309435372225992135.74, 0.12345678901234567890123456789012345678, 0.123456789012345678901234567890123456789012;
+  select id from t where w=1000000000000000000000000000000;
+  select id from t where w<1000000000000000000000000000000 order by id;
+  select id from t where w in (1.2345678901,1000000000000000000000000000000) order by id;
+  select id from t where w between -99999999999999999999999999999999999 and 50 order by id;
+  select id,w<99999999999999999999999999999999999999.5,p3<1e30,p3<1234567890123456789012345678901.5 from t order by id;
+  select id,if(id=1,w,1000000000000000000000000000000) from t order by id;
+  select id from t where p3=1234567890123456789012345678901234567.5;
+  select id,ifnull(w,0),ifnull(w,100000),ifnull(p3,0.12345) from t order by id;
+  select sum(p3),sum(w),sum(q),if(1,sum(p3),1.23456),coalesce(sum(b),1.123456789012) from t;
+  select sum(p3) from t union select p4 from t order by 1;
+  drop table t;
+  --enable_warnings
+  dec $n;
+}

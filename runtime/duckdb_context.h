@@ -23,6 +23,7 @@
 #include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
+#include "duckdb_mariadb_round.h"
 #include "duckdb_change_log.h"
 #include "duckdb_key_locks.h"
 #include "delta_appender.h"
@@ -528,6 +529,7 @@ public:
 
   /* A parse error ends the transaction of the connection that parses */
   duckdb::Connection &parse_connection();
+  void config_rounding(THD *thd);
   /* The same connection, looking for tables in this database */
   duckdb::Connection &bind_connection(const std::string &schema);
 
