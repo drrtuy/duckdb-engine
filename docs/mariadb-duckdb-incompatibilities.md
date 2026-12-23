@@ -94,7 +94,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `GROUP BY ... WITH ROLLUP` without ORDER BY | Any order | Sorted, with the totals after their groups |
 | `CAST()` of a number that does not fit | An error | The largest or smallest number that fits; an UNSIGNED number becomes a SIGNED one of the same bits. There is no warning |
 | UNSIGNED numbers | A difference can be negative | Error 1690, unless `sql_mode` has `NO_UNSIGNED_SUBTRACTION`. Not in a condition, where the difference is negative: DuckDB may calculate it for rows that another condition excludes |
-| Dates outside the years 0 to 9999 | Calculated | NULL |
+| Dates outside the years 1 to 9999 | Calculated | NULL |
 | Generated columns | Not known | MariaDB computes STORED and VIRTUAL columns, and DuckDB stores the values of both, so queries can use them. An ALTER that adds a VIRTUAL column fails in a strict `sql_mode` if a value of an existing row does not fit it; InnoDB gives a warning when the row is read. A VIRTUAL column that depends on the time or the session, such as one with `NOW()`, is computed when it is read; queries that name it run in MariaDB. Adding or changing one copies the table |
 | Text | Compared by its bytes, or by `lower()` and `strip_accents()` | Compared, sorted, grouped and searched by the collation of MariaDB, see [collation-mapping.md](collation-mapping.md): `'ß' = 'ss'` and, with PAD SPACE, `'a' = 'a '`. `key = 'a'` still uses the index of the key: the scan reads the range from `'a'` to `'a!'` and a filter drops the other texts. If the column has text beyond ASCII and a collation without case, such a lookup reads the whole table. In a `_bin` collation `IN` lists and joins on a text key read the whole table, and `GROUP BY` such text with many values takes up to twice as long. |
 | Text and a number in `CASE`, `IF()`, `COALESCE()`, `<`, `BETWEEN`, `IN (SELECT ...)` | Refused | Text as a result, DOUBLE in a comparison |
@@ -181,10 +181,17 @@ says why, if
 - `sql_mode` has `PAD_CHAR_TO_FULL_LENGTH`, and it shows a CHAR column or calculates with one;
 - it calls a stored function or UDF, or `sql_mode` has `ORACLE` or `EMPTY_STRING_IS_NULL`;
 - it takes a DATE, DATETIME or TIME as a condition, or a TIME as a date;
-- it has a recursive CTE with `UNION DISTINCT`, or one that reads itself twice, in a
-  subquery or on the outer side of a join;
+- it has a recursive CTE with `UNION DISTINCT` that calculates its values, or one that
+  reads itself twice, in a subquery or on the outer side of a join. With `UNION DISTINCT`
+  of plain columns DuckDB follows also a chain of more than 1000 steps, where MariaDB stops;
 - it is an `INSERT ... SELECT` with a strict `sql_mode` that divides by a column, or adds
-  an INTERVAL to one, in another place than the select list, or with a LIMIT;
+  an INTERVAL to one, in another place than the select list, behind AND, OR or IN, with a
+  LIMIT or in a transaction of several statements. Or it takes a logarithm or
+  `STR_TO_DATE()` of a column. Behind a comparison, BETWEEN, `GREATEST()`, `CONCAT()` and
+  the like, too, where MariaDB may stop at a NULL;
+- it is an `INSERT ... SELECT` of a quotient or average into a DOUBLE, or a DECIMAL with
+  more digits than MariaDB shows;
+- it has DISTINCT and WITH ROLLUP but no ORDER BY;
 - it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
 
 This is slower on large tables.

@@ -327,13 +327,13 @@ static duckdb::ScalarFunctionSet add_interval(const char *name)
   return set;
 }
 
-/* NULL for a date before the year 0 or after 9999 */
+/* NULL for a date before the year 1 or after 9999 */
 template <class T>
 static void date_in_range_func(duckdb::DataChunk &args,
                                duckdb::ExpressionState &,
                                duckdb::Vector &result)
 {
-  static const int32_t first= duckdb::Date::FromDate(0, 1, 1).days,
+  static const int32_t first= duckdb::Date::FromDate(1, 1, 1).days,
                        last= duckdb::Date::FromDate(9999, 12, 31).days;
   duckdb::UnaryExecutor::Execute<T, T>(
       args.data[0], result, args.size(), [&](T value) -> duckdb::optional<T> {

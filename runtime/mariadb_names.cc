@@ -18,6 +18,7 @@
 */
 
 #include "mariadb_names.h"
+#include "mariadb_query_nodes.h"
 #include "duckdb_mariadb_json.h"
 
 #include "duckdb/common/string_util.hpp"
@@ -28,30 +29,13 @@
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
-#include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
-#include "duckdb/parser/parsed_expression_iterator.hpp"
-#include "duckdb/parser/query_node/recursive_cte_node.hpp"
-#include "duckdb/parser/query_node/select_node.hpp"
-#include "duckdb/parser/query_node/set_operation_node.hpp"
-#include "duckdb/parser/statement/select_statement.hpp"
-#include "duckdb/parser/tableref/joinref.hpp"
-#include "duckdb/parser/tableref/subqueryref.hpp"
 
 #include <algorithm>
 #include <functional>
 
 namespace myduck
 {
-
-using duckdb::ExpressionClass;
-using duckdb::Identifier;
-using duckdb::ParsedExpression;
-using duckdb::ParsedExpressionIterator;
-using duckdb::QueryNode;
-using duckdb::QueryNodeType;
-using duckdb::SelectNode;
-using ParsedPtr= duckdb::unique_ptr<ParsedExpression>;
 
 namespace
 {
@@ -73,8 +57,11 @@ public:
         name_window_keys(*select);
     if (!m_merged_joins || !m_stars)
       return;
-    if (node.type == QueryNodeType::SELECT_NODE)
-      expand_star(node.Cast<SelectNode>());
+    std::vector<SelectNode *> results;
+    collect_results(node, results);
+    if (results.size() == m_names.selects.size())
+      for (size_t i= 0; i < results.size(); i++)
+        expand_star(*results[i], m_names.selects[i]);
     check(node, true);
   }
 
@@ -105,86 +92,22 @@ private:
            merges_columns(*join.right);
   }
 
-  template <typename VISITOR>
-  static void visit_subqueries(ParsedExpression &expression, VISITOR &visit)
+  void collect(QueryNode &root)
   {
-    if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY)
-      visit(expression.Cast<duckdb::SubqueryExpression>());
-    ParsedExpressionIterator::EnumerateChildren(
-        expression, [&](ParsedExpression &child) {
-          visit_subqueries(child, visit);
-        });
-  }
-
-  void collect(QueryNode &node)
-  {
-    for (auto &cte : node.cte_map.map)
-      if (cte.second->query_node)
-        collect(*cte.second->query_node);
-    if (node.type == QueryNodeType::SELECT_NODE)
-      for (const auto &expression : node.Cast<SelectNode>().select_list)
-        m_stars+= is_star(expression);
-    if (node.type == QueryNodeType::SET_OPERATION_NODE)
-    {
-      for (auto &child : node.Cast<duckdb::SetOperationNode>().children)
-        collect(*child);
-      return;
-    }
-    if (node.type == QueryNodeType::RECURSIVE_CTE_NODE)
-    {
-      auto &recursive= node.Cast<duckdb::RecursiveCTENode>();
-      collect(*recursive.left);
-      collect(*recursive.right);
-      return;
-    }
-    auto collect_subquery= [&](duckdb::SubqueryExpression &subquery) {
-      collect(*subquery.SubqueryMutable()->node);
-    };
-    auto collect_expression= [&](ParsedPtr &expression) {
-      visit_subqueries(*expression, collect_subquery);
+    auto find_windows= [&](const ParsedPtr &expression) {
       m_windows|= has_window(*expression);
     };
-    if (node.type != QueryNodeType::SELECT_NODE)
-      return;
-    auto &select= node.Cast<SelectNode>();
-    m_selects.push_back(&select);
-    visit_expressions(select, collect_expression);
-    if (select.from_table)
-      visit_tables(*select.from_table, collect_expression,
-                   [&](duckdb::SubqueryRef &derived) {
-                     collect(*derived.subquery->node);
-                   });
-    m_merged_joins|= select.from_table && merges_columns(*select.from_table);
-  }
-
-  template <typename EXPRESSION>
-  static void visit_expressions(SelectNode &select, EXPRESSION &&visit)
-  {
-    for (auto &expression : select.select_list)
-      visit(expression);
-    for (auto &group : select.groups.group_expressions)
-      visit(group);
-    for (auto *condition :
-         {&select.where_clause, &select.having, &select.qualify})
-      if (*condition)
-        visit(*condition);
-    ParsedExpressionIterator::EnumerateQueryNodeModifiers(
-        select, [&](ParsedPtr &key) { visit(key); });
-  }
-
-  template <typename EXPRESSION, typename DERIVED>
-  static void visit_tables(duckdb::TableRef &table, EXPRESSION &&expression,
-                           DERIVED &&derived)
-  {
-    if (table.type == duckdb::TableReferenceType::SUBQUERY)
-      derived(table.Cast<duckdb::SubqueryRef>());
-    if (table.type != duckdb::TableReferenceType::JOIN)
-      return;
-    auto &join= table.Cast<duckdb::JoinRef>();
-    if (join.condition)
-      expression(join.condition);
-    visit_tables(*join.left, expression, derived);
-    visit_tables(*join.right, expression, derived);
+    auto visit= [&](QueryNode &node) {
+      if (node.type != QueryNodeType::SELECT_NODE)
+        return;
+      auto &select= node.Cast<SelectNode>();
+      m_selects.push_back(&select);
+      m_stars+= std::count_if(select.select_list.begin(),
+                              select.select_list.end(), is_star);
+      m_merged_joins|= select.from_table && merges_columns(*select.from_table);
+      visit_expressions(select, find_windows);
+    };
+    visit_nodes(root, visit);
   }
 
   static ParsedPtr call(const char *name, ParsedPtr first, ParsedPtr second)
@@ -361,10 +284,21 @@ private:
       *key.first= std::move(key.second);
   }
 
-  void expand_star(SelectNode &select)
+  static void collect_results(QueryNode &node, std::vector<SelectNode *> &results)
+  {
+    if (node.type == QueryNodeType::SELECT_NODE)
+      results.push_back(&node.Cast<SelectNode>());
+    if (node.type == QueryNodeType::SET_OPERATION_NODE)
+      for (auto &child : node.Cast<duckdb::SetOperationNode>().children)
+        collect_results(*child, results);
+  }
+
+  void expand_star(
+      SelectNode &select,
+      const std::vector<std::pair<std::string, std::string>> &names)
   {
     auto &list= select.select_list;
-    const size_t others= list.size() - 1, columns= m_names.columns.size();
+    const size_t others= list.size() - 1, columns= names.size();
     if (std::count_if(list.begin(), list.end(), is_star) != 1 ||
         columns <= others)
       return;
@@ -373,7 +307,7 @@ private:
     duckdb::vector<ParsedPtr> expanded;
     for (size_t i= place; i < place + columns - others; i++)
     {
-      const auto &column= m_names.columns[i];
+      const auto &column= names[i];
       if (column.second.empty())
         return;
       expanded.push_back(duckdb::make_uniq<duckdb::ColumnRefExpression>(
@@ -405,7 +339,14 @@ private:
       return;
     auto &select= node.Cast<SelectNode>();
     const bool shows_star= has_star(select);
-    if (has_order && shows_star && select.from_table &&
+    if (has_order && select.from_table &&
+        std::any_of(select.select_list.begin(), select.select_list.end(),
+                    [](const ParsedPtr &expression) {
+                      return is_star(expression) &&
+                             expression->Cast<duckdb::StarExpression>()
+                                 .RelationName()
+                                 .empty();
+                    }) &&
         merges_columns(*select.from_table))
       m_refusal= "* of a join with USING, whose columns DuckDB sorts "
                  "in another way";

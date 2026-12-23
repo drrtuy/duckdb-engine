@@ -14,6 +14,28 @@ count(*)	count(distinct id)
 1001	4
 Warnings:
 Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 1000. The query result may be incomplete
+with recursive c as (select id,parent from t where id=4 union select t.id,t.parent from t join c on t.id=c.parent) select * from c order by id;
+id	parent
+1	2
+2	1
+3	1
+4	3
+with recursive c as (select distinct 1 n from t union all select n+1 from c where n<3), e as (select 1 n union select n+1 from e where n<4) select c.n,e.n m from c,e where c.n<=e.n order by 1,2;
+n	m
+1	1
+1	2
+1	3
+1	4
+2	2
+2	3
+2	4
+3	3
+3	4
+with recursive c as (select id,1 d from t where id=1 union select t.id,q.d from t join (select id,d+1 d from c) q on t.id=1) select count(*),max(d) from c;
+count(*)	max(d)
+1001	1001
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 1000. The query result may be incomplete
 set max_recursive_iterations=5;
 with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
 n
@@ -150,6 +172,31 @@ with recursive c as (select id,parent from t where id=4 union all select t.id,t.
 count(*)	count(distinct id)
 1001	4
 Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 1000. The query result may be incomplete
+with recursive c as (select id,parent from t where id=4 union select t.id,t.parent from t join c on t.id=c.parent) select * from c order by id;
+id	parent
+1	2
+2	1
+3	1
+4	3
+with recursive c as (select distinct 1 n from t union all select n+1 from c where n<3), e as (select 1 n union select n+1 from e where n<4) select c.n,e.n m from c,e where c.n<=e.n order by 1,2;
+n	m
+1	1
+1	2
+1	3
+1	4
+2	2
+2	3
+2	4
+3	3
+3	4
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a recursive CTE whose steps DuckDB cannot count)
+with recursive c as (select id,1 d from t where id=1 union select t.id,q.d from t join (select id,d+1 d from c) q on t.id=1) select count(*),max(d) from c;
+count(*)	max(d)
+1001	1001
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a recursive CTE whose steps DuckDB cannot count)
 Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 1000. The query result may be incomplete
 set max_recursive_iterations=5;
 with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;

@@ -35,7 +35,7 @@ namespace myduck
 
 struct StatementNames
 {
-  std::vector<std::pair<std::string, std::string>> columns;
+  std::vector<std::vector<std::pair<std::string, std::string>>> selects;
   std::map<std::string, std::unique_ptr<std::string>> session_values;
   /** Every GREATEST() and LEAST() of the statement compares only texts */
   bool has_text_extremes= false;

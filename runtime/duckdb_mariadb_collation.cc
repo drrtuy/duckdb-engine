@@ -738,7 +738,7 @@ TextOrder PlanCollations::find(const Expression &expression,
     const auto &name= expression.Cast<duckdb::BoundFunctionExpression>()
                           .Function()
                           .GetName();
-    for (const char *other : {MARIADB_CAST_MARKER, "hex", "md5", "sha1", "sha2",
+    for (const char *other : {MARIADB_CAST_MARKER, "mariadb_json_type", "hex", "md5", "sha1", "sha2",
                               "sha256", "to_base64", "bin", "oct", "conv"})
       if (name == duckdb::Identifier(other))
         return {m_collations.session, true};

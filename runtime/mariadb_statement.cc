@@ -1028,9 +1028,25 @@ private:
         count(*check.then_expr);
       count(choice.Else());
     }
+    else if (is_function(expression, {"if"}))
+    {
+      const auto &arguments=
+          expression.Cast<FunctionExpression>().GetArguments();
+      for (size_t i= 1; i < arguments.size(); i++)
+        count(arguments[i].GetExpression());
+    }
     else
       ParsedExpressionIterator::EnumerateChildren(expression, count);
     return quotients == 1 && !others;
+  }
+
+  bool chooses_quotients(const ParsedExpression &expression) const
+  {
+    return (is_function(expression, {"if", "ifnull", "coalesce"}) ||
+            expression.GetExpressionType() ==
+                duckdb::ExpressionType::OPERATOR_COALESCE ||
+            expression.GetExpressionClass() == ExpressionClass::CASE) &&
+           has_quotient(expression) && !shows_one_quotient(expression);
   }
 
   static bool has_quotient(const ParsedExpression &expression)
@@ -1046,9 +1062,10 @@ private:
   /* With all digits, if what the expression shows depends on others, too */
   bool make_exact(ParsedPtr &pointer, bool full)
   {
-    if (!full && is_function(*pointer, {"+", "-", "*", "%", "abs", "greatest",
+    if (!full && ((is_function(*pointer, {"+", "-", "*", "%", "abs", "greatest",
                                         "least", "sum"}) &&
-        has_quotient(*pointer))
+                   has_quotient(*pointer)) ||
+                  chooses_quotients(*pointer)))
     {
       const auto alias= pointer->GetAlias();
       duckdb::vector<ParsedPtr> arguments;
@@ -1084,6 +1101,14 @@ private:
         make_all_exact(check.then_expr);
       if (choice.ElseMutable())
         make_all_exact(choice.ElseMutable());
+      return changed;
+    }
+    if (is_function(expression, {"if"}))
+    {
+      auto &arguments=
+          expression.Cast<FunctionExpression>().GetArgumentsMutable();
+      for (size_t i= 1; i < arguments.size(); i++)
+        make_all_exact(arguments[i].GetExpressionMutable());
       return changed;
     }
     if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY)

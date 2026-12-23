@@ -39,6 +39,7 @@
 #include "duckdb_mariadb_integer.h"
 #include "duckdb_mariadb_json.h"
 #include "duckdb_mariadb_round.h"
+#include "mariadb_checks.h"
 #include "duckdb_time_cast.h"
 #include "duckdb_charset_collation.h"
 #include "mariadb_dialect.h"
@@ -2967,6 +2968,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_date_number_arith_functions(catalog, transaction);
   register_mariadb_dialect_functions(db);
   register_mariadb_rounding(db);
+  register_mariadb_checks(db);
   register_mariadb_json_functions(db);
   register_mariadb_integer_functions(db);
   register_mariadb_enum_functions(db);

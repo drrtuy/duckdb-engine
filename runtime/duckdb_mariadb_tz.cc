@@ -2216,7 +2216,8 @@ private:
       return;
     bool is_sum= false;
     for (const char *name :
-         {"+", "-", "duckdb_native_add", "duckdb_native_subtract"})
+         {"+", "-", "duckdb_native_add", "duckdb_native_subtract", "addtime",
+          "subtime"})
       is_sum|= is_function(expression, name);
     const auto type= expression->GetReturnType().id();
     if (!is_sum || (type != duckdb::LogicalTypeId::DATE &&

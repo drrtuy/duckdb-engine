@@ -37,6 +37,7 @@
 #include "duckdb_mariadb_tz.h"
 #include "duckdb_plan_bounds.h"
 #include "mariadb_statement.h"
+#include "mariadb_checks.h"
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -929,7 +930,24 @@ static bool converts_text(duckdb::LogicalOperator &plan)
   return found;
 }
 
+static StatementChecks statement_checks(THD *thd)
+{
+  StatementChecks checks;
   checks.recursive_steps= thd->variables.max_recursive_iterations;
+  checks.dates= thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
+                thd->is_strict_mode() && !thd->lex->ignore;
+  /* DuckDB cannot undo a failed statement alone then, nor in a function */
+  auto *ctx= get_thd_context(thd);
+  checks.changed_before=
+      thd->in_sub_stmt ||
+      (thd->in_multi_stmt_transaction_mode() &&
+       (ctx->has_buffered_rows() ||
+        (ctx->has_transaction() && ctx->changes_data())));
+  checks.division= checks.dates && (thd->variables.sql_mode &
+                                    MODE_ERROR_FOR_DIVISION_BY_ZERO);
+  return checks;
+}
+
 /*
   Finds out if DuckDB knows all functions and types of a query, on a
   connection of its own: a failure can abort the session's transaction.
@@ -957,6 +975,10 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
         thd->variables.optimizer_switch & OPTIMIZER_SWITCH_DERIVED_MERGE,
         thd->variables.sql_mode & MODE_PIPES_AS_CONCAT,
         names.has_text_extremes);
+    if (!error.empty())
+      return false;
+    error= check_mariadb_statement(statement->Cast<duckdb::SelectStatement>(),
+                                   statement_checks(thd));
     if (!error.empty())
       return false;
     auto copy= statement->Copy();

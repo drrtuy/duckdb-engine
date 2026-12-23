@@ -45,6 +45,8 @@ while ($n)
   with d(p,q,r,s) as (select * from orders join customers using(customer_id)) select p,s from d order by 1;
   select * from orders join customers using(customer_id) where total=100 union all select * from orders join customers using(customer_id) where total=200 order by 1;
   select id from orders o where exists(select * from orders p join customers using(customer_id) where p.id=o.id) order by 1;
+  select o.*,c.* from orders o join customers c using(customer_id) order by o.id;
+  select * from a join b using(k) union select * from a join b using(k) where x=5 union all select k,id,x,y,0 from a natural join b order by 1,2,3,4,5;
   drop table orders,customers,a,b,r;
   dec $n;
 }

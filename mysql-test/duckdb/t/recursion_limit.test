@@ -16,6 +16,9 @@ while ($n)
   --echo # A cycle
   with recursive c as (select id,parent from t where id=5 union all select t.id,t.parent from t join c on t.parent=c.id) select * from c order by id;
   with recursive c as (select id,parent from t where id=4 union all select t.id,t.parent from t join c on t.id=c.parent) select count(*),count(distinct id) from c;
+  with recursive c as (select id,parent from t where id=4 union select t.id,t.parent from t join c on t.id=c.parent) select * from c order by id;
+  with recursive c as (select distinct 1 n from t union all select n+1 from c where n<3), e as (select 1 n union select n+1 from e where n<4) select c.n,e.n m from c,e where c.n<=e.n order by 1,2;
+  with recursive c as (select id,1 d from t where id=1 union select t.id,q.d from t join (select id,d+1 d from c) q on t.id=1) select count(*),max(d) from c;
   set max_recursive_iterations=5;
   with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
   with recursive c(k,m) as (select 1,id from t where id=1 union all select k+1,m*2 from c where k<20) select c.*,t.name from c left join t on t.id=c.k order by k;

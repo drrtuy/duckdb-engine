@@ -33,6 +33,8 @@
 #include "duckdb_query.h"
 #include "duckdb_context.h"
 #include "mariadb_statement.h"
+#include "mariadb_checks.h"
+#include "mariadb_compat.h"
 #include "cross_engine_scan.h"
 #include "ddl_convertor.h"
 #include "duckdb_config.h"
@@ -1696,7 +1698,11 @@ static bool stores_quotient_as_text(THD *thd)
     }
     else if (!thd->lex->field_list.elements && *next)
       field= *next++;
-    if (field && field->cmp_type() == STRING_RESULT &&
+    if (field &&
+        (field->cmp_type() == STRING_RESULT ||
+         field->cmp_type() == REAL_RESULT ||
+         (field->cmp_type() == DECIMAL_RESULT &&
+          field->decimals() > value->decimals)) &&
         !has_known_digits(value) && value->result_type() == DECIMAL_RESULT)
       return true;
   }
@@ -2986,15 +2992,20 @@ static bool has_text_extremes(THD *thd)
 static myduck::StatementNames read_names(THD *thd)
 {
   myduck::StatementNames names;
-  List_iterator_fast<Item> items(thd->lex->first_select_lex()->item_list);
-  while (Item *item= items++)
+  for (SELECT_LEX *sl= thd->lex->first_select_lex(); sl; sl= sl->next_select())
   {
-    names.columns.emplace_back();
-    const auto *column= dynamic_cast<const Item_ident *>(item);
-    if (column && column->table_name.str && column->field_name.str)
-      names.columns.back()= {
-          std::string(column->table_name.str, column->table_name.length),
-          std::string(column->field_name.str, column->field_name.length)};
+    names.selects.emplace_back();
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+    {
+      auto &columns= names.selects.back();
+      columns.emplace_back();
+      const auto *column= dynamic_cast<const Item_ident *>(item);
+      if (column && column->table_name.str && column->field_name.str)
+        columns.back()= {
+            std::string(column->table_name.str, column->table_name.length),
+            std::string(column->field_name.str, column->field_name.length)};
+    }
   }
   auto account= [](const char *user, const char *host) {
     return user ? std::make_unique<std::string>(std::string(user) + "@" + host)
@@ -3419,6 +3430,12 @@ void report_duckdb_error(THD *thd, const std::string &error, int number)
                  : ER_ROW_IS_REFERENCED_2,
              MYF(0),
              text.substr(quote, text.rfind('"') - quote + 1).c_str());
+  else if (type == "Invalid Input Error" &&
+           StringUtil::EndsWith(text, MARIADB_DIVISION_BY_ZERO))
+    my_error(ER_DIVISION_BY_ZERO, MYF(0));
+  else if (type == "Invalid Input Error" &&
+           StringUtil::EndsWith(text, MARIADB_DATE_OVERFLOW))
+    my_error(ER_DATETIME_FUNCTION_OVERFLOW, MYF(0), "datetime");
   else if (type == "Out of Range Error" ||
            type == "Parameter Not Allowed Error" ||
            (is_number && StringUtil::Contains(text, "is out of range for")))
@@ -3520,6 +3537,8 @@ int ha_duckdb_select_handler::init_scan()
     register_external_tables(thd);
 
   interruptible_ctx= myduck::get_thd_context(thd);
+  myduck::take_recursion_limit_reached(
+      *interruptible_ctx->get_connection().context);
 
   std::string error;
   if (user_variable_statement &&

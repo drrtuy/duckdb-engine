@@ -1,1 +1,488 @@
+#
+# INSERT ... SELECT with a strict sql_mode refuses a division by zero and
+# a date after 9999, it does not store NULL
+#
+# innodb
+create table t(id int primary key, a int, b int, p decimal(10,2), f double, d datetime, y date) engine=innodb;
+insert into t values(1,5,0,1.5,0,'2024-01-01','9999-12-31'),(2,6,2,0,1.5,'2024-01-02','2024-02-29'),(3,null,0,null,null,null,null),(4,7,null,0,0,'9999-12-31 23:00:00','2024-01-01');
+create table r(id int primary key auto_increment, x decimal(20,4), d datetime) engine=innodb;
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+insert into r(x) select a%b from t;
+ERROR 22012: Division by 0
+insert into r(x) select mod(a,b) from t;
+ERROR 22012: Division by 0
+insert into r(x) select a div b from t;
+ERROR 22012: Division by 0
+insert into r(x) select a/p from t;
+ERROR 22012: Division by 0
+insert into r(x) select a/f from t;
+ERROR 22012: Division by 0
+insert into r(x) select 1+ifnull(p/b,0) from t;
+ERROR 22012: Division by 0
+insert into r(x) select sum(a)/min(b) from t;
+ERROR 22012: Division by 0
+insert into r(x) select x from (select a/b x from t) q;
+ERROR 22012: Division by 0
+insert into r(x) select a from t where a/b>1;
+ERROR 22012: Division by 0
+insert into r(d) select d+interval 9000 year from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select date_add(y,interval 1 day) from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select date_sub(d,interval -1 hour) from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select id from t where y+interval id day>'2024-01-01';
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select adddate(y,1) from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select '0001-01-05'-interval id*100 day from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(x) select ln(b) from t;
+insert into r(d) select str_to_date(concat('2021-13-0',id),'%Y-%m-%d') from t;
+ERROR HY000: Incorrect datetime value: '2021-13-01' for function str_to_date
+select count(*) from r;
+count(*)
+0
+insert into r(x) select a%b from t where a%b;
+ERROR 22012: Division by 0
+insert into r(x) select x.a%x.b from t x join t y on x.a%x.b;
+ERROR 22012: Division by 0
+# The transaction goes on
+create table r2(id int primary key) engine=innodb;
+begin;
+insert into t(id,a) values(9,9);
+insert into r2 values(1);
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+commit;
+select count(*) from t;
+count(*)
+5
+select count(*) from r2;
+count(*)
+1
+delete from t where id=9;
+# DuckDB runs it if the transaction has not changed its tables before
+begin;
+insert into r2 values(2);
+insert into r(x) select a/b from t where b<>0;
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+insert into r(x) select a/b from t where b<>0;
+insert into r2 values(3);
+commit;
+select count(*) from r2;
+count(*)
+3
+begin;
+insert into r2 values(4);
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+insert into t(id,a) values(9,9);
+insert into r2 values(5);
+commit;
+select count(*) from t;
+count(*)
+5
+select count(*) from r2;
+count(*)
+5
+delete from t where id=9;
+# A function whose handler goes on
+create function ff() returns int
+begin
+declare continue handler for sqlexception begin end;
+insert into r2 values(6);
+insert into r(x) select a/b from t;
+insert into t(id,a) values(9,9);
+return 1;
+end|
+begin;
+select ff();
+ff()
+1
+commit;
+select count(*) from t;
+count(*)
+5
+select count(*) from r2;
+count(*)
+6
+drop function ff;
+delete from t where id=9;
+drop table r2;
+# Only the rows that the query needs
+insert into r(x) select a/b from t where b<>0;
+insert into r(x) select if(b=0,0,a/b) from t order by id;
+insert into r(x) select case when b>0 then a/b end from t order by id;
+insert into r(x) select a/nullif(b,0) from t order by id;
+insert into r(x) select a/2 from t order by id;
+insert into r(x) select sum(p)/count(*) from t;
+insert into r(x) select sum(a)/sum(b) from t union all select sum(p)/count(*) from t;
+insert into r(x) select a/b from t where id=3;
+insert into r(d) select d+interval 1 day from t where id<4 order by id;
+insert into r(d) select y-interval id month from t order by id;
+insert into r(d) select d from t where d>'2024-02-01'-interval 40 day order by id;
+insert into r(x) select a/b from t where b<>0 order by id limit 1;
+insert into r(x) select b<>0 and a/b>1 from t order by id;
+insert into r(x) select b=0 or a/b>1 from t order by id;
+insert into r(x) select sum(b<>0 and a/b>1) from t;
+insert into r(x) select a>p/b from t where id=3;
+insert into r(x) select a between 1 and id/b from t where id=3;
+insert into r(x) select greatest(a,id%b) from t where id=3;
+insert into r(x) select nullif(a,id%b) from t where id=3;
+insert into r(x) select length(concat(a,id%b)) from t where id=3;
+insert into r(x) select case a when 1 then 1 when id%b then 2 end from t where id=3;
+insert into r(x) select id in (id,a/b) from t order by id;
+insert into r(x) select id=4 or d+interval 1 day>'2020-02-02' from t order by id;
+insert into r(x) select sum(a)/count(*) from t group by id having sum(a)/count(*)>1 order by id;
+insert into r(x) select a/b q from t where b<>0 order by a/b;
+create table f(id int primary key auto_increment, f double, l decimal(20,10)) engine=innodb;
+insert into f(f,l) select a/3,a/3 from t order by id;
+select * from f order by id;
+id	f	l
+1	1.666666666	1.6666666660
+2	2	2.0000000000
+3	NULL	NULL
+4	2.333333333	2.3333333330
+drop table f;
+# Without a strict sql_mode
+insert ignore into r(x) select a/b from t order by id;
+set sql_mode='STRICT_TRANS_TABLES';
+insert into r(x) select a/b from t order by id;
+set sql_mode='';
+insert into r(x,d) select a/b,y+interval 1 day from t order by id;
+set sql_mode=default;
+select x,d from r order by id;
+x	d
+3.0000	NULL
+3.0000	NULL
+3.0000	NULL
+0.0000	NULL
+3.0000	NULL
+0.0000	NULL
+NULL	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+2.5000	NULL
+3.0000	NULL
+NULL	NULL
+3.5000	NULL
+0.3750	NULL
+9.0000	NULL
+0.3750	NULL
+NULL	NULL
+NULL	2024-01-02 00:00:00
+NULL	2024-01-03 00:00:00
+NULL	NULL
+NULL	9999-11-30 00:00:00
+NULL	2023-12-29 00:00:00
+NULL	NULL
+NULL	2023-09-01 00:00:00
+NULL	2024-01-01 00:00:00
+NULL	2024-01-02 00:00:00
+NULL	9999-12-31 23:00:00
+3.0000	NULL
+0.0000	NULL
+1.0000	NULL
+0.0000	NULL
+NULL	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+NULL	NULL
+1.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+NULL	NULL
+1.0000	NULL
+5.0000	NULL
+6.0000	NULL
+7.0000	NULL
+3.0000	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+3.0000	2024-03-01 00:00:00
+NULL	NULL
+NULL	2024-01-02 00:00:00
+drop table t,r;
+# duckdb
+create table t(id int primary key, a int, b int, p decimal(10,2), f double, d datetime, y date) engine=duckdb;
+insert into t values(1,5,0,1.5,0,'2024-01-01','9999-12-31'),(2,6,2,0,1.5,'2024-01-02','2024-02-29'),(3,null,0,null,null,null,null),(4,7,null,0,0,'9999-12-31 23:00:00','2024-01-01');
+create table r(id int primary key auto_increment, x decimal(20,4), d datetime) engine=innodb;
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+insert into r(x) select a%b from t;
+ERROR 22012: Division by 0
+insert into r(x) select mod(a,b) from t;
+ERROR 22012: Division by 0
+insert into r(x) select a div b from t;
+ERROR 22012: Division by 0
+insert into r(x) select a/p from t;
+ERROR 22012: Division by 0
+insert into r(x) select a/f from t;
+ERROR 22012: Division by 0
+insert into r(x) select 1+ifnull(p/b,0) from t;
+ERROR 22012: Division by 0
+insert into r(x) select sum(a)/min(b) from t;
+ERROR 22012: Division by 0
+insert into r(x) select x from (select a/b x from t) q;
+ERROR 22012: Division by 0
+insert into r(x) select a from t where a/b>1;
+ERROR 22012: Division by 0
+insert into r(d) select d+interval 9000 year from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select date_add(y,interval 1 day) from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select date_sub(d,interval -1 hour) from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select id from t where y+interval id day>'2024-01-01';
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select adddate(y,1) from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(d) select '0001-01-05'-interval id*100 day from t;
+ERROR 22008: Datetime function: datetime field overflow
+insert into r(x) select ln(b) from t;
+insert into r(d) select str_to_date(concat('2021-13-0',id),'%Y-%m-%d') from t;
+ERROR HY000: Incorrect datetime value: '2021-13-01' for function str_to_date
+select count(*) from r;
+count(*)
+0
+insert into r(x) select a%b from t where a%b;
+ERROR 22012: Division by 0
+insert into r(x) select x.a%x.b from t x join t y on x.a%x.b;
+ERROR 22012: Division by 0
+# The transaction goes on
+create table r2(id int primary key) engine=innodb;
+begin;
+insert into t(id,a) values(9,9);
+insert into r2 values(1);
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+commit;
+select count(*) from t;
+count(*)
+5
+select count(*) from r2;
+count(*)
+1
+delete from t where id=9;
+# DuckDB runs it if the transaction has not changed its tables before
+begin;
+insert into r2 values(2);
+insert into r(x) select a/b from t where b<>0;
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+insert into r(x) select a/b from t where b<>0;
+insert into r2 values(3);
+commit;
+select count(*) from r2;
+count(*)
+3
+begin;
+insert into r2 values(4);
+insert into r(x) select a/b from t;
+ERROR 22012: Division by 0
+insert into t(id,a) values(9,9);
+insert into r2 values(5);
+commit;
+select count(*) from t;
+count(*)
+5
+select count(*) from r2;
+count(*)
+5
+delete from t where id=9;
+# A function whose handler goes on
+create function ff() returns int
+begin
+declare continue handler for sqlexception begin end;
+insert into r2 values(6);
+insert into r(x) select a/b from t;
+insert into t(id,a) values(9,9);
+return 1;
+end|
+begin;
+select ff();
+ff()
+1
+commit;
+select count(*) from t;
+count(*)
+5
+select count(*) from r2;
+count(*)
+6
+drop function ff;
+delete from t where id=9;
+drop table r2;
+# Only the rows that the query needs
+insert into r(x) select a/b from t where b<>0;
+insert into r(x) select if(b=0,0,a/b) from t order by id;
+insert into r(x) select case when b>0 then a/b end from t order by id;
+insert into r(x) select a/nullif(b,0) from t order by id;
+insert into r(x) select a/2 from t order by id;
+insert into r(x) select sum(p)/count(*) from t;
+insert into r(x) select sum(a)/sum(b) from t union all select sum(p)/count(*) from t;
+insert into r(x) select a/b from t where id=3;
+insert into r(d) select d+interval 1 day from t where id<4 order by id;
+insert into r(d) select y-interval id month from t order by id;
+insert into r(d) select d from t where d>'2024-02-01'-interval 40 day order by id;
+Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types '-(VARCHAR, INTERVAL)'. You might need to add explicit type casts.)
+insert into r(x) select a/b from t where b<>0 order by id limit 1;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select b<>0 and a/b>1 from t order by id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select b=0 or a/b>1 from t order by id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select sum(b<>0 and a/b>1) from t;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select a>p/b from t where id=3;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select a between 1 and id/b from t where id=3;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select greatest(a,id%b) from t where id=3;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select nullif(a,id%b) from t where id=3;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select length(concat(a,id%b)) from t where id=3;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select case a when 1 then 1 when id%b then 2 end from t where id=3;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select id in (id,a/b) from t order by id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select id=4 or d+interval 1 day>'2020-02-02' from t order by id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a strict sql_mode may refuse the result of a calculation)
+insert into r(x) select sum(a)/count(*) from t group by id having sum(a)/count(*)>1 order by id;
+insert into r(x) select a/b q from t where b<>0 order by a/b;
+create table f(id int primary key auto_increment, f double, l decimal(20,10)) engine=innodb;
+insert into f(f,l) select a/3,a/3 from t order by id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (digits that DuckDB does not know are part of a text)
+select * from f order by id;
+id	f	l
+1	1.666666666	1.6666666660
+2	2	2.0000000000
+3	NULL	NULL
+4	2.333333333	2.3333333330
+drop table f;
+# Without a strict sql_mode
+insert ignore into r(x) select a/b from t order by id;
+set sql_mode='STRICT_TRANS_TABLES';
+insert into r(x) select a/b from t order by id;
+set sql_mode='';
+insert into r(x,d) select a/b,y+interval 1 day from t order by id;
+set sql_mode=default;
+select x,d from r order by id;
+x	d
+3.0000	NULL
+3.0000	NULL
+3.0000	NULL
+0.0000	NULL
+3.0000	NULL
+0.0000	NULL
+NULL	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+2.5000	NULL
+3.0000	NULL
+NULL	NULL
+3.5000	NULL
+0.3750	NULL
+9.0000	NULL
+0.3750	NULL
+NULL	NULL
+NULL	2024-01-02 00:00:00
+NULL	2024-01-03 00:00:00
+NULL	NULL
+NULL	9999-11-30 00:00:00
+NULL	2023-12-29 00:00:00
+NULL	NULL
+NULL	2023-09-01 00:00:00
+NULL	2024-01-01 00:00:00
+NULL	2024-01-02 00:00:00
+NULL	9999-12-31 23:00:00
+3.0000	NULL
+0.0000	NULL
+1.0000	NULL
+0.0000	NULL
+NULL	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+NULL	NULL
+1.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+1.0000	NULL
+NULL	NULL
+1.0000	NULL
+5.0000	NULL
+6.0000	NULL
+7.0000	NULL
+3.0000	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+3.0000	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+3.0000	2024-03-01 00:00:00
+NULL	NULL
+NULL	2024-01-02 00:00:00
+drop table t,r;

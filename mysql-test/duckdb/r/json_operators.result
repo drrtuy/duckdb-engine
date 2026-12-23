@@ -90,6 +90,10 @@ select json_type(json_extract(j,'$.a')) from t where id<3 order by id;
 json_type(json_extract(j,'$.a'))
 INTEGER
 INTEGER
+select id from t where json_type(j)='object' order by id;
+id
+1
+2
 select id,json_valid(j),json_valid(l) from t order by id;
 id	json_valid(j)	json_valid(l)
 1	1	1
@@ -209,6 +213,10 @@ select json_type(json_extract(j,'$.a')) from t where id<3 order by id;
 json_type(json_extract(j,'$.a'))
 INTEGER
 INTEGER
+select id from t where json_type(j)='object' order by id;
+id
+1
+2
 select id,json_valid(j),json_valid(l) from t order by id;
 id	json_valid(j)	json_valid(l)
 1	1	1

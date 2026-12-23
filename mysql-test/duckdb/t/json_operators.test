@@ -30,6 +30,7 @@ while ($n)
   select sum(j->>'$.n') from t;
   select id,json_type(j),json_type(l) from t order by id;
   select json_type(json_extract(j,'$.a')) from t where id<3 order by id;
+  select id from t where json_type(j)='object' order by id;
   select id,json_valid(j),json_valid(l) from t order by id;
   select id from t where json_unquote(json_extract(l,'$.s'))='red';
   select json_unquote(json_extract(l,'$.s')) k,count(*) from t group by k order by k;

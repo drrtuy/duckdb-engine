@@ -93,6 +93,15 @@ select id from orders o where exists(select * from orders p join customers using
 id
 1
 2
+select o.*,c.* from orders o join customers c using(customer_id) order by o.id;
+id	customer_id	total	customer_id	name
+1	7	100	7	Ann
+2	8	200	8	Bob
+select * from a join b using(k) union select * from a join b using(k) where x=5 union all select k,id,x,y,0 from a natural join b order by 1,2,3,4,5;
+k	id	x	y	id
+10	1	5	7	0
+10	1	5	7	1
+20	2	6	8	3
 drop table orders,customers,a,b,r;
 # duckdb
 create table orders(id int primary key, customer_id int, total int);
@@ -183,10 +192,17 @@ select * from orders join customers using(customer_id) where total=100 union all
 customer_id	id	total	name
 7	1	100	Ann
 8	2	200	Bob
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (* of a join with USING, whose columns DuckDB sorts in another way)
 select id from orders o where exists(select * from orders p join customers using(customer_id) where p.id=o.id) order by 1;
 id
 1
 2
+select o.*,c.* from orders o join customers c using(customer_id) order by o.id;
+id	customer_id	total	customer_id	name
+1	7	100	7	Ann
+2	8	200	8	Bob
+select * from a join b using(k) union select * from a join b using(k) where x=5 union all select k,id,x,y,0 from a natural join b order by 1,2,3,4,5;
+k	id	x	y	id
+10	1	5	7	0
+10	1	5	7	1
+20	2	6	8	3
 drop table orders,customers,a,b,r;

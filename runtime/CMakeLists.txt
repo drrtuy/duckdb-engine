@@ -31,6 +31,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_mysql_compat.cc
   duckdb_mariadb_date.cc
   duckdb_mariadb_collation.cc
+  mariadb_checks.cc
   mariadb_names.cc
   mariadb_statement.cc
   duckdb_mariadb_enum.cc
