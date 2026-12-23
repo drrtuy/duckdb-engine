@@ -1,0 +1,280 @@
+#
+# max_recursive_iterations ends a recursive CTE with a warning
+#
+# innodb
+create table t(id int primary key, parent int, name varchar(20)) engine=innodb;
+insert into t values(1,2,'a'),(2,1,'b'),(3,1,'c'),(4,3,'d'),(5,null,'e'),(6,5,'f');
+# A cycle
+with recursive c as (select id,parent from t where id=5 union all select t.id,t.parent from t join c on t.parent=c.id) select * from c order by id;
+id	parent
+5	NULL
+6	5
+with recursive c as (select id,parent from t where id=4 union all select t.id,t.parent from t join c on t.id=c.parent) select count(*),count(distinct id) from c;
+count(*)	count(distinct id)
+1001	4
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 1000. The query result may be incomplete
+set max_recursive_iterations=5;
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+n
+1
+2
+3
+4
+5
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c(k,m) as (select 1,id from t where id=1 union all select k+1,m*2 from c where k<20) select c.*,t.name from c left join t on t.id=c.k order by k;
+k	m	name
+1	1	a
+2	2	b
+3	4	c
+4	8	d
+5	16	e
+6	32	f
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<6) select count(*) from c;
+count(*)
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<5) select count(*) from c;
+count(*)
+5
+with recursive c as (select 1 n from t where id=1 union all select 10 from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+n
+1
+2
+3
+4
+5
+6
+10
+11
+12
+13
+14
+15
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union select n+1 from c where n<20) select * from c order by n;
+n
+1
+2
+3
+4
+5
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select id,parent,1 lev from t where id=4 union all select t.id,t.parent,lev+1 from c join t on t.id=c.parent where lev<4) select a.id,b.lev from c a join c b on a.id=b.id order by 1,2;
+id	lev
+1	3
+2	4
+3	2
+4	1
+with recursive c as (select id,cast(name as char(200)) path from t where parent is null union all select t.id,concat(c.path,'/',t.name) from c join t on t.parent=c.id) select * from c order by id;
+id	path
+5	e
+6	e/f
+with recursive c as (select id,parent from t where id=4 union all select c.* from c) select * from c;
+id	parent
+4	3
+4	3
+4	3
+4	3
+4	3
+4	3
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20), d as (select n*2 m from c) select * from d order by m;
+m
+2
+4
+6
+8
+10
+12
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+select (with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select max(n) from c) m from t where id=2;
+m
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n union all select n+1 from c where n<3) select t.id,n from t join c on c.n=t.id order by 1;
+id	n
+1	1
+2	2
+3	3
+with recursive c as (select id from t where id<3) select * from c order by id;
+id
+1
+2
+prepare s from 'with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<?) select count(*) from c';
+set @m=4;
+execute s using @m;
+count(*)
+4
+set @m=9;
+execute s using @m;
+count(*)
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+execute s using @m;
+count(*)
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+deallocate prepare s;
+set max_recursive_iterations=0;
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+n
+1
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 0. The query result may be incomplete
+set max_recursive_iterations=default;
+drop table t;
+# duckdb
+create table t(id int primary key, parent int, name varchar(20)) engine=duckdb;
+insert into t values(1,2,'a'),(2,1,'b'),(3,1,'c'),(4,3,'d'),(5,null,'e'),(6,5,'f');
+# A cycle
+with recursive c as (select id,parent from t where id=5 union all select t.id,t.parent from t join c on t.parent=c.id) select * from c order by id;
+id	parent
+5	NULL
+6	5
+with recursive c as (select id,parent from t where id=4 union all select t.id,t.parent from t join c on t.id=c.parent) select count(*),count(distinct id) from c;
+count(*)	count(distinct id)
+1001	4
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 1000. The query result may be incomplete
+set max_recursive_iterations=5;
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+n
+1
+2
+3
+4
+5
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c(k,m) as (select 1,id from t where id=1 union all select k+1,m*2 from c where k<20) select c.*,t.name from c left join t on t.id=c.k order by k;
+k	m	name
+1	1	a
+2	2	b
+3	4	c
+4	8	d
+5	16	e
+6	32	f
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<6) select count(*) from c;
+count(*)
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<5) select count(*) from c;
+count(*)
+5
+with recursive c as (select 1 n from t where id=1 union all select 10 from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+n
+1
+2
+3
+4
+5
+6
+10
+11
+12
+13
+14
+15
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union select n+1 from c where n<20) select * from c order by n;
+n
+1
+2
+3
+4
+5
+6
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a recursive CTE whose steps DuckDB cannot count)
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select id,parent,1 lev from t where id=4 union all select t.id,t.parent,lev+1 from c join t on t.id=c.parent where lev<4) select a.id,b.lev from c a join c b on a.id=b.id order by 1,2;
+id	lev
+1	3
+2	4
+3	2
+4	1
+with recursive c as (select id,cast(name as char(200)) path from t where parent is null union all select t.id,concat(c.path,'/',t.name) from c join t on t.parent=c.id) select * from c order by id;
+id	path
+5	e
+6	e/f
+with recursive c as (select id,parent from t where id=4 union all select c.* from c) select * from c;
+id	parent
+4	3
+4	3
+4	3
+4	3
+4	3
+4	3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: Set operations can only apply to expressions with the same number of result columns)
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20), d as (select n*2 m from c) select * from d order by m;
+m
+2
+4
+6
+8
+10
+12
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+select (with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select max(n) from c) m from t where id=2;
+m
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+with recursive c as (select 1 n union all select n+1 from c where n<3) select t.id,n from t join c on c.n=t.id order by 1;
+id	n
+1	1
+2	2
+3	3
+with recursive c as (select id from t where id<3) select * from c order by id;
+id
+1
+2
+prepare s from 'with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<?) select count(*) from c';
+set @m=4;
+execute s using @m;
+count(*)
+4
+set @m=9;
+execute s using @m;
+count(*)
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+execute s using @m;
+count(*)
+6
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 5. The query result may be incomplete
+deallocate prepare s;
+set max_recursive_iterations=0;
+with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+n
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a recursive CTE whose steps DuckDB cannot count)
+Warning	1931	Query execution was interrupted. The query exceeded max_recursive_iterations = 0. The query result may be incomplete
+set max_recursive_iterations=default;
+drop table t;

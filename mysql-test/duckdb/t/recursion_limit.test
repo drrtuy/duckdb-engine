@@ -1,0 +1,46 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # max_recursive_iterations ends a recursive CTE with a warning
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, parent int, name varchar(20)) engine=$e;
+  insert into t values(1,2,'a'),(2,1,'b'),(3,1,'c'),(4,3,'d'),(5,null,'e'),(6,5,'f');
+  --echo # A cycle
+  with recursive c as (select id,parent from t where id=5 union all select t.id,t.parent from t join c on t.parent=c.id) select * from c order by id;
+  with recursive c as (select id,parent from t where id=4 union all select t.id,t.parent from t join c on t.id=c.parent) select count(*),count(distinct id) from c;
+  set max_recursive_iterations=5;
+  with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+  with recursive c(k,m) as (select 1,id from t where id=1 union all select k+1,m*2 from c where k<20) select c.*,t.name from c left join t on t.id=c.k order by k;
+  with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<6) select count(*) from c;
+  with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<5) select count(*) from c;
+  with recursive c as (select 1 n from t where id=1 union all select 10 from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+  with recursive c as (select 1 n from t where id=1 union select n+1 from c where n<20) select * from c order by n;
+  with recursive c as (select id,parent,1 lev from t where id=4 union all select t.id,t.parent,lev+1 from c join t on t.id=c.parent where lev<4) select a.id,b.lev from c a join c b on a.id=b.id order by 1,2;
+  with recursive c as (select id,cast(name as char(200)) path from t where parent is null union all select t.id,concat(c.path,'/',t.name) from c join t on t.parent=c.id) select * from c order by id;
+  with recursive c as (select id,parent from t where id=4 union all select c.* from c) select * from c;
+  with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20), d as (select n*2 m from c) select * from d order by m;
+  select (with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select max(n) from c) m from t where id=2;
+  with recursive c as (select 1 n union all select n+1 from c where n<3) select t.id,n from t join c on c.n=t.id order by 1;
+  with recursive c as (select id from t where id<3) select * from c order by id;
+  prepare s from 'with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<?) select count(*) from c';
+  set @m=4;
+  execute s using @m;
+  set @m=9;
+  execute s using @m;
+  execute s using @m;
+  deallocate prepare s;
+  set max_recursive_iterations=0;
+  with recursive c as (select 1 n from t where id=1 union all select n+1 from c where n<20) select * from c order by n;
+  set max_recursive_iterations=default;
+  drop table t;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

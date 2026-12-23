@@ -617,6 +617,9 @@ static bool has_known_digits(Item *item)
     if (!field)
       return false;
     TABLE_LIST *table= field->table->pos_in_table_list;
+    /* It is made of its own columns */
+    if (table && table->is_recursive_with_table())
+      return false;
     return !table || !table->is_view_or_derived() ||
            has_known_digits(table->get_unit(), field->field_index);
   }
@@ -3550,6 +3553,12 @@ int ha_duckdb_select_handler::end_scan()
   current_chunk.reset();
   query_stream.reset();
   const bool failed= count_found_rows();
+  if (myduck::take_recursion_limit_reached(
+          *myduck::get_thd_context(thd)->get_connection().context))
+    push_warning_printf(
+        thd, Sql_condition::WARN_LEVEL_WARN, ER_QUERY_RESULT_INCOMPLETE,
+        ER_THD(thd, ER_QUERY_RESULT_INCOMPLETE), "max_recursive_iterations =",
+        (ulonglong) thd->variables.max_recursive_iterations);
   if (has_cross_engine)
     myduck::clear_external_tables();
   current_row_index= 0;

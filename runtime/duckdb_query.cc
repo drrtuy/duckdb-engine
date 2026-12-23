@@ -1007,6 +1007,7 @@ static bool converts_text(duckdb::LogicalOperator &plan)
   return found;
 }
 
+  checks.recursive_steps= thd->variables.max_recursive_iterations;
 /*
   Finds out if DuckDB knows all functions and types of a query, on a
   connection of its own: a failure can abort the session's transaction.
