@@ -31,8 +31,12 @@
 
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
+#include "duckdb_macro.h"
 #include "duckdb_mariadb_tz.h"
 #include "mariadb_dialect.h"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "quack_guard/quack_guard.hpp"
 
@@ -87,6 +91,31 @@ uint64_t innodb_reserved_memory(uint64_t phys_mem)
     bp_max=
         read_global_ull_sysvar(STRING_WITH_LEN("innodb_buffer_pool_size"));
   return bp_max;
+}
+
+duckdb::DuckDB *open_database(const std::string &path,
+                              duckdb::DBConfig &config)
+{
+  auto empty= duckdb::DuckDB::CreateEmpty(&config);
+  auto &instance= *empty->instance;
+  register_mariadb_compat_functions(instance);
+  register_mariadb_time_zone_functions(instance);
+
+  auto &manager= duckdb::DatabaseManager::Get(instance);
+  duckdb::Connection con(instance);
+  duckdb::AttachInfo info;
+  info.name= duckdb::Identifier(duckdb::AttachedDatabase::ExtractDatabaseName(
+      path, duckdb::FileSystem::GetFileSystem(instance)));
+  info.path= path;
+  duckdb::AttachOptions options(instance.config.options);
+  options.options= instance.config.options.main_database_options;
+  options.is_main_database= true;
+  con.BeginTransaction();
+  manager.AttachDatabase(*con.context, info, options);
+  con.Commit();
+  manager.SetDefaultDatabase(info.name);
+  manager.FinalizeStartup();
+  return new duckdb::DuckDB(instance);
 }
 
 } // anonymous namespace
@@ -196,7 +225,7 @@ bool DuckdbManager::Initialize()
   try
   {
     register_mariadb_dialect(config);
-    m_database= new duckdb::DuckDB(path, &config);
+    m_database= open_database(path, config);
   }
   catch (const std::exception &e)
   {
@@ -245,46 +274,45 @@ bool DuckdbManager::Initialize()
     /* addtime/subtime registered as C++ UDFs */
     /* curdate/curtime — MariaDB aliases */
     /* datediff(d1, d2) — MariaDB returns days, DuckDB needs 3-arg form */
-    init_query("CREATE OR REPLACE MACRO datediff(d1, d2) AS "
+    create_macro(*con, "datediff", "(d1, d2) AS "
                "date_diff('day', d2::DATE, d1::DATE)");
-    init_query("CREATE OR REPLACE MACRO curdate() AS current_date");
-    init_query("CREATE OR REPLACE MACRO curtime(fsp := 0) AS current_time");
+    create_macro(*con, "curdate", "() AS current_date");
+    create_macro(*con, "curtime", "(fsp := 0) AS current_time");
     /* utc_time/utc_timestamp/utc_date — UTC wall-clock; fsp ignored */
-    init_query("CREATE OR REPLACE MACRO utc_timestamp(fsp := 0) AS "
+    create_macro(*con, "utc_timestamp", "(fsp := 0) AS "
                "timezone('UTC', now())::TIMESTAMP");
-    init_query("CREATE OR REPLACE MACRO utc_time(fsp := 0) AS "
+    create_macro(*con, "utc_time", "(fsp := 0) AS "
                "timezone('UTC', now())::TIME");
-    init_query("CREATE OR REPLACE MACRO utc_date() AS "
+    create_macro(*con, "utc_date", "() AS "
                "timezone('UTC', now())::DATE");
     /* time_to_sec(t) — seconds since midnight */
-    init_query("CREATE OR REPLACE MACRO time_to_sec(t) AS "
+    create_macro(*con, "time_to_sec", "(t) AS "
                "(date_part('hour', t)*3600 + date_part('minute', t)*60 "
                "+ date_part('second', t))::BIGINT");
-    init_query("CREATE OR REPLACE MACRO insert(str, pos, len, newstr) AS "
+    create_macro(*con, "insert", "(str, pos, len, newstr) AS "
                "CASE WHEN pos < 1 OR pos > length(str) THEN str "
                "ELSE substr(str, 1, pos - 1) || newstr || "
                "substr(str, pos + len) END");
     /* to_base64 / from_base64 — DuckDB uses base64()/from_base64() */
-    init_query("CREATE OR REPLACE MACRO to_base64(x) AS "
+    create_macro(*con, "to_base64", "(x) AS "
                "base64(encode(x))");
     /* substring_index(str, delim, count) */
-    init_query("CREATE OR REPLACE MACRO substring_index(s, d, c) AS "
+    create_macro(*con, "substring_index", "(s, d, c) AS "
                "CASE WHEN c > 0 THEN "
                "array_to_string(list_slice(string_split(s, d), 1, c), d) "
                "WHEN c < 0 THEN "
                "array_to_string(list_slice(string_split(s, d), c, NULL), d) "
                "ELSE '' END");
     /* strcmp(s1, s2) — returns 0, -1 or 1 */
-    init_query("CREATE OR REPLACE MACRO strcmp(a, b) AS "
+    create_macro(*con, "strcmp", "(a, b) AS "
                "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 ELSE 1 END");
-    /* MID() registered as C++ UDF in register_mariadb_compat_functions() */
+    create_macro(*con, "mid", "(s, p, n := NULL) AS "
+               "CASE WHEN n IS NULL THEN substr(s, p) "
+               "ELSE substr(s, p, n) END");
     /* oct, bin, hex, locate are now registered as native C++ scalar functions
        in register_mariadb_compat_functions() -- no SQL macros needed. */
-    /* Register MySQL-compatible function overloads */
-    register_mariadb_compat_functions(*m_database->instance);
-    register_mariadb_time_zone_functions(*m_database->instance);
-    init_query("CREATE OR REPLACE MACRO adddate(d, i) AS duckdb_native_add(d, i)");
-    init_query("CREATE OR REPLACE MACRO subdate(d, i) AS duckdb_native_subtract(d, i)");
+    create_macro(*con, "adddate", "(d, i) AS duckdb_native_add(d, i)");
+    create_macro(*con, "subdate", "(d, i) AS duckdb_native_subtract(d, i)");
     /* unix_timestamp([ts]) — epoch seconds; no arg = now().
        mariadb_datetime() (duckdb_mysql_compat.cc) turns numbers,
        strings, TIME and DATE into a naive TIMESTAMP the way MariaDB
@@ -296,10 +324,11 @@ bool DuckdbManager::Initialize()
        rules, and returns NULL outside the TIMESTAMP range.
        Created after both are registered: macros bind here. */
     init_query("CREATE OR REPLACE MACRO unix_timestamp(ts := now()) AS "
+    create_macro(*con, "unix_timestamp", "() AS "
                "mariadb_unix_timestamp(mariadb_datetime(ts, current_date))");
     /* convert_tz(ts, from_tz, to_tz) — MariaDB zone names and DST rules,
        see mariadb_convert_tz() in duckdb_mariadb_tz.cc */
-    init_query("CREATE OR REPLACE MACRO convert_tz(ts, from_tz, to_tz) AS "
+    create_macro(*con, "convert_tz", "(ts, from_tz, to_tz) AS "
                "mariadb_convert_tz(mariadb_datetime(ts, current_date), "
                "from_tz, to_tz)");
 

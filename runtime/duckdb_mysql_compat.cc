@@ -2135,9 +2135,8 @@ static void register_bin_function(duckdb::Catalog &catalog,
   }
 }
 
-static void register_locate_mid_functions(duckdb::DatabaseInstance &db,
-                                          duckdb::Catalog &catalog,
-                                          duckdb::CatalogTransaction transaction)
+static void register_locate_functions(duckdb::Catalog &catalog,
+                                      duckdb::CatalogTransaction transaction)
 {
   /* locate(VARCHAR, VARCHAR) -> BIGINT  (2-arg) */
   /* locate(VARCHAR, VARCHAR, BIGINT) -> BIGINT  (3-arg) */
@@ -2153,19 +2152,6 @@ static void register_locate_mid_functions(duckdb::DatabaseInstance &db,
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
-  }
-
-  /* mid() — registered via SQL macro calling DuckDB's substr() which
-     handles multibyte UTF-8 correctly. We use a dedicated connection
-     for macro creation since macros support overloading by arg count
-     only when created with different names — so we use one 3-arg macro
-     that the 2-arg call will match via DuckDB's default parameter.
-     Actually DuckDB substr already works as 2 or 3 arg. */
-  {
-    auto con= std::make_shared<duckdb::Connection>(db);
-    con->Query("CREATE OR REPLACE MACRO mid(s, p, n := NULL) AS "
-               "CASE WHEN n IS NULL THEN substr(s, p) "
-               "ELSE substr(s, p, n) END");
   }
 }
 
@@ -2496,7 +2482,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_hex_function(catalog, transaction);
   register_oct_function(catalog, transaction);
   register_bin_function(catalog, transaction);
-  register_locate_mid_functions(db, catalog, transaction);
+  register_locate_functions(catalog, transaction);
   register_regexp_functions(catalog, transaction);
   register_json_unquote_function(catalog, transaction);
   register_time_arith_functions(catalog, transaction);
@@ -2510,7 +2496,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "
-      "(concat, octet_length, length, ascii, ord, hex, oct, bin, locate, mid, "
+      "(concat, octet_length, length, ascii, ord, hex, oct, bin, locate, "
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
       "weekday, mariadb_datetime, str_to_date, rand, date +/- number)");

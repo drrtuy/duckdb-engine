@@ -1,0 +1,59 @@
+--source ../include/have_duckdb.inc
+--source ../include/utf8mb4_test_db.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # The engine starts again when column defaults use its SQL functions
+--echo #
+CREATE TABLE t (
+  id INT PRIMARY KEY,
+  u BIGINT DEFAULT (UNIX_TIMESTAMP()),
+  d DATE DEFAULT (CURDATE()),
+  s VARCHAR(20) DEFAULT (SUBSTRING_INDEX('a.b', '.', 1))) ENGINE=DuckDB;
+INSERT INTO t (id) VALUES (1);
+SELECT run_in_duckdb('CREATE VIEW test.v AS SELECT strcmp(1, 2) AS c') IS NULL AS failed;
+
+--source include/restart_mysqld.inc
+
+INSERT INTO t (id) VALUES (2);
+SELECT COUNT(*), COUNT(u), COUNT(d), MIN(s), MAX(s) FROM t;
+
+--echo #
+--echo # A changed function is replaced and the defaults keep working
+--echo #
+SELECT run_in_duckdb('
+  ALTER TABLE test.t ALTER COLUMN s DROP DEFAULT;
+  CREATE OR REPLACE MACRO substring_index(s, d, c) AS ''old'';
+  ALTER TABLE test.t ALTER COLUMN s SET DEFAULT substring_index(''a.b'', ''.'', 1)')
+  LIKE '%Error%' AS failed;
+SELECT SUBSTRING_INDEX('a.b.c', '.', 2) AS s FROM t WHERE id = 1;
+
+--source include/restart_mysqld.inc
+
+SELECT SUBSTRING_INDEX('a.b.c', '.', 2) AS s FROM t WHERE id = 1;
+SELECT run_in_duckdb('INSERT INTO test.t (id) VALUES (3)') IS NULL AS failed;
+SELECT id, s FROM t ORDER BY id;
+
+SELECT run_in_duckdb('DROP VIEW test.v') IS NULL AS failed;
+DROP TABLE t;
+
+--echo #
+--echo # The same after a crash, when the log is replayed: dropping a child table
+--echo # changes its parent, whose defaults use engine functions
+--echo #
+CREATE TABLE parent (
+  id INT PRIMARY KEY,
+  u BIGINT DEFAULT (UNIX_TIMESTAMP()),
+  l INT DEFAULT (LOCATE('b', 'abc'))) ENGINE=DuckDB;
+CREATE TABLE child (
+  id INT PRIMARY KEY,
+  pid INT,
+  FOREIGN KEY (pid) REFERENCES parent (id)) ENGINE=DuckDB;
+INSERT INTO parent (id) VALUES (1);
+DROP TABLE child;
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+INSERT INTO parent (id) VALUES (2);
+SELECT id, u > 0, l FROM parent ORDER BY id;
+DROP TABLE parent;
+--source ../include/restore_test_db.inc

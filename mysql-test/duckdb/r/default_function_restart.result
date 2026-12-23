@@ -1,0 +1,70 @@
+#
+# The engine starts again when column defaults use its SQL functions
+#
+CREATE TABLE t (
+id INT PRIMARY KEY,
+u BIGINT DEFAULT (UNIX_TIMESTAMP()),
+d DATE DEFAULT (CURDATE()),
+s VARCHAR(20) DEFAULT (SUBSTRING_INDEX('a.b', '.', 1))) ENGINE=DuckDB;
+INSERT INTO t (id) VALUES (1);
+SELECT run_in_duckdb('CREATE VIEW test.v AS SELECT strcmp(1, 2) AS c') IS NULL AS failed;
+failed
+0
+# restart
+INSERT INTO t (id) VALUES (2);
+SELECT COUNT(*), COUNT(u), COUNT(d), MIN(s), MAX(s) FROM t;
+COUNT(*)	COUNT(u)	COUNT(d)	MIN(s)	MAX(s)
+2	2	2	a	a
+#
+# A changed function is replaced and the defaults keep working
+#
+SELECT run_in_duckdb('
+  ALTER TABLE test.t ALTER COLUMN s DROP DEFAULT;
+  CREATE OR REPLACE MACRO substring_index(s, d, c) AS ''old'';
+  ALTER TABLE test.t ALTER COLUMN s SET DEFAULT substring_index(''a.b'', ''.'', 1)')
+LIKE '%Error%' AS failed;
+failed
+0
+SELECT SUBSTRING_INDEX('a.b.c', '.', 2) AS s FROM t WHERE id = 1;
+s
+old
+# restart
+SELECT SUBSTRING_INDEX('a.b.c', '.', 2) AS s FROM t WHERE id = 1;
+s
+a.b
+SELECT run_in_duckdb('INSERT INTO test.t (id) VALUES (3)') IS NULL AS failed;
+failed
+0
+SELECT id, s FROM t ORDER BY id;
+id	s
+1	a
+2	a
+3	a
+SELECT run_in_duckdb('DROP VIEW test.v') IS NULL AS failed;
+failed
+0
+DROP TABLE t;
+#
+# The same after a crash, when the log is replayed: dropping a child table
+# changes its parent, whose defaults use engine functions
+#
+CREATE TABLE parent (
+id INT PRIMARY KEY,
+u BIGINT DEFAULT (UNIX_TIMESTAMP()),
+l INT DEFAULT (LOCATE('b', 'abc'))) ENGINE=DuckDB;
+CREATE TABLE child (
+id INT PRIMARY KEY,
+pid INT,
+FOREIGN KEY (pid) REFERENCES parent (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'child' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+INSERT INTO parent (id) VALUES (1);
+DROP TABLE child;
+# Kill the server
+# restart
+INSERT INTO parent (id) VALUES (2);
+SELECT id, u > 0, l FROM parent ORDER BY id;
+id	u > 0	l
+1	1	2
+2	1	2
+DROP TABLE parent;

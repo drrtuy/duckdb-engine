@@ -879,6 +879,7 @@ storage/duckdb/
 │   ├── duckdb_autoinc.h/cc       — finds, names and drops AUTO_INCREMENT sequences
 │   ├── duckdb_change_log.h/cc    — what a DDL statement committed, for crash recovery
 │   ├── duckdb_checkpoint.h/cc    — one attempt at a checkpoint, and its turn before new transactions
+│   ├── duckdb_macro.h/cc         — creates the SQL functions at startup, also when column defaults use them
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers
