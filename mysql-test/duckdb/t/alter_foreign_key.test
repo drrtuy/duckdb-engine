@@ -44,13 +44,13 @@ while ($i <= 9)
 }
 
 --echo # The keys still work
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO b (parent_id) VALUES (99);
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO c VALUES (3, 99, NULL);
---error ER_GET_ERRMSG
+--error ER_ROW_IS_REFERENCED_2
 DELETE FROM a WHERE a_key = 3;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO d VALUES (1, 'P', 1);
 INSERT INTO a (d) VALUES (NULL);
 INSERT INTO b (parent_id) VALUES (4);
@@ -95,3 +95,5 @@ SELECT * FROM d ORDER BY code;
 DROP TABLE d, c, b, a;
 DROP DATABASE alter_fk;
 USE test;
+--error ER_NO_REFERENCED_ROW_2
+--error ER_ROW_IS_REFERENCED_2

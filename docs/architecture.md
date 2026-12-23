@@ -852,6 +852,21 @@ MariaDB THD
 
 XA transactions are rejected (`reject_xa_if_active`).
 
+#### Write conflicts
+
+DuckDB compares two UPDATEs of the same column and two DELETEs of the same row,
+but not an UPDATE with a DELETE, nor UPDATEs of different columns. A change of
+another session could vanish that way. `runtime/duckdb_write_conflicts.cc` wraps
+`DataTable::Update()` and `DataTable::Delete()` at link time and fails with a
+conflict if another transaction has changed one of the rows and the transaction
+does not see it. That holds for every SQL that reaches DuckDB, batched rows
+included. A direct UPDATE or DELETE that is the whole transaction waits for the
+other transaction, up to `duckdb_lock_wait_timeout` seconds, and starts again
+(`repeat_after_conflicts()`). All other statements return the error, and the
+application repeats the transaction. That includes every UPDATE and DELETE while
+the binary log has row events, for MariaDB passes the rows one by one then. After
+a DuckDB bump check the two mangled names in `runtime/CMakeLists.txt`.
+
 ---
 
 ## Batch DML (DeltaAppender)

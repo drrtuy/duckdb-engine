@@ -1,0 +1,82 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # A change that another session commits meanwhile is never lost
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+connect (other, localhost, root,,);
+connection default;
+
+let $batch= 2;
+while ($batch)
+{
+  dec $batch;
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  let $i= 8;
+  while ($i)
+  {
+    if ($i == 8) { let $first= UPDATE t SET n = 5 WHERE id = 1; let $second= DELETE FROM t WHERE n = 1; }
+    if ($i == 7) { let $first= UPDATE t SET n = 5 WHERE id = 1; let $second= UPDATE t SET m = m + LENGTH(UUID()) WHERE n = 1; }
+    if ($i == 6) { let $first= UPDATE t SET n = 5 WHERE id = 1; let $second= UPDATE t SET m = 7 WHERE n = 1; }
+    if ($i == 5) { let $first= UPDATE t SET n = 5 WHERE id = 1; let $second= UPDATE t SET id = 9 WHERE id = 1; }
+    if ($i == 4) { let $first= DELETE FROM t WHERE id = 1; let $second= UPDATE t SET m = 7 WHERE id = 1; }
+    if ($i == 3) { let $first= UPDATE t SET n = LENGTH(UUID()) WHERE id = 1; let $second= UPDATE t SET m = 7 WHERE id = 1; }
+    if ($i == 2) { let $first= UPDATE t SET s = NULL WHERE id = 1; let $second= DELETE FROM t WHERE s = 'x'; }
+    if ($i == 1) { let $first= REPLACE INTO t VALUES (1, 5, 5, 'y'); let $second= DELETE FROM t WHERE n = 1; }
+    dec $i;
+    echo;
+    echo # batch $batch: $first, then $second;
+    --disable_query_log
+    CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, s VARCHAR(10)) ENGINE=DuckDB;
+    INSERT INTO t VALUES (1, 1, 1, 'x'), (2, 2, 2, 'x');
+    connection other;
+    BEGIN;
+    SELECT COUNT(*) INTO @c FROM t;
+    connection default;
+    eval $first;
+    connection other;
+    --disable_abort_on_error
+    eval $second;
+    COMMIT;
+    --enable_abort_on_error
+    ROLLBACK;
+    connection default;
+    SELECT * FROM t ORDER BY id;
+    DROP TABLE t;
+    --enable_query_log
+  }
+}
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+
+--echo #
+--echo # An UPDATE or DELETE that is the whole transaction waits and starts again
+--echo #
+CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2);
+BEGIN;
+UPDATE t SET n = n + 1 WHERE id = 1;
+connection other;
+--send UPDATE t SET n = n + 10
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'UPDATE t SET n = n + 10' AND time_ms > 200;
+--source include/wait_condition.inc
+COMMIT;
+connection other;
+--reap
+SELECT * FROM t ORDER BY id;
+connection default;
+BEGIN;
+UPDATE t SET n = 0 WHERE id = 1;
+connection other;
+--send DELETE FROM t WHERE n > 0
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'DELETE FROM t%' AND time_ms > 200;
+--source include/wait_condition.inc
+COMMIT;
+connection other;
+--reap
+SELECT * FROM t ORDER BY id;
+disconnect other;
+connection default;
+DROP TABLE t;
+--source ../include/restore_test_db.inc

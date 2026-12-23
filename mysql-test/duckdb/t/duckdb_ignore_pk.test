@@ -31,8 +31,7 @@ INSERT INTO pk_single VALUES (2, 200);
 connection con_pk;
 COMMIT;
 connection default;
---replace_regex /'.*(Duplicate key|PRIMARY KEY or UNIQUE constraint violation).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 COMMIT;
 disconnect con_pk;
 DELETE FROM pk_single WHERE id = 2;
@@ -213,7 +212,7 @@ SELECT COUNT(*) FROM pk_ci_ignored;
 SET GLOBAL duckdb_dml_in_batch= ON;
 CREATE TABLE pk_batch (id INT PRIMARY KEY, v INT DEFAULT 0) ENGINE=DuckDB;
 INSERT INTO pk_batch VALUES (1, 10), (2, 20);
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO pk_batch VALUES (2, 30), (3, 40);
 --error ER_GET_ERRMSG
 REPLACE INTO pk_batch VALUES (1, 11);
@@ -234,7 +233,7 @@ INSERT INTO pk_batch_ignored VALUES (1), (1);
 SELECT COUNT(*) FROM pk_batch_ignored;
 SET GLOBAL duckdb_ignore_pk= OFF;
 CREATE TABLE pk_ci_batch (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO pk_ci_batch VALUES ('a'), ('A');
 SELECT COUNT(*) FROM pk_ci_batch;
 
@@ -243,7 +242,7 @@ SET GLOBAL duckdb_ignore_pk= ON;
 CREATE TABLE pk_copy (id INT PRIMARY KEY) ENGINE=DuckDB;
 INSERT INTO pk_copy VALUES (1), (1);
 SET GLOBAL duckdb_ignore_pk= OFF;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 ALTER TABLE pk_copy FORCE, ALGORITHM=COPY;
 SELECT COUNT(*) FROM pk_copy;
 DROP TABLE pk_copy;
@@ -255,7 +254,7 @@ SELECT run_in_duckdb("SELECT count(*) AS pk_count FROM duckdb_constraints() WHER
 CREATE TABLE pk_ci_copy (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 INSERT INTO pk_ci_copy VALUES ('a'), ('b');
 ALTER TABLE pk_ci_copy FORCE, ALGORITHM=COPY;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO pk_ci_copy VALUES ('A');
 SELECT id FROM pk_ci_copy ORDER BY id;
 

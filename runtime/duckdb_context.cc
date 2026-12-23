@@ -37,6 +37,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/main/valid_checker.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -80,6 +81,11 @@ DuckdbThdContext *get_thd_context(THD *thd)
     thd_set_ha_data(thd, duckdb_hton, ctx);
   }
   return ctx;
+}
+
+bool DuckdbThdContext::changes_data() const
+{
+  return m_con->context->ActiveTransaction().ModifiedDatabase() != nullptr;
 }
 
 bool DuckdbThdContext::duckdb_trans_invalidated() const

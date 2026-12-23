@@ -32,7 +32,7 @@ connection con_pk;
 COMMIT;
 connection default;
 COMMIT;
-ERROR HY000: Got error 168 'PRIMARY KEY or UNIQUE constraint violation' from DuckDB
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
 disconnect con_pk;
 DELETE FROM pk_single WHERE id = 2;
 ALTER TABLE pk_single ADD INDEX v_index (v);
@@ -169,8 +169,10 @@ CREATE TABLE pk_ci (id VARCHAR(20) PRIMARY KEY, v INT) ENGINE=DuckDB CHARSET=utf
 INSERT INTO pk_ci VALUES ('a', 1);
 INSERT INTO pk_ci VALUES ('A', 2);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(id)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 INSERT INTO pk_ci VALUES ('á', 3);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(id)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 SELECT * FROM pk_ci;
 id	v
 a	1
@@ -179,6 +181,7 @@ run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb
 index_name	table_name	is_unique	expressions	
 VARCHAR	VARCHAR	BOOLEAN	VARCHAR	
 [ Rows: 1]
+mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
 mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
 
 
@@ -208,6 +211,7 @@ CREATE TABLE pk_ci_composite (`na"me` VARCHAR(20) COLLATE utf8mb4_uca1400_as_ci,
 INSERT INTO pk_ci_composite VALUES ('a', 1, 0), ('a', 2, 0), ('á', 1, 0);
 INSERT INTO pk_ci_composite VALUES ('A', 1, 0);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "n: 1, lower(na"me): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry '1-a' for key 'PRIMARY'
 # In-place ALTER keeps the index
 ALTER TABLE pk_ci_composite RENAME COLUMN `na"me` TO name2, ALGORITHM=INPLACE;
 ALTER TABLE pk_ci_composite DROP COLUMN v, ALGORITHM=INPLACE;
@@ -215,6 +219,7 @@ ALTER TABLE pk_ci_composite ADD COLUMN w INT NOT NULL DEFAULT 5, ALGORITHM=INPLA
 ALTER TABLE pk_ci_composite ADD INDEX w_index (w);
 INSERT INTO pk_ci_composite VALUES ('A', 1, 5);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "n: 1, lower(name2): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry '1-a' for key 'PRIMARY'
 SELECT * FROM pk_ci_composite ORDER BY n, name2;
 name2	n	w
 a	1	5
@@ -224,6 +229,7 @@ a	2	5
 RENAME TABLE pk_ci TO pk_ci_renamed;
 INSERT INTO pk_ci_renamed VALUES ('A', 2);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(id)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 CREATE TABLE pk_ci (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 SELECT run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb_indexes() WHERE schema_name='test' ORDER BY index_name");
 run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb_indexes() WHERE schema_name='test' ORDER BY index_name")
@@ -233,16 +239,21 @@ VARCHAR	VARCHAR	BOOLEAN	VARCHAR
 mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
 mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
 mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))']
+mdb_pk_pk_ci	pk_ci	true	['(lower(strip_accents(id)))']
+mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
+mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))']
 
 
 # ALGORITHM=COPY rebuilds the index
 ALTER TABLE pk_ci_renamed FORCE, ALGORITHM=COPY;
 INSERT INTO pk_ci_renamed VALUES ('A', 2);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(id)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 ALTER TABLE pk_ci_renamed DROP PRIMARY KEY, ADD PRIMARY KEY (id, v);
 INSERT INTO pk_ci_renamed VALUES ('A', 2);
 INSERT INTO pk_ci_renamed VALUES ('á', 2);
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(id)): a, v: 2" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a-2' for key 'PRIMARY'
 SELECT * FROM pk_ci_renamed ORDER BY v;
 id	v
 a	1
@@ -250,6 +261,7 @@ A	2
 # Changing the key collation switches between the index and the constraint
 ALTER TABLE pk_bin MODIFY id VARCHAR(20) COLLATE utf8mb4_general_ci;
 ERROR HY000: Got error 168 'Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "a"' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 ALTER TABLE pk_ci MODIFY id VARCHAR(20) COLLATE utf8mb4_bin;
 INSERT INTO pk_ci VALUES ('a'), ('A');
 SELECT run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb_indexes() WHERE schema_name='test' ORDER BY index_name");
@@ -257,6 +269,8 @@ run_in_duckdb("SELECT index_name, table_name, is_unique, expressions FROM duckdb
 index_name	table_name	is_unique	expressions	
 VARCHAR	VARCHAR	BOOLEAN	VARCHAR	
 [ Rows: 2]
+mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
+mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))', v]
 mdb_pk_pk_ci_composite	pk_ci_composite	true	[n, '(lower(name2))']
 mdb_pk_pk_ci_renamed	pk_ci_renamed	true	['(lower(strip_accents(id)))', v]
 
@@ -294,6 +308,7 @@ id
 a
 INSERT INTO pk_ci_drop VALUES ('A');
 ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(id)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 # duckdb_ignore_pk=ON creates no index, and a later ALTER does not add one
 SET GLOBAL duckdb_ignore_pk= ON;
 CREATE TABLE pk_ci_ignored (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -310,6 +325,7 @@ BIGINT
 
 ALTER TABLE pk_ci_ignored FORCE, ALGORITHM=COPY;
 ERROR HY000: Got error 168 'Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "a"' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 SELECT COUNT(*) FROM pk_ci_ignored;
 COUNT(*)
 2
@@ -317,7 +333,7 @@ SET GLOBAL duckdb_dml_in_batch= ON;
 CREATE TABLE pk_batch (id INT PRIMARY KEY, v INT DEFAULT 0) ENGINE=DuckDB;
 INSERT INTO pk_batch VALUES (1, 10), (2, 20);
 INSERT INTO pk_batch VALUES (2, 30), (3, 40);
-ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 2" violates primary key constraint.' from DuckDB
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
 REPLACE INTO pk_batch VALUES (1, 11);
 ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
 INSERT IGNORE INTO pk_batch VALUES (1, 12);
@@ -346,6 +362,7 @@ SET GLOBAL duckdb_ignore_pk= OFF;
 CREATE TABLE pk_ci_batch (id VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 INSERT INTO pk_ci_batch VALUES ('a'), ('A');
 ERROR HY000: Got error 168 'Constraint Error: Failed to append: PRIMARY KEY or UNIQUE constraint violation: duplicate key "a"' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 SELECT COUNT(*) FROM pk_ci_batch;
 COUNT(*)
 0
@@ -355,7 +372,7 @@ CREATE TABLE pk_copy (id INT PRIMARY KEY) ENGINE=DuckDB;
 INSERT INTO pk_copy VALUES (1), (1);
 SET GLOBAL duckdb_ignore_pk= OFF;
 ALTER TABLE pk_copy FORCE, ALGORITHM=COPY;
-ERROR HY000: Got error 168 'Constraint Error: Failed to append: PRIMARY KEY or UNIQUE constraint violation: duplicate key "1"' from DuckDB
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
 SELECT COUNT(*) FROM pk_copy;
 COUNT(*)
 2
@@ -380,6 +397,7 @@ INSERT INTO pk_ci_copy VALUES ('a'), ('b');
 ALTER TABLE pk_ci_copy FORCE, ALGORITHM=COPY;
 INSERT INTO pk_ci_copy VALUES ('A');
 ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "lower(strip_accents(id)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 SELECT id FROM pk_ci_copy ORDER BY id;
 id
 a
@@ -396,6 +414,7 @@ DROP TABLE pk_autoinc;
 CREATE TABLE pk_fk_parent (code VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 CREATE TABLE pk_fk_child (id INT PRIMARY KEY, code VARCHAR(20),
 FOREIGN KEY (code) REFERENCES pk_fk_parent(code)) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'pk_fk_child' references 'test.pk_fk_parent', whose PRIMARY KEY uses a case- or accent-insensitive collation
 ERROR 0A000: DuckDB: FOREIGN KEY on 'pk_fk_child' references 'test.pk_fk_parent', whose PRIMARY KEY uses a case- or accent-insensitive collation
 DROP TABLE pk_fk_parent;
 CREATE TABLE pk_fk_parent (code VARCHAR(20) PRIMARY KEY) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

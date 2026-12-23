@@ -249,6 +249,12 @@ private:
   bool can_run_in_duckdb();
   duckdb::unique_ptr<duckdb::SQLStatement>
   take_direct_statement(const std::string &query);
+  std::string m_direct_conflict;
+  struct
+  {
+    std::string set, changed, misfits, where;
+  } m_direct_update;
+  int find_updated_rows(std::string *conflict);
   void store_row(const duckdb::DataChunk &chunk, size_t row,
                  const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;

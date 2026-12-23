@@ -400,7 +400,7 @@ static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
     auto *ctx= get_duckdb_context(thd);
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+      report_duckdb_error(thd, error_msg, HA_DUCKDB_APPEND_ERROR);
       return 1;
     }
   }
@@ -449,14 +449,14 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
        This is a no-op when appenders were already flushed. */
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+      report_duckdb_error(thd, error_msg, HA_DUCKDB_APPEND_ERROR);
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
     }
 
     if (commit_ddl(thd, error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
+      report_duckdb_error(thd, error_msg, HA_ERR_GENERIC);
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
     }
@@ -2674,6 +2674,13 @@ int ha_duckdb::direct_delete_rows_init()
 }
 
 int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
+/**
+  Run a statement and give its rows to @p use_chunk.
+  @param conflict  receives the error, unreported, if another transaction has
+                   changed one of the rows
+*/
+               const std::function<void(duckdb::DataChunk &)> &use_chunk,
+               std::string *conflict= nullptr)
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows");
   int ret= 0;
@@ -2736,10 +2743,85 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
              "DuckDB");
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
+  if (conflict && error.find("Error: Conflict on ") != std::string::npos)
+    *conflict= error;
+  else
+    report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
 
+static int run_direct_dml(THD *thd, const std::string &query, ha_rows &count,
+                          std::string *conflict)
+  return run_direct_dml(
+      thd, query,
+      [&](duckdb::DataChunk &chunk) {
+        count= chunk.GetValue(0, 0).GetValue<uint64_t>();
+      },
+      conflict);
+}
+
+/**
+  Run a direct UPDATE or DELETE. If it is the whole transaction and another one
+  has changed its rows, it starts again with what is committed then: at first
+  at once, for the other transaction may have ended, then each time one ends.
+
+  @param attempt  called with whether it is a repetition and where to leave the
+                  text of a conflict
+*/
+static int
+repeat_after_conflicts(THD *thd,
+                       const std::function<int(bool, std::string *)> &attempt)
+{
+  auto *ctx= get_duckdb_context(thd);
+  const bool can_repeat=
+      !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN) &&
+      !thd->in_sub_stmt;
+  const auto end= std::chrono::steady_clock::now() +
+                  std::chrono::seconds(myduck::get_thd_lock_wait_timeout(thd));
+  using Clock= std::chrono::steady_clock;
+  static constexpr Clock::duration SHORTEST_PAUSE= std::chrono::milliseconds(10),
+                                   LONGEST_PAUSE= std::chrono::seconds(10);
+  Clock::duration pause{0};
+  for (uint tries= 0;; tries++)
+  {
+    std::string conflict, error;
+    const auto started= Clock::now();
+    const uint64_t ended= myduck::ended_transactions.count();
+    const int ret= attempt(tries > 0, &conflict);
+    if (conflict.empty())
+      return ret;
+    if (can_repeat && std::chrono::steady_clock::now() < end &&
+        !ctx->duckdb_trans_rollback(error, false))
+    {
+      /*
+        Another waiting statement can have been in the way, which nobody hears
+        of. So it also starts again after a pause, of a different length each
+        time, for two such statements not to meet again.
+      */
+      pause= std::min(LONGEST_PAUSE,
+                      std::max({SHORTEST_PAUSE, 2 * pause,
+                                2 * (Clock::now() - started)}));
+      const auto again=
+          Clock::now() +
+          std::chrono::duration_cast<Clock::duration>(
+              pause * (0.5 + my_rnd(&thd->rand)));
+      while (tries && !thd->killed && Clock::now() < std::min(again, end) &&
+             myduck::ended_transactions.count() == ended)
+        myduck::ended_transactions.wait(ended, std::chrono::milliseconds(100));
+      if (myduck::ended_transactions.count() != ended)
+        pause= Clock::duration::zero();
+      if (!thd->killed)
+        continue;
+    }
+    report_duckdb_error(thd, conflict, HA_DUCKDB_DML_ERROR);
+    return ret;
+  }
   ctx->statement_wrote();
   srv_duckdb_status.duckdb_rows_delete+= *delete_rows;
 
+  if (int ret= repeat_after_conflicts(
+          thd, [&](bool, std::string *conflict) {
+            return run_direct_dml(thd, m_direct_statement, *delete_rows,
+                                  conflict);
+          }))
   DBUG_RETURN(0);
 }
 
@@ -2748,6 +2830,23 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
   DBUG_RETURN(can_run_in_duckdb() ? 0 : HA_ERR_WRONG_COMMAND);
+  m_direct_update= {assignments.set, assignments.changed,
+                    assignments.misfits.empty() ? "false" : assignments.misfits,
+                    where};
+  DBUG_RETURN(find_updated_rows(nullptr));
+}
+
+/** Count the rows of an UPDATE and write the statement that changes them */
+int ha_duckdb::find_updated_rows(std::string *conflict)
+{
+  DBUG_ENTER("ha_duckdb::find_updated_rows");
+  THD *thd= ha_thd();
+  const auto &[set, changed, misfits, where]= m_direct_update;
+  const std::string update= "UPDATE " + qualified_name(table) + " SET " + set;
+                      ") FILTER (WHERE " + changed + ")"
+          },
+          conflict))
+                        (where.empty() ? " WHERE " : where + " AND ") + changed;
 }
 
 int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
@@ -2823,6 +2922,26 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
 
   srv_duckdb_status.duckdb_rows_update+= affected;
 
+  const int ret= repeat_after_conflicts(
+      thd, [&](bool again, std::string *conflict) {
+        const std::string last_conflict= m_direct_conflict;
+        if (again)
+        {
+          const int ret= find_updated_rows(conflict);
+          /* MariaDB would have to update row by row now */
+          if (ret == HA_ERR_WRONG_COMMAND)
+            report_duckdb_error(thd, last_conflict, HA_DUCKDB_DML_ERROR);
+          if (ret)
+            return ret;
+        }
+        const int ret=
+            m_direct_statement.empty()
+                ? 0
+                : run_direct_dml(thd, m_direct_statement, *update_rows, conflict);
+        m_direct_conflict= *conflict;
+        return ret;
+      });
+  if (ret || m_direct_statement.empty())
   DBUG_RETURN(0);
 }
 
@@ -5416,6 +5535,13 @@ static MYSQL_THDVAR_ULONGLONG(merge_join_threshold, PLUGIN_VAR_RQCMDARG,
                               NULL, 4611686018427387904ULL, 0,
                               4611686018427387904ULL, 0);
 
+static MYSQL_THDVAR_ULONG(
+    lock_wait_timeout, PLUGIN_VAR_RQCMDARG,
+    "How many seconds an UPDATE or DELETE outside a transaction, which DuckDB "
+    "runs as one statement, waits for transactions that have changed the same "
+    "rows. One that MariaDB runs row by row does not wait",
+    NULL, NULL, 50, 0, 31536000, 0);
+
 static MYSQL_THDVAR_BOOL(force_no_collation, PLUGIN_VAR_RQCMDARG,
                          "Disable collation pushdown, use binary comparison",
                          NULL, NULL, FALSE);
@@ -5444,6 +5570,11 @@ namespace myduck
 ulonglong get_thd_merge_join_threshold(THD *thd)
 {
   return THDVAR(thd, merge_join_threshold);
+}
+
+ulong get_thd_lock_wait_timeout(THD *thd)
+{
+  return THDVAR(thd, lock_wait_timeout);
 }
 
 my_bool get_thd_force_no_collation(THD *thd)
@@ -5490,7 +5621,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
     /* Session proxy */
-    MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
+    MYSQL_SYSVAR(lock_wait_timeout), MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),
     MYSQL_SYSVAR(cross_engine_ryow), NULL};
 

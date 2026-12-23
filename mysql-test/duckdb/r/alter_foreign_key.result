@@ -295,13 +295,13 @@ NULL	p	1
 NULL	q	2
 # The keys still work
 INSERT INTO b (parent_id) VALUES (99);
-ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint because key "a_key: 99" does not exist in the referenced table' from DuckDB
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("a_key: 99")
 INSERT INTO c VALUES (3, 99, NULL);
-ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint because key "id: 99" does not exist in the referenced table' from DuckDB
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("id: 99")
 DELETE FROM a WHERE a_key = 3;
-ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint because key "parent_id: 3" is still referenced by a foreign key in a different table. If this is an unexpected constraint violation, please refer to o' from DuckDB
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("parent_id: 3")
 INSERT INTO d VALUES (1, 'P', 1);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(code)): p" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'p' for key 'PRIMARY'
 INSERT INTO a (d) VALUES (NULL);
 INSERT INTO b (parent_id) VALUES (4);
 SELECT * FROM a ORDER BY a_key;
@@ -391,3 +391,5 @@ NULL	q	2
 DROP TABLE d, c, b, a;
 DROP DATABASE alter_fk;
 USE test;
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("id: 99")
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("a_id: 7")

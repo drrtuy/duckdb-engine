@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -112,6 +113,38 @@ inline uint64_t ElapsedUs(std::chrono::steady_clock::time_point since)
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - since).count());
 }
+
+/** Counts transactions with changes that ended, for statements that wait for one */
+class EndedTransactions
+{
+public:
+  uint64_t count()
+  {
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return m_count;
+  }
+  void add()
+  {
+    {
+      std::lock_guard<std::mutex> guard(m_mutex);
+      m_count++;
+    }
+    m_ended.notify_all();
+  }
+  /** Until one more than @p seen has ended, but not longer than @p limit */
+  void wait(uint64_t seen, std::chrono::milliseconds limit)
+  {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_ended.wait_for(lock, limit, [&] { return m_count != seen; });
+  }
+
+private:
+  std::mutex m_mutex;
+  std::condition_variable m_ended;
+  uint64_t m_count= 0;
+};
+
+inline EndedTransactions ended_transactions;
 
 enum class BatchState
 {
@@ -197,6 +230,9 @@ public:
   */
   bool duckdb_trans_invalidated() const;
 
+  /** Whether the open transaction writes to a database */
+  bool changes_data() const;
+
   bool duckdb_trans_commit(std::string &error_msg)
   {
     if (!m_con)
@@ -209,7 +245,10 @@ public:
     {
       if (m_con->HasActiveTransaction())
       {
+        const bool changed= changes_data();
         auto result= duckdb_query(*m_con, "COMMIT");
+        if (changed)
+          ended_transactions.add();
         if (result->HasError())
         {
           error_msg= result->GetError().c_str();
@@ -234,7 +273,8 @@ public:
     }
   }
 
-  bool duckdb_trans_rollback(std::string &error_msg)
+  /** @param wakes_others  see EndedTransactions */
+  bool duckdb_trans_rollback(std::string &error_msg, bool wakes_others= true)
   {
     try
     {
@@ -249,7 +289,10 @@ public:
 
       if (m_con->HasActiveTransaction())
       {
+        wakes_others= wakes_others && changes_data();
         auto result= duckdb_query(*m_con, "ROLLBACK");
+        if (wakes_others)
+          ended_transactions.add();
         if (result->HasError())
         {
           error_msg= result->GetError().c_str();
@@ -493,6 +536,9 @@ bool reject_xa_if_active(THD *thd);
 
 /** Return true when THD is a replication applier thread. */
 bool thd_is_replication_applier(THD *thd);
+
+/** duckdb_lock_wait_timeout in seconds */
+ulong get_thd_lock_wait_timeout(THD *thd);
 
 /** Return true when THD applies row events (replication or BINLOG). */
 bool thd_is_row_injection(THD *thd);
