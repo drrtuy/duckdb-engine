@@ -1,0 +1,184 @@
+#
+# A join with a table of another engine that has dates such as 0000-00-00
+# runs in MariaDB, because DuckDB has no such dates
+#
+# innodb
+create table t(id int primary key) engine=innodb;
+insert into t values(1),(2),(3),(4),(5),(6);
+set sql_mode='ALLOW_INVALID_DATES';
+create table z(id int primary key, d date, dt datetime(3), v int, `a``b` date) engine=innodb;
+insert into z values(1,'0000-00-00','2024-01-01',1,null),(2,'2024-01-01',null,2,null),(3,'2024-01-00','2024-01-01',3,null),(4,'2024-02-31','2024-01-01',4,null),(5,'2024-02-29','0000-00-00',5,null),(6,'0000-03-01','9999-12-31 23:59:59.999',6,null);
+set sql_mode=default;
+select t.id,z.d from t join z using(id) order by 1;
+id	d
+1	0000-00-00
+2	2024-01-01
+3	2024-01-00
+4	2024-02-31
+5	2024-02-29
+6	0000-03-01
+select t.id,z.dt from t join z using(id) order by 1;
+id	dt
+1	2024-01-01 00:00:00.000
+2	NULL
+3	2024-01-01 00:00:00.000
+4	2024-01-01 00:00:00.000
+5	0000-00-00 00:00:00.000
+6	9999-12-31 23:59:59.999
+# DuckDB can run these
+select t.id,z.d from t join z using(id) where z.v in (2,5,6) order by 1;
+id	d
+2	2024-01-01
+5	2024-02-29
+6	0000-03-01
+select t.id,z.dt from t join z using(id) where z.v=6 order by 1;
+id	dt
+6	9999-12-31 23:59:59.999
+select t.id,z.v,z.`a``b` from t join z using(id) order by 1;
+id	v	a`b
+1	1	NULL
+2	2	NULL
+3	3	NULL
+4	4	NULL
+5	5	NULL
+6	6	NULL
+# Two uses of a table
+select t.id,x.d,y.dt from t join z x on x.id=t.id join z y on y.id=t.id where x.v=2 and y.v=2;
+id	d	dt
+2	2024-01-01	NULL
+select t.id,x.d,y.dt from t join z x on x.id=t.id join z y on y.id=t.id where x.v=2 and y.v>0;
+id	d	dt
+2	2024-01-01	NULL
+# Tables that the session reads
+create temporary table y engine=innodb select * from z where id in (2,6);
+select t.id,y.d,y.dt from t join y using(id) order by 1;
+id	d	dt
+2	2024-01-01	NULL
+6	0000-03-01	9999-12-31 23:59:59.999
+insert into y values(3,'2024-01-00',null,1,null);
+select t.id,y.d,y.dt from t join y using(id) order by 1;
+id	d	dt
+2	2024-01-01	NULL
+3	2024-01-00	NULL
+6	0000-03-01	9999-12-31 23:59:59.999
+lock tables t read,z read;
+select t.id,z.d from t join z using(id) order by 1;
+id	d
+1	0000-00-00
+2	2024-01-01
+3	2024-01-00
+4	2024-02-31
+5	2024-02-29
+6	0000-03-01
+unlock tables;
+prepare s from 'select t.id,z.d from t join z using(id) where z.v<? order by 1';
+set @v=2;
+execute s using @v;
+id	d
+1	0000-00-00
+set @v=3;
+execute s using @v;
+id	d
+1	0000-00-00
+2	2024-01-01
+deallocate prepare s;
+drop table t,z,y;
+# duckdb
+create table t(id int primary key) engine=duckdb;
+insert into t values(1),(2),(3),(4),(5),(6);
+set sql_mode='ALLOW_INVALID_DATES';
+create table z(id int primary key, d date, dt datetime(3), v int, `a``b` date) engine=innodb;
+insert into z values(1,'0000-00-00','2024-01-01',1,null),(2,'2024-01-01',null,2,null),(3,'2024-01-00','2024-01-01',3,null),(4,'2024-02-31','2024-01-01',4,null),(5,'2024-02-29','0000-00-00',5,null),(6,'0000-03-01','9999-12-31 23:59:59.999',6,null);
+set sql_mode=default;
+select t.id,z.d from t join z using(id) order by 1;
+id	d
+1	0000-00-00
+2	2024-01-01
+3	2024-01-00
+4	2024-02-31
+5	2024-02-29
+6	0000-03-01
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+select t.id,z.dt from t join z using(id) order by 1;
+id	dt
+1	2024-01-01 00:00:00.000
+2	NULL
+3	2024-01-01 00:00:00.000
+4	2024-01-01 00:00:00.000
+5	0000-00-00 00:00:00.000
+6	9999-12-31 23:59:59.999
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+# DuckDB can run these
+select t.id,z.d from t join z using(id) where z.v in (2,5,6) order by 1;
+id	d
+2	2024-01-01
+5	2024-02-29
+6	0000-03-01
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+select t.id,z.dt from t join z using(id) where z.v=6 order by 1;
+id	dt
+6	9999-12-31 23:59:59.999
+select t.id,z.v,z.`a``b` from t join z using(id) order by 1;
+id	v	a`b
+1	1	NULL
+2	2	NULL
+3	3	NULL
+4	4	NULL
+5	5	NULL
+6	6	NULL
+# Two uses of a table
+select t.id,x.d,y.dt from t join z x on x.id=t.id join z y on y.id=t.id where x.v=2 and y.v=2;
+id	d	dt
+2	2024-01-01	NULL
+select t.id,x.d,y.dt from t join z x on x.id=t.id join z y on y.id=t.id where x.v=2 and y.v>0;
+id	d	dt
+2	2024-01-01	NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+# Tables that the session reads
+create temporary table y engine=innodb select * from z where id in (2,6);
+select t.id,y.d,y.dt from t join y using(id) order by 1;
+id	d	dt
+2	2024-01-01	NULL
+6	0000-03-01	9999-12-31 23:59:59.999
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+insert into y values(3,'2024-01-00',null,1,null);
+select t.id,y.d,y.dt from t join y using(id) order by 1;
+id	d	dt
+2	2024-01-01	NULL
+3	2024-01-00	NULL
+6	0000-03-01	9999-12-31 23:59:59.999
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+lock tables t read,z read;
+select t.id,z.d from t join z using(id) order by 1;
+id	d
+1	0000-00-00
+2	2024-01-01
+3	2024-01-00
+4	2024-02-31
+5	2024-02-29
+6	0000-03-01
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+unlock tables;
+prepare s from 'select t.id,z.d from t join z using(id) where z.v<? order by 1';
+set @v=2;
+execute s using @v;
+id	d
+1	0000-00-00
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+set @v=3;
+execute s using @v;
+id	d
+1	0000-00-00
+2	2024-01-01
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
+deallocate prepare s;
+drop table t,z,y;

@@ -32,8 +32,6 @@ WITH selected_rows AS (
 SELECT id, value FROM source_table WHERE id > 1500
 )
 SELECT id, value FROM selected_rows;
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 SELECT COUNT(*), MIN(id), MAX(id) FROM target_table;
 COUNT(*)	MIN(id)	MAX(id)
 1500	1501	3000

@@ -29,6 +29,9 @@
 #include "duckdb_timezone.h"
 #include "tztime.h"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/time.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/main/error_manager.hpp"
@@ -88,6 +91,48 @@ static bool item_to_time(THD *thd, Item *item, duckdb::dtime_t &out)
   int64_t micros= (tm.hour * 3600LL + tm.minute * 60LL + tm.second) * 1000000LL +
                   tm.second_part;
   out= duckdb::dtime_t(tm.neg ? -micros : micros);
+  return true;
+}
+
+String *text_as_utf8(String *text, String &buffer)
+{
+  const CHARSET_INFO *charset= text->charset();
+  if (charset == &my_charset_bin ||
+      (charset->state & MY_CS_UNICODE && charset->mbminlen == 1))
+    return text;
+  uint errors;
+  buffer.copy(text->ptr(), text->length(), charset, &my_charset_utf8mb4_bin,
+              &errors);
+  return &buffer;
+}
+
+static void write_text_to_vector(Item *item, duckdb::Vector &vec,
+                                 duckdb::idx_t row)
+{
+  char raw_buf[128];
+  String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
+  String *s= item->val_str(&buf);
+  if (!s)
+  {
+    duckdb::FlatVector::SetNull(vec, row, true);
+    return;
+  }
+  vec.SetValue(row, duckdb::Value(std::string(s->ptr(), s->length())));
+}
+
+bool write_date_to_vector(const MYSQL_TIME &time, duckdb::Vector &vec,
+                          duckdb::idx_t row)
+{
+  duckdb::date_t date;
+  if (!duckdb::Date::TryFromDate(time.year, time.month, time.day, date))
+    return false;
+  if (vec.GetType().id() == duckdb::LogicalTypeId::DATE)
+    duckdb::FlatVector::GetDataMutable<duckdb::date_t>(vec)[row]= date;
+  else
+    duckdb::FlatVector::GetDataMutable<duckdb::timestamp_t>(vec)[row]=
+        duckdb::Timestamp::FromDatetime(
+            date, duckdb::Time::FromTime(time.hour, time.minute, time.second,
+                                         (int32_t) time.second_part));
   return true;
 }
 
@@ -166,6 +211,17 @@ void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
     duckdb::FlatVector::GetDataMutable<duckdb::timestamp_tz_t>(vec)[row]= ts;
     return;
   }
+  case duckdb::LogicalTypeId::DATE:
+  case duckdb::LogicalTypeId::TIMESTAMP: {
+    MYSQL_TIME time;
+    if (!item->get_date(thd, &time,
+                        date_mode_t((ulonglong) TIME_FUZZY_DATES |
+                                    (ulonglong) TIME_INVALID_DATES)) &&
+        write_date_to_vector(time, vec, row))
+      return;
+    write_text_to_vector(item, vec, row);
+    return;
+  }
   case duckdb::LogicalTypeId::BLOB: {
     char raw_buf[128];
     String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
@@ -189,6 +245,8 @@ void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
       duckdb::FlatVector::SetNull(vec, row, true);
       return;
     }
+    String converted;
+    s= text_as_utf8(s, converted);
     if (!duckdb::Value::StringIsValid(s->ptr(), s->length()))
       throw duckdb::ErrorManager::InvalidUnicodeError(
           std::string(s->ptr(), s->length()), "_mdb_scan");
@@ -196,18 +254,9 @@ void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
         duckdb::StringVector::AddStringOrBlob(vec, s->ptr(), s->length());
     return;
   }
-  default: {
-    char raw_buf[128];
-    String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
-    String *s= item->val_str(&buf);
-    if (!s)
-    {
-      duckdb::FlatVector::SetNull(vec, row, true);
-      return;
-    }
-    vec.SetValue(row, duckdb::Value(std::string(s->ptr(), s->length())));
+  default:
+    write_text_to_vector(item, vec, row);
     return;
-  }
   }
 }
 
@@ -377,7 +426,18 @@ int FiberScanState::init(TABLE *tbl,
     read them in the user's time_zone, not the global default.
   */
   if (tbl->in_use)
-    fiber_thd->variables.time_zone= tbl->in_use->variables.time_zone;
+  {
+    const auto &variables= tbl->in_use->variables;
+    fiber_thd->variables.time_zone= variables.time_zone;
+    fiber_thd->variables.sql_mode=
+        variables.sql_mode &
+        ~(MODE_NO_BACKSLASH_ESCAPES | MODE_PAD_CHAR_TO_FULL_LENGTH);
+    fiber_thd->variables.old_behavior= variables.old_behavior;
+    fiber_thd->variables.div_precincrement= variables.div_precincrement;
+    fiber_thd->variables.character_set_client= &my_charset_utf8mb4_general_ci;
+    fiber_thd->variables.collation_connection= variables.collation_connection;
+    fiber_thd->update_charset();
+  }
 
   return 0;
 }
@@ -491,6 +551,22 @@ static std::string build_synthetic_select(FiberScanState *state)
   return sql;
 }
 
+/*
+  The background THD has all privileges. The user's own are checked for the
+  table only, so the SELECT must not contain anything else.
+*/
+static bool reads_one_table(THD *thd)
+{
+  LEX *lex= thd->lex;
+  if (lex->sql_command == SQLCOM_SELECT && lex->query_tables &&
+      !lex->query_tables->next_global && lex->all_selects_list &&
+      !lex->all_selects_list->next_select_in_list() && !lex->exchange)
+    return true;
+  my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+           "unexpected condition on another table", "DuckDB");
+  return false;
+}
+
 /* ----------------------------------------------------------------
    Fiber entry point
    ---------------------------------------------------------------- */
@@ -544,7 +620,7 @@ void fiber_scan_func(void *arg)
     Parser_state parser_state;
     if (parser_state.init(thd, buf, len) ||
         parse_sql(thd, &parser_state, NULL) ||
-        thd->is_error())
+        thd->is_error() || !reads_one_table(thd))
     {
       sql_print_error("FIBER: parse/init error for: %s", sql.c_str());
       if (thd->is_error())

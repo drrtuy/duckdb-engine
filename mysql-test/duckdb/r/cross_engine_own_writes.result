@@ -1,0 +1,175 @@
+#
+# A join sees what its own transaction has written to InnoDB
+#
+# innodb
+create table d(id int primary key) engine=innodb;
+insert into d select seq from seq_1_to_3000;
+create table i(id int primary key, x int, h int invisible) engine=innodb;
+insert into i(id,x) select seq,seq from seq_1_to_2500;
+create table other(id int primary key) engine=innodb;
+create table v(id int primary key, x int) engine=innodb with system versioning;
+insert into v values(1,1),(2,2),(3,3);
+create table p(id int primary key, x int) engine=innodb partition by hash(id) partitions 3;
+insert into p values(1,1),(2,2);
+create table r(id int primary key, x int) engine=innodb;
+begin;
+update i set x=50 where id=1;
+insert into i(id,x) values(2600,7);
+delete from i where id=2;
+select count(*),sum(x) from d join i using(id);
+count(*)	sum(x)
+2500	3126304
+select id,x from d join i using(id) where id in (1,2,3,2600) order by id;
+id	x
+1	50
+3	3
+2600	7
+insert into r select id,x from d join i using(id) where x=50 or id=2600;
+select * from r order by id;
+id	x
+1	50
+50	50
+2600	7
+update v set x=10 where id=1;
+delete from v where id=2;
+select id,x from d join v using(id) order by id;
+id	x
+1	10
+3	3
+insert into p values(3,3);
+update p set x=20 where id=2;
+select id,x from d join p using(id) order by id;
+id	x
+1	1
+2	20
+3	3
+rollback;
+select count(*),sum(x) from d join i using(id);
+count(*)	sum(x)
+2500	3126250
+begin;
+insert into other values(1);
+select count(*) from d;
+count(*)
+3000
+savepoint s;
+update i set x=60 where id=1;
+select id,x from d join i using(id) where id=1;
+id	x
+1	60
+rollback to savepoint s;
+select id,x from d join i using(id) where id=1;
+id	x
+1	1
+select count(*) from d join other using(id);
+count(*)
+1
+commit;
+set autocommit=0;
+update i set x=70 where id=1;
+select id,x from d join i using(id) where id=1;
+id	x
+1	70
+rollback;
+set autocommit=1;
+drop table d,i,other,v,p,r;
+# duckdb
+create table d(id int primary key) engine=duckdb;
+insert into d select seq from seq_1_to_3000;
+create table i(id int primary key, x int, h int invisible) engine=innodb;
+insert into i(id,x) select seq,seq from seq_1_to_2500;
+create table other(id int primary key) engine=innodb;
+create table v(id int primary key, x int) engine=innodb with system versioning;
+insert into v values(1,1),(2,2),(3,3);
+create table p(id int primary key, x int) engine=innodb partition by hash(id) partitions 3;
+insert into p values(1,1),(2,2);
+create table r(id int primary key, x int) engine=innodb;
+begin;
+update i set x=50 where id=1;
+insert into i(id,x) values(2600,7);
+delete from i where id=2;
+select count(*),sum(x) from d join i using(id);
+count(*)	sum(x)
+2500	3126304
+select id,x from d join i using(id) where id in (1,2,3,2600) order by id;
+id	x
+1	50
+3	3
+2600	7
+insert into r select id,x from d join i using(id) where x=50 or id=2600;
+select * from r order by id;
+id	x
+1	50
+50	50
+2600	7
+update v set x=10 where id=1;
+delete from v where id=2;
+select id,x from d join v using(id) order by id;
+id	x
+1	10
+3	3
+insert into p values(3,3);
+update p set x=20 where id=2;
+select id,x from d join p using(id) order by id;
+id	x
+1	1
+2	20
+3	3
+rollback;
+select count(*),sum(x) from d join i using(id);
+count(*)	sum(x)
+2500	3126250
+begin;
+insert into other values(1);
+select count(*) from d;
+count(*)
+3000
+savepoint s;
+update i set x=60 where id=1;
+select id,x from d join i using(id) where id=1;
+id	x
+1	60
+rollback to savepoint s;
+select id,x from d join i using(id) where id=1;
+id	x
+1	1
+select count(*) from d join other using(id);
+count(*)
+1
+commit;
+set autocommit=0;
+update i set x=70 where id=1;
+select id,x from d join i using(id) where id=1;
+id	x
+1	70
+rollback;
+set autocommit=1;
+drop table d,i,other,v,p,r;
+# Without a write in the transaction the background scan reads the table
+create table d(id int primary key) engine=duckdb;
+insert into d values(1),(2),(3);
+create table i(id int primary key, x int) engine=innodb;
+insert into i select seq,seq from seq_1_to_1000;
+flush status;
+begin;
+select id,x from d join i using(id) where i.id=2;
+id	x
+2	2
+select sum(x) from i where id=5;
+sum(x)
+5
+select id,x from d join i using(id) where i.id=2;
+id	x
+2	2
+show session status like 'Handler_read_rnd_next';
+Variable_name	Value
+Handler_read_rnd_next	0
+update i set x=0 where id=1;
+select id,x from d join i using(id) where i.id=2;
+id	x
+2	2
+show session status like 'Handler_read_rnd_next';
+Variable_name	Value
+Handler_read_rnd_next	1001
+rollback;
+drop table d,i;

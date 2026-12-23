@@ -142,49 +142,7 @@ claim that prepared pushdown or the underlying crash has been fixed.
 Read-only eligible variables do not themselves cause a fallback warning. A
 supported actual SELECT/source handler scan emits Warning 1105 once per query;
 `SHOW WARNINGS` shows the recorded reason. Missing warnings do not prove
-correctness or universal pushdown eligibility; in particular, the following
-cross-engine defect is currently accepted rather than refused.
-
-#### Cross-engine predicate caveat
-
-**Known wrong-result case with `duckdb_cross_engine_ryow=OFF` (the default):** an
-external-table WHERE fragment containing `@var` is printed separately in
-`ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`).
-`build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) execute
-it in a background THD. `FiberScanState::init()` in that file copies the time
-zone, not the parent user variables. The typed snapshot in the outer DuckDB AST
-does not populate that THD, so an otherwise valid variable predicate can see
-NULL and lose rows without a fallback warning.
-
-Reproduced locally in an isolated scratch database with committed rows:
-
-```sql
-CREATE TABLE uv_duck (id INT PRIMARY KEY) ENGINE=DuckDB;
-CREATE TABLE uv_inno (id INT PRIMARY KEY) ENGINE=InnoDB;
-INSERT INTO uv_duck VALUES (1),(2),(3);
-INSERT INTO uv_inno VALUES (1),(2),(3);
-SET @cut=1;
-SET SESSION duckdb_cross_engine_ryow=OFF;
-SELECT COUNT(*) AS literal_count
-FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>1;
-SELECT COUNT(*) AS variable_fiber_count
-FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>@cut;
-SET SESSION duckdb_cross_engine_ryow=ON;
-SELECT COUNT(*) AS variable_direct_count
-FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>@cut;
-```
-
-Observed counts were **2, 0, 2**; the second must be 2 and is a defect. Do not
-rely on variable-bearing external predicates in the default fiber path
-(`duckdb_cross_engine_ryow=OFF`) until this is fixed. Workaround: set
-`SET SESSION duckdb_cross_engine_ryow=ON` so `_mdb_scan_direct`
-(`filter_pushdown=false`) is used and DuckDB evaluates the snapshot predicate
-directly instead of passing `@var` in the synthetic fiber query. This changes
-transaction visibility and loses external range/index access; it is not a
-transparent or universally certified workaround. See
-[the two scan modes](architecture.md#pushdown-modes-duckdb_cross_engine_ryow).
-The passing automated suite did not cover this case; the manual probe does not
-fix it or establish complete cross-engine variable compatibility.
+correctness or universal pushdown eligibility.
 
 ### Deliberate refusals and remaining gaps
 

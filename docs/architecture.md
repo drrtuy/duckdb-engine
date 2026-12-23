@@ -360,23 +360,38 @@ ha_duckdb_select_handler::init_scan()
 
 The fiber runs on the same OS thread as DuckDB. TLS (`current_thd`, `my_thread_var`) is swapped around fiber spawn/continue calls. The per-table condition is printed by `COND::print()` in `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`); `build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) build and execute the synthetic query through MariaDB. This fragment channel is distinct from the top-level DuckDB AST handoff.
 
-**Known user-variable defect in the default fiber path:** the AST snapshot does
-not replace `@var` references inside this separately printed WHERE text.
-`FiberScanState::init()` (`runtime/fiber_scan.cc`) creates a background THD and
-copies the parent time zone, but not its user-variable values. An external-table
-predicate such as `WHERE i.id > @cut` can therefore read NULL in the fiber and
-return incorrect rows even though the outer AST contains the correct constant.
-The factories currently can accept this query, so no handler-fallback warning
-is emitted. A local three-row join probe returned 2 for the literal predicate,
-0 for the variable predicate with RYOW OFF, and 2 with RYOW ON. This is a
-correctness gap, not a supported automatic fallback; see the
-[reproducer and scope](mariadb-duckdb-incompatibilities.md#cross-engine-predicate-caveat).
-Workaround when `duckdb_cross_engine_ryow=OFF`: set
-`SET SESSION duckdb_cross_engine_ryow=ON`, so the external table uses
-`_mdb_scan_direct` (`filter_pushdown=false`) and DuckDB applies the predicate
-using the AST snapshot instead of the synthetic fiber query, subject to the
-visibility and access-path tradeoffs below; the probe is not a full certification
-of cross-engine variable semantics.
+**Conditions.** DuckDB keeps every condition of the query and applies it to the
+rows of the scan. The WHERE of the synthetic SELECT only saves reading rows that
+cannot matter, so it must never drop a row that the query needs.
+`external_scan_condition()` (`ha_duckdb_pushdown.cc`) builds it from the WHERE
+and the ON clause of the table's own SELECT. It takes only comparisons, LIKE, IN,
+BETWEEN and arithmetic over constants and columns of that table; everything else
+is left to DuckDB. A WHERE on the inner table of an outer join is used only if it
+rejects NULL. A table that the query reads several times is scanned with the OR
+of its conditions, or without a WHERE if one of the uses has none. Conditions
+outside a derived table or CTE do not reach the tables inside, so such a query
+reads the whole table. `FiberScanState::init()` copies the settings that change
+how the text is read, such as `sql_mode`, from the session.
+
+An `INSERT ... SELECT` that reads its own target is not pushed down if the target
+engine has no transactions, because the scan would wait for the statement's own
+lock, or if the session reads the table itself, because it would read the new
+rows again.
+
+A text column of an external table compares by its own collation, as a column of
+a DuckDB table does. The exception is a `_bin` or non-UTF-8 column: DuckDB cannot
+combine it with a case-insensitive one, so it follows the collation of the
+connection, which can match more rows than MariaDB would.
+
+**Names.** The registry is keyed by database and table name. DuckDB looks into
+its own catalog first, without case and without knowing MariaDB's temporary
+tables, so `external_name_conflict()` declines pushdown when DuckDB has another
+table with that name, or when two tables of one SELECT go by the same alias. A
+temporary table is always read through the session's own handler, because the
+background THD cannot open it.
+
+A SELECT that is only a part of the statement, such as one arm of a UNION that
+was not pushed down as a whole, is not pushed down.
 
 #### Pushdown modes: `duckdb_cross_engine_ryow`
 
@@ -386,33 +401,28 @@ For an eligible query, the session variable `duckdb_cross_engine_ryow`
 forces the direct handler scan so the fiber's background THD does not block on
 locks held by the session. The flag is captured by
 `ha_duckdb_select_handler::init_scan()` in `ha_duckdb_pushdown.cc`, which calls
-`register_cross_engine_ryow()`; the replacement scan then redirects to one of
-two table functions. Eligibility is checked first: when the direct scan is used,
-an external table containing any invisible column makes the factory decline
-pushdown rather than select the direct table function. When `init_scan()`
-extracts the per-table `WHERE` via `make_cond_for_table()` and finds a
-subquery, `prune_subqueries_from_cond()` strips the subquery-bearing predicates
-from the fiber's `WHERE` text and `disable_external_filter_pushdown()` selects
-`_mdb_scan_direct` (`filter_pushdown=false`) while keeping the fiber scan, so
-DuckDB evaluates the full filter above the scan without recursive pushdown.
+`register_cross_engine_ryow()`; `mdb_scan_bind()` then picks the kind of scan.
+Eligibility is checked first: when the direct scan is used, an external table
+(`ha_duckdb_pushdown.cc`) decides this per table: temporary tables, the target
+of an `INSERT ... SELECT` in an engine without transactions, and tables of an engine
+that the transaction has already written to are always read this way. The server
+knows the engine only, so a write to one InnoDB table makes the joins with all of
+them read completely until the transaction ends, also after ROLLBACK TO SAVEPOINT. `read_external_tables()` (`runtime/cross_engine_scan.cc`) reads such tables
+containing any invisible column makes the factory decline pushdown.
 
 | Aspect | `duckdb_cross_engine_ryow = OFF` (default) | `duckdb_cross_engine_ryow = ON` |
 |---|---|---|
-| Table function | `_mdb_scan` | `_mdb_scan_direct` |
 | Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `mysql_execute_command()` | direct `ha_rnd_init` / `ha_rnd_next` on the parent handler |
 | Transaction | separate background-THD transaction | parent THD's transaction |
-| Visibility | committed data only — the fiber runs in a *separate transaction* (background THD), so the parent's uncommitted writes are **not** visible (isolation follows the server default) | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
+| Visibility | committed data only — the fiber runs in a *separate transaction* (background THD), with a snapshot of its own: with REPEATABLE READ it also shows what others have committed since the parent's snapshot. After a write of the parent transaction to the engine its tables are read as with `ON` | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
 | MariaDB optimizer for the external table | yes — range/index access, ICP (`idx_cond_push`), range-filter pushdown, index choice | no — plain full table scan |
-| DuckDB `filter_pushdown` | `true` — DuckDB removes the predicates from the plan; the fiber applies them via the WHERE registered by `make_cond_for_table()` | `false` — DuckDB keeps the `Filter` operator above the scan and applies predicates itself |
+| Conditions | DuckDB applies all of them; the fiber's WHERE drops rows early | DuckDB applies all of them |
 | DuckDB `projection_pushdown` | `true` | `true` |
 
-Why `filter_pushdown` differs: `PhysicalTableScan` returns the table function's
-chunk **without re-applying** `table_filters`. When `filter_pushdown = true`
-the optimizer strips those predicates and the scan is solely responsible for
-them. The direct `ha_rnd_next` path does not evaluate DuckDB `input.filters`,
-so `_mdb_scan_direct` sets `filter_pushdown = false` to keep correctness via
-DuckDB's own `Filter` operator. Projection pushdown stays enabled in both modes
-(the direct path honors `column_ids` through the read set).
+`_mdb_scan` sets `filter_pushdown = false`: with `true` DuckDB would take the
+conditions out of the plan and rely on the scan alone, and neither kind of scan
+applies DuckDB's `input.filters`. Projection pushdown is on in both modes (the
+direct path honors `column_ids` through the read set).
 
 Tradeoffs of `ON`: RYOW at the cost of losing the external engine's range/index
 access and `idx_cond_push` for that table (it becomes a full scan). Note that

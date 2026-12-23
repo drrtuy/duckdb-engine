@@ -1,0 +1,116 @@
+#
+# Joins see the current rows of a table WITH SYSTEM VERSIONING, or those
+# of system_versioning_asof
+#
+# innodb
+create table t(id int primary key) engine=innodb;
+insert into t values(1),(2),(3);
+create table v(id int primary key, x int, rs timestamp(6) generated always as row start, re timestamp(6) generated always as row end, period for system_time(rs,re)) engine=innodb with system versioning;
+create table w(id int primary key, x int) engine=innodb with system versioning;
+set timestamp=1000000000;
+insert into v(id,x) values(1,1),(2,20),(3,30);
+insert into w values(1,1),(2,20),(3,30);
+set timestamp=1100000000;
+update v set x=2 where id=1;
+update w set x=2 where id=1;
+delete from v where id=3;
+delete from w where id=3;
+set timestamp=default;
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+set duckdb_cross_engine_ryow=1;
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+select count(*) from t join v on v.id=t.id;
+count(*)
+2
+select t.id,w.x from t join w on w.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+set duckdb_cross_engine_ryow=default;
+lock tables t read, v read;
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+unlock tables;
+set system_versioning_asof='2002-01-01';
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	1
+2	20
+3	30
+select t.id,w.x from t join w on w.id=t.id order by 1,2;
+id	x
+1	1
+2	20
+3	30
+select count(*) from t;
+count(*)
+3
+set system_versioning_asof=default;
+drop table t,v,w;
+# duckdb
+create table t(id int primary key) engine=duckdb;
+insert into t values(1),(2),(3);
+create table v(id int primary key, x int, rs timestamp(6) generated always as row start, re timestamp(6) generated always as row end, period for system_time(rs,re)) engine=innodb with system versioning;
+create table w(id int primary key, x int) engine=innodb with system versioning;
+set timestamp=1000000000;
+insert into v(id,x) values(1,1),(2,20),(3,30);
+insert into w values(1,1),(2,20),(3,30);
+set timestamp=1100000000;
+update v set x=2 where id=1;
+update w set x=2 where id=1;
+delete from v where id=3;
+delete from w where id=3;
+set timestamp=default;
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+set duckdb_cross_engine_ryow=1;
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+select count(*) from t join v on v.id=t.id;
+count(*)
+2
+select t.id,w.x from t join w on w.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
+set duckdb_cross_engine_ryow=default;
+lock tables t read, v read;
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	2
+2	20
+unlock tables;
+set system_versioning_asof='2002-01-01';
+select t.id,v.x from t join v on v.id=t.id order by 1,2;
+id	x
+1	1
+2	20
+3	30
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (explicit system-time clause)
+select t.id,w.x from t join w on w.id=t.id order by 1,2;
+id	x
+1	1
+2	20
+3	30
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (explicit system-time clause)
+select count(*) from t;
+count(*)
+3
+set system_versioning_asof=default;
+drop table t,v,w;

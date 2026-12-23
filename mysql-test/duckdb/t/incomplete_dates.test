@@ -1,0 +1,45 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # A join with a table of another engine that has dates such as 0000-00-00
+--echo # runs in MariaDB, because DuckDB has no such dates
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key) engine=$e;
+  insert into t values(1),(2),(3),(4),(5),(6);
+  set sql_mode='ALLOW_INVALID_DATES';
+  create table z(id int primary key, d date, dt datetime(3), v int, `a``b` date) engine=innodb;
+  insert into z values(1,'0000-00-00','2024-01-01',1,null),(2,'2024-01-01',null,2,null),(3,'2024-01-00','2024-01-01',3,null),(4,'2024-02-31','2024-01-01',4,null),(5,'2024-02-29','0000-00-00',5,null),(6,'0000-03-01','9999-12-31 23:59:59.999',6,null);
+  set sql_mode=default;
+  select t.id,z.d from t join z using(id) order by 1;
+  select t.id,z.dt from t join z using(id) order by 1;
+  --echo # DuckDB can run these
+  select t.id,z.d from t join z using(id) where z.v in (2,5,6) order by 1;
+  select t.id,z.dt from t join z using(id) where z.v=6 order by 1;
+  select t.id,z.v,z.`a``b` from t join z using(id) order by 1;
+  --echo # Two uses of a table
+  select t.id,x.d,y.dt from t join z x on x.id=t.id join z y on y.id=t.id where x.v=2 and y.v=2;
+  select t.id,x.d,y.dt from t join z x on x.id=t.id join z y on y.id=t.id where x.v=2 and y.v>0;
+  --echo # Tables that the session reads
+  create temporary table y engine=innodb select * from z where id in (2,6);
+  select t.id,y.d,y.dt from t join y using(id) order by 1;
+  insert into y values(3,'2024-01-00',null,1,null);
+  select t.id,y.d,y.dt from t join y using(id) order by 1;
+  lock tables t read,z read;
+  select t.id,z.d from t join z using(id) order by 1;
+  unlock tables;
+  prepare s from 'select t.id,z.d from t join z using(id) where z.v<? order by 1';
+  set @v=2;
+  execute s using @v;
+  set @v=3;
+  execute s using @v;
+  deallocate prepare s;
+  drop table t,z,y;
+  dec $n;
+}

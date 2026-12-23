@@ -4517,10 +4517,10 @@ static MYSQL_THDVAR_SET(disabled_optimizers, PLUGIN_VAR_RQCMDARG,
                         0, &myduck::disabled_optimizers_typelib);
 
 static MYSQL_THDVAR_BOOL(cross_engine_ryow, PLUGIN_VAR_RQCMDARG,
-                         "In cross-engine joins, read own uncommitted writes "
-                         "from non-DuckDB tables via a direct handler scan in "
-                         "the parent transaction (disables predicate pushdown "
-                         "and index access path for those tables)",
+                         "In cross-engine joins, always read non-DuckDB tables "
+                         "in the transaction of the session, without conditions "
+                         "and indexes. When OFF, this happens only for tables "
+                         "of an engine that the transaction has written to",
                          NULL, NULL, FALSE);
 
 /* ---- THDVAR accessor functions (used from duckdb_context.cc) ---- */

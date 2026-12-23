@@ -91,14 +91,7 @@ also supported. This is not unrestricted support for every use of `@var`.
 Assignments (`@x := expr`), routines/UDFs, prepared execution and unsupported
 value/collation/coercion cases remain on MariaDB's row interface. See the
 [compatibility matrix](docs/mariadb-duckdb-incompatibilities.md#user-variables)
-for exact limits. **Known correctness gap:** in the default fiber-based
-cross-engine mode (`duckdb_cross_engine_ryow=OFF`), an `@var` predicate on an
-external table can be accepted but return incorrect rows without a warning.
-That case is not automatically refused; setting
-`SET SESSION duckdb_cross_engine_ryow=ON` works around the fiber `WHERE`
-channel by evaluating the snapshot filter in DuckDB over `_mdb_scan_direct`
-(with the RYOW visibility and full-scan tradeoffs), and the matrix includes a
-reproducer.
+for exact limits.
 
 Actual SELECT/source handler fallback emits one Warning 1105 per query, e.g.:
 
@@ -211,15 +204,15 @@ exposed the known wrong-result case above. See the
 The engine supports cross-engine joins — a single `SELECT` can combine DuckDB tables with tables from other engines (e.g. InnoDB). When the query planner detects a mix of engines, the `select_handler` does the following:
 
 1. Opens the non-DuckDB tables via MariaDB's handler API and registers them in a thread-local table registry.
-2. Derives a per-table predicate from the query's `WHERE` (via `make_cond_for_table` in `ha_duckdb_select_handler::init_scan()`, `ha_duckdb_pushdown.cc`) and registers it alongside each external table.
+2. Derives a per-table predicate from the query's `WHERE` and `ON` (`external_scan_condition()` in `ha_duckdb_pushdown.cc`) and registers it alongside each external table. DuckDB applies the conditions again.
 3. Pushes the **entire query** — including all `WHERE`, `JOIN`, `GROUP BY`, and `ORDER BY` clauses — down to DuckDB through the MariaDB PEG SELECT AST handoff.
-4. `mariadb_replacement_scan()` (`runtime/cross_engine_scan.cc`) redirects non-DuckDB tables to `_mdb_scan` by default (`duckdb_cross_engine_ryow=OFF`), or to `_mdb_scan_direct` when that session setting is ON.
+4. `mariadb_replacement_scan()` (`runtime/cross_engine_scan.cc`) redirects non-DuckDB tables to `_mdb_scan`. The session setting `duckdb_cross_engine_ryow` decides how it reads them.
 
 In the default mode, `_mdb_scan` does **not** loop over the handler directly. On its first call it lazily spawns a **cooperative fiber** (stack-switching runtime borrowed from `libmariadb`) running on a dedicated background `THD`. Inside the fiber it builds a synthetic, projection- and predicate-pushed
 `SELECT <needed columns> FROM <db>.<table> [WHERE <pushed predicate>]`
 and executes it through the **full MariaDB pipeline** (`lex_start` → `parse_sql` → `mysql_execute_command`, called in `fiber_scan_func()`, `runtime/fiber_scan.cc`). The predicate is printed with `COND::print()` in `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`); `build_synthetic_select()` (`runtime/fiber_scan.cc`) builds the synthetic SQL. This SELECT is parsed by MariaDB, not by the DuckDB MariaDB dialect. A custom `select_result_interceptor` (`select_to_duckdb`) converts each result row's `Item`s into a DuckDB `DataChunk`; when a chunk fills (`STANDARD_VECTOR_SIZE`) the fiber **yields** back to DuckDB, which consumes the chunk and resumes the fiber for the next batch.
 
-In the default fiber mode, the external scan runs through `mysql_execute_command` and uses the **MariaDB optimizer and available access paths** (index range/ref access, etc.); the pushed `WHERE` predicate is evaluated by MariaDB *before* rows reach DuckDB. DuckDB's optimizer reorders joins and runs aggregation/sorting over the streamed rows. RYOW ON intentionally selects a direct `ha_rnd_init` / `ha_rnd_next` scan of the parent's handler, using its transaction and applying filters in DuckDB instead; it is not merely a fallback after a fiber error. This exposes the parent's uncommitted writes but loses external range/index access. See the [mode comparison](docs/architecture.md#pushdown-modes-duckdb_cross_engine_ryow) and the variable-predicate caveat above.
+In the default fiber mode, the external scan runs through `mysql_execute_command` and uses the **MariaDB optimizer and available access paths** (index range/ref access, etc.); the pushed `WHERE` predicate is evaluated by MariaDB *before* rows reach DuckDB. DuckDB's optimizer reorders joins and runs aggregation/sorting over the streamed rows. RYOW ON intentionally selects a direct `ha_rnd_init` / `ha_rnd_next` scan of the parent's handler, using its transaction and applying filters in DuckDB instead; it is not merely a fallback after a fiber error. This exposes the parent's uncommitted writes but loses external range/index access. See the [mode comparison](docs/architecture.md#pushdown-modes-duckdb_cross_engine_ryow).
 
 This means queries like the following just work:
 

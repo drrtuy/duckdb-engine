@@ -1,0 +1,69 @@
+#
+# Text of other character sets in tables that the session reads itself:
+# temporary ones, and all under LOCK TABLES. TEXT columns of all tables.
+#
+set names utf8mb4;
+# innodb
+create table n(id int primary key, s varchar(20) character set utf8mb4) engine=innodb;
+insert into n values(1,'é'),(2,'Ã©'),(3,'ab');
+create temporary table x(id int primary key, l varchar(20) character set latin1, u varchar(20) character set ucs2, c text character set cp1251, e enum('é','ü') character set latin1, b varbinary(10)) engine=innodb;
+insert into x values(1,'é','ab','Привет','ü',0xE9),(2,'Ã©','é',null,'é','x'),(3,'','日本','','ü',null);
+select n.id,x.l,x.u,x.c,x.e,hex(x.b) from n join x using(id) order by 1;
+id	l	u	c	e	hex(x.b)
+1	é	ab	Привет	ü	E9
+2	Ã©	é	NULL	é	78
+3		日本		ü	NULL
+select n.id,x.id,x.l from n join x on x.l=n.s order by 1;
+id	id	l
+1	1	é
+2	2	Ã©
+select n.id from n join x using(id) where x.c='привет';
+id
+1
+create table y engine=innodb select id,l,u,c from x;
+select n.id,y.l,y.u,y.c from n join y using(id) order by 1;
+id	l	u	c
+1	é	ab	Привет
+2	Ã©	é	NULL
+3		日本	
+lock tables n read,y read;
+select n.id,y.l,y.u,y.c from n join y using(id) order by 1;
+id	l	u	c
+1	é	ab	Привет
+2	Ã©	é	NULL
+3		日本	
+unlock tables;
+drop table n,y;
+drop temporary table x;
+# duckdb
+create table n(id int primary key, s varchar(20) character set utf8mb4) engine=duckdb;
+insert into n values(1,'é'),(2,'Ã©'),(3,'ab');
+create temporary table x(id int primary key, l varchar(20) character set latin1, u varchar(20) character set ucs2, c text character set cp1251, e enum('é','ü') character set latin1, b varbinary(10)) engine=innodb;
+insert into x values(1,'é','ab','Привет','ü',0xE9),(2,'Ã©','é',null,'é','x'),(3,'','日本','','ü',null);
+select n.id,x.l,x.u,x.c,x.e,hex(x.b) from n join x using(id) order by 1;
+id	l	u	c	e	hex(x.b)
+1	é	ab	Привет	ü	E9
+2	Ã©	é	NULL	é	78
+3		日本		ü	NULL
+select n.id,x.id,x.l from n join x on x.l=n.s order by 1;
+id	id	l
+1	1	é
+2	2	Ã©
+select n.id from n join x using(id) where x.c='привет';
+id
+1
+create table y engine=innodb select id,l,u,c from x;
+select n.id,y.l,y.u,y.c from n join y using(id) order by 1;
+id	l	u	c
+1	é	ab	Привет
+2	Ã©	é	NULL
+3		日本	
+lock tables n read,y read;
+select n.id,y.l,y.u,y.c from n join y using(id) order by 1;
+id	l	u	c
+1	é	ab	Привет
+2	Ã©	é	NULL
+3		日本	
+unlock tables;
+drop table n,y;
+drop temporary table x;

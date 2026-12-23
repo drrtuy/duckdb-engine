@@ -1,0 +1,1139 @@
+#
+# Queries that join DuckDB with other tables: the same statements with
+# table d, t2 and w in InnoDB and in DuckDB must give the same rows
+#
+CREATE DATABASE m_DuckDB;
+CREATE DATABASE x_DuckDB;
+USE m_DuckDB;
+CREATE TABLE d (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=DuckDB;
+INSERT INTO d VALUES (1,'a'), (2,'b'), (3,'C'), (4,NULL);
+CREATE TABLE i (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO i VALUES (1,'x1'), (2,'x1'), (7,'c');
+CREATE TABLE x_DuckDB.i (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO x_DuckDB.i VALUES (1,'x2'), (3,'x2');
+CREATE TABLE j (id INT PRIMARY KEY, id2 INT, KEY (id2)) ENGINE=InnoDB;
+INSERT INTO j VALUES (1,10), (2,20), (3,30);
+CREATE TABLE w (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO w VALUES (1,1);
+CREATE VIEW vi AS SELECT id FROM i WHERE id < 3;
+select d.id from d where d.id in (select id from i where id=2);
+id
+2
+select d.id,a.v,b.v from d join i a on a.id=d.id join x_DuckDB.i b on b.id=d.id order by 1;
+id	v	v
+1	x1	x2
+select d.id,i.v from d join x_DuckDB.i on i.id=d.id order by 1;
+id	v
+1	x2
+3	x2
+select d.id,a.id,b.id from d join i a on a.id=d.id join i b on b.id=d.id+1 where a.id=1 and b.id=2;
+id	id	id
+1	1	2
+select d.id,a.id from d left join i a on a.id=d.id where a.id=1 or a.id is null order by 1;
+id	id
+1	1
+3	NULL
+4	NULL
+select d.id from d where d.id in (select id from i where id=2) or d.id in (select id from i where id=1) order by 1;
+id
+1
+2
+select d.id,a.id from d left join i a on a.id=d.id and a.id=2 order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+select d.id from d join (select id from i where id=2) s on s.id=d.id;
+id
+2
+select d.id from d join (with c as (select id from i where id=2) select * from c) s on s.id=d.id;
+id
+2
+with c as (select id from i where id=2) select d.id from d join c on c.id=d.id;
+id
+2
+select d.id,(select id2 from j where id=2) z from d order by 1;
+id	z
+1	20
+2	20
+3	20
+4	20
+select d.id from d where exists(select 1 from j where j.id=d.id and j.id2<=20) order by 1;
+id
+1
+2
+select d.id from d where d.id>1 and exists(select 1 from j where j.id=d.id-1) order by 1;
+id
+2
+3
+4
+select d.id from d where d.id>2 and d.id in (select id+1 from j) order by 1;
+id
+3
+4
+select d.id from d where d.id not in (select id from j where id=2) order by 1;
+id
+1
+3
+4
+select count(*) from d join (select id,max(id2) m from j where id2=20 group by id) s on s.id=d.id;
+count(*)
+1
+select id from i where id=2 union all select id from d order by 1;
+id
+1
+2
+2
+3
+4
+select d.id,j.id2 from d left join j on j.id=d.id and j.id2=20 order by 1;
+id	id2
+1	NULL
+2	20
+3	NULL
+4	NULL
+select d.id,j.id2 from j right join d on j.id=d.id and j.id2>20 order by 1;
+id	id2
+1	NULL
+2	NULL
+3	30
+4	NULL
+select d.id,j.id2 from j right join d on j.id=d.id where j.id2>20 or j.id2 is null order by 1;
+id	id2
+3	30
+4	NULL
+select d.id,s.id2 from d join (select id,id2 from j) s on s.id=d.id where d.id=3;
+id	id2
+3	30
+set @c=1;
+select count(*) from d join i on i.id=d.id where i.id>@c;
+count(*)
+1
+set @c=10;
+select d.id from d left join j on j.id=d.id and j.id2>@c order by 1;
+id
+1
+2
+3
+4
+select d.id from d join j on j.id=d.id where j.id2 between 15 and 25 and d.v='b';
+id
+2
+select d.id,i.id from d left join (i join j on j.id=i.id and j.id2=20) on i.id=d.id order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+select d.id,i.id,j.id from d left join (i left join j on j.id=i.id and j.id2=20) on i.id=d.id where j.id is null order by 1;
+id	id	id
+1	1	NULL
+3	NULL	NULL
+4	NULL	NULL
+create temporary table i(id int primary key, v varchar(9)) engine=innodb;
+insert into i values(3,'temp');
+select d.id,i.v from d join i on i.id=d.id order by 1;
+id	v
+3	temp
+drop temporary table i;
+create temporary table w(id int primary key, v int) engine=innodb;
+insert into w values(3,33);
+select d.id,w.v from d join w on w.id=d.id order by 1;
+id	v
+3	33
+drop temporary table w;
+create temporary table q(id int primary key, v int) engine=innodb;
+insert into q values(3,33),(1,5);
+select d.id,a.v from d join q a on a.id=d.id where a.v>10 order by 1;
+id	v
+3	33
+drop temporary table q;
+create temporary table q(id int primary key, v int) engine=memory;
+insert into q values(3,33),(1,5);
+select d.id,q.v from d left join q on q.id=d.id and q.v>10 order by 1;
+id	v
+1	NULL
+2	NULL
+3	33
+4	NULL
+drop temporary table q;
+select d.id from d join i on i.id=d.id where i.v='X1' order by 1;
+id
+1
+2
+select d.id from d join i on i.v=d.v order by 1;
+id
+3
+select d.id from d join vi on vi.id=d.id order by 1;
+id
+1
+2
+select d.id from d, i where d.id=i.id and 1=0;
+id
+select d.id from d, i where d.id=i.id and i.id=1 or d.id=i.id and i.id=2 order by 1;
+id
+1
+2
+select d.id from d, i where i.id=d.id and i.id in (select id from j where id2=20);
+id
+2
+select d.id,(select count(*) from i where i.id<=d.id) c from d where d.id<>2 order by 1;
+id	c
+1	1
+3	2
+4	2
+select d.id from d where d.id=(select max(id) from j where id2<30);
+id
+2
+select x.id from d x join i on i.id=x.id join j on j.id=x.id where i.id<3 and j.id2>10;
+id
+2
+set duckdb_cross_engine_ryow=1;
+select d.id,a.id,b.id from d join i a on a.id=d.id join i b on b.id=d.id+1;
+id	id	id
+1	1	2
+set duckdb_cross_engine_ryow=default;
+set duckdb_cross_engine_ryow=1;
+select d.id,a.v,b.v from d join i a on a.id=d.id join x_DuckDB.i b on b.id=d.id order by 1;
+id	v	v
+1	x1	x2
+set duckdb_cross_engine_ryow=default;
+begin;
+insert into i values(4,'new');
+set duckdb_cross_engine_ryow=1;
+select d.id,i.v from d join i on i.id=d.id order by 1;
+id	v
+1	x1
+2	x1
+4	new
+rollback;
+set duckdb_cross_engine_ryow=default;
+select d.id from d natural join j order by 1;
+id
+1
+2
+3
+select count(*) from i a join i b on a.id=b.id join d on d.id=a.id where a.id=1;
+count(*)
+1
+(select id from d where sleep(0)=0) union (select id from d) order by 1;
+id
+1
+2
+3
+4
+select id from d where sleep(0)=0 union all select id from d order by 1;
+id
+1
+1
+2
+2
+3
+3
+4
+4
+prepare p from 'select id from d union all select id from i order by 1';
+execute p;
+id
+1
+1
+2
+2
+3
+4
+7
+execute p;
+id
+1
+1
+2
+2
+3
+4
+7
+deallocate prepare p;
+prepare p from 'select d.id,i.v from d join i on i.id=d.id order by 1';
+execute p;
+id	v
+1	x1
+2	x1
+execute p;
+id	v
+1	x1
+2	x1
+deallocate prepare p;
+select d.id from d left join i on i.id=d.id and i.v='x1' where i.id is null order by 1;
+id
+3
+4
+select d.id, i.v from d left join i on i.id=d.id and d.id=1 order by 1;
+id	v
+1	x1
+2	NULL
+3	NULL
+4	NULL
+select d.id from d where exists (select 1 from i join j using(id) where i.id=d.id and j.id2=20);
+id
+2
+select d.id from d where d.id > all (select id from i where id<3) order by 1;
+id
+3
+4
+select d.id,count(i.id) from d left join i on i.id<=d.id and i.v='x1' group by d.id order by 1;
+id	count(i.id)
+1	1
+2	2
+3	2
+4	2
+create table m(id int primary key, v int) engine=memory;
+insert into m values(3,33),(1,5);
+lock tables d read, m read, i read;
+select d.id,m.v,i.v from d left join m on m.id=d.id left join i on i.id=d.id order by 1;
+id	v	v
+1	5	x1
+2	NULL	x1
+3	33	NULL
+4	NULL	NULL
+unlock tables;
+drop table m;
+# The same statement run again, dates, sql_mode, INSERT ... SELECT and
+# virtual columns
+prepare p from 'select d.id from d join i on i.id=d.id where i.id>1 and d.id<5 order by 1';
+execute p;
+id
+2
+execute p;
+id
+2
+execute p;
+id
+2
+deallocate prepare p;
+prepare p from 'select d.id from d left join i on i.id=d.id and i.id=2 order by 1';
+execute p;
+id
+1
+2
+3
+4
+execute p;
+id
+1
+2
+3
+4
+deallocate prepare p;
+prepare p from 'select id from d where id in (select id from i where id<2) order by 1';
+execute p;
+id
+1
+execute p;
+id
+1
+deallocate prepare p;
+prepare p from 'select d.id from d join (select id from i where id<3) x on x.id=d.id order by 1';
+execute p;
+id
+1
+2
+execute p;
+id
+1
+2
+deallocate prepare p;
+prepare p from 'select id from d union all select id from i where id=2 order by 1';
+execute p;
+id
+1
+2
+2
+3
+4
+execute p;
+id
+1
+2
+2
+3
+4
+deallocate prepare p;
+create procedure pr() select id from d union all select id from i where id between 1 and 2 order by 1;
+call pr();
+id
+1
+1
+2
+2
+3
+4
+call pr();
+id
+1
+1
+2
+2
+3
+4
+call pr();
+id
+1
+1
+2
+2
+3
+4
+drop procedure pr;
+create procedure pr() select d.id,i.v from d left join i on i.id=d.id and i.v like 'x%' where d.id>1 order by 1;
+call pr();
+id	v
+2	x1
+3	NULL
+4	NULL
+call pr();
+id	v
+2	x1
+3	NULL
+4	NULL
+drop procedure pr;
+create table k(id int primary key, dt date, ts datetime, tz timestamp null, t time, y year, u int unsigned, key(dt)) engine=innodb;
+insert into k values(1,'2020-01-01','2020-01-01 10:00:00','2020-01-01 10:00:00','10:00:00',1999,3),(2,'2022-01-01','2022-01-01 10:00:00','2022-01-01 10:00:00','12:00:00',2020,9);
+select d.id from d where exists (select 1 from k where k.id=d.id and k.dt between '2021-01-01' and '2023-12-31');
+id
+2
+select d.id from d join k on k.id=d.id where k.dt between '2021-01-01' and '2023-12-31';
+id
+2
+select d.id from d left join k on k.id=d.id and k.ts between '2021-01-01' and '2023-12-31' where k.id is not null;
+id
+2
+select d.id from d join k on k.id=d.id where k.ts not between date'2021-01-01' and date'2023-12-31';
+id
+1
+select d.id from d join k on k.id=d.id where k.tz between '2021-01-01' and '2023-12-31' and k.t between '11:00:00' and '13:00:00';
+id
+2
+select d.id from d join k on k.id=d.id where k.dt>='2021-01-01' and k.dt<'2023-01-01' and k.ts>k.dt;
+id
+2
+set sql_mode='ANSI_QUOTES';
+select d.id,x.id from d join (select id from i where id>1) x on x.id=d.id order by 1;
+id	id
+2	2
+set sql_mode=default;
+set sql_mode='ANSI_QUOTES';
+select d.id,i.id from d left join i on i.id=d.id and i.id=2 order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+set sql_mode=default;
+set sql_mode='ORACLE';
+select d.id,i.id from d left join i on i.id=d.id and i.id=2 order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+set sql_mode=default;
+set sql_mode='NO_UNSIGNED_SUBTRACTION';
+select d.id from d join k on k.id=d.id where k.u-5<0;
+id
+1
+set sql_mode=default;
+create table t8(id int primary key, a int) engine=innodb;
+insert into t8 values(1,5),(2,6);
+insert into t8 select t8.id+100,t8.a from t8 join d on d.id=t8.id where d.id=1;
+select * from t8;
+id	a
+1	5
+2	6
+101	5
+insert into t8(id,a) select d.id+200,t8.id from d join j t8 on t8.id=d.id;
+select * from t8 where id>200;
+id	a
+201	1
+202	2
+203	3
+select d.id from d left join i on i.id=d.id where i.id=2;
+id
+2
+select d.id from d left join i on i.id=d.id where i.v='x1' and i.id<3 order by 1;
+id
+1
+2
+select d.id from d left join i on i.id=d.id where not (i.id=1) order by 1;
+id
+2
+select d.id from d left join (i left join j on j.id=i.id) on i.id=d.id where j.id2=20;
+id
+2
+select a.id,b.id from d join i a on a.id=d.id join i b on b.id=d.id where a.id=1 or b.id=2 order by 1;
+id	id
+1	1
+2	2
+select d.id from d join i a on a.id=1 join i b on b.id=2 where d.id=3;
+id
+3
+create temporary table q(id int, x int, z int as (x*2), s int as (x+z) stored);
+insert into q(id,x) values(1,1),(2,2);
+select d.id,q.z from d join q on q.id=d.id order by 1;
+id	z
+1	2
+2	4
+select q.s from q join d on d.id=q.id order by 1;
+s
+3
+6
+select d.id from d join q on q.id=d.id where q.z=4;
+id
+2
+drop temporary table q;
+create table vk(id int primary key, x int, z int as (x*2)) engine=innodb;
+insert into vk(id,x) values(1,1),(2,2);
+lock tables vk read, d read;
+select d.id,vk.z from d join vk on vk.id=d.id order by 1;
+id	z
+1	2
+2	4
+unlock tables;
+select d.id from d join vk on vk.id=d.id where vk.z=4;
+id
+2
+create table zm(id int primary key) engine=memory;
+insert into zm values(1),(2);
+insert into zm select x.id+100 from zm x join d on d.id=x.id;
+select * from zm order by 1;
+id
+1
+2
+101
+102
+create table za(id int) engine=myisam;
+insert into za values(1),(2);
+insert into za select x.id+100 from za x join d on d.id=x.id;
+select * from za order by 1;
+id
+1
+2
+101
+102
+select d.id from d join k on k.id=d.id where k.y=1999;
+id
+1
+select d.id from d join i on i.id=d.id where i.id in (1,2,null) order by 1;
+id
+1
+2
+select d.id from d join i on i.id=d.id where i.id%2=0 and i.id*2+1>3 order by 1;
+id
+2
+set sql_mode='NO_BACKSLASH_ESCAPES';
+insert into d(id) values(11);
+create table bs(id int, v varchar(20)) engine=innodb;
+insert into bs values(11,'c:\dir'),(1,'it''s');
+select d.id,bs.v from d join bs on bs.id=d.id where bs.v='c:\dir';
+id	v
+11	c:\dir
+select d.id,bs.v from d left join bs on bs.id=d.id and bs.v='it''s' where d.id=1;
+id	v
+1	it's
+select d.id from d join bs on bs.id=d.id where bs.v='\\'') or 1=1 -- ';
+id
+set sql_mode='PAD_CHAR_TO_FULL_LENGTH';
+create table ch(id int, c char(5)) engine=innodb;
+insert into ch values(1,'a'),(2,'b');
+select d.id from d join ch on ch.id=d.id where ch.c='b';
+id
+2
+set sql_mode=default;
+create table o(id int, v varchar(20)) engine=innodb;
+insert into o select x.id+400,'1' from (select id from i where id<3) x join d on d.id=x.id;
+insert into o with c as (select id from i where id<3) select c.id+500,1 from c join d on d.id=c.id;
+insert into o select d.id+600,(select max(id) from i) from d where d.id<3;
+select * from o order by id;
+id	v
+401	1
+402	1
+501	1
+502	1
+601	7
+602	7
+set duckdb_cross_engine_ryow=1;
+insert into o select o.id+1000,o.v from o join d on d.id+400=o.id;
+set duckdb_cross_engine_ryow=default;
+select * from o where id>1000 order by id;
+id	v
+1401	1
+1402	1
+DROP DATABASE m_DuckDB;
+DROP DATABASE x_DuckDB;
+CREATE DATABASE m_InnoDB;
+CREATE DATABASE x_InnoDB;
+USE m_InnoDB;
+CREATE TABLE d (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO d VALUES (1,'a'), (2,'b'), (3,'C'), (4,NULL);
+CREATE TABLE i (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO i VALUES (1,'x1'), (2,'x1'), (7,'c');
+CREATE TABLE x_InnoDB.i (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO x_InnoDB.i VALUES (1,'x2'), (3,'x2');
+CREATE TABLE j (id INT PRIMARY KEY, id2 INT, KEY (id2)) ENGINE=InnoDB;
+INSERT INTO j VALUES (1,10), (2,20), (3,30);
+CREATE TABLE w (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO w VALUES (1,1);
+CREATE VIEW vi AS SELECT id FROM i WHERE id < 3;
+select d.id from d where d.id in (select id from i where id=2);
+id
+2
+select d.id,a.v,b.v from d join i a on a.id=d.id join x_InnoDB.i b on b.id=d.id order by 1;
+id	v	v
+1	x1	x2
+select d.id,i.v from d join x_InnoDB.i on i.id=d.id order by 1;
+id	v
+1	x2
+3	x2
+select d.id,a.id,b.id from d join i a on a.id=d.id join i b on b.id=d.id+1 where a.id=1 and b.id=2;
+id	id	id
+1	1	2
+select d.id,a.id from d left join i a on a.id=d.id where a.id=1 or a.id is null order by 1;
+id	id
+1	1
+3	NULL
+4	NULL
+select d.id from d where d.id in (select id from i where id=2) or d.id in (select id from i where id=1) order by 1;
+id
+1
+2
+select d.id,a.id from d left join i a on a.id=d.id and a.id=2 order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+select d.id from d join (select id from i where id=2) s on s.id=d.id;
+id
+2
+select d.id from d join (with c as (select id from i where id=2) select * from c) s on s.id=d.id;
+id
+2
+with c as (select id from i where id=2) select d.id from d join c on c.id=d.id;
+id
+2
+select d.id,(select id2 from j where id=2) z from d order by 1;
+id	z
+1	20
+2	20
+3	20
+4	20
+select d.id from d where exists(select 1 from j where j.id=d.id and j.id2<=20) order by 1;
+id
+1
+2
+select d.id from d where d.id>1 and exists(select 1 from j where j.id=d.id-1) order by 1;
+id
+2
+3
+4
+select d.id from d where d.id>2 and d.id in (select id+1 from j) order by 1;
+id
+3
+4
+select d.id from d where d.id not in (select id from j where id=2) order by 1;
+id
+1
+3
+4
+select count(*) from d join (select id,max(id2) m from j where id2=20 group by id) s on s.id=d.id;
+count(*)
+1
+select id from i where id=2 union all select id from d order by 1;
+id
+1
+2
+2
+3
+4
+select d.id,j.id2 from d left join j on j.id=d.id and j.id2=20 order by 1;
+id	id2
+1	NULL
+2	20
+3	NULL
+4	NULL
+select d.id,j.id2 from j right join d on j.id=d.id and j.id2>20 order by 1;
+id	id2
+1	NULL
+2	NULL
+3	30
+4	NULL
+select d.id,j.id2 from j right join d on j.id=d.id where j.id2>20 or j.id2 is null order by 1;
+id	id2
+3	30
+4	NULL
+select d.id,s.id2 from d join (select id,id2 from j) s on s.id=d.id where d.id=3;
+id	id2
+3	30
+set @c=1;
+select count(*) from d join i on i.id=d.id where i.id>@c;
+count(*)
+1
+set @c=10;
+select d.id from d left join j on j.id=d.id and j.id2>@c order by 1;
+id
+1
+2
+3
+4
+select d.id from d join j on j.id=d.id where j.id2 between 15 and 25 and d.v='b';
+id
+2
+select d.id,i.id from d left join (i join j on j.id=i.id and j.id2=20) on i.id=d.id order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+select d.id,i.id,j.id from d left join (i left join j on j.id=i.id and j.id2=20) on i.id=d.id where j.id is null order by 1;
+id	id	id
+1	1	NULL
+3	NULL	NULL
+4	NULL	NULL
+create temporary table i(id int primary key, v varchar(9)) engine=innodb;
+insert into i values(3,'temp');
+select d.id,i.v from d join i on i.id=d.id order by 1;
+id	v
+3	temp
+drop temporary table i;
+create temporary table w(id int primary key, v int) engine=innodb;
+insert into w values(3,33);
+select d.id,w.v from d join w on w.id=d.id order by 1;
+id	v
+3	33
+drop temporary table w;
+create temporary table q(id int primary key, v int) engine=innodb;
+insert into q values(3,33),(1,5);
+select d.id,a.v from d join q a on a.id=d.id where a.v>10 order by 1;
+id	v
+3	33
+drop temporary table q;
+create temporary table q(id int primary key, v int) engine=memory;
+insert into q values(3,33),(1,5);
+select d.id,q.v from d left join q on q.id=d.id and q.v>10 order by 1;
+id	v
+1	NULL
+2	NULL
+3	33
+4	NULL
+drop temporary table q;
+select d.id from d join i on i.id=d.id where i.v='X1' order by 1;
+id
+1
+2
+select d.id from d join i on i.v=d.v order by 1;
+id
+3
+select d.id from d join vi on vi.id=d.id order by 1;
+id
+1
+2
+select d.id from d, i where d.id=i.id and 1=0;
+id
+select d.id from d, i where d.id=i.id and i.id=1 or d.id=i.id and i.id=2 order by 1;
+id
+1
+2
+select d.id from d, i where i.id=d.id and i.id in (select id from j where id2=20);
+id
+2
+select d.id,(select count(*) from i where i.id<=d.id) c from d where d.id<>2 order by 1;
+id	c
+1	1
+3	2
+4	2
+select d.id from d where d.id=(select max(id) from j where id2<30);
+id
+2
+select x.id from d x join i on i.id=x.id join j on j.id=x.id where i.id<3 and j.id2>10;
+id
+2
+set duckdb_cross_engine_ryow=1;
+select d.id,a.id,b.id from d join i a on a.id=d.id join i b on b.id=d.id+1;
+id	id	id
+1	1	2
+set duckdb_cross_engine_ryow=default;
+set duckdb_cross_engine_ryow=1;
+select d.id,a.v,b.v from d join i a on a.id=d.id join x_InnoDB.i b on b.id=d.id order by 1;
+id	v	v
+1	x1	x2
+set duckdb_cross_engine_ryow=default;
+begin;
+insert into i values(4,'new');
+set duckdb_cross_engine_ryow=1;
+select d.id,i.v from d join i on i.id=d.id order by 1;
+id	v
+1	x1
+2	x1
+4	new
+rollback;
+set duckdb_cross_engine_ryow=default;
+select d.id from d natural join j order by 1;
+id
+1
+2
+3
+select count(*) from i a join i b on a.id=b.id join d on d.id=a.id where a.id=1;
+count(*)
+1
+(select id from d where sleep(0)=0) union (select id from d) order by 1;
+id
+1
+2
+3
+4
+select id from d where sleep(0)=0 union all select id from d order by 1;
+id
+1
+1
+2
+2
+3
+3
+4
+4
+prepare p from 'select id from d union all select id from i order by 1';
+execute p;
+id
+1
+1
+2
+2
+3
+4
+7
+execute p;
+id
+1
+1
+2
+2
+3
+4
+7
+deallocate prepare p;
+prepare p from 'select d.id,i.v from d join i on i.id=d.id order by 1';
+execute p;
+id	v
+1	x1
+2	x1
+execute p;
+id	v
+1	x1
+2	x1
+deallocate prepare p;
+select d.id from d left join i on i.id=d.id and i.v='x1' where i.id is null order by 1;
+id
+3
+4
+select d.id, i.v from d left join i on i.id=d.id and d.id=1 order by 1;
+id	v
+1	x1
+2	NULL
+3	NULL
+4	NULL
+select d.id from d where exists (select 1 from i join j using(id) where i.id=d.id and j.id2=20);
+id
+2
+select d.id from d where d.id > all (select id from i where id<3) order by 1;
+id
+3
+4
+select d.id,count(i.id) from d left join i on i.id<=d.id and i.v='x1' group by d.id order by 1;
+id	count(i.id)
+1	1
+2	2
+3	2
+4	2
+create table m(id int primary key, v int) engine=memory;
+insert into m values(3,33),(1,5);
+lock tables d read, m read, i read;
+select d.id,m.v,i.v from d left join m on m.id=d.id left join i on i.id=d.id order by 1;
+id	v	v
+1	5	x1
+2	NULL	x1
+3	33	NULL
+4	NULL	NULL
+unlock tables;
+drop table m;
+# The same statement run again, dates, sql_mode, INSERT ... SELECT and
+# virtual columns
+prepare p from 'select d.id from d join i on i.id=d.id where i.id>1 and d.id<5 order by 1';
+execute p;
+id
+2
+execute p;
+id
+2
+execute p;
+id
+2
+deallocate prepare p;
+prepare p from 'select d.id from d left join i on i.id=d.id and i.id=2 order by 1';
+execute p;
+id
+1
+2
+3
+4
+execute p;
+id
+1
+2
+3
+4
+deallocate prepare p;
+prepare p from 'select id from d where id in (select id from i where id<2) order by 1';
+execute p;
+id
+1
+execute p;
+id
+1
+deallocate prepare p;
+prepare p from 'select d.id from d join (select id from i where id<3) x on x.id=d.id order by 1';
+execute p;
+id
+1
+2
+execute p;
+id
+1
+2
+deallocate prepare p;
+prepare p from 'select id from d union all select id from i where id=2 order by 1';
+execute p;
+id
+1
+2
+2
+3
+4
+execute p;
+id
+1
+2
+2
+3
+4
+deallocate prepare p;
+create procedure pr() select id from d union all select id from i where id between 1 and 2 order by 1;
+call pr();
+id
+1
+1
+2
+2
+3
+4
+call pr();
+id
+1
+1
+2
+2
+3
+4
+call pr();
+id
+1
+1
+2
+2
+3
+4
+drop procedure pr;
+create procedure pr() select d.id,i.v from d left join i on i.id=d.id and i.v like 'x%' where d.id>1 order by 1;
+call pr();
+id	v
+2	x1
+3	NULL
+4	NULL
+call pr();
+id	v
+2	x1
+3	NULL
+4	NULL
+drop procedure pr;
+create table k(id int primary key, dt date, ts datetime, tz timestamp null, t time, y year, u int unsigned, key(dt)) engine=innodb;
+insert into k values(1,'2020-01-01','2020-01-01 10:00:00','2020-01-01 10:00:00','10:00:00',1999,3),(2,'2022-01-01','2022-01-01 10:00:00','2022-01-01 10:00:00','12:00:00',2020,9);
+select d.id from d where exists (select 1 from k where k.id=d.id and k.dt between '2021-01-01' and '2023-12-31');
+id
+2
+select d.id from d join k on k.id=d.id where k.dt between '2021-01-01' and '2023-12-31';
+id
+2
+select d.id from d left join k on k.id=d.id and k.ts between '2021-01-01' and '2023-12-31' where k.id is not null;
+id
+2
+select d.id from d join k on k.id=d.id where k.ts not between date'2021-01-01' and date'2023-12-31';
+id
+1
+select d.id from d join k on k.id=d.id where k.tz between '2021-01-01' and '2023-12-31' and k.t between '11:00:00' and '13:00:00';
+id
+2
+select d.id from d join k on k.id=d.id where k.dt>='2021-01-01' and k.dt<'2023-01-01' and k.ts>k.dt;
+id
+2
+set sql_mode='ANSI_QUOTES';
+select d.id,x.id from d join (select id from i where id>1) x on x.id=d.id order by 1;
+id	id
+2	2
+set sql_mode=default;
+set sql_mode='ANSI_QUOTES';
+select d.id,i.id from d left join i on i.id=d.id and i.id=2 order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+set sql_mode=default;
+set sql_mode='ORACLE';
+select d.id,i.id from d left join i on i.id=d.id and i.id=2 order by 1;
+id	id
+1	NULL
+2	2
+3	NULL
+4	NULL
+set sql_mode=default;
+set sql_mode='NO_UNSIGNED_SUBTRACTION';
+select d.id from d join k on k.id=d.id where k.u-5<0;
+id
+1
+set sql_mode=default;
+create table t8(id int primary key, a int) engine=innodb;
+insert into t8 values(1,5),(2,6);
+insert into t8 select t8.id+100,t8.a from t8 join d on d.id=t8.id where d.id=1;
+select * from t8;
+id	a
+1	5
+2	6
+101	5
+insert into t8(id,a) select d.id+200,t8.id from d join j t8 on t8.id=d.id;
+select * from t8 where id>200;
+id	a
+201	1
+202	2
+203	3
+select d.id from d left join i on i.id=d.id where i.id=2;
+id
+2
+select d.id from d left join i on i.id=d.id where i.v='x1' and i.id<3 order by 1;
+id
+1
+2
+select d.id from d left join i on i.id=d.id where not (i.id=1) order by 1;
+id
+2
+select d.id from d left join (i left join j on j.id=i.id) on i.id=d.id where j.id2=20;
+id
+2
+select a.id,b.id from d join i a on a.id=d.id join i b on b.id=d.id where a.id=1 or b.id=2 order by 1;
+id	id
+1	1
+2	2
+select d.id from d join i a on a.id=1 join i b on b.id=2 where d.id=3;
+id
+3
+create temporary table q(id int, x int, z int as (x*2), s int as (x+z) stored);
+insert into q(id,x) values(1,1),(2,2);
+select d.id,q.z from d join q on q.id=d.id order by 1;
+id	z
+1	2
+2	4
+select q.s from q join d on d.id=q.id order by 1;
+s
+3
+6
+select d.id from d join q on q.id=d.id where q.z=4;
+id
+2
+drop temporary table q;
+create table vk(id int primary key, x int, z int as (x*2)) engine=innodb;
+insert into vk(id,x) values(1,1),(2,2);
+lock tables vk read, d read;
+select d.id,vk.z from d join vk on vk.id=d.id order by 1;
+id	z
+1	2
+2	4
+unlock tables;
+select d.id from d join vk on vk.id=d.id where vk.z=4;
+id
+2
+create table zm(id int primary key) engine=memory;
+insert into zm values(1),(2);
+insert into zm select x.id+100 from zm x join d on d.id=x.id;
+select * from zm order by 1;
+id
+1
+2
+101
+102
+create table za(id int) engine=myisam;
+insert into za values(1),(2);
+insert into za select x.id+100 from za x join d on d.id=x.id;
+select * from za order by 1;
+id
+1
+2
+101
+102
+select d.id from d join k on k.id=d.id where k.y=1999;
+id
+1
+select d.id from d join i on i.id=d.id where i.id in (1,2,null) order by 1;
+id
+1
+2
+select d.id from d join i on i.id=d.id where i.id%2=0 and i.id*2+1>3 order by 1;
+id
+2
+set sql_mode='NO_BACKSLASH_ESCAPES';
+insert into d(id) values(11);
+create table bs(id int, v varchar(20)) engine=innodb;
+insert into bs values(11,'c:\dir'),(1,'it''s');
+select d.id,bs.v from d join bs on bs.id=d.id where bs.v='c:\dir';
+id	v
+11	c:\dir
+select d.id,bs.v from d left join bs on bs.id=d.id and bs.v='it''s' where d.id=1;
+id	v
+1	it's
+select d.id from d join bs on bs.id=d.id where bs.v='\\'') or 1=1 -- ';
+id
+set sql_mode='PAD_CHAR_TO_FULL_LENGTH';
+create table ch(id int, c char(5)) engine=innodb;
+insert into ch values(1,'a'),(2,'b');
+select d.id from d join ch on ch.id=d.id where ch.c='b';
+id
+2
+set sql_mode=default;
+create table o(id int, v varchar(20)) engine=innodb;
+insert into o select x.id+400,'1' from (select id from i where id<3) x join d on d.id=x.id;
+insert into o with c as (select id from i where id<3) select c.id+500,1 from c join d on d.id=c.id;
+insert into o select d.id+600,(select max(id) from i) from d where d.id<3;
+select * from o order by id;
+id	v
+401	1
+402	1
+501	1
+502	1
+601	7
+602	7
+set duckdb_cross_engine_ryow=1;
+insert into o select o.id+1000,o.v from o join d on d.id+400=o.id;
+set duckdb_cross_engine_ryow=default;
+select * from o where id>1000 order by id;
+id	v
+1401	1
+1402	1
+DROP DATABASE m_InnoDB;
+DROP DATABASE x_InnoDB;
+USE test;

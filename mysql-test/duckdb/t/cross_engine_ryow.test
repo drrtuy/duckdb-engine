@@ -1,8 +1,8 @@
 --source include/have_sequence.inc
 
 --echo #
---echo # Cross-engine RYOW: duckdb_cross_engine_ryow toggles visibility of
---echo # uncommitted parent-transaction writes to non-DuckDB tables
+--echo # Cross-engine RYOW: a transaction sees its own writes to non-DuckDB
+--echo # tables, with and without duckdb_cross_engine_ryow
 --echo #
 
 --disable_warnings
@@ -16,7 +16,7 @@ INSERT INTO t_duck VALUES (1,'alpha'),(2,'beta'),(3,'gamma'),(4,'delta'),(5,'eps
 INSERT INTO t_inno VALUES (1,'Alice',90),(2,'Bob',80),(3,'Carol',70),(4,'Dave',60),(5,'Eve',50);
 
 --echo
---echo # (1) RYOW disabled (default): uncommitted writes are NOT visible
+--echo # (1) RYOW disabled (default): uncommitted writes are visible, too
 --echo
 SET SESSION duckdb_cross_engine_ryow=0;
 BEGIN;
