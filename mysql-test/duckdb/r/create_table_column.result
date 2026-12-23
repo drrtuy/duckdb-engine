@@ -2609,3 +2609,26 @@ duckdb_batch_insert_checksum: .4	1043399204
 innotoduck_checksum: .4	1043399204
 ducktoinno_checksum: .4	1043399204
 # cleanup
+#
+# Names of internal columns
+#
+CREATE TABLE t_internal (id INT PRIMARY KEY, `#mdb_row_no` INT) ENGINE=DuckDB;
+ERROR 42000: Incorrect column name '#mdb_row_no'
+CREATE TABLE t_internal (id INT PRIMARY KEY, `#MDB_delete_flag` INT) ENGINE=DuckDB;
+ERROR 42000: Incorrect column name '#MDB_delete_flag'
+CREATE TABLE t_internal (id INT PRIMARY KEY, `mdb_row_no` INT, `#x` INT) ENGINE=DuckDB;
+ALTER TABLE t_internal ADD COLUMN `#mdb_trx_no` INT;
+ERROR 42000: Incorrect column name '#mdb_trx_no'
+ALTER TABLE t_internal RENAME COLUMN `#x` TO `#mdb_x`;
+ERROR 42000: Incorrect column name '#mdb_x'
+ALTER TABLE t_internal CHANGE COLUMN `#x` `#mdb_x` INT;
+ERROR 42000: Incorrect column name '#mdb_x'
+INSERT INTO t_internal VALUES (1,2,3);
+SELECT * FROM t_internal;
+id	mdb_row_no	#x
+1	2	3
+DROP TABLE t_internal;
+CREATE TABLE t_internal (id INT PRIMARY KEY, `#mdb_x` INT) ENGINE=InnoDB;
+ALTER TABLE t_internal ENGINE=DuckDB;
+ERROR 42000: Incorrect column name '#mdb_x'
+DROP TABLE t_internal;

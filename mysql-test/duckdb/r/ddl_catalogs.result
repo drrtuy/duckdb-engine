@@ -199,6 +199,12 @@ DROP TABLE left_over;
 CREATE TABLE left_over (id INT PRIMARY KEY) ENGINE=DuckDB;
 SELECT * FROM left_over;
 id
+# A table that nobody has
+DROP TABLE no_such;
+ERROR 42S02: Unknown table 'db_cat.no_such'
+DROP TABLE IF EXISTS no_such;
+Warnings:
+Note	1051	Unknown table 'db_cat.no_such'
 # A name that DuckDB uses for a view of its own
 call mtr.add_suppression("DuckDB: schema 'main' is not dropped");
 CREATE DATABASE main;

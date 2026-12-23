@@ -653,6 +653,18 @@ static void note_wide_decimal(const Field *field)
 
 bool FieldConvertor::check()
 {
+  /* Names of the columns that batched rows have, see DeltaAppender */
+  if (!strncasecmp(m_field->field_name.str, "#mdb_", 5))
+  {
+    my_error(ER_WRONG_COLUMN_NAME, MYF(0), m_field->field_name.str);
+    return true;
+  }
+
+  if (m_field->flags & LONG_UNIQUE_HASH_FIELD)
+    return report_duckdb_table_struct_error(
+        "UNIQUE KEY that needs a hash", "a shorter key without USING HASH",
+        m_field->field_name.str, m_ctx);
+
   /* No support for INVISIBLE columns. */
   if (m_field->invisible >= INVISIBLE_USER)
     return report_duckdb_table_struct_error("INVISIBLE column",

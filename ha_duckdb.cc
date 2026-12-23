@@ -5211,9 +5211,10 @@ int ha_duckdb::delete_table(const char *name)
                                               dt.db_name, dt.table_name);
     const bool temporary=
         duckdb::StringUtil::StartsWith(dt.table_name, "#sql");
-    if (found.taken &&
-        (!found.exact || (!temporary && !server_has_files(dt) &&
-                          myduck::has_twin_database(dt.db_name))))
+    if (found.taken
+            ? !found.exact || (!temporary && !server_has_files(dt) &&
+                               myduck::has_twin_database(dt.db_name))
+            : !temporary)
       DBUG_RETURN(HA_ERR_NO_SUCH_TABLE);
   }
   catch (const std::exception &e)

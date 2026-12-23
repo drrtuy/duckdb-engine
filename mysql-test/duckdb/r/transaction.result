@@ -4,6 +4,8 @@
 # Suite 1: Basic transactions (binlog ON)
 # Test 1: Atomicity
 DROP TABLE IF EXISTS t1;
+Warnings:
+Note	1051	Unknown table 'db_transaction.t1'
 CREATE TABLE t1 (
 id INT DEFAULT 1 PRIMARY KEY,
 name VARCHAR(10) DEFAULT 'NAME'
@@ -56,7 +58,11 @@ id	name
 1	1
 # Test 6: Mixed InnoDB+DuckDB atomicity
 DROP TABLE IF EXISTS t_duck;
+Warnings:
+Note	1051	Unknown table 'db_transaction.t_duck'
 DROP TABLE IF EXISTS t_inno;
+Warnings:
+Note	1051	Unknown table 'db_transaction.t_inno'
 CREATE TABLE t_duck (
 id INT DEFAULT 1 PRIMARY KEY,
 name VARCHAR(10) DEFAULT 'NAME'
@@ -115,6 +121,8 @@ id	name
 # restart: --skip-log-bin
 # Test 1: Atomicity
 DROP TABLE IF EXISTS t1;
+Warnings:
+Note	1051	Unknown table 'db_transaction.t1'
 CREATE TABLE t1 (
 id INT DEFAULT 1 PRIMARY KEY,
 name VARCHAR(10) DEFAULT 'NAME'
@@ -167,7 +175,11 @@ id	name
 1	1
 # Test 6: Mixed InnoDB+DuckDB atomicity
 DROP TABLE IF EXISTS t_duck;
+Warnings:
+Note	1051	Unknown table 'db_transaction.t_duck'
 DROP TABLE IF EXISTS t_inno;
+Warnings:
+Note	1051	Unknown table 'db_transaction.t_inno'
 CREATE TABLE t_duck (
 id INT DEFAULT 1 PRIMARY KEY,
 name VARCHAR(10) DEFAULT 'NAME'
