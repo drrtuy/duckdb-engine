@@ -440,13 +440,17 @@ public:
   /** Called by the killing thread with thd->LOCK_thd_data held. */
   void interrupt();
 
+  /* A parse error ends the transaction of the connection that parses */
+  duckdb::Connection &parse_connection();
   /* The same connection, looking for tables in this database */
   duckdb::Connection &bind_connection(const std::string &schema);
+
   void add_background_reader(THD *thd, THD *reader);
   void remove_background_reader(THD *reader);
 
 private:
   std::shared_ptr<duckdb::Connection> m_con;
+  std::shared_ptr<duckdb::Connection> m_parse_con;
   std::mutex m_interrupt_mutex;
   /** The connection a kill interrupts; null outside the window */
   duckdb::Connection *m_interruptible= nullptr;

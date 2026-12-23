@@ -1913,8 +1913,7 @@ struct User_variable_items
   }
 };
 
-static bool user_variable_value(THD *thd, Item_func_get_user_var *item,
-                                 duckdb::Value &value)
+static bool constant_value(THD *thd, Item *item, duckdb::Value &value)
 {
   switch (item->result_type())
   {
@@ -1981,6 +1980,107 @@ static bool user_variable_value(THD *thd, Item_func_get_user_var *item,
   if (item->null_value)
     value= duckdb::Value();
   return !thd->is_error();
+}
+
+bool get_statement_parameters(THD *thd, std::vector<duckdb::Value> &values)
+{
+  List_iterator_fast<Item_param> parameters(thd->lex->param_list);
+  while (Item_param *parameter= parameters++)
+  {
+    duckdb::Value value;
+    if (parameter->has_no_value() ||
+        !static_cast<const Item *>(parameter)->is_evaluable_expression())
+      return false;
+    if (!parameter->is_null() &&
+        static_cast<const Item *>(parameter)->cmp_type() == TIME_RESULT)
+    {
+      StringBuffer<MAX_DATE_STRING_REP_LENGTH> buffer;
+      const String *text= parameter->val_str(&buffer);
+      if (!text)
+        return false;
+      const auto kind=
+          static_cast<const Item *>(parameter)->type_handler()
+              ->mysql_timestamp_type();
+      auto time= duckdb::Value(std::string(text->ptr(), text->length()))
+                     .DefaultTryCastAs(
+                         kind == MYSQL_TIMESTAMP_DATE ? duckdb::LogicalType::DATE
+                         : kind == MYSQL_TIMESTAMP_TIME
+                             ? duckdb::LogicalType::TIME
+                             : duckdb::LogicalType::TIMESTAMP);
+      if (!time)
+        return false;
+      values.push_back(std::move(*time));
+      continue;
+    }
+    if (!parameter->basic_const_item() ||
+        (!parameter->is_null() && !constant_value(thd, parameter, value)) ||
+        value.type().id() == duckdb::LogicalTypeId::BLOB)
+      return false;
+    if (value.type().id() == duckdb::LogicalTypeId::BIGINT && !value.IsNull())
+    {
+      const int64_t number= duckdb::BigIntValue::Get(value);
+      if (number >= INT_MIN32 && number <= INT_MAX32)
+        value= duckdb::Value::INTEGER((int32_t) number);
+    }
+    values.push_back(std::move(value));
+  }
+  return true;
+}
+
+static bool is_parameter(THD *thd, Item *item)
+{
+  if (!item)
+    return false;
+  item= item->real_item();
+  List_iterator_fast<Item_param> parameters(thd->lex->param_list);
+  while (const Item_param *parameter= parameters++)
+    if (item == parameter)
+      return true;
+  return false;
+}
+
+/* A number as a sort key is a position, and LIMIT NULL returns no rows. */
+static bool has_parameter_with_special_meaning(THD *thd)
+{
+  auto sorts_by= [thd](const SQL_I_List<ORDER> &keys) {
+    for (const ORDER *key= keys.first; key; key= key->next)
+      if (is_parameter(thd, *key->item))
+        return true;
+    return false;
+  };
+  auto is_special= [&](SELECT_LEX *sl) {
+    Item *limit= sl->limit_params.select_limit;
+    return sorts_by(sl->group_list) || sorts_by(sl->order_list) ||
+           (is_parameter(thd, limit) && limit->is_null());
+  };
+  for (SELECT_LEX *sl : resolved_selects(thd))
+    if (is_special(sl))
+      return true;
+  SELECT_LEX *global= thd->lex->unit.global_parameters();
+  return global && is_special(global);
+}
+
+static bool bind_parameters(THD *thd, const std::string &query,
+                            duckdb::unique_ptr<duckdb::SQLStatement> &statement)
+{
+  if (!thd->lex->param_list.elements)
+    return true;
+  std::vector<duckdb::Value> values;
+  if (statement || (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare()) ||
+      has_parameter_with_special_meaning(thd) ||
+      !get_statement_parameters(thd, values))
+    return false;
+  try
+  {
+    statement= myduck::parse_mariadb_statement(
+        myduck::get_thd_context(thd)->parse_connection(), query);
+    return myduck::bind_statement_parameters(
+        *statement->Cast<duckdb::SelectStatement>().node, *statement, values);
+  }
+  catch (...)
+  {
+    return false;
+  }
 }
 
 static bool prepare_user_variable_statement(
@@ -2062,12 +2162,12 @@ static bool prepare_user_variable_statement(
       if (found)
         continue;
       duckdb::Value value;
-      if (!user_variable_value(thd, item, value))
+      if (!constant_value(thd, item, value))
         return false;
       values.emplace_back(name, std::move(value));
     }
     statement= myduck::parse_mariadb_statement(
-        ctx->get_connection(), query,
+        ctx->parse_connection(), query,
         [&](const std::string &name) -> duckdb::Value {
           LEX_CSTRING identifier{ name.data(), name.size() };
           for (const auto &entry : values)
@@ -2480,6 +2580,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    if (!bind_parameters(thd, query, statement))
+      return reject_select_pushdown(thd, "prepared statement parameters");
     std::string error;
     myduck::EnumColumns enums;
     if (!duckdb_can_bind(thd, query, !external_tables.empty(), statement,
@@ -2577,6 +2679,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    if (!bind_parameters(thd, query, statement))
+      return reject_select_pushdown(thd, "prepared statement parameters");
     std::string error;
     myduck::EnumColumns enums;
     if (!duckdb_can_bind(thd, query, !external_tables.empty(), statement,

@@ -69,14 +69,24 @@ duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &q
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(THD *thd, const std::string &query, bool need_config= true);
 
+/* The UPDATE or DELETE as DuckDB must run it, or nullptr if it cannot */
+duckdb::unique_ptr<duckdb::SQLStatement>
+parse_direct_dml(THD *thd, const std::string &query,
+                 const std::vector<std::string> &char_columns,
+                 const std::vector<duckdb::Value> &parameters);
+
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_direct_dml_query(THD *thd, const std::string &query,
-                        const std::vector<std::string> &char_columns);
+                        duckdb::unique_ptr<duckdb::SQLStatement> statement);
+
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      const EnumColumns &enums, size_t enum_sort_keys,
                      std::string &error);
 
+bool bind_statement_parameters(duckdb::QueryNode &node,
+                               duckdb::SQLStatement &statement,
+                               const std::vector<duckdb::Value> &parameters);
 
 /*
   Also opens the THD's interruptible window (DuckdbThdContext::

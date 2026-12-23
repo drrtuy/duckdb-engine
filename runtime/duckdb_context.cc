@@ -165,6 +165,15 @@ void DuckdbThdContext::interrupt()
     kill_background_reader(reader);
 }
 
+duckdb::Connection &DuckdbThdContext::parse_connection()
+{
+  if (!m_parse_con)
+    m_parse_con= DuckdbManager::CreateConnection();
+  if (!m_parse_con)
+    throw duckdb::InvalidInputException("DuckDB connection is not available");
+  return *m_parse_con;
+}
+
 void DuckdbThdContext::add_background_reader(THD *thd, THD *reader)
 {
   std::lock_guard<std::mutex> guard(m_interrupt_mutex);

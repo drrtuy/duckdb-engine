@@ -238,6 +238,10 @@ private:
   std::unique_ptr<SavedRows> m_saved_rows;
   ulonglong save_current_row();
   ulonglong m_last_lookup_place= ULONGLONG_MAX;
+  duckdb::unique_ptr<duckdb::SQLStatement> m_direct_statement;
+  bool can_run_in_duckdb();
+  duckdb::unique_ptr<duckdb::SQLStatement>
+  take_direct_statement(const std::string &query);
   void store_row(const duckdb::DataChunk &chunk, size_t row,
                  const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;

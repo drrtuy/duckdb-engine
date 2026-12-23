@@ -1,0 +1,149 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Prepared statements with parameters: the same answers from both engines
+--echo #
+let $e= DuckDB;
+let $n= 2;
+while ($n)
+{
+  --disable_warnings
+  eval CREATE TABLE t (id INT PRIMARY KEY, i INT, d DECIMAL(12,3), f DOUBLE,
+    s VARCHAR(20), c CHAR(6), dt DATE, ts DATETIME, tz TIMESTAMP NULL)
+    ENGINE=$e;
+  INSERT INTO t VALUES
+    (1, 1, 2.5, 0.5, 'a', 'a ', '2026-01-01', '2026-01-01 10:00:00', '2026-01-01 23:30:00'),
+    (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+    (3, 0, 0, 0, '', '', '2024-12-30', '2024-12-30 00:00:00', '2024-12-30 00:30:00'),
+    (4, -3, 7, 1e10, 'zz', 'zz', '2020-12-31', '2020-12-31 01:00:00', '2020-12-31 00:00:00'),
+    (5, 2, NULL, 3, 'b', 'b', '2023-01-02', '2023-01-02 01:00:00', '2023-01-02 00:00:00');
+  prepare p from 'select id,i from t where id>?';
+  execute p using 1;
+  execute p using 3;
+  prepare p from 'select id,s from t where s=? or dt=? order by id';
+  execute p using 'a','2023-01-02';
+  execute p using null,'2020-12-31';
+  prepare p from 'select id,? x from t order by ? , id limit ?';
+  execute p using 7,2,3;
+  execute p using 'q',1,1;
+  prepare p from 'select i+?,concat(s,?) from t where i between ? and ? order by id';
+  execute p using 1,'z',0,5;
+  execute p using 1.5,'\'\\',-5,5;
+  prepare p from 'select id from t where id in (?,?,?) order by id';
+  execute p using 1,3,99;
+  prepare p from 'select id from t where ts>? and tz<? order by id';
+  execute p using '2022-01-01 00:00:00','2027-01-01';
+  prepare p from 'select id from t where s like ? order by id';
+  execute p using 'z%';
+  prepare p from 'with c as (select * from t where id>?) select count(*) from c where id<?';
+  execute p using 1,5;
+  execute p using 2,4;
+  prepare p from 'select id from t where id=? union all select id+? from t where id>? order by 1';
+  execute p using 1,100,3;
+  execute p using 2,200,4;
+  prepare p from 'select x.id from (select id from t where id>?) x where exists(select 1 from t y where y.id=x.id+?) order by 1';
+  execute p using 1,1;
+  prepare p from 'update t set i=?, s=? where id=?';
+  execute p using 5,'a\'b',1;
+  execute p using null,'x\\y',2;
+  select id,i,s from t order by id;
+  prepare p from 'delete from t where id>? and s<>?';
+  execute p using 3,'nope';
+  select id from t order by id;
+  prepare p from 'insert into t(id,i,s) values(?,?,?)';
+  execute p using 10,1,'n';
+  select id,i,s from t where id=10;
+  prepare p from 'insert into t(id,i) select id+?,i from t where id<?';
+  execute p using 100,3;
+  select id,i from t order by id;
+  set @a=2,@b='b';
+  prepare p from 'select id from t where i=? or s=? order by id';
+  execute p using @a,@b;
+  set @a=0;
+  execute p using @a,@b;
+  prepare p from 'select id from t where d>? order by id';
+  execute p using 2.4;
+  execute p using 1e0;
+  execute p using '2.4';
+  prepare p from 'select avg(i+?), sum(d*?) from t group by id%? order by 1';
+  execute p using 1,2,2;
+  execute immediate 'select id from t where id<? order by id' using 3;
+  prepare p from 'select id from t where dt=? order by id';
+  execute p using date'2023-01-02';
+  execute p using timestamp'2023-01-02 00:00:00';
+  prepare p from 'select count(*) from t where tz>?';
+  execute p using timestamp'2022-01-01 00:00:00';
+  set time_zone='+05:00';
+  execute p using '2024-12-30 04:00:00';
+  set time_zone=default;
+  prepare p from 'select id from t where f/?>1 order by id';
+  execute p using 0;
+  execute p using 1;
+  prepare p from 'select id,row_number() over (order by i+? desc, id) from t order by id';
+  execute p using 1;
+  prepare p from 'select id from t where id=? and id=?';
+  execute p using 1,1;
+  execute p using 1,2;
+  deallocate prepare p;
+  prepare p from 'select t.id from t join (select 1 a union select 2) z on z.a=t.id and t.id>? order by 1';
+  execute p using 0;
+  execute p using 1;
+  prepare p from 'select id,i from t order by ?, id';
+  execute p using 2;
+  execute p using 1;
+  prepare p from 'select id from t union all select id+10 from t where id<3 order by ?';
+  execute p using 1;
+  prepare p from 'select id from t limit ?';
+  execute p using null;
+  prepare p from 'select round(d,?), lpad(s,?,?) from t order by id';
+  execute p using 1,3,'-';
+  begin;
+  insert into t(id,i) values (50,1);
+  prepare p from 'select dt + interval ? day from t where id=?';
+  execute p using 1,3;
+  prepare p from 'update t set dt=dt+interval ? day where id=?';
+  execute p using 2,3;
+  commit;
+  prepare p from 'update t set s=case ? when id then ? when ? then ? end where id<4';
+  execute p using 1,'one',3,'three';
+  prepare p from 'update t set i=? where id=?';
+  execute p using default,50;
+  select id,i,s,dt from t order by id;
+  insert into t(id,s) values (61,'a_b'),(62,'axb'),(63,'a\\xb');
+  prepare p from 'select id from t where s like ?';
+  execute p using 'a\\_b';
+  prepare p from 'delete from t where s like ?';
+  execute p using 'a\\_b';
+  select id,s from t where id>60 order by id;
+  create table j(id int, s varchar(20)) engine=innodb;
+  insert into j values (1,'c:\\d'),(2,'it\'s'),(3,'x');
+  prepare p from 'select t.id from t join j on j.id=t.id where j.s=?';
+  execute p using 'x';
+  execute p using 'it\'s';
+  execute p using 'c:\\d';
+  set sql_mode='NO_BACKSLASH_ESCAPES';
+  execute p using 'c:\d';
+  execute p using '\'') or 1=1 -- ';
+  set sql_mode=default;
+  drop table j;
+  DROP TABLE t;
+  --enable_warnings
+  let $e= InnoDB;
+  dec $n;
+}
+
+--echo # DuckDB runs them itself, there is no warning about row-by-row execution
+CREATE TABLE t (id INT PRIMARY KEY, i INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+PREPARE p FROM 'SELECT i FROM t WHERE id = ? UNION ALL SELECT ? FROM t WHERE id > ? ORDER BY 1';
+EXECUTE p USING 1, 7, 1;
+EXECUTE p USING 2, 8, 0;
+PREPARE p FROM 'SELECT i FROM t WHERE id IN (SELECT id + ? FROM t) LIMIT ?';
+EXECUTE p USING 1, 5;
+--echo # A number as sort key is the position of a column
+PREPARE p FROM 'SELECT id FROM t ORDER BY ?, id DESC';
+EXECUTE p USING 1;
+DROP TABLE t;
+--source ../include/restore_test_db.inc

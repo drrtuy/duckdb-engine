@@ -26,7 +26,9 @@
 #undef UNKNOWN
 
 #include "duckdb_query.h"
+
 #include <cmath>
+#include <set>
 #include "duckdb/common/exception.hpp"
 #include "duckdb_context.h"
 #include "duckdb_manager.h"
@@ -50,6 +52,7 @@
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/delete_query_node.hpp"
@@ -371,6 +374,54 @@ static void use_mariadb_weeks(duckdb::unique_ptr<duckdb::ParsedExpression> &expr
       duckdb::make_uniq<duckdb::FunctionExpression>("week", std::move(date));
 }
 
+/*
+  Puts the values of a prepared statement in place of its parameters, as if
+  the query had been written with literals. False if one of them is not reached.
+*/
+bool bind_statement_parameters(duckdb::QueryNode &node,
+                               duckdb::SQLStatement &statement,
+                               const std::vector<duckdb::Value> &parameters)
+{
+  const size_t expected= statement.named_param_map.size();
+  if (!expected)
+    return true;
+  if (expected != parameters.size())
+    return false;
+  std::set<duckdb::idx_t> bound;
+  std::function<void(duckdb::unique_ptr<duckdb::ParsedExpression> &)> bind=
+      [&](duckdb::unique_ptr<duckdb::ParsedExpression> &expression) {
+        if (expression->GetExpressionClass() ==
+            duckdb::ExpressionClass::PARAMETER)
+        {
+          const auto entry= statement.named_param_map.find(
+              expression->Cast<duckdb::ParameterExpression>().Identifier());
+          if (entry == statement.named_param_map.end() || !entry->second ||
+              entry->second > parameters.size())
+            return;
+          const duckdb::idx_t parameter= entry->second;
+          auto value= duckdb::ConstantExpression::FromValue(
+              parameters[parameter - 1]);
+          value->SetAlias(expression->GetAlias());
+          expression= std::move(value);
+          bound.insert(parameter);
+          return;
+        }
+        duckdb::ParsedExpressionIterator::EnumerateChildren(*expression, bind);
+        if (expression->GetExpressionClass() ==
+            duckdb::ExpressionClass::SUBQUERY)
+          duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+              *expression->Cast<duckdb::SubqueryExpression>()
+                   .SubqueryMutable()
+                   ->node,
+              bind);
+      };
+  duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(node, bind);
+  if (bound.size() != expected)
+    return false;
+  statement.named_param_map.clear();
+  return true;
+}
+
 static void trim_char_columns(duckdb::UpdateSetInfo &set,
                               const std::vector<std::string> &char_columns)
 {
@@ -394,38 +445,51 @@ static void trim_char_columns(duckdb::UpdateSetInfo &set,
   }
 }
 
-duckdb::unique_ptr<duckdb::QueryResult>
-duckdb_direct_dml_query(THD *thd, const std::string &query,
-                        const std::vector<std::string> &char_columns)
+duckdb::unique_ptr<duckdb::SQLStatement>
+parse_direct_dml(THD *thd, const std::string &query,
+                 const std::vector<std::string> &char_columns,
+                 const std::vector<duckdb::Value> &parameters)
 {
-  if (char_columns.empty() &&
-      !duckdb::StringUtil::Contains(duckdb::StringUtil::Lower(query),
-                                    "extract"))
-    return duckdb_query(thd, query, true);
   try
   {
     if (mariadb_query_has_lexical_mismatch(thd, query.data(), query.size()))
-      return duckdb::make_uniq<duckdb::QueryResult>(
-          duckdb::ErrorData(lexical_mismatch_error));
-
-    auto &connection= prepare_thd_connection(thd, true);
-    const std::string q= backticks_to_double_quotes(query);
-    log_query(q);
-    auto statements= connection.ExtractStatements(q);
+      return nullptr;
+    auto statements= get_thd_context(thd)->parse_connection().ExtractStatements(
+        backticks_to_double_quotes(query));
     if (statements.size() != 1)
-      throw duckdb::InvalidInputException("expected one statement");
-    if (statements[0]->type == duckdb::StatementType::UPDATE_STATEMENT)
-    {
-      auto &node= *statements[0]->Cast<duckdb::UpdateStatement>().node;
-      duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
-          node, use_mariadb_weeks);
-      trim_char_columns(*node.set_info, char_columns);
-    }
-    else if (statements[0]->type == duckdb::StatementType::DELETE_STATEMENT)
-      duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
-          *statements[0]->Cast<duckdb::DeleteStatement>().node,
-          use_mariadb_weeks);
-    auto res= connection.Query(std::move(statements[0]));
+      return nullptr;
+    auto statement= std::move(statements[0]);
+    duckdb::QueryNode *node= nullptr;
+    if (statement->type == duckdb::StatementType::UPDATE_STATEMENT)
+      node= statement->Cast<duckdb::UpdateStatement>().node.get();
+    else if (statement->type == duckdb::StatementType::DELETE_STATEMENT)
+      node= statement->Cast<duckdb::DeleteStatement>().node.get();
+    if (!node || !bind_statement_parameters(*node, *statement, parameters))
+      return nullptr;
+    duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+        *node, use_mariadb_weeks);
+    if (statement->type == duckdb::StatementType::UPDATE_STATEMENT)
+      trim_char_columns(*node->Cast<duckdb::UpdateQueryNode>().set_info,
+                        char_columns);
+    return statement;
+  }
+  catch (...)
+  {
+    return nullptr;
+  }
+}
+
+duckdb::unique_ptr<duckdb::QueryResult>
+duckdb_direct_dml_query(THD *thd, const std::string &query,
+                        duckdb::unique_ptr<duckdb::SQLStatement> statement)
+{
+  if (!statement)
+    return duckdb_query(thd, query, true);
+  try
+  {
+    auto &connection= prepare_thd_connection(thd, true);
+    log_query(query);
+    auto res= connection.Query(std::move(statement));
     if (res->HasError())
       log_error(res->GetError());
     return res;

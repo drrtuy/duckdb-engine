@@ -2085,6 +2085,7 @@ int ha_duckdb::rnd_init(bool scan)
 int ha_duckdb::reset()
 {
   DBUG_ENTER("ha_duckdb::reset");
+  m_direct_statement.reset();
   m_in_bulk_insert= false;
   m_highest_written_id= 0;
   m_saved_rows.reset();
@@ -2544,14 +2545,6 @@ static bool has_key_in_duckdb(THD *thd, const TABLE *table)
   return chunk && chunk->size();
 }
 
-static bool needs_single_rows(THD *thd, const TABLE *table)
-{
-  const SELECT_LEX *select= thd->lex->first_select_lex();
-  return (select->order_list.elements ||
-          select->limit_params.explicit_limit) &&
-         has_key_in_duckdb(thd, table);
-}
-
 static bool statement_uses_inet_fields(const TABLE *table)
 {
   for (Field **field= table->field; *field; field++)
@@ -2562,14 +2555,57 @@ static bool statement_uses_inet_fields(const TABLE *table)
   return false;
 }
 
+static std::vector<std::string> written_char_columns(const TABLE *table)
+{
+  std::vector<std::string> columns;
+  for (Field **field= table->field; *field; field++)
+    if ((*field)->real_type() == MYSQL_TYPE_STRING && (*field)->has_charset() &&
+        bitmap_is_set(table->write_set, (*field)->field_index))
+      columns.emplace_back((*field)->field_name.str,
+                           (*field)->field_name.length);
+  return columns;
+}
+
+/*
+  False leaves an UPDATE or DELETE to MariaDB, row by row. With ORDER BY, LIMIT
+  or IGNORE this needs a key, or it would change all copies of a row.
+*/
+bool ha_duckdb::can_run_in_duckdb()
+{
+  THD *thd= ha_thd();
+  const SELECT_LEX *select= thd->lex->first_select_lex();
+  if (thd->lex->ignore || select->order_list.elements ||
+      select->limit_params.explicit_limit)
+    return !has_key_in_duckdb(thd, table);
+
+  std::vector<duckdb::Value> parameters;
+  if (statement_uses_inet_fields(table) || !duckdb_can_read_statement(thd) ||
+      !get_statement_parameters(thd, parameters))
+    return false;
+  const LEX_STRING *source= thd_query_string(thd);
+  m_direct_statement= myduck::parse_direct_dml(
+      thd, std::string(source->str, source->length),
+      written_char_columns(table), parameters);
+  return m_direct_statement != nullptr;
+}
+
+/* A bulk operation runs the statement again with other parameters */
+duckdb::unique_ptr<duckdb::SQLStatement>
+ha_duckdb::take_direct_statement(const std::string &query)
+{
+  if (m_direct_statement)
+    return std::move(m_direct_statement);
+  std::vector<duckdb::Value> parameters;
+  if (!get_statement_parameters(ha_thd(), parameters))
+    return nullptr;
+  return myduck::parse_direct_dml(ha_thd(), query, written_char_columns(table),
+                                  parameters);
+}
+
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
-  DBUG_RETURN(statement_uses_inet_fields(table) ||
-                      needs_single_rows(ha_thd(), table) ||
-                      !duckdb_can_read_statement(ha_thd())
-                  ? HA_ERR_WRONG_COMMAND
-                  : 0);
+  DBUG_RETURN(can_run_in_duckdb() ? 0 : HA_ERR_WRONG_COMMAND);
 }
 
 int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
@@ -2604,7 +2640,8 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   /* Execute the original DELETE statement in DuckDB */
   LEX_STRING *qs= thd_query_string(thd);
   std::string query(qs->str, qs->length);
-  auto result= myduck::duckdb_direct_dml_query(thd, query, {});
+  auto result= myduck::duckdb_direct_dml_query(thd, query,
+                                               take_direct_statement(query));
   if (result->HasError())
   {
     my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, result->GetError().c_str(), "DuckDB");
@@ -2645,11 +2682,7 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
                                        __attribute__((unused)))
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
-  DBUG_RETURN(statement_uses_inet_fields(table) ||
-                      needs_single_rows(ha_thd(), table) ||
-                      !duckdb_can_read_statement(ha_thd())
-                  ? HA_ERR_WRONG_COMMAND
-                  : 0);
+  DBUG_RETURN(can_run_in_duckdb() ? 0 : HA_ERR_WRONG_COMMAND);
 }
 
 int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
@@ -2684,13 +2717,8 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   /* Execute the original UPDATE statement in DuckDB */
   LEX_STRING *qs= thd_query_string(thd);
   std::string query(qs->str, qs->length);
-  std::vector<std::string> char_columns;
-  for (Field **field= table->field; *field; field++)
-    if ((*field)->real_type() == MYSQL_TYPE_STRING && (*field)->has_charset() &&
-        bitmap_is_set(table->write_set, (*field)->field_index))
-      char_columns.emplace_back((*field)->field_name.str,
-                                (*field)->field_name.length);
-  auto result= myduck::duckdb_direct_dml_query(thd, query, char_columns);
+  auto result= myduck::duckdb_direct_dml_query(thd, query,
+                                               take_direct_statement(query));
   if (result->HasError())
   {
     my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, result->GetError().c_str(), "DuckDB");

@@ -344,7 +344,9 @@ namespace. The retained AST owns its values before the resolver scope ends.
 
 Lexical preflight is `mariadb_query_has_lexical_mismatch()` (`common/mariadb_lexical_guard.cc` with the THD/charset wrapper in `runtime/duckdb_query.cc`). It uses the actual ANSI_QUOTES/NO_BACKSLASH_ESCAPES flags without compiling per-mode grammars. Refusals include hash/dollar openers, executable/nested or boundary-mismatched comments, unsafe quote boundaries, malformed/NUL SQL source, E-prefixed/charset-introduced literals, and unsupported encoding cases. Double-quoted code tokens require ANSI_QUOTES; eligible quoted UTF-8 source must remain byte-identical under DuckDB normalization. This is not another PEG parse. ASCII scanning is allocation-free; non-ASCII normalization uses an owned string. These source-text checks do not reinterpret bytes inside captured variable values, and do not correct remaining value-semantic differences such as boundary-preserving backslash escapes.
 
-Generated DDL/DML, configuration, appender flushes, internal scans, and `run_in_duckdb()` remain under the base DuckDB dialect. Direct whole-statement UPDATE/DELETE remain text paths with original-source lexical checks before transaction registration/appender flush. Their errors and text execution are not a fallback for SELECT parsing.
+Generated DDL/DML, configuration, appender flushes, internal scans, and `run_in_duckdb()` remain under the base DuckDB dialect. Direct whole-statement UPDATE/DELETE are generated SQL, too: `direct_update_rows_init()` and `direct_delete_rows_init()` (`ha_duckdb.cc`) build it from MariaDB's resolved items, see path 4, and never from the text of the client.
+
+Parameters of a prepared statement are put into the parsed statement as constants by `bind_statement_parameters()` (`runtime/duckdb_query.cc`), for SELECT. In a direct UPDATE or DELETE they are constant items like others. BLOB values, other character sets and `ORDER BY ?` stay in MariaDB.
 
 ### Path 1a: Cross-Engine Queries
 

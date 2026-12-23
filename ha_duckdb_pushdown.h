@@ -108,5 +108,6 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
 select_handler *create_duckdb_unit_handler(THD *thd,
                                            SELECT_LEX_UNIT *sel_unit);
 
+bool get_statement_parameters(THD *thd, std::vector<duckdb::Value> &values);
 
 #endif /* HA_DUCKDB_PUSHDOWN_H */
