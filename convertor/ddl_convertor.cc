@@ -319,7 +319,7 @@ std::string pk_index_exprs(const TABLE *table, bool *collated)
   return exprs;
 }
 
-static std::string pk_index_name(const std::string &table_name)
+std::string pk_index_name(const std::string &table_name)
 {
   return "mdb_pk_" + table_name;
 }
@@ -353,15 +353,6 @@ std::string pk_index_drop_stmt(const std::string &schema_name,
 {
   return "DROP INDEX " + quote_duckdb_identifier(schema_name) + "." +
          quote_duckdb_identifier(pk_index_name(table_name)) + ";";
-}
-
-std::string pk_index_lookup_stmt(const std::string &schema_name,
-                                 const std::string &table_name)
-{
-  return "SELECT comment FROM duckdb_indexes() WHERE schema_name = " +
-         duckdb_string_literal(schema_name) + " AND index_name = " +
-         duckdb_string_literal(pk_index_name(table_name)) +
-         " AND comment IS NOT NULL";
 }
 
 /** Reference to the auto-increment sequence usable as a nextval() argument. */

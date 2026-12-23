@@ -19,9 +19,18 @@ namespace myduck
   depend on the changed one again, with their rows. All functions may throw.
 */
 
+std::string key_index(duckdb::Connection &con, const std::string &db,
+                      const std::string &table);
+bool has_primary_key(duckdb::Connection &con, const std::string &db,
+                     const std::string &table);
+
 /** Whether the table is the child or the parent of a FOREIGN KEY */
 bool has_foreign_keys(duckdb::Connection &con, const std::string &db,
                       const std::string &table);
+
+std::vector<std::string> parents_of(duckdb::Connection &con,
+                                    const std::string &db,
+                                    const std::string &table);
 
 /** Tables that reference this one, also through other tables */
 std::vector<std::string> dependent_tables(duckdb::Connection &con,

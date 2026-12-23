@@ -1090,6 +1090,15 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
   DuckDB's registry of states is locked. DuckDB compiles `src/storage` as one
   unit, so only calls from outside it can be wrapped: after a DuckDB bump check
   the mangled names in `runtime/CMakeLists.txt` and who calls `LocalAppend()`.
+- **Parallel DDL.** DuckDB changes the entry of the parent when a child is
+  created, altered or dropped, and two such changes at once are a conflict. So
+  each takes a metadata lock on the parents before its DuckDB transaction
+  begins (`lock_parents()`, `lock_own_parents()`). Do not look up an index in
+  `duckdb_indexes()`: it lists the whole catalog and fails while another session
+  renames any table with an index. Use `myduck::key_index()`.
+- **Limitation.** `foreign_key_checks=0` has no effect: DuckDB always checks. Load
+  parents before their children. `INSERT IGNORE` of a child without a parent
+  fails with error 1452 and does not skip the row.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is
