@@ -84,12 +84,11 @@ protected:
     field->move_field_offset(-offset);
   }
 
+  virtual void fill_index_fields_for_where(std::vector<Field *> &fields);
+
   TABLE *m_table;
   longlong m_row_id;
   KeyRule m_key_rule;
-
-private:
-  void fill_index_fields_for_where(std::vector<Field *> &fields);
 };
 
 class InsertConvertor : public DMLConvertor
@@ -165,6 +164,35 @@ protected:
 
 private:
   const uchar *m_old_row;
+};
+
+/** Row ids of the rows that have the values of record[0] in some columns */
+class FindRowConvertor : public DMLConvertor
+{
+public:
+  FindRowConvertor(TABLE *table);
+
+  bool compares_a_column() const { return !m_fields.empty(); }
+  bool compares_all_columns() const
+  {
+    return m_fields.size() == m_table->s->fields;
+  }
+
+protected:
+  void generate_prefix(String &query) override;
+
+  void append_where_value(String &query, Field *field) override
+  {
+    append_row_value(query, field, m_table->record[0]);
+  }
+
+  void fill_index_fields_for_where(std::vector<Field *> &fields) override
+  {
+    fields= m_fields;
+  }
+
+private:
+  std::vector<Field *> m_fields;
 };
 
 class DeleteConvertor : public DMLConvertor

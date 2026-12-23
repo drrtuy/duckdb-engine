@@ -302,6 +302,9 @@ private:
   bool m_looked_for_key= false;
   longlong ambiguous_row_id();
   void find_matching_rows(NativeScan &scan);
+  void find_row_of_event(NativeScan &scan);
+  void read_by_row_ids(NativeScan &scan, uint64_t count,
+                       const std::string &query);
   bool fetch_chunk();
   bool fetch_matching_rows(NativeScan &scan);
   struct DuplicateRow;

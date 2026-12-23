@@ -1,1 +1,25 @@
+#
+# A row event that updates several rows of a table that is not batched
+#
 RESET MASTER;
+CREATE DATABASE db_row_event;
+USE db_row_event;
+CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT) ENGINE=InnoDB;
+INSERT INTO p VALUES (1,1,1),(2,2,2),(3,3,3);
+FLUSH BINARY LOGS;
+UPDATE p SET a = a + 10 WHERE id < 3;
+UPDATE p SET b = id * 100, a = IF(id = 3, a, a + 1);
+FLUSH BINARY LOGS;
+SET sql_log_bin= 0;
+DROP TABLE p;
+CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT) ENGINE=DuckDB;
+INSERT INTO p VALUES (1,1,1),(2,2,2),(3,3,3);
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+SELECT * FROM p ORDER BY id;
+id	a	b
+1	12	100
+2	13	200
+3	3	300
+DROP DATABASE db_row_event;

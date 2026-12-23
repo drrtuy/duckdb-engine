@@ -1863,6 +1863,32 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
   return 0;
 }
 
+/** The rows buffered so far, of all tables, go to DuckDB before the next one */
+static int leave_batch(THD *thd)
+{
+  auto *ctx= get_duckdb_context(thd);
+  std::string error;
+  if (ctx->flush_appenders(error))
+  {
+    report_duckdb_error(thd, error, HA_DUCKDB_APPEND_ERROR);
+    return HA_DUCKDB_APPEND_ERROR;
+  }
+  ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
+  return 0;
+}
+
+/**
+  Whether a row event inserts into a table without a primary key, between
+  changes that are batched by key
+*/
+static bool inserts_between_changes(THD *thd, const TABLE *table)
+{
+  return table->s->primary_key == MAX_KEY &&
+         myduck::thd_is_row_injection(thd) && !myduck::CdcStage::Active() &&
+         get_duckdb_context(thd)->get_batch_state() ==
+             myduck::BatchState::IN_MIX_BATCH;
+}
+
 /* Build duckdb type map of blob type */
 static void build_duckdb_blob_map(Field **field_list, MY_BITMAP *map)
 {
@@ -2451,7 +2477,8 @@ int ha_duckdb::write_row(const uchar *buf)
     ret= check_key_filter(thd, &may_be_taken);
   if (!ret)
     ret= get_batch_state(thd, true, table, &batch_state,
-                         may_be_taken || m_looks_for_padded_key);
+                         may_be_taken || m_looks_for_padded_key ||
+                             inserts_between_changes(thd, table));
   if (!ret && m_looks_for_padded_key && !m_reports_duplicates)
     ret= find_duplicate(thd, true);
   if (!ret && may_be_taken)
@@ -2491,9 +2518,10 @@ int ha_duckdb::write_row(const uchar *buf)
     {
       /* Appender failed (e.g. table not yet created during ALTER TABLE).
          Fall back to non-batch SQL insert. */
-      ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       InsertConvertor convertor(table, false);
-      ret= execute_dml(thd, &convertor);
+      ret= leave_batch(thd);
+      if (!ret)
+        ret= execute_dml(thd, &convertor);
       if (ret == 0)
         srv_duckdb_status.duckdb_rows_insert++;
     }
@@ -2954,6 +2982,22 @@ static int gives_taken_key(THD *thd, const uchar *old_row,
   return chunk && chunk->size() ? HA_ERR_FOUND_DUPP_KEY : 0;
 }
 
+/** Whether the server has read the row for an event, see Rows_log_event */
+static bool finds_row_of_event(THD *thd, const TABLE *table)
+{
+  return table->s->primary_key == MAX_KEY &&
+         myduck::thd_is_row_injection(thd) && !myduck::CdcStage::Active();
+}
+
+static int refuse_without_row_id()
+{
+  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+           "this change needs a primary key in DuckDB, because the table has a "
+           "column named rowid",
+           "DuckDB");
+  return HA_DUCKDB_DML_ERROR;
+}
+
 int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
 {
   DBUG_ENTER("ha_duckdb::update_row");
@@ -2994,19 +3038,14 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   myduck::BatchState batch_state;
   m_looks_for_padded_key= may_have_padded_key(thd);
   ret= get_batch_state(thd, false, table, &batch_state,
-                       m_reports_duplicates || m_looks_for_padded_key);
+                       m_reports_duplicates || m_looks_for_padded_key ||
+                           finds_row_of_event(thd, table));
   if (ret)
     DBUG_RETURN(ret);
   const longlong row_id= ambiguous_row_id();
+  /* A changed row could look like one that is still to come */
   if (row_id == DMLConvertor::ALL_COLUMNS)
-  {
-    /* A changed row could look like one that is still to come */
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
-             "this UPDATE needs a primary key in DuckDB, because the table has "
-             "a column named rowid",
-             "DuckDB");
-    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
-  }
+    DBUG_RETURN(refuse_without_row_id());
 
   compute_virtual_columns(table);
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
@@ -3017,16 +3056,16 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
       m_duplicate_key= table->s->primary_key;
     if (ret)
       DBUG_RETURN(ret);
+    MY_BITMAP *write_set= table->write_set;
     if (update_modified_column_only &&
         calc_row_difference(old_row, new_row, table))
-    {
-      bitmap_copy(table->write_set, &table->tmp_set);
-    }
-    bitmap_clear_all(&table->tmp_set);
+      table->write_set= &table->tmp_set;
 
     UpdateConvertor update_convertor(table, old_row, row_id);
     update_convertor.set_key_rule({rule.weights});
     ret= execute_dml(thd, &update_convertor);
+    table->write_set= write_set;
+    bitmap_clear_all(&table->tmp_set);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_update++;
   }
@@ -3038,10 +3077,11 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
       srv_duckdb_status.duckdb_rows_update_in_batch++;
     else if (!myduck::CdcStage::Active() && !thd->is_error())
     {
-      ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       UpdateConvertor update_convertor(table, old_row, row_id);
       update_convertor.set_key_rule({key_has_weights(thd)});
-      ret= execute_dml(thd, &update_convertor);
+      ret= leave_batch(thd);
+      if (!ret)
+        ret= execute_dml(thd, &update_convertor);
       if (ret == 0)
         srv_duckdb_status.duckdb_rows_update++;
     }
@@ -3165,7 +3205,9 @@ static bool has_key_in_duckdb(THD *thd, const TABLE *table)
 longlong ha_duckdb::ambiguous_row_id()
 {
   THD *thd= ha_thd();
-  if (m_row_id < 0 || myduck::thd_is_row_injection(thd))
+  /* A row event of a table with a primary key does not read the row */
+  if (m_row_id < 0 || (myduck::thd_is_row_injection(thd) &&
+                       table->s->primary_key != MAX_KEY))
     return -1;
   /* A key can come (FOREIGN KEY child), which keeps row ids right */
   if (!share->has_enforced_key.load() && !m_looked_for_key)
@@ -3194,10 +3236,15 @@ int ha_duckdb::delete_row(const uchar *buf)
     DBUG_RETURN(ret);
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, false, table, &batch_state, m_reports_duplicates);
+  const bool by_event= finds_row_of_event(thd, table);
+  ret= get_batch_state(thd, false, table, &batch_state,
+                       m_reports_duplicates || by_event);
   if (ret)
     DBUG_RETURN(ret);
   const longlong row_id= buf == table->record[0] ? ambiguous_row_id() : -1;
+  /* An event deletes one of several equal rows */
+  if (by_event && row_id == DMLConvertor::ALL_COLUMNS)
+    DBUG_RETURN(refuse_without_row_id());
 
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
@@ -3216,10 +3263,11 @@ int ha_duckdb::delete_row(const uchar *buf)
       srv_duckdb_status.duckdb_rows_delete_in_batch++;
     else if (!myduck::CdcStage::Active() && !thd->is_error())
     {
-      ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       DeleteConvertor convertor(table, buf, row_id);
       convertor.set_key_rule({key_has_weights(thd)});
-      ret= execute_dml(thd, &convertor);
+      ret= leave_batch(thd);
+      if (!ret)
+        ret= execute_dml(thd, &convertor);
       if (ret == 0)
         srv_duckdb_status.duckdb_rows_delete++;
     }
@@ -3282,9 +3330,13 @@ int ha_duckdb::index_end()
   DBUG_RETURN(0);
 }
 
-int ha_duckdb::index_next(uchar *)
+int ha_duckdb::index_next(uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::index_next");
+  /* An event looks for its row among those with the same key */
+  if (scan_state && buf == table->record[0] &&
+      myduck::thd_is_row_injection(ha_thd()))
+    DBUG_RETURN(next_row_with_key(buf));
   DBUG_RETURN(HA_ERR_WRONG_COMMAND);
 }
 
@@ -3486,15 +3538,22 @@ void ha_duckdb::find_matching_rows(NativeScan &scan)
   if (where.empty())
     return;
 
-  static const uint64_t FEW_ROWS= 100000, MANY_ROWS= 20000000;
-  static const size_t SLICE_BYTES= 16 << 20, SLICE_ROWS= 10000,
-                      SLICE_ROWS_WITH_BLOBS= 100;
+  static const uint64_t MANY_ROWS= 20000000;
   const std::string from= " FROM " + qualified_name(table) + " WHERE " + where;
   const auto counted= query_rows(thd, "SELECT count(*)" + from)->Fetch();
   const uint64_t count= counted->GetValue(0, 0).GetValue<uint64_t>();
-  if (count > MANY_ROWS)
-    return;
-  auto ids= query_rows(thd, "SELECT rowid" + from);
+  if (count <= MANY_ROWS)
+    read_by_row_ids(scan, count, "SELECT rowid" + from);
+}
+
+/** Let the scan read only the rows that the query finds */
+void ha_duckdb::read_by_row_ids(NativeScan &scan, uint64_t count,
+                                const std::string &query)
+{
+  static const uint64_t FEW_ROWS= 100000;
+  static const size_t SLICE_BYTES= 16 << 20, SLICE_ROWS= 10000,
+                      SLICE_ROWS_WITH_BLOBS= 100;
+  auto ids= query_rows(ha_thd(), query);
   scan.row_ids.reserve(count);
   while (auto part= ids->Fetch())
   {
@@ -3503,7 +3562,8 @@ void ha_duckdb::find_matching_rows(NativeScan &scan)
     for (size_t i= 0; i < part->size(); i++)
       scan.row_ids.push_back(part->GetValue(0, i).GetValue<int64_t>());
   }
-  if (count <= FEW_ROWS && count * 20 <= scan.storage->GetTotalRows())
+  if (scan.row_ids.size() <= FEW_ROWS &&
+      scan.row_ids.size() * 20 <= scan.storage->GetTotalRows())
     scan.rows_at_a_time=
         table->s->blob_fields
             ? SLICE_ROWS_WITH_BLOBS
@@ -3588,6 +3648,25 @@ static bool may_lose_changes(THD *thd, Item *condition, List<Item> &values)
   return found;
 }
 
+/**
+  Let DuckDB look for the row that an event changes in a table without a primary
+  key. The server compares all its columns then.
+*/
+void ha_duckdb::find_row_of_event(NativeScan &scan)
+{
+  FindRowConvertor convertor(table);
+  if (!convertor.compares_a_column() || hides_row_id(table))
+    return;
+  std::string query= convertor.translate();
+  if (convertor.compares_all_columns())
+    query+= " LIMIT 1";
+  read_by_row_ids(scan, 1, query);
+  if (!scan.row_ids.empty())
+    return;
+  scan.filtered= false;
+  scan.rows_at_a_time= 0;
+}
+
 int ha_duckdb::start_scan(key_part_map lookup_parts)
 {
   DBUG_ENTER("ha_duckdb::start_scan");
@@ -3661,7 +3740,9 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
       current_chunk= std::move(chunk);
       scan_state= std::move(scan);
     });
-    if (!lookup_parts)
+    if (!lookup_parts && finds_row_of_event(thd, table))
+      find_row_of_event(*scan_state);
+    else if (!lookup_parts)
       find_matching_rows(*scan_state);
   }
   catch (std::exception &e)
@@ -3728,6 +3809,9 @@ void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
                           const std::vector<Field *> &fields, uchar *buf)
 {
   const KeepsStoredValues keeps(ha_thd());
+  /* The server compares the unused NULL bits too when it looks for a row */
+  if (table->s->null_bytes && table->null_flags)
+    memcpy(table->null_flags, table->s->default_values, table->s->null_bytes);
   /* store the fields of a tuple */
   for (size_t col_idx= 0; col_idx < fields.size(); ++col_idx)
   {

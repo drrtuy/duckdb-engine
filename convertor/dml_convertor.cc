@@ -521,6 +521,36 @@ void FindKeyConvertor::generate_prefix(String &query)
   append_table_name(m_table, query);
 }
 
+FindRowConvertor::FindRowConvertor(TABLE *table)
+    : DMLConvertor(table, ALL_COLUMNS)
+{
+  /* Types whose values are the same text in MariaDB and in DuckDB */
+  for (Field **field= table->field; *field; field++)
+    switch ((*field)->real_type()) {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+    case MYSQL_TYPE_LONGLONG:
+    case MYSQL_TYPE_NEWDATE:
+    case MYSQL_TYPE_DATETIME2:
+      m_fields.push_back(*field);
+      break;
+    case MYSQL_TYPE_VARCHAR:
+      if ((*field)->has_charset())
+        m_fields.push_back(*field);
+      break;
+    default:
+      break;
+    }
+}
+
+void FindRowConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT rowid FROM "));
+  append_table_name(m_table, query);
+}
+
 void ReadByKeyConvertor::generate_prefix(String &query)
 {
   query.append(STRING_WITH_LEN("SELECT "));

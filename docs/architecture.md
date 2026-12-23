@@ -689,6 +689,12 @@ Update_rows_log_event::do_exec_row()
         otherwise: UPDATE … WHERE <before-image PK>
 ```
 
+For a table without a primary key the server looks for the row itself: it scans
+the table and compares all columns. `ha_duckdb::find_row_of_event()` lets DuckDB
+find the candidates first, by the columns of simple types. The row is then
+changed by its DuckDB row id, so one event changes one of several equal rows.
+Such events are not batched.
+
 Requirements and limitations:
 
 - **The master must log full row images (`binlog_row_image=FULL`, the

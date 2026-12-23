@@ -222,7 +222,7 @@ DELETE FROM t WHERE v + 0 = 1;
 INSERT INTO t VALUES (NULL,7), (0,7);
 UPDATE t SET v = v + 1;
 UPDATE t SET rowid = rowid + 1 ORDER BY v;
-ERROR HY000: Got error 168 'this UPDATE needs a primary key in DuckDB, because the table has a column named rowid' from DuckDB
+ERROR HY000: Got error 168 'this change needs a primary key in DuckDB, because the table has a column named rowid' from DuckDB
 SELECT * FROM t ORDER BY rowid;
 rowid	v
 NULL	8
