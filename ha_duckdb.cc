@@ -529,6 +529,21 @@ static int duckdb_close_connection(handlerton *hton, THD *thd)
   return 0;
 }
 
+void myduck::apply_global_setting(const std::function<std::string()> &setting)
+{
+  static std::mutex one_at_a_time;
+  mysql_mutex_unlock(&LOCK_global_system_variables);
+  try
+  {
+    std::lock_guard<std::mutex> guard(one_at_a_time);
+    myduck::duckdb_query(setting());
+  }
+  catch (...)
+  {
+  }
+  mysql_mutex_lock(&LOCK_global_system_variables);
+}
+
 void myduck::kill_background_reader(THD *reader)
 {
   reader->awake(KILL_QUERY);
