@@ -29,7 +29,6 @@ CREATE TABLE peg_i (id INT PRIMARY KEY, v VARCHAR(30)) ENGINE=InnoDB DEFAULT CHA
 INSERT INTO peg_i VALUES (1, 'x'), (2, 'y');
 SELECT CONVERT /* source */ (d.id, CHAR) AS id, i.v
 FROM peg_t d JOIN peg_i i ON d.id=i.id ORDER BY d.id LIMIT 0,2;
---error ER_GET_ERRMSG
 SELECT GROUP_CONCAT(i.v SEPARATOR ':') FROM peg_t d JOIN peg_i i ON d.id=i.id;
 SELECT COUNT(*) AS restored_after_error FROM peg_t d JOIN peg_i i ON d.id=i.id;
 SELECT CONVERT /* source */ (id, CHAR) AS id FROM peg_t
@@ -39,9 +38,7 @@ CREATE TABLE peg_dest (v VARCHAR(30)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO peg_dest SELECT CONVERT /* source */ (id, CHAR) FROM peg_t ORDER BY id LIMIT 1,2;
 SELECT * FROM peg_dest ORDER BY v;
 
---error ER_GET_ERRMSG
 SELECT CONVERT(v, UNSIGNED) FROM peg_t;
---error ER_GET_ERRMSG
 SELECT GROUP_CONCAT(v SEPARATOR ':') FROM peg_t;
 ALTER TABLE peg_t ADD COLUMN `after"error` INT DEFAULT 7;
 UPDATE peg_t SET `after"error` = 8 WHERE id = 1;

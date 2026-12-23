@@ -1,0 +1,110 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Answers that DuckDB alone gives differently or not at all
+--echo #
+
+set names utf8mb4;
+let $n= 2;
+while ($n)
+{
+  let $engine= innodb;
+  if ($n == 1)
+  {
+    let $engine= duckdb;
+  }
+  --echo # $engine
+  --disable_warnings
+  eval create table t (id int primary key, email varchar(60), j varchar(200),
+                       st enum('pending','paid','shipped'), day date, qty int,
+                       d decimal(5,2), dt datetime, v varchar(20))
+    engine=$engine charset=utf8mb4 collate=utf8mb4_general_ci;
+  insert into t values
+    (1,'ann@example.org','{"a":"x","b":1,"c":[1],"d":true,"e":null,"f":"q\\"z","g":"\\u00e9\\ud83d\\ude00"}','shipped','2026-12-22',5,1.5,'2026-12-22 10:00:00','b'),
+    (2,'Bob@example.com','{}','pending','2026-12-23',2,0,'2026-12-23 00:00:00','a'),
+    (3,'a@b@c',null,'paid','2026-12-24',0,1,null,'Привет Мир'),
+    (4,null,'[1]',null,null,null,null,null,null);
+
+  --echo # Strings
+  select id, substring_index(email,'@',-1), substring_index(email,'@',1),
+         substring_index(email,'@',-2), substring_index(email,'@',0),
+         substring_index(email,'EX',1), substring_index(email,'',1)
+    from t order by id;
+  select id, locate('B',email), instr(email,'E'), locate('E',email,5),
+         locate('',email,3), locate('мир',v), position('b' in email),
+         locate('ann@example.org!',email), locate('x',email,99)
+    from t order by id;
+  select id, json_value(j,'\$.a'), json_value(j,'\$.b'), json_value(j,'\$.c'),
+         json_value(j,'\$.d'), json_value(j,'\$.e'), json_value(j,'\$.f'),
+         json_value(j,'\$.g') from t order by id;
+  select id, concat(qty>1), concat(qty=2,'x'), ifnull(qty>1,'q') from t order by id;
+
+  --echo # ENUM sorts by its number
+  select id, st from t order by st;
+  select id, st from t order by 2 desc limit 2;
+  select id, row_number() over (order by st) r from t order by id;
+  select group_concat(st order by st) from t;
+  select st, count(*) from t group by st order by st;
+  select max(st), min(st) from t;
+
+  --echo # DATE with a time
+  select id from t where day<='2026-12-23 09:00:00' and day>='2026-12-22 09:00:00';
+  select id from t where day<'2026-12-23 09:00:00' order by id;
+  select id from t where '2026-12-23 09:00:00'>day order by id;
+  select id from t where day='2026-12-23 09:00:00';
+  select id from t where day<>'2026-12-23 09:00:00' order by id;
+  select id from t where day='2026-12-23 00:00:00';
+  select id from t where day between '2026-12-22 09:00:00' and '2026-12-23 09:00:00';
+  select id from t where day in ('2026-12-23 09:00:00','2026-12-24');
+  select id from t where not day<'2026-12-23 09:00:00';
+
+  --echo # Strings that are not numbers
+  select id from t where qty<>'' order by id;
+  select id from t where qty='' order by id;
+  select id from t where qty>'1.5' order by id;
+  select id from t where d='1.504' order by id;
+  select id from t where qty=' 5 ' order by id;
+
+  --echo # Functions that DuckDB does not have
+  select id, field(v,'a','b'), find_in_set(v,'x,a,b') from t order by id;
+  select id, date_sub(dt,interval 1 day), dt+interval 2 hour,
+         date_add(day,interval qty day) from t order by id;
+  select id, from_unixtime(1000000000+id) from t order by field(id,3,1,2), id;
+  select t.id, x.v from t join (select id, lpad(v,3,'.') v from t) x using (id)
+    where x.v is not null order by id;
+
+  --echo # now() is the start of the statement
+  begin;
+  select count(*) from t;
+  set timestamp=1700000000;
+  select now(), curdate(), unix_timestamp() from t where id=1;
+  set timestamp=1700000001.5;
+  select now(), current_timestamp from t where id=1;
+  select id from t where dt>now()+interval 1 day order by id;
+  set timestamp=default;
+  commit;
+
+  --echo # FOUND_ROWS()
+  select sql_calc_found_rows id from t where id>1 order by id limit 1;
+  select found_rows();
+  select id from t where id<4 order by id;
+  select found_rows();
+  select id from t order by id limit 2;
+  select found_rows();
+
+  --echo # Procedure variables
+  create procedure p(k int, s varchar(5) character set utf8mb4 collate utf8mb4_general_ci)
+    select id from t where id=k or v=s order by id;
+  call p(1,'a');
+  drop procedure p;
+  drop table t;
+  --enable_warnings
+  dec $n;
+}
+create table t (id int primary key, v varchar(9)) engine=duckdb;
+insert into t values (1,'a');
+select field(v,'a') from t;
+drop table t;
+--source ../include/restore_test_db.inc

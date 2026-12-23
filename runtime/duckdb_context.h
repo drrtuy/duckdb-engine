@@ -394,6 +394,8 @@ public:
   /** Called by the killing thread with thd->LOCK_thd_data held. */
   void interrupt();
 
+  /* The same connection, looking for tables in this database */
+  duckdb::Connection &bind_connection(const std::string &schema);
   void add_background_reader(THD *thd, THD *reader);
   void remove_background_reader(THD *reader);
 

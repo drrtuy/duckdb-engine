@@ -254,6 +254,59 @@ static bool query_computes_with_inet_fields(THD *thd)
   return false;
 }
 
+static bool is_enum_column(Item *item)
+{
+  item= item->real_item();
+  if (item->type() != Item::FIELD_ITEM)
+    return false;
+  const Field *field= static_cast<Item_field *>(item)->field;
+  return field && (field->real_type() == MYSQL_TYPE_ENUM ||
+                   field->real_type() == MYSQL_TYPE_SET);
+}
+
+/* GROUP_CONCAT() with ORDER BY, whose keys follow the other arguments */
+static bool concatenates_by_enum(Item *item)
+{
+  item= item->real_item();
+  if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (concatenates_by_enum(function->arguments()[i]))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::SUM_FUNC_ITEM)
+    return false;
+  auto *sum= static_cast<Item_sum *>(item);
+  if (sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC)
+    for (uint i= 1; i < sum->get_arg_count(); i++)
+      if (is_enum_column(sum->get_arg(i)))
+        return true;
+  return false;
+}
+
+/* DuckDB has the text of an ENUM or SET, MariaDB sorts by its number */
+static bool query_sorts_by_enum(THD *thd)
+{
+  for (SELECT_LEX *sl : resolved_selects(thd))
+  {
+    for (ORDER *order= sl->order_list.first; order; order= order->next)
+      if (is_enum_column(*order->item))
+        return true;
+    List_iterator_fast<Window_spec> windows(sl->window_specs);
+    while (Window_spec *window= windows++)
+      for (ORDER *order= window->order_list->first; order; order= order->next)
+        if (is_enum_column(*order->item))
+          return true;
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      if (concatenates_by_enum(item))
+        return true;
+  }
+  return false;
+}
+
 static bool query_has_explicit_system_time(THD *thd)
 {
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
@@ -264,6 +317,14 @@ static bool query_has_explicit_system_time(THD *thd)
   return false;
 }
 
+/* SQL_CALC_FOUND_ROWS: DuckDB stops at the limit, and has to count then */
+  if (!(thd->lex->first_select_lex()->options & OPTION_FOUND_ROWS))
+    return false;
+  if (has_session_row_limit(thd))
+    return true;
+  const SELECT_LEX *last= thd->lex->unit.global_parameters();
+  return thd->lex->first_select_lex()->limit_params.explicit_limit ||
+         (last && last->limit_params.explicit_limit);
 static bool query_has_views(THD *thd)
 {
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
@@ -1128,12 +1189,68 @@ static const char *external_name_conflict(THD *thd)
   return nullptr;
 }
 
+/* Registers them with the thread-local replacement scan registry. */
+static void register_external_tables(THD *thd)
+{
+  myduck::set_external_default_db(
+      thd->db.str ? std::string(thd->db.str, thd->db.length) : std::string());
+  for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
+    if (is_source_table(tbl) && tbl->table->file->ht != duckdb_hton)
+    {
+      const std::string where= external_scan_condition(tbl);
+      if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+        sql_print_information("CROSS-ENGINE: WHERE for '%s': %s",
+                              tbl->table_name.str, where.c_str());
+      myduck::register_external_table(tbl->table, where,
+                                      is_read_by_session(thd, tbl));
+    }
+}
+
+/* Two texts each, and not one GREATEST() in another: each copies its arguments */
+static bool has_text_extremes(THD *thd)
+{
+  auto is_extreme= [](Item *item) {
+    item= item->real_item();
+    if (item->type() != Item::FUNC_ITEM)
+      return false;
+    const char *name= static_cast<Item_func *>(item)->func_name();
+    return !strcmp(name, "greatest") || !strcmp(name, "least");
+  };
+  bool found= false, others= false;
+  auto visitor= [&](Item *item) {
+    if (!is_extreme(item))
+      return;
+    auto *function= static_cast<Item_func *>(item->real_item());
+    found= true;
+    others|= function->argument_count() != 2;
+    for (uint i= 0; i < function->argument_count(); i++)
+    {
+      Item *argument= function->arguments()[i]->real_item();
+      others|= argument->result_type() != STRING_RESULT ||
+               argument->cmp_type() != STRING_RESULT || is_extreme(argument) ||
+               (argument->type() == Item::FIELD_ITEM &&
+                static_cast<Item_field *>(argument)->field->real_type() !=
+                    MYSQL_TYPE_VARCHAR);
+    }
+  };
+  visit_all_items(thd, visitor);
+  return found && !others;
+}
+
 static bool reads_rows(THD *thd)
 {
   return (!thd->lex->describe || thd->lex->analyze_stmt) &&
          !(thd->stmt_arena && thd->stmt_arena->is_stmt_prepare());
 }
 
+static bool
+duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
+                duckdb::unique_ptr<duckdb::SQLStatement> &statement,
+                std::string &error)
+{
+  if (has_external_tables)
+    register_external_tables(thd);
+  const bool result= myduck::duckdb_can_bind(thd, query, statement, error);
   bool result= myduck::duckdb_can_bind(
   if (result && has_external_tables && reads_rows(thd) &&
       myduck::external_tables_have_incomplete_dates(thd))
@@ -1141,6 +1258,11 @@ static bool reads_rows(THD *thd)
     error= "a date without a day or month, such as 0000-00-00";
     result= false;
   }
+  if (has_external_tables)
+    myduck::clear_external_tables();
+  return result;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -1172,6 +1294,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (query_computes_with_inet_fields(thd))
       return reject_select_pushdown(
           thd, "INET4 and INET6 columns are text in DuckDB");
+    if (query_sorts_by_enum(thd))
+      return reject_select_pushdown(thd, "the query sorts by an ENUM or SET");
 
     std::string query;
     if (!extract_source_query(thd, query))
@@ -1202,6 +1326,10 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    std::string error;
+    if (!duckdb_can_bind(thd, query, !external_tables.empty(), statement,
+                         error))
+      return reject_select_pushdown(thd, error.c_str());
 
     auto *handler=
         new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
@@ -1246,6 +1374,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     if (query_computes_with_inet_fields(thd))
       return reject_select_pushdown(
           thd, "INET4 and INET6 columns are text in DuckDB");
+    if (query_sorts_by_enum(thd))
+      return reject_select_pushdown(thd, "the query sorts by an ENUM or SET");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
       return reject_select_pushdown(thd, "query unit is being prepared");
@@ -1280,6 +1410,10 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    std::string error;
+    if (!duckdb_can_bind(thd, query, !external_tables.empty(), statement,
+                         error))
+      return reject_select_pushdown(thd, error.c_str());
 
     auto *handler=
         new ha_duckdb_select_handler(thd, sel_unit, std::move(query));
@@ -1372,23 +1506,8 @@ int ha_duckdb_select_handler::init_scan()
 {
   DBUG_ENTER("ha_duckdb_select_handler::init_scan");
 
-  /* Register external tables with the thread-local replacement scan registry
-   */
   if (has_cross_engine)
-  {
-    myduck::set_external_default_db(
-        thd->db.str ? std::string(thd->db.str, thd->db.length) : std::string());
-    for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
-      if (is_source_table(tbl) && tbl->table->file->ht != duckdb_hton)
-      {
-        const std::string where= external_scan_condition(tbl);
-        if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
-          sql_print_information("CROSS-ENGINE: WHERE for '%s': %s",
-                                tbl->table_name.str, where.c_str());
-        myduck::register_external_table(tbl->table, where,
-                                        is_read_by_session(thd, tbl));
-      }
-  }
+    register_external_tables(thd);
 
   const std::string sql(query_string.ptr(), query_string.length());
 
@@ -1511,6 +1630,7 @@ int ha_duckdb_select_handler::end_scan()
 
   if (has_cross_engine)
     myduck::clear_external_tables();
+  thd->limit_found_rows= returned_rows;
 
   current_chunk.reset();
   query_stream.reset();

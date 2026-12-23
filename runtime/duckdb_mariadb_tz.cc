@@ -851,8 +851,125 @@ private:
     return nullptr;
   }
 
+  /*
+    A string that is compared with a DATE and has a time of day. DuckDB casts
+    it to DATE, MariaDB compares both as DATETIME.
+  */
+  bool is_date_with_time(const duckdb::Expression &expr,
+                         duckdb::timestamp_t &value)
+  {
+    if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION ||
+        !duckdb::BoundCastExpression::IsCast(expr))
+      return false;
+    auto &cast= expr.Cast<duckdb::BoundFunctionExpression>();
+    if (duckdb::BoundCastExpression::TargetType(cast).id() !=
+            duckdb::LogicalTypeId::DATE ||
+        duckdb::BoundCastExpression::SourceType(cast).id() !=
+            duckdb::LogicalTypeId::VARCHAR ||
+        !cast_child(cast).IsFoldable())
+      return false;
+    duckdb::Value text;
+    if (!duckdb::ExpressionExecutor::TryEvaluateScalar(
+            context_, cast_child(cast), text) ||
+        text.IsNull())
+      return false;
+    const std::string str= text.ToString();
+    return duckdb::Timestamp::TryConvertTimestamp(str.c_str(), str.size(),
+                                                  value, false) ==
+               duckdb::TimestampCastResult::SUCCESS &&
+           value.IsFinite() && duckdb::Timestamp::GetTime(value).value != 0;
+  }
+
+  ExprPtr date_as_datetime(ExprPtr expression)
+  {
+    duckdb::timestamp_t value;
+    if (is_date_with_time(*expression, value))
+      return duckdb::make_uniq<duckdb::BoundConstantExpression>(
+          duckdb::Value::TIMESTAMP(value));
+    return duckdb::BoundCastExpression::AddCastToType(
+        context_, std::move(expression), LogicalType::TIMESTAMP);
+  }
+
+  /* x <op> a day at some time; the days before and after it stay a range */
+  ExprPtr compare_date(duckdb::ExpressionType op, ExprPtr x, ExprPtr day)
+  {
+    using duckdb::ExpressionType;
+    switch (op)
+    {
+    case ExpressionType::COMPARE_LESSTHAN:
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+      op= ExpressionType::COMPARE_LESSTHANOREQUALTO;
+      break;
+    case ExpressionType::COMPARE_GREATERTHAN:
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+      op= ExpressionType::COMPARE_GREATERTHAN;
+      break;
+    default:
+      x= date_as_datetime(std::move(x));
+      day= date_as_datetime(std::move(day));
+    }
+    return duckdb::BoundComparisonExpression::Create(op, std::move(x),
+                                                     std::move(day));
+  }
+
+  void rewrite_date_comparison(ExprPtr &expression)
+  {
+    auto &expr= *expression;
+    const auto type= expr.GetExpressionType();
+    duckdb::timestamp_t value;
+    if (expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_OPERATOR &&
+        (type == duckdb::ExpressionType::COMPARE_IN ||
+         type == duckdb::ExpressionType::COMPARE_NOT_IN))
+    {
+      auto &children=
+          expr.Cast<duckdb::BoundOperatorExpression>().GetChildrenMutable();
+      bool found= false;
+      for (auto &child : children)
+        found|= is_date_with_time(*child, value);
+      if (found)
+        for (auto &child : children)
+          child= date_as_datetime(std::move(child));
+      return;
+    }
+    if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION)
+      return;
+    auto &func= expr.Cast<duckdb::BoundFunctionExpression>();
+    if (duckdb::BoundComparisonExpression::IsComparison(expr))
+    {
+      auto &left= duckdb::BoundComparisonExpression::LeftMutable(func);
+      auto &right= duckdb::BoundComparisonExpression::RightMutable(func);
+      if (is_date_with_time(*right, value))
+        expression= compare_date(type, std::move(left), std::move(right));
+      else if (is_date_with_time(*left, value))
+        expression= compare_date(duckdb::FlipComparisonExpression(type),
+                                 std::move(right), std::move(left));
+      return;
+    }
+    if (type != duckdb::ExpressionType::COMPARE_BETWEEN)
+      return;
+    auto &input= duckdb::BoundBetweenExpression::InputMutable(func);
+    auto &lower= duckdb::BoundBetweenExpression::LowerBoundMutable(func);
+    auto &upper= duckdb::BoundBetweenExpression::UpperBoundMutable(func);
+    if (input->IsVolatile() || (!is_date_with_time(*lower, value) &&
+                                !is_date_with_time(*upper, value)))
+      return;
+    auto from= duckdb::BoundComparisonExpression::Create(
+        duckdb::BoundBetweenExpression::LowerComparisonType(
+            duckdb::BoundBetweenExpression::LowerInclusive(func)),
+        input->Copy(), std::move(lower));
+    auto to= duckdb::BoundComparisonExpression::Create(
+        duckdb::BoundBetweenExpression::UpperComparisonType(
+            duckdb::BoundBetweenExpression::UpperInclusive(func)),
+        std::move(input), std::move(upper));
+    rewrite_date_comparison(from);
+    rewrite_date_comparison(to);
+    expression= conj(duckdb::ExpressionType::CONJUNCTION_AND, std::move(from),
+                     std::move(to));
+  }
+
   void rewrite_comparison(ExprPtr &expression)
   {
+    rewrite_date_comparison(expression);
     auto &expr= *expression;
     auto type= expr.GetExpressionType();
 

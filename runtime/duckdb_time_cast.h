@@ -14,7 +14,7 @@ namespace myduck
 constexpr int64_t max_mariadb_time_us=
     ((838LL * 60 + 59) * 60 + 59) * 1000000 + 999999;
 
-void register_mariadb_time_casts(duckdb::DatabaseInstance &db);
+void register_mariadb_casts(duckdb::DatabaseInstance &db);
 
 } // namespace myduck
 

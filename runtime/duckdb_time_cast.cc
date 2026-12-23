@@ -132,7 +132,16 @@ struct TextToTime
   }
 };
 
-void register_mariadb_time_casts(duckdb::DatabaseInstance &db)
+static bool boolean_to_text(duckdb::Vector &source, duckdb::Vector &result,
+                            duckdb::idx_t count, duckdb::CastParameters &)
+{
+  duckdb::UnaryExecutor::Execute<bool, duckdb::string_t>(
+      source, result, count,
+      [](bool value) { return duckdb::string_t(value ? "1" : "0", 1); });
+  return true;
+}
+
+void register_mariadb_casts(duckdb::DatabaseInstance &db)
 {
   using duckdb::LogicalType;
   auto &casts= duckdb::CastFunctionSet::Get(db);
@@ -141,6 +150,9 @@ void register_mariadb_time_casts(duckdb::DatabaseInstance &db)
       duckdb::BoundCastInfo(
           &duckdb::VectorCastHelpers::TryCastErrorLoop<
               duckdb::string_t, duckdb::dtime_t, TextToTime>));
+  /* true is 1 in MariaDB */
+  casts.RegisterCastFunction(LogicalType::BOOLEAN, LogicalType::VARCHAR,
+                             duckdb::BoundCastInfo(&boolean_to_text));
 }
 
 } // namespace myduck

@@ -183,15 +183,16 @@ void DuckdbThdContext::remove_background_reader(THD *reader)
 
 static std::string quote_sql_string(const std::string &str);
 
-void DuckdbThdContext::config_duckdb_env(const std::string &schema)
+static void use_schema(duckdb::Connection &connection,
+                       const std::string &schema)
 {
-  if (!m_con || schema.empty())
+  if (schema.empty())
     return;
 
   try
   {
     /* DuckDB leaves the schema by itself when the session drops it */
-    auto &context= *m_con->context;
+    auto &context= *connection.context;
     const auto &paths=
         duckdb::ClientData::Get(context).catalog_search_path->GetSetPaths();
     const std::string current=
@@ -211,11 +212,11 @@ void DuckdbThdContext::config_duckdb_env(const std::string &schema)
     if (!exists && current == "main")
       return;
     auto res= duckdb_query(
-        *m_con, "USE " + (exists ? quote_duckdb_identifier(schema) : "main"));
+        connection, "USE " + (exists ? quote_duckdb_identifier(schema) : "main"));
     if (res->HasError())
     {
       sql_print_warning("DuckDB: USE failed: %s", res->GetError().c_str());
-      duckdb_query(*m_con, "USE main");
+      duckdb_query(connection, "USE main");
     }
   }
   catch (const std::exception &e)
@@ -226,6 +227,20 @@ void DuckdbThdContext::config_duckdb_env(const std::string &schema)
   {
     sql_print_warning("DuckDB: config_duckdb_env failed: unknown exception");
   }
+}
+
+void DuckdbThdContext::config_duckdb_env(const std::string &schema)
+{
+  if (m_con)
+    use_schema(*m_con, schema);
+}
+
+duckdb::Connection &
+DuckdbThdContext::bind_connection(const std::string &schema)
+{
+  auto &connection= parse_connection();
+  use_schema(connection, schema);
+  return connection;
 }
 
 static std::string quote_sql_string(const std::string &str)
@@ -305,7 +320,7 @@ static bool set_duckdb_variable(duckdb::Connection &con, const char *name,
 
 void DuckdbThdContext::config_duckdb_timezone(THD *thd)
 {
-  /* Variables read by runtime/duckdb_mariadb_tz.cc */
+  /* Variables read by the functions in runtime/duckdb_mariadb_*.cc */
   if (!m_tz_rules_set &&
       set_duckdb_variable(get_connection(), MARIADB_TZ_RULES_VAR, "true"))
     m_tz_rules_set= true;

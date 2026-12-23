@@ -1,0 +1,404 @@
+#
+# Answers that DuckDB alone gives differently or not at all
+#
+set names utf8mb4;
+# innodb
+create table t (id int primary key, email varchar(60), j varchar(200),
+st enum('pending','paid','shipped'), day date, qty int,
+d decimal(5,2), dt datetime, v varchar(20))
+engine=innodb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into t values
+(1,'ann@example.org','{"a":"x","b":1,"c":[1],"d":true,"e":null,"f":"q\\"z","g":"\\u00e9\\ud83d\\ude00"}','shipped','2026-12-22',5,1.5,'2026-12-22 10:00:00','b'),
+(2,'Bob@example.com','{}','pending','2026-12-23',2,0,'2026-12-23 00:00:00','a'),
+(3,'a@b@c',null,'paid','2026-12-24',0,1,null,'Привет Мир'),
+(4,null,'[1]',null,null,null,null,null,null);
+# Strings
+select id, substring_index(email,'@',-1), substring_index(email,'@',1),
+substring_index(email,'@',-2), substring_index(email,'@',0),
+substring_index(email,'EX',1), substring_index(email,'',1)
+from t order by id;
+id	substring_index(email,'@',-1)	substring_index(email,'@',1)	substring_index(email,'@',-2)	substring_index(email,'@',0)	substring_index(email,'EX',1)	substring_index(email,'',1)
+1	example.org	ann	ann@example.org		ann@example.org	
+2	example.com	Bob	Bob@example.com		Bob@example.com	
+3	c	a	b@c		a@b@c	
+4	NULL	NULL	NULL	NULL	NULL	NULL
+select id, locate('B',email), instr(email,'E'), locate('E',email,5),
+locate('',email,3), locate('мир',v), position('b' in email),
+locate('ann@example.org!',email), locate('x',email,99)
+from t order by id;
+id	locate('B',email)	instr(email,'E')	locate('E',email,5)	locate('',email,3)	locate('мир',v)	position('b' in email)	locate('ann@example.org!',email)	locate('x',email,99)
+1	0	5	5	3	0	0	0	0
+2	1	5	5	3	0	1	0	0
+3	3	0	0	3	8	3	0	0
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+select id, json_value(j,'\$.a'), json_value(j,'\$.b'), json_value(j,'\$.c'),
+json_value(j,'\$.d'), json_value(j,'\$.e'), json_value(j,'\$.f'),
+json_value(j,'\$.g') from t order by id;
+id	json_value(j,'\$.a')	json_value(j,'\$.b')	json_value(j,'\$.c')	json_value(j,'\$.d')	json_value(j,'\$.e')	json_value(j,'\$.f')	json_value(j,'\$.g')
+1	x	1	NULL	1	NULL	q"z	é😀
+2	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+select id, concat(qty>1), concat(qty=2,'x'), ifnull(qty>1,'q') from t order by id;
+id	concat(qty>1)	concat(qty=2,'x')	ifnull(qty>1,'q')
+1	1	0x	1
+2	1	1x	1
+3	0	0x	0
+4	NULL	NULL	q
+# ENUM sorts by its number
+select id, st from t order by st;
+id	st
+4	NULL
+2	pending
+3	paid
+1	shipped
+select id, st from t order by 2 desc limit 2;
+id	st
+1	shipped
+3	paid
+select id, row_number() over (order by st) r from t order by id;
+id	r
+1	4
+2	2
+3	3
+4	1
+select group_concat(st order by st) from t;
+group_concat(st order by st)
+pending,paid,shipped
+select st, count(*) from t group by st order by st;
+st	count(*)
+NULL	1
+pending	1
+paid	1
+shipped	1
+select max(st), min(st) from t;
+max(st)	min(st)
+shipped	paid
+# DATE with a time
+select id from t where day<='2026-12-23 09:00:00' and day>='2026-12-22 09:00:00';
+id
+2
+select id from t where day<'2026-12-23 09:00:00' order by id;
+id
+1
+2
+select id from t where '2026-12-23 09:00:00'>day order by id;
+id
+1
+2
+select id from t where day='2026-12-23 09:00:00';
+id
+select id from t where day<>'2026-12-23 09:00:00' order by id;
+id
+1
+2
+3
+select id from t where day='2026-12-23 00:00:00';
+id
+2
+select id from t where day between '2026-12-22 09:00:00' and '2026-12-23 09:00:00';
+id
+2
+select id from t where day in ('2026-12-23 09:00:00','2026-12-24');
+id
+3
+select id from t where not day<'2026-12-23 09:00:00';
+id
+3
+# Strings that are not numbers
+select id from t where qty<>'' order by id;
+id
+1
+2
+select id from t where qty='' order by id;
+id
+3
+select id from t where qty>'1.5' order by id;
+id
+1
+2
+select id from t where d='1.504' order by id;
+id
+select id from t where qty=' 5 ' order by id;
+id
+1
+# Functions that DuckDB does not have
+select id, field(v,'a','b'), find_in_set(v,'x,a,b') from t order by id;
+id	field(v,'a','b')	find_in_set(v,'x,a,b')
+1	2	3
+2	1	2
+3	0	0
+4	0	NULL
+select id, date_sub(dt,interval 1 day), dt+interval 2 hour,
+date_add(day,interval qty day) from t order by id;
+id	date_sub(dt,interval 1 day)	dt+interval 2 hour	date_add(day,interval qty day)
+1	2026-12-21 10:00:00	2026-12-22 12:00:00	2026-12-27
+2	2026-12-22 00:00:00	2026-12-23 02:00:00	2026-12-25
+3	NULL	NULL	2026-12-24
+4	NULL	NULL	NULL
+select id, from_unixtime(1000000000+id) from t order by field(id,3,1,2), id;
+id	from_unixtime(1000000000+id)
+4	2001-09-09 01:46:44
+3	2001-09-09 01:46:43
+1	2001-09-09 01:46:41
+2	2001-09-09 01:46:42
+select t.id, x.v from t join (select id, lpad(v,3,'.') v from t) x using (id)
+where x.v is not null order by id;
+id	v
+1	..b
+2	..a
+3	При
+# now() is the start of the statement
+begin;
+select count(*) from t;
+count(*)
+4
+set timestamp=1700000000;
+select now(), curdate(), unix_timestamp() from t where id=1;
+now()	curdate()	unix_timestamp()
+2023-11-14 22:13:20	2023-11-14	1700000000
+set timestamp=1700000001.5;
+select now(), current_timestamp from t where id=1;
+now()	current_timestamp
+2023-11-14 22:13:21	2023-11-14 22:13:21
+select id from t where dt>now()+interval 1 day order by id;
+id
+1
+2
+set timestamp=default;
+commit;
+# FOUND_ROWS()
+select sql_calc_found_rows id from t where id>1 order by id limit 1;
+id
+2
+select found_rows();
+found_rows()
+3
+select id from t where id<4 order by id;
+id
+1
+2
+3
+select found_rows();
+found_rows()
+3
+select id from t order by id limit 2;
+id
+1
+2
+select found_rows();
+found_rows()
+2
+# Procedure variables
+create procedure p(k int, s varchar(5) character set utf8mb4 collate utf8mb4_general_ci)
+select id from t where id=k or v=s order by id;
+call p(1,'a');
+id
+1
+2
+drop procedure p;
+drop table t;
+# duckdb
+create table t (id int primary key, email varchar(60), j varchar(200),
+st enum('pending','paid','shipped'), day date, qty int,
+d decimal(5,2), dt datetime, v varchar(20))
+engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into t values
+(1,'ann@example.org','{"a":"x","b":1,"c":[1],"d":true,"e":null,"f":"q\\"z","g":"\\u00e9\\ud83d\\ude00"}','shipped','2026-12-22',5,1.5,'2026-12-22 10:00:00','b'),
+(2,'Bob@example.com','{}','pending','2026-12-23',2,0,'2026-12-23 00:00:00','a'),
+(3,'a@b@c',null,'paid','2026-12-24',0,1,null,'Привет Мир'),
+(4,null,'[1]',null,null,null,null,null,null);
+# Strings
+select id, substring_index(email,'@',-1), substring_index(email,'@',1),
+substring_index(email,'@',-2), substring_index(email,'@',0),
+substring_index(email,'EX',1), substring_index(email,'',1)
+from t order by id;
+id	substring_index(email,'@',-1)	substring_index(email,'@',1)	substring_index(email,'@',-2)	substring_index(email,'@',0)	substring_index(email,'EX',1)	substring_index(email,'',1)
+1	example.org	ann	ann@example.org		ann@example.org	
+2	example.com	Bob	Bob@example.com		Bob@example.com	
+3	c	a	b@c		a@b@c	
+4	NULL	NULL	NULL	NULL	NULL	NULL
+select id, locate('B',email), instr(email,'E'), locate('E',email,5),
+locate('',email,3), locate('мир',v), position('b' in email),
+locate('ann@example.org!',email), locate('x',email,99)
+from t order by id;
+id	locate('B',email)	instr(email,'E')	locate('E',email,5)	locate('',email,3)	locate('мир',v)	position('b' in email)	locate('ann@example.org!',email)	locate('x',email,99)
+1	0	5	5	3	0	0	0	0
+2	1	5	5	3	0	1	0	0
+3	3	0	0	3	8	3	0	0
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+select id, json_value(j,'\$.a'), json_value(j,'\$.b'), json_value(j,'\$.c'),
+json_value(j,'\$.d'), json_value(j,'\$.e'), json_value(j,'\$.f'),
+json_value(j,'\$.g') from t order by id;
+id	json_value(j,'\$.a')	json_value(j,'\$.b')	json_value(j,'\$.c')	json_value(j,'\$.d')	json_value(j,'\$.e')	json_value(j,'\$.f')	json_value(j,'\$.g')
+1	x	1	NULL	1	NULL	q"z	é😀
+2	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+select id, concat(qty>1), concat(qty=2,'x'), ifnull(qty>1,'q') from t order by id;
+id	concat(qty>1)	concat(qty=2,'x')	ifnull(qty>1,'q')
+1	1	0x	1
+2	1	1x	1
+3	0	0x	0
+4	NULL	NULL	q
+# ENUM sorts by its number
+select id, st from t order by st;
+id	st
+4	NULL
+2	pending
+3	paid
+1	shipped
+select id, st from t order by 2 desc limit 2;
+id	st
+1	shipped
+3	paid
+select id, row_number() over (order by st) r from t order by id;
+id	r
+1	4
+2	2
+3	3
+4	1
+select group_concat(st order by st) from t;
+group_concat(st order by st)
+pending,paid,shipped
+select st, count(*) from t group by st order by st;
+st	count(*)
+NULL	1
+pending	1
+paid	1
+shipped	1
+select max(st), min(st) from t;
+max(st)	min(st)
+shipped	paid
+# DATE with a time
+select id from t where day<='2026-12-23 09:00:00' and day>='2026-12-22 09:00:00';
+id
+2
+select id from t where day<'2026-12-23 09:00:00' order by id;
+id
+1
+2
+select id from t where '2026-12-23 09:00:00'>day order by id;
+id
+1
+2
+select id from t where day='2026-12-23 09:00:00';
+id
+select id from t where day<>'2026-12-23 09:00:00' order by id;
+id
+1
+2
+3
+select id from t where day='2026-12-23 00:00:00';
+id
+2
+select id from t where day between '2026-12-22 09:00:00' and '2026-12-23 09:00:00';
+id
+2
+select id from t where day in ('2026-12-23 09:00:00','2026-12-24');
+id
+3
+select id from t where not day<'2026-12-23 09:00:00';
+id
+3
+# Strings that are not numbers
+select id from t where qty<>'' order by id;
+id
+1
+2
+select id from t where qty='' order by id;
+id
+3
+select id from t where qty>'1.5' order by id;
+id
+1
+2
+select id from t where d='1.504' order by id;
+id
+select id from t where qty=' 5 ' order by id;
+id
+1
+# Functions that DuckDB does not have
+select id, field(v,'a','b'), find_in_set(v,'x,a,b') from t order by id;
+id	field(v,'a','b')	find_in_set(v,'x,a,b')
+1	2	3
+2	1	2
+3	0	0
+4	0	NULL
+select id, date_sub(dt,interval 1 day), dt+interval 2 hour,
+date_add(day,interval qty day) from t order by id;
+id	date_sub(dt,interval 1 day)	dt+interval 2 hour	date_add(day,interval qty day)
+1	2026-12-21 10:00:00	2026-12-22 12:00:00	2026-12-27
+2	2026-12-22 00:00:00	2026-12-23 02:00:00	2026-12-25
+3	NULL	NULL	2026-12-24
+4	NULL	NULL	NULL
+select id, from_unixtime(1000000000+id) from t order by field(id,3,1,2), id;
+id	from_unixtime(1000000000+id)
+4	2001-09-09 01:46:44
+3	2001-09-09 01:46:43
+1	2001-09-09 01:46:41
+2	2001-09-09 01:46:42
+select t.id, x.v from t join (select id, lpad(v,3,'.') v from t) x using (id)
+where x.v is not null order by id;
+id	v
+1	..b
+2	..a
+3	При
+# now() is the start of the statement
+begin;
+select count(*) from t;
+count(*)
+4
+set timestamp=1700000000;
+select now(), curdate(), unix_timestamp() from t where id=1;
+now()	curdate()	unix_timestamp()
+2023-11-14 22:13:20	2023-11-14	1700000000
+set timestamp=1700000001.5;
+select now(), current_timestamp from t where id=1;
+now()	current_timestamp
+2023-11-14 22:13:21	2023-11-14 22:13:21
+select id from t where dt>now()+interval 1 day order by id;
+id
+1
+2
+set timestamp=default;
+commit;
+# FOUND_ROWS()
+select sql_calc_found_rows id from t where id>1 order by id limit 1;
+id
+2
+select found_rows();
+found_rows()
+3
+select id from t where id<4 order by id;
+id
+1
+2
+3
+select found_rows();
+found_rows()
+3
+select id from t order by id limit 2;
+id
+1
+2
+select found_rows();
+found_rows()
+2
+# Procedure variables
+create procedure p(k int, s varchar(5) character set utf8mb4 collate utf8mb4_general_ci)
+select id from t where id=k or v=s order by id;
+call p(1,'a');
+id
+1
+2
+drop procedure p;
+drop table t;
+create table t (id int primary key, v varchar(9)) engine=duckdb;
+insert into t values (1,'a');
+select field(v,'a') from t;
+field(v,'a')
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Catalog Error: Scalar Function with name field does not exist!)
+drop table t;

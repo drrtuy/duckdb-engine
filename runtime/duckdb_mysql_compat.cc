@@ -41,9 +41,11 @@
 #include "duckdb/common/bit_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <string_view>
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -70,6 +72,7 @@
 #include "duckdb/function/scalar/regexp.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "re2/re2.h"
+#include "utf8proc_wrapper.hpp"
 
 namespace myduck
 {
@@ -866,75 +869,110 @@ static void ToOctFunction(DataChunk &args, ExpressionState &state,
    This is the reversed argument order of DuckDB's instr(str, substr).
    ================================================================ */
 
+static bool starts_character(char c) { return (c & 0xC0) != 0x80; }
+
+static int64_t locate(duckdb::string_t needle, duckdb::string_t haystack,
+                      int64_t position)
+{
+  const std::string_view text(haystack.GetData(), haystack.GetSize());
+  const std::string_view part(needle.GetData(), needle.GetSize());
+  if (position < 1)
+    return 0;
+  size_t start= 0;
+  for (int64_t skipped= 1; skipped < position; skipped++)
+  {
+    if (start == text.size())
+      return 0;
+    do
+      start++;
+    while (start < text.size() && !starts_character(text[start]));
+  }
+  const size_t found= text.find(part, start);
+  if (found == std::string_view::npos)
+    return 0;
+  return position + std::count_if(text.begin() + start, text.begin() + found,
+                                  starts_character);
+}
+
 static void locate_2arg_func(duckdb::DataChunk &args,
-                             duckdb::ExpressionState &state,
+                             duckdb::ExpressionState &,
                              duckdb::Vector &result)
 {
-  auto &needle_vec= args.data[0];
-  auto &haystack_vec= args.data[1];
-  auto count= args.size();
-
   duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
                                   int64_t>(
-      needle_vec, haystack_vec, result, count,
-      [](duckdb::string_t needle, duckdb::string_t haystack) -> int64_t {
-        if (needle.GetSize() == 0)
-          return 1;
-        auto haystack_data= haystack.GetData();
-        auto haystack_size= haystack.GetSize();
-        auto needle_data= needle.GetData();
-        auto needle_size= needle.GetSize();
-
-        if (needle_size > haystack_size)
-          return 0;
-
-        for (duckdb::idx_t i= 0; i <= haystack_size - needle_size; i++)
-        {
-          if (memcmp(haystack_data + i, needle_data, needle_size) == 0)
-            return (int64_t)(i + 1);
-        }
-        return 0;
+      args.data[0], args.data[1], result, args.size(),
+      [](duckdb::string_t needle, duckdb::string_t haystack) {
+        return locate(needle, haystack, 1);
       });
 }
 
 static void locate_3arg_func(duckdb::DataChunk &args,
-                             duckdb::ExpressionState &state,
+                             duckdb::ExpressionState &,
                              duckdb::Vector &result)
 {
-  auto &needle_vec= args.data[0];
-  auto &haystack_vec= args.data[1];
-  auto &pos_vec= args.data[2];
-
   duckdb::TernaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
                                    int64_t, int64_t>(
-      needle_vec, haystack_vec, pos_vec, result,
-      [](duckdb::string_t needle, duckdb::string_t haystack,
-         int64_t pos) -> int64_t {
-        if (pos < 1)
-          return 0;
-        if (needle.GetSize() == 0)
-          return pos;
+      args.data[0], args.data[1], args.data[2], result, locate);
+}
 
-        auto haystack_data= haystack.GetData();
-        auto haystack_size= (int64_t) haystack.GetSize();
-        auto needle_data= needle.GetData();
-        auto needle_size= (int64_t) needle.GetSize();
+/* The text before (after, for a negative count) the count-th delimiter */
+static duckdb::string_t substring_index(duckdb::string_t input,
+                                        duckdb::string_t delimiter,
+                                        int64_t count)
+{
+  const std::string_view text(input.GetData(), input.GetSize());
+  const std::string_view part(delimiter.GetData(), delimiter.GetSize());
+  if (part.empty() || count == 0)
+    return duckdb::string_t("", 0);
+  size_t position= count > 0 ? 0 : text.size();
+  while (count > 0)
+  {
+    const size_t found= text.find(part, position);
+    if (found == std::string_view::npos)
+      return input;
+    if (--count == 0)
+      return duckdb::string_t(input.GetData(), (uint32_t) found);
+    position= found + part.size();
+  }
+  while (true)
+  {
+    const size_t found=
+        position < part.size() ? std::string_view::npos
+                               : text.rfind(part, position - part.size());
+    if (found == std::string_view::npos)
+      return input;
+    if (++count == 0)
+      return duckdb::string_t(
+          input.GetData() + found + part.size(),
+          (uint32_t) (text.size() - found - part.size()));
+    position= found;
+  }
+}
 
-        /* pos is 1-based; convert to 0-based offset */
-        int64_t start= pos - 1;
-        if (start >= haystack_size)
-          return 0;
-
-        if (needle_size > haystack_size - start)
-          return 0;
-
-        for (int64_t i= start; i <= haystack_size - needle_size; i++)
-        {
-          if (memcmp(haystack_data + i, needle_data, needle_size) == 0)
-            return i + 1;
-        }
-        return 0;
+static void substring_index_func(duckdb::DataChunk &args,
+                                 duckdb::ExpressionState &,
+                                 duckdb::Vector &result)
+{
+  duckdb::TernaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
+                                   int64_t, duckdb::string_t>(
+      args.data[0], args.data[1], args.data[2], result,
+      [&](duckdb::string_t input, duckdb::string_t delimiter, int64_t count) {
+        return duckdb::StringVector::AddString(
+            result, substring_index(input, delimiter, count));
       });
+}
+
+static void register_substring_index_function(
+    duckdb::Catalog &catalog, duckdb::CatalogTransaction transaction)
+{
+  duckdb::ScalarFunction function(
+      "mariadb_substring_index",
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+       duckdb::LogicalType::BIGINT},
+      duckdb::LogicalType::VARCHAR, substring_index_func);
+  duckdb::CreateScalarFunctionInfo info(std::move(function));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
 }
 
 /* ================================================================
@@ -2107,6 +2145,9 @@ static void register_locate_functions(duckdb::Catalog &catalog,
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
          duckdb::LogicalType::BIGINT},
         duckdb::LogicalType::BIGINT, locate_3arg_func));
+    for (auto &function : set.functions)
+      function->SetCollationHandling(
+          duckdb::FunctionCollationHandling::PUSH_COMBINABLE_COLLATIONS);
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2197,6 +2238,52 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
   }
 }
 
+static bool read_json_code_unit(const char *data, size_t end, size_t position,
+                                uint32_t &unit)
+{
+  if (position + 5 > end || data[position] != 'u')
+    return false;
+  unit= 0;
+  for (size_t i= position + 1; i < position + 5; i++)
+  {
+    const char c= data[i];
+    const int digit= c >= '0' && c <= '9'   ? c - '0'
+                     : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                     : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                            : -1;
+    if (digit < 0)
+      return false;
+    unit= unit * 16 + digit;
+  }
+  return true;
+}
+
+/* data[i] is the u of an escaped character, which can take two of them */
+static void append_json_code_point(const char *data, size_t end, size_t &i,
+                                   std::string &out)
+{
+  uint32_t code, low;
+  if (!read_json_code_unit(data, end, i, code))
+  {
+    out+= "\\u";
+    return;
+  }
+  i+= 4;
+  if (code >= 0xD800 && code < 0xDC00 && i + 1 < end && data[i + 1] == '\\' &&
+      read_json_code_unit(data, end, i + 2, low) && low >= 0xDC00 &&
+      low < 0xE000)
+  {
+    code= 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+    i+= 6;
+  }
+  if (code >= 0xD800 && code < 0xE000)
+    code= '?';
+  int size= 0;
+  char utf8[4];
+  duckdb::Utf8Proc::CodepointToUtf8(code, size, utf8);
+  out.append(utf8, size);
+}
+
 static void register_json_unquote_function(duckdb::Catalog &catalog,
                                            duckdb::CatalogTransaction transaction)
 {
@@ -2234,6 +2321,7 @@ static void register_json_unquote_function(duckdb::Catalog &catalog,
                     case 'n':  out+= '\n'; break;
                     case 'r':  out+= '\r'; break;
                     case 't':  out+= '\t'; break;
+                    case 'u':  append_json_code_point(data, size - 1, i, out); break;
                     default:   out+= '\\'; out+= data[i]; break;
                     }
                   }
@@ -2492,6 +2580,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_oct_function(catalog, transaction);
   register_bin_function(catalog, transaction);
   register_locate_functions(catalog, transaction);
+  register_substring_index_function(catalog, transaction);
   register_regexp_functions(catalog, transaction);
   register_json_unquote_function(catalog, transaction);
   register_time_arith_functions(catalog, transaction);

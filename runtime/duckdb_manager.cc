@@ -101,7 +101,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   auto &instance= *empty->instance;
   register_mariadb_compat_functions(instance);
   register_mariadb_time_zone_functions(instance);
-  register_mariadb_time_casts(instance);
+  register_mariadb_casts(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);
   duckdb::Connection con(instance);
@@ -298,13 +298,17 @@ bool DuckdbManager::Initialize()
     /* to_base64 / from_base64 — DuckDB uses base64()/from_base64() */
     create_macro(*con, "to_base64", "(x) AS "
                "base64(encode(x))");
-    /* substring_index(str, delim, count) */
     create_macro(*con, "substring_index", "(s, d, c) AS "
-               "CASE WHEN c > 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), 1, c), d) "
-               "WHEN c < 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), c, NULL), d) "
-               "ELSE '' END");
+               "mariadb_substring_index(s, d, c)");
+    create_macro(*con, "instr", "(str, substr) AS locate(substr, str)");
+    create_macro(*con, "position", "(str, substr) AS locate(substr, str)");
+    /* A string without quotes; the JSON true and false are 1 and 0 */
+    create_macro(*con, "json_value", "(doc, path) AS "
+               "CASE system.main.json_value(doc, path)::VARCHAR "
+               "WHEN 'true' THEN '1' WHEN 'false' THEN '0' "
+               "WHEN 'null' THEN NULL "
+               "ELSE json_unquote(system.main.json_value(doc, path)::VARCHAR) "
+               "END");
     /* strcmp(s1, s2) — returns 0, -1 or 1 */
     create_macro(*con, "strcmp", "(a, b) AS "
                "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 ELSE 1 END");
@@ -313,6 +317,8 @@ bool DuckdbManager::Initialize()
                "ELSE substr(s, p, n) END");
     /* oct, bin, hex, locate are now registered as native C++ scalar functions
        in register_mariadb_compat_functions() -- no SQL macros needed. */
+    /* A procedure variable in the text of a statement */
+    create_macro(*con, "name_const", "(name, value) AS value");
     create_macro(*con, "adddate", "(d, i) AS duckdb_native_add(d, i)");
     create_macro(*con, "subdate", "(d, i) AS duckdb_native_subtract(d, i)");
     /* unix_timestamp([ts]) — epoch seconds; no arg = now().

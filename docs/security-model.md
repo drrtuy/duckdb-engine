@@ -97,8 +97,9 @@ isolation or a total-RSS cap: variable-width chunk payloads and storage pins
 still consume memory. `DuckdbThdContext::warn_select_fallback()`
 (`runtime/duckdb_context.cc`), called by `ha_duckdb::rnd_init()` in
 `ha_duckdb.cc`, emits one warning per actual SELECT/source fallback query, not
-on every factory refusal. A late parse, bind, or execution error after pushdown
-acceptance is returned as an error, with **no fallback**.
+on every factory refusal. Parse and bind errors are found before pushdown is
+accepted (`duckdb_can_bind()`); a later execution error is returned as an error,
+with **no fallback**.
 
 The THD/charset wrapper `mariadb_query_has_lexical_mismatch()` in
 `runtime/duckdb_query.cc` and its bounded preflight in

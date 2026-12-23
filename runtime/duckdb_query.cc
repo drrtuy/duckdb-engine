@@ -32,6 +32,14 @@
 #include "duckdb_log.h"
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/main/client_context.hpp"
 
 namespace myduck
 {
@@ -293,6 +301,12 @@ static duckdb::Connection &prepare_thd_connection(THD *thd, bool need_config)
     ctx->config_duckdb_env(get_thd_schema(thd));
     ctx->config_duckdb_session(thd);
   }
+  /* now() is the start of the DuckDB transaction, in MariaDB of the statement */
+  auto &context= *ctx->get_connection().context;
+  if (context.transaction.HasActiveTransaction())
+    context.transaction.ActiveTransaction().start_timestamp=
+        duckdb::Timestamp::FromEpochMicroSeconds(
+            (int64_t) thd->start_time * 1000000 + thd->start_time_sec_part);
   return ctx->get_connection();
 }
 
@@ -316,6 +330,102 @@ duckdb_query(THD *thd, const std::string &query, bool need_config)
     return duckdb::make_uniq<duckdb::QueryResult>(
         duckdb::ErrorData("unknown exception"));
   }
+}
+
+/*
+  A string constant that DuckDB cannot convert, or only by changing its value:
+  MariaDB compares qty with '' or '1.5' as DOUBLE.
+*/
+static bool loses_text(duckdb::ClientContext &context,
+                       const duckdb::Expression &expression)
+{
+  if (expression.GetExpressionClass() !=
+          duckdb::ExpressionClass::BOUND_FUNCTION ||
+      !duckdb::BoundCastExpression::IsCast(expression))
+    return false;
+  const auto &cast= expression.Cast<duckdb::BoundFunctionExpression>();
+  const auto &child= duckdb::BoundCastExpression::Child(cast);
+  const auto &type= duckdb::BoundCastExpression::TargetType(cast);
+  if (child.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT)
+    return false;
+  const auto &text= child.Cast<duckdb::BoundConstantExpression>().GetValue();
+  if (text.type().id() != duckdb::LogicalTypeId::VARCHAR || text.IsNull() ||
+      (!type.IsNumeric() && type.id() != duckdb::LogicalTypeId::BOOLEAN &&
+       type.id() != duckdb::LogicalTypeId::DATE &&
+       type.id() != duckdb::LogicalTypeId::TIME &&
+       type.id() != duckdb::LogicalTypeId::TIMESTAMP))
+    return false;
+  if (type.id() == duckdb::LogicalTypeId::BOOLEAN)
+    return true;
+  const auto value= text.TryCastAs(context, type);
+  if (!value)
+    return true;
+  if (!type.IsNumeric())
+    return false;
+  const auto given= text.TryCastAs(context, duckdb::LogicalType::DOUBLE);
+  const auto taken= value->TryCastAs(context, duckdb::LogicalType::DOUBLE);
+  return !given || !taken || *given != *taken;
+}
+
+static bool loses_text_below(duckdb::ClientContext &context,
+                             const duckdb::Expression &expression)
+{
+  bool found= loses_text(context, expression);
+  duckdb::ExpressionIterator::EnumerateChildren(
+      expression, [&](const duckdb::Expression &child) {
+        found= found || loses_text_below(context, child);
+      });
+  return found;
+}
+
+static bool loses_text(duckdb::ClientContext &context,
+                       duckdb::LogicalOperator &plan)
+{
+  bool found= false;
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+      plan, [&](duckdb::unique_ptr<duckdb::Expression> *expression) {
+        found= found || loses_text_below(context, **expression);
+      });
+  for (auto &child : plan.children)
+    found= found || loses_text(context, *child);
+  return found;
+}
+
+/*
+  Finds out if DuckDB knows all functions and types of a query, on a
+  connection of its own: a failure can abort the session's transaction.
+  Parses the query if that is not done yet.
+*/
+bool duckdb_can_bind(THD *thd, const std::string &query,
+                     duckdb::unique_ptr<duckdb::SQLStatement> &statement,
+                     std::string &error)
+{
+  try
+  {
+    auto &connection=
+        get_thd_context(thd)->bind_connection(get_thd_schema(thd));
+    if (!statement)
+      statement= parse_mariadb_statement(connection, query);
+    auto copy= statement->Copy();
+    auto &context= *connection.context;
+    context.RunFunctionInTransaction([&]() {
+      auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
+      if (loses_text(context, *bound.plan))
+        error= "a string is compared with another type";
+    });
+    return error.empty();
+  }
+  catch (std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
+  log_error(error);
+  error.resize(std::min(error.size(), error.find('\n')));
+  return false;
 }
 
 duckdb::unique_ptr<DuckdbChunkStream>

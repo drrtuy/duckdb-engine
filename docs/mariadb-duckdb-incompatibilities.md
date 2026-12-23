@@ -34,8 +34,14 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `ord(VARCHAR)` | DuckDB returns Unicode codepoint; MariaDB returns multibyte byte-value | Overridden for MariaDB semantics |
 | `hex()` | DuckDB builtin missing several type overloads | Full overload set (VARCHAR, BLOB, BIGINT, UBIGINT, HUGEINT, UHUGEINT, DOUBLE, FLOAT) |
 | `oct()` | Not in DuckDB | Full implementation with all numeric + string overloads |
+| `name_const(name, value)` | Not in DuckDB; MariaDB writes procedure variables this way | SQL macro that returns the value |
 | `bin()` | Not in DuckDB | Full implementation with all numeric + string overloads |
-| `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations |
+| `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations that follow the collation and count characters; `instr()` and `position()` use them too |
+| `substring_index(str, delim, count)` | Not in DuckDB | Custom implementation |
+| `json_value(doc, path)` | Returns JSON, so a string has quotes | SQL macro that returns the text, and 1 or 0 for `true` and `false`. A number is printed anew: 1.50 becomes 1.5 |
+| Condition as text, e.g. `CONCAT(a > 1)` | `true` or `false` | 1 or 0: the cast from BOOLEAN to VARCHAR is replaced |
+| `now()`, `current_date` and the like | The start of the transaction | The start of the statement; `SET timestamp` counts |
+| DATE compared with a string that has a time | Drops the time | Compared as DATETIME (`duckdb_mariadb_tz.cc`) |
 | `mid(s, p [, n])` | Not in DuckDB | SQL macro delegating to `substr()` |
 | `addtime(TIMESTAMP/TIME, VARCHAR)` | DuckDB INTERVAL doesn't parse MariaDB `'D H:M:S.us'` format | Custom implementation parsing MariaDB interval strings |
 | `subtime(TIMESTAMP/TIME, VARCHAR)` | Same as addtime | Custom implementation; TIME results are limited to ±838:59:59 like in MariaDB |
@@ -45,7 +51,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `regexp_instr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |
 | `regexp_replace(VARCHAR, VARCHAR, VARCHAR)` | DuckDB has it but with different overload set | Custom 3-arg implementation using RE2 |
 | `regexp_substr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |
-| `json_unquote(VARCHAR)` | Not in DuckDB | Custom implementation (strip quotes + unescape) |
+| `json_unquote(VARCHAR)` | Not in DuckDB | Custom implementation (strip quotes + unescape, including `\u`) |
 | `json_contains(VARCHAR, VARCHAR, VARCHAR)` | DuckDB only has 2-arg form | 3-arg placeholder (returns false — needs proper implementation) |
 | `week(DATE/TIMESTAMP, INTEGER)` | DuckDB `week()` has no MariaDB mode argument | Added 2-arg overloads honoring the MariaDB week `mode` |
 | `yearweek(DATE/TIMESTAMP, INTEGER)` | DuckDB `yearweek()` has no MariaDB mode argument | Added 2-arg overloads returning `year*100 + week` per MariaDB mode |
@@ -53,7 +59,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `dayofweek(DATE/TIMESTAMP)` | DuckDB is 0=Sunday..6=Saturday | Overloads returning MariaDB 1=Sunday..7=Saturday |
 | `weekday(DATE/TIMESTAMP)` | Not in DuckDB with MariaDB semantics | Overloads returning MariaDB 0=Monday..6=Sunday |
 | `convert_tz(x, from, to)` | DuckDB `timezone()` knows no MariaDB offsets like `'+05:30'` or `SYSTEM` and resolves DST changes differently | SQL macro over `mariadb_convert_tz()` (`duckdb_mariadb_tz.cc`): MariaDB zone names, NULL for an unknown zone, values outside the TIMESTAMP range returned unchanged |
-| `unix_timestamp([x])` | DuckDB `epoch()` reads a naive TIMESTAMP as UTC and binds no numbers or MariaDB date strings | SQL macro (`duckdb_manager.cc`): `mariadb_datetime()` converts numbers, strings, DATE and TIME the way MariaDB does; `mariadb_unix_timestamp()` (`duckdb_mariadb_tz.cc`) reads the result in the session time zone with MariaDB's DST rules (start of a skipped hour; earlier instant of a repeated hour, later under `time_zone=SYSTEM`) and returns NULL outside the TIMESTAMP range. Fractional seconds are truncated; MariaDB returns a DECIMAL. With no argument it uses DuckDB `now()`, the transaction start, where MariaDB uses the statement start |
+| `unix_timestamp([x])` | DuckDB `epoch()` reads a naive TIMESTAMP as UTC and binds no numbers or MariaDB date strings | SQL macro (`duckdb_manager.cc`): `mariadb_datetime()` converts numbers, strings, DATE and TIME the way MariaDB does; `mariadb_unix_timestamp()` (`duckdb_mariadb_tz.cc`) reads the result in the session time zone with MariaDB's DST rules (start of a skipped hour; earlier instant of a repeated hour, later under `time_zone=SYSTEM`) and returns NULL outside the TIMESTAMP range. Fractional seconds are truncated; MariaDB returns a DECIMAL. With no argument it is the start of the statement, as in MariaDB |
 
 ### Compatible aliases (already work in DuckDB)
 
@@ -66,11 +72,23 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `POWER()` | `pow()` | Supported natively |
 | `SUBSTRING()` | `substr()` | Supported natively |
 
-### Not translated by the pushdown layer
+### Left to MariaDB
 
-| Function | Issue | Workaround |
-|---|---|---|
-| `TIMESTAMPDIFF(unit, dt1, dt2)` | The `unit` keyword is not bindable, so the call reaches DuckDB as an unknown `timestampdiff` function and the query fails. DuckDB's own `date_diff()` takes the unit as a string and is not a drop-in match | Use `UNIX_TIMESTAMP()` arithmetic, e.g. `FLOOR((UNIX_TIMESTAMP(dt2) - UNIX_TIMESTAMP(dt1)) / 600) * 10` for minute buckets |
+MariaDB runs a SELECT itself, reading the DuckDB tables row by row, and a warning
+says why, if
+
+- DuckDB cannot parse or bind it: functions it does not have (`FIELD()`,
+  `FIND_IN_SET()`, `FROM_UNIXTIME()`, `DATE_SUB()`, `DATE_FORMAT()`,
+  `TIMESTAMPDIFF()`, `LAST_INSERT_ID()`), `GROUP_CONCAT(... SEPARATOR ...)`, types
+  it refuses to mix. `duckdb_can_bind()` (`runtime/duckdb_query.cc`) finds out
+  before the query starts;
+- it compares a number, DATE or DATETIME with a string constant that is not
+  one, such as `qty <> ''`, or that DuckDB would round, such as `qty > '1.5'`;
+- it sorts by an ENUM or SET column, whose number DuckDB does not know;
+- it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
+
+This is slower on large tables. An error while DuckDB runs the query, for example a
+VARCHAR column with other text compared with a number, still fails the query.
 
 ### Potentially incompatible (not yet triggered)
 
@@ -89,14 +107,14 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 |---|---|
 | Read-only `@var`, `@a.b`, `@123`, `@'quoted name'`, `` @`quoted name` `` | Typed AST constants from a factory-time snapshot of MariaDB values; admitted only for supported values and expression shapes. Names follow MariaDB's case-insensitive matching; this is not a DuckDB `getvariable()` call. |
 | `GROUP BY ... WITH ROLLUP` | Native grouping-set expansion, matching `GROUP BY ROLLUP(...)` |
-| `CONVERT(expr, TYPE)` | Native `CastExpression`; SIGNED remains INTEGER, unsupported UNSIGNED retains the baseline error; no added CONVERT USING support |
+| `CONVERT(expr, TYPE)` | Native `CastExpression`; SIGNED and UNSIGNED have 64 bits; no added CONVERT USING support |
 | `CURRENT_TIME()` / `CURRENT_DATE()` / `CURRENT_TIMESTAMP()` | No-arg SQL-value function AST (`get_current_time` / `current_date` / `get_current_timestamp`), not shadowable by a same-named column; TIME/TIMESTAMP precision 0–6 accepted but ignored |
 | `STRAIGHT_JOIN` | Regular qualified join or conditionless CROSS JOIN; SELECT modifier ignored, join ordering not enforced |
 | Conditionless plain `JOIN` (no ON/USING) | Native CROSS JOIN; not a general extension to conditionless outer/qualified joins |
-| `REGEXP` / `NOT REGEXP` / `RLIKE` / `NOT RLIKE` | Native regex operator AST and NOT handling, preserving the baseline engine behavior rather than promising full MariaDB regex equivalence |
+| `REGEXP` / `NOT REGEXP` / `RLIKE` / `NOT RLIKE` | Native regex operator AST and NOT handling. Case follows the collation; MariaDB runs patterns that DuckDB does not know or reads in another way |
 | `LIMIT offset, count` | Native limit/offset modifier; parameter numbering follows source order |
 | `DISTINCTROW` | Native DISTINCT |
-| `HIGH_PRIORITY`, `SQL_NO_CACHE`, `SQL_CACHE`, `SQL_BUFFER_RESULT`, `SQL_SMALL_RESULT`, `SQL_BIG_RESULT`, `SQL_CALC_FOUND_ROWS` | Parsed and ignored; no new execution semantics |
+| `HIGH_PRIORITY`, `SQL_NO_CACHE`, `SQL_CACHE`, `SQL_BUFFER_RESULT`, `SQL_SMALL_RESULT`, `SQL_BIG_RESULT`, `SQL_CALC_FOUND_ROWS` | Parsed and ignored; with a LIMIT DuckDB counts the rows in a second query |
 | `FORCE INDEX(...)`, `USE INDEX(...)`, `IGNORE INDEX(...)` | Parsed and ignored on base tables, including supported INDEX/KEY names and FOR JOIN/ORDER BY/GROUP BY scopes; not supported on derived tables/table functions |
 
 ### User variables
@@ -149,15 +167,15 @@ correctness or universal pushdown eligibility.
 
 | Input / feature | Current behavior |
 |---|---|
-| Double-quoted string with `ANSI_QUOTES` off, e.g. `WHERE product = "MariaDB mug"` | SELECT/source pushdown is declined before DuckDB parsing. MariaDB evaluates its string semantics; the dialect does not reinterpret the token. Direct UPDATE/DELETE reject the lexical mismatch. |
+| Double-quoted string with `ANSI_QUOTES` off, e.g. `WHERE product = "MariaDB mug"` | SELECT/source pushdown is declined before DuckDB parsing. MariaDB evaluates its string semantics; the dialect does not reinterpret the token. An UPDATE or DELETE runs row by row. |
 | `#` comments, potential dollar-quote openers, mismatched `--` or nested comments | Pushdown declined; inert occurrences inside validated quoted regions and dollar signs within ordinary ASCII identifiers remain allowed. |
 | Executable/versioned comments (`/*!...*/`, `/*M!...*/`) | Pushdown declined, including version-gated forms. No silent treatment as an ordinary DuckDB block comment. |
 | Quote-boundary backslash mismatches, malformed regions, NUL in SQL source, E-prefixed or charset-introduced literals | Pushdown declined according to the session's actual quote flags. `NO_BACKSLASH_ESCAPES` does not bypass the other safety checks. |
 | Non-ASCII text | Bare non-ASCII tokens and non-ASCII in non-UTF8 client charsets are declined. Quoted UTF-8 text must also survive DuckDB normalization byte-for-byte, so an authorized identifier cannot change during parsing. |
-| Reserved-word aliases | No blanket keyword unreservation or text-based alias repair; use an explicit backtick-quoted alias. A dialect parse failure is an error, not a late fallback. |
-| `sql_mode` operators, literal values, regex/coercion/collation semantics | Fixed-profile parity only; no general mode propagation. `\|\|` keeps the baseline DuckDB AST interpretation, not a new logical-OR transform. N/X/B literals and boundary-preserving backslashes retain existing value-semantic gaps. |
+| Reserved-word aliases | No blanket keyword unreservation or text-based alias repair; use an explicit backtick-quoted alias. MariaDB runs a query that DuckDB cannot parse. |
+| `sql_mode` operators, literal values, regex/coercion/collation semantics | Fixed-profile parity only; no general mode propagation. MariaDB runs queries with `\|\|`. N/X/B literals and boundary-preserving backslashes retain existing value-semantic gaps. |
 
-A factory refusal, including failure of variable-aware preparsing before admission, permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. After pushdown acceptance, runtime parse/bind/execute failures are reported without retrying either the old text executor or MariaDB execution. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
+A factory refusal, including failure of variable-aware preparsing before admission, permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. DuckDB parses and binds a query before it is accepted; if that fails, MariaDB runs it. An error while an accepted query runs is reported, and the query is not tried again. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
 
 Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora.
 
@@ -272,9 +290,4 @@ These have not been triggered yet but are likely to cause issues when more compl
 
 | MariaDB function | DuckDB equivalent | Notes |
 |---|---|---|
-| `GROUP_CONCAT()` | `string_agg()` / `list_aggr()` | Different syntax and separator handling |
-| `DATE_FORMAT()` | `strftime()` | Different format specifiers |
-| `FORMAT(number, decimals)` | -- | MariaDB: locale-aware number formatting; DuckDB: printf-style |
-| `FOUND_ROWS()` | -- | No equivalent |
-| `LAST_INSERT_ID()` | -- | No equivalent |
-| Collations | -- | MariaDB collation rules do not transfer to DuckDB |
+| Collations | -- | MariaDB collation rules do not transfer to DuckDB. Trailing spaces count in DuckDB: 'a' and 'a ' are different in comparisons, GROUP BY and keys |

@@ -58,10 +58,10 @@ id	v
 1	x
 2	y
 SELECT GROUP_CONCAT(i.v SEPARATOR ':') FROM peg_t d JOIN peg_i i ON d.id=i.id;
-ERROR HY000: Got error 122 'Parser Error: syntax error at or near "SEPARATOR"
-
-LINE 1: SELECT GROUP_CONCAT(i.v SEPARATOR ':') FROM peg_t d JOIN peg_i i ON d.id=i.id
-                                ^^^^^^^^^' from DuckDB
+GROUP_CONCAT(i.v SEPARATOR ':')
+x:y
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Parser Error: syntax error at or near "SEPARATOR")
 SELECT COUNT(*) AS restored_after_error FROM peg_t d JOIN peg_i i ON d.id=i.id;
 restored_after_error
 2
@@ -78,16 +78,20 @@ v
 2
 3
 SELECT CONVERT(v, UNSIGNED) FROM peg_t;
-ERROR HY000: Got error 122 'Catalog Error: Type with name UNSIGNED does not exist!
-Did you mean "PARQUET_VARIANT"?
-
-LINE 1: SELECT CONVERT(v, UNSIGNED) FROM peg_t
-                          ^^^^^^^^' from DuckDB
+CONVERT(v, UNSIGNED)
+0
+0
+0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Catalog Error: Type with name UNSIGNED does not exist!)
+Warning	1292	Truncated incorrect INTEGER value: 'a'
+Warning	1292	Truncated incorrect INTEGER value: 'b'
+Warning	1292	Truncated incorrect INTEGER value: 'a'
 SELECT GROUP_CONCAT(v SEPARATOR ':') FROM peg_t;
-ERROR HY000: Got error 122 'Parser Error: syntax error at or near "SEPARATOR"
-
-LINE 1: SELECT GROUP_CONCAT(v SEPARATOR ':') FROM peg_t
-                              ^^^^^^^^^' from DuckDB
+GROUP_CONCAT(v SEPARATOR ':')
+a:b:a
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Parser Error: syntax error at or near "SEPARATOR")
 ALTER TABLE peg_t ADD COLUMN `after"error` INT DEFAULT 7;
 UPDATE peg_t SET `after"error` = 8 WHERE id = 1;
 SELECT id, `after"error` FROM peg_t ORDER BY id;

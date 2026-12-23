@@ -254,6 +254,9 @@ decline pushdown for:
 - a source that fails lexical preflight or cannot be retained as a SELECT/WITH source tail;
 - any MariaDB view in the statement's resolved table list; views stay in MariaDB
   rather than being expanded into generated CTE text;
+- a query that DuckDB cannot bind, that compares a number or date with a string
+  that is not one, or that sorts by an ENUM or SET column;
+- `SQL_CALC_FOUND_ROWS` with a row limit in a UNION or with a table of another engine;
 - an explicit `FOR SYSTEM_TIME` clause, because DuckDB does not implement
   MariaDB system-versioning syntax;
 - an explicit reference to an invisible column, including references in the
@@ -385,9 +388,7 @@ ALTER marked as old. KILL and
 
 
 A text column of an external table compares by its own collation, as a column of
-a DuckDB table does. The exception is a `_bin` or non-UTF-8 column: DuckDB cannot
-combine it with a case-insensitive one, so it follows the collation of the
-connection, which can match more rows than MariaDB would.
+a DuckDB table does, also a `_bin` or non-UTF-8 one.
 
 **Names.** The registry is keyed by database and table name. DuckDB looks into
 its own catalog first, without case and without knowing MariaDB's temporary
