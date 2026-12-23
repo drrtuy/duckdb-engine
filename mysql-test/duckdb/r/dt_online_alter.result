@@ -1,0 +1,72 @@
+include/master-slave.inc
+[connection master]
+# The target runs an ALTER with LOCK=NONE that has to copy a DuckDB table
+connection master;
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+INSERT INTO t VALUES (1, 1), (2, 2);
+connection slave;
+ALTER TABLE t ENGINE=DuckDB;
+connection master;
+ALTER TABLE t ADD COLUMN b INT DEFAULT 5 AFTER id, ALGORITHM=COPY, LOCK=NONE;
+ALTER ONLINE TABLE t MODIFY a BIGINT FIRST;
+UPDATE t SET a = 7 WHERE id = 1;
+connection slave;
+SHOW CREATE TABLE t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` bigint(20) DEFAULT NULL,
+  `id` int(11) NOT NULL,
+  `b` int(11) DEFAULT 5,
+  PRIMARY KEY (`id`)
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT * FROM t ORDER BY id;
+a	id	b
+7	1	5
+2	2	5
+# It waits for a session of the target that has changed the table
+connect  writer, localhost, root,, test, $SLAVE_MYPORT, $SLAVE_MYSOCK;
+SET SESSION sql_log_bin= 0;
+BEGIN;
+DELETE FROM t WHERE id = 2;
+INSERT INTO t VALUES (3, 3, 3);
+connection master;
+ALTER TABLE t MODIFY b INT FIRST, LOCK=NONE;
+include/save_master_gtid.inc
+connection slave;
+connection writer;
+COMMIT;
+disconnect writer;
+connection slave;
+include/sync_with_master_gtid.inc
+SELECT * FROM t ORDER BY id;
+b	a	id
+5	7	1
+3	3	3
+# A session that writes during the copy waits
+connection master;
+CREATE TABLE u (a INT, b INT) ENGINE=InnoDB;
+INSERT INTO u SELECT seq, seq FROM seq_1_to_300000;
+connection slave;
+SET GLOBAL duckdb_require_primary_key= OFF;
+SET GLOBAL duckdb_dml_in_batch= ON;
+ALTER TABLE u ENGINE=DuckDB;
+connect  writer, localhost, root,, test, $SLAVE_MYPORT, $SLAVE_MYSOCK;
+SET SESSION sql_log_bin= 0;
+connection master;
+ALTER TABLE u MODIFY b BIGINT FIRST, ALGORITHM=COPY, LOCK=NONE;
+include/save_master_gtid.inc
+connection writer;
+DELETE FROM u WHERE a <= 10;
+UPDATE u SET b = 0 WHERE a = 11;
+disconnect writer;
+connection slave;
+include/sync_with_master_gtid.inc
+SELECT COUNT(*), MIN(a), MIN(b) FROM u;
+COUNT(*)	MIN(a)	MIN(b)
+299990	11	0
+SET GLOBAL duckdb_require_primary_key= DEFAULT;
+SET GLOBAL duckdb_dml_in_batch= OFF;
+connection master;
+DROP TABLE t, u;
+connection slave;
+include/rpl_end.inc

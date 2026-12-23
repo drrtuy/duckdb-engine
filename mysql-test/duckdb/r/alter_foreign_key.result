@@ -391,5 +391,66 @@ NULL	q	2
 DROP TABLE d, c, b, a;
 DROP DATABASE alter_fk;
 USE test;
+#
+# Transactions that write to a child or to the parent while the ALTER waits
+#
+CREATE DATABASE alter_fk2;
+USE alter_fk2;
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, a_id INT, w INT, FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'b' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+CREATE TABLE c (id INT PRIMARY KEY, b_id INT, FOREIGN KEY (b_id) REFERENCES b (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+INSERT INTO a VALUES (1, 1), (2, 2);
+INSERT INTO b VALUES (1, 1, 1), (2, 2, 2);
+INSERT INTO c VALUES (1, 1), (2, 2);
+connect  writer, localhost, root,, alter_fk2;
+BEGIN;
+INSERT INTO c VALUES (9, 1);
+DELETE FROM c WHERE id = 2;
+connection default;
+ALTER TABLE a FORCE, ALGORITHM=COPY;
+connection writer;
+COMMIT;
+connection default;
+SELECT * FROM c ORDER BY id;
+id	b_id
+1	1
+9	1
+connection writer;
+BEGIN;
+INSERT INTO a VALUES (7, 7);
+connection default;
+ALTER TABLE b FORCE, ALGORITHM=COPY;
+connection writer;
+COMMIT;
+disconnect writer;
+connection default;
+SELECT * FROM a ORDER BY id;
+id	v
+1	1
+2	2
+7	7
+# Other columns of a child change in place, and the key still works
+DROP TABLE c;
+ALTER TABLE b MODIFY w BIGINT, ADD COLUMN x INT NOT NULL DEFAULT 3, ALGORITHM=INPLACE;
+ALTER TABLE b CHANGE w W2 INT, ALGORITHM=INPLACE;
+ALTER TABLE b DROP COLUMN w2, ALGORITHM=INPLACE;
+ALTER TABLE b MODIFY a_id BIGINT, ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+INSERT INTO b VALUES (3, 99, 1);
 ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("id: 99")
+INSERT INTO b VALUES (3, 7, 1);
+DELETE FROM a WHERE id = 7;
 ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("a_id: 7")
+SELECT * FROM b ORDER BY id;
+id	a_id	x
+1	1	3
+2	2	3
+3	7	1
+CREATE INDEX i ON a (v);
+DROP TABLE b, a;
+USE test;
+DROP DATABASE alter_fk2;

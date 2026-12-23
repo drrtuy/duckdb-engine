@@ -92,7 +92,7 @@ static bool is_name_changed(const Create_field *new_field,
 {
   if (new_field->change.str == nullptr)
     return false;
-  return strcasecmp(new_field->field_name.str, new_field->change.str) != 0;
+  return strcmp(new_field->field_name.str, new_field->change.str) != 0;
 }
 
 /** Find the associated field in the new table. */

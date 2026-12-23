@@ -14,6 +14,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 
 #include <algorithm>
+#include <set>
 
 #include "ddl_convertor.h"
 #include "duckdb_foreign_key.h"
@@ -118,6 +119,23 @@ std::vector<std::string> dependent_tables(duckdb::Connection &con,
   if (!tables.empty())
     tables.pop_back();
   return tables;
+}
+
+std::vector<std::string> changed_with_table(duckdb::Connection &con,
+                                            const std::string &db,
+                                            const std::string &table)
+{
+  std::vector<std::string> created= dependent_tables(con, db, table);
+  std::set<std::string> changed(created.begin(), created.end());
+  created.push_back(table);
+  /* DuckDB notes a FOREIGN KEY in the parent too */
+  for (const auto &name : created)
+    if (const auto info= definition(con, db, name))
+      for_each_key(*info, true, [&](const duckdb::ForeignKeyConstraint &key) {
+        changed.insert(text(key.info.table));
+      });
+  changed.erase(table);
+  return {changed.begin(), changed.end()};
 }
 
 std::vector<std::string> foreign_key_columns(duckdb::Connection &con,

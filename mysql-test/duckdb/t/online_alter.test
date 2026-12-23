@@ -1,0 +1,72 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # ALTER that copies a DuckDB table keeps out writers
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(20)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'x'), (3, 3, 'x'), (4, 4, 'x');
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t ADD COLUMN c INT FIRST, ALGORITHM=COPY, LOCK=NONE;
+ALTER TABLE t ADD COLUMN c INT FIRST, ALGORITHM=COPY, LOCK=SHARED;
+
+--echo # So does one that moves the rows to InnoDB
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+INSERT INTO t SELECT NULL, seq, seq, 'y' FROM seq_1001_to_300000;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t ENGINE=InnoDB, LOCK=NONE;
+connect (reader, localhost, root,,);
+BEGIN;
+SELECT a FROM t WHERE id = 1;
+connect (alter, localhost, root,,);
+--send ALTER TABLE t ENGINE=InnoDB
+connection reader;
+let $wait_condition= SELECT COUNT(*) = 1 FROM performance_schema.metadata_locks
+  WHERE object_schema = 'test' AND object_name = 't' AND lock_type = 'SHARED_NO_WRITE' AND lock_status = 'GRANTED';
+--source include/wait_condition.inc
+connection default;
+BEGIN;
+--send DELETE FROM t WHERE id = 1
+connection reader;
+let $wait_condition= SELECT COUNT(*) = 1 FROM performance_schema.metadata_locks
+  WHERE object_schema = 'test' AND object_name = 't' AND lock_type = 'SHARED_WRITE' AND lock_status = 'PENDING';
+--source include/wait_condition.inc
+COMMIT;
+disconnect reader;
+connection default;
+--reap
+UPDATE t SET a = a + 100 WHERE id = 2;
+UPDATE t SET b = 'z' WHERE id = 3;
+INSERT INTO t VALUES (0, 60, 60, 'new');
+COMMIT;
+connection alter;
+--reap
+disconnect alter;
+connection default;
+SELECT engine FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't';
+SELECT id, a, b FROM t WHERE b <> 'y' ORDER BY id;
+SELECT COUNT(*) FROM t WHERE b = 'y';
+DROP TABLE t;
+
+--echo # It also has the changes that end its wait for the lock
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+BEGIN;
+DELETE FROM t WHERE id = 1;
+UPDATE t SET a = 22 WHERE id = 2;
+INSERT INTO t VALUES (4, 4);
+connect (alter, localhost, root,,);
+--send ALTER TABLE t ENGINE=InnoDB
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'ALTER%' AND state = 'Waiting for table metadata lock';
+--source include/wait_condition.inc
+COMMIT;
+connection alter;
+--reap
+disconnect alter;
+connection default;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+--source ../include/restore_test_db.inc

@@ -480,7 +480,11 @@ commit_inplace_alter_table()
 A type changes in place only if every value stays the same (`changes_values()`
 in `ha_duckdb.cc`). For all other types, for names that columns swap, and for
 AUTO_INCREMENT on another column, the server copies the table, so the values are
-those that MariaDB would give, with its errors and `sql_mode`.
+those that MariaDB would give, with its errors and `sql_mode`. Other sessions can
+read the table meanwhile but not write to it (`HA_NO_ONLINE_ALTER`), and
+`LOCK=NONE` gives error 1846. An applier asks for a shared lock instead
+(`replace_lock_none()`). With `binlog_alter_two_phase=ON` on the source and several
+applier threads such an ALTER can wait for ever, so leave that option off.
 
 Table partitioning is disabled with `HTON_NO_PARTITION`; both
 `CREATE TABLE ... PARTITION BY` and `ALTER TABLE ... PARTITION BY` are rejected
@@ -691,10 +695,10 @@ Requirements and limitations:
   `duckdb_ignore_pk=ON` or before primary key generation (unless a FOREIGN KEY
   child added one) can retain duplicates.
   `slave_exec_mode=STRICT` is therefore not enforced for DuckDB tables.
-- **Optimistic parallel apply** runs a transaction before earlier ones have
-  committed, and relies on the engine to notice if it needs their rows. DuckDB would
-  not notice, see above. So a worker waits for the earlier transactions before it
-  touches the first DuckDB table (`runs_ahead()`).
+- **Several applier threads** can start a transaction before the one before it has
+  committed, in every mode, and rely on the engine to notice if it needs those rows.
+  DuckDB would not notice, see above. So a thread waits for the earlier transactions
+  before it touches the first DuckDB table (`applies_in_parallel()`).
 - **Crash-safe with GTID positions.** The position in `mysql.gtid_slave_pos` and
   the DuckDB data are one transaction, see
   [Two-phase commit and crash recovery](#two-phase-commit-and-crash-recovery).
@@ -1014,12 +1018,13 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
   switch of a child or parent, renaming either, and a multi-table
   `DROP TABLE` that drops a parent before its child or without it.
 - **ALTER.** DuckDB cannot change, drop or rename a referenced table, nor a
-  FOREIGN KEY. So only `ADD COLUMN` and changes of a default run in place. For
-  others the server copies the table, and `replace_table()`
-  (`runtime/duckdb_foreign_key_tables.cc`) puts the copy in its place: it
-  creates all tables that depend on it again, with their rows, in one DuckDB
-  transaction. It waits for transactions that write to them. The copy carries
-  the keys in its comment, so that recovery can finish the statement.
+  FOREIGN KEY. So a parent only gets new columns and defaults in place, and a
+  child does not change the columns of its keys. For all else the server copies
+  the table, and `replace_table()` (`runtime/duckdb_foreign_key_tables.cc`) puts
+  the copy in its place: it creates all tables that depend on it again, with
+  their rows, in one DuckDB transaction. `lock_changed_tables()` waits before it
+  for transactions that write to those tables or to their parents. The copy
+  carries the keys in its comment, so that recovery can finish the statement.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is

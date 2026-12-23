@@ -28,6 +28,11 @@ std::vector<std::string> dependent_tables(duckdb::Connection &con,
                                           const std::string &db,
                                           const std::string &table);
 
+/** Tables that replace_table() changes, without the table itself, sorted */
+std::vector<std::string> changed_with_table(duckdb::Connection &con,
+                                            const std::string &db,
+                                            const std::string &table);
+
 /** The columns of the table that its own (as_child) or other keys use */
 std::vector<std::string> foreign_key_columns(duckdb::Connection &con,
                                              const std::string &db,

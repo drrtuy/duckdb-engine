@@ -95,5 +95,58 @@ SELECT * FROM d ORDER BY code;
 DROP TABLE d, c, b, a;
 DROP DATABASE alter_fk;
 USE test;
+
+--echo #
+--echo # Transactions that write to a child or to the parent while the ALTER waits
+--echo #
+CREATE DATABASE alter_fk2;
+USE alter_fk2;
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, a_id INT, w INT, FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, b_id INT, FOREIGN KEY (b_id) REFERENCES b (id)) ENGINE=DuckDB;
+INSERT INTO a VALUES (1, 1), (2, 2);
+INSERT INTO b VALUES (1, 1, 1), (2, 2, 2);
+INSERT INTO c VALUES (1, 1), (2, 2);
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state LIKE 'Waiting for table metadata lock' AND info LIKE 'ALTER%';
+connect (writer, localhost, root,, alter_fk2);
+BEGIN;
+INSERT INTO c VALUES (9, 1);
+DELETE FROM c WHERE id = 2;
+connection default;
+--send ALTER TABLE a FORCE, ALGORITHM=COPY
+connection writer;
+--source include/wait_condition.inc
+COMMIT;
+connection default;
+--reap
+SELECT * FROM c ORDER BY id;
+connection writer;
+BEGIN;
+INSERT INTO a VALUES (7, 7);
+connection default;
+--send ALTER TABLE b FORCE, ALGORITHM=COPY
+connection writer;
+--source include/wait_condition.inc
+COMMIT;
+disconnect writer;
+connection default;
+--reap
+SELECT * FROM a ORDER BY id;
+
+--echo # Other columns of a child change in place, and the key still works
+DROP TABLE c;
+ALTER TABLE b MODIFY w BIGINT, ADD COLUMN x INT NOT NULL DEFAULT 3, ALGORITHM=INPLACE;
+ALTER TABLE b CHANGE w W2 INT, ALGORITHM=INPLACE;
+ALTER TABLE b DROP COLUMN w2, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE b MODIFY a_id BIGINT, ALGORITHM=INPLACE;
 --error ER_NO_REFERENCED_ROW_2
+INSERT INTO b VALUES (3, 99, 1);
+INSERT INTO b VALUES (3, 7, 1);
 --error ER_ROW_IS_REFERENCED_2
+DELETE FROM a WHERE id = 7;
+SELECT * FROM b ORDER BY id;
+CREATE INDEX i ON a (v);
+DROP TABLE b, a;
+USE test;
+DROP DATABASE alter_fk2;

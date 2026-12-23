@@ -919,15 +919,14 @@ static void register_with_server(THD *thd)
 }
 
 /**
-  Whether parallel apply runs the transaction before earlier ones have
-  committed, because it hopes that they do not touch the same rows. An event does
-  not notice in DuckDB that its row is not there yet.
+  Whether earlier transactions of the source may still be on their way, because
+  several threads apply them. In every mode a transaction can start before the one
+  before it has committed, and an event does not notice in DuckDB that its row is
+  not there yet.
 */
-static bool runs_ahead(const THD *thd)
+static bool applies_in_parallel(const THD *thd)
 {
-  const rpl_group_info *group= thd->rgi_slave;
-  return group && group->is_parallel_exec &&
-         group->speculation != rpl_group_info::SPECULATE_NO;
+  return thd->rgi_slave && thd->rgi_slave->is_parallel_exec;
 }
 
 static int duckdb_register_trx(THD *thd)
@@ -935,7 +934,7 @@ static int duckdb_register_trx(THD *thd)
   auto *ctx= get_duckdb_context(thd);
   if (!ctx->has_transaction())
   {
-    if (runs_ahead(thd) && thd->wait_for_prior_commit())
+    if (applies_in_parallel(thd) && thd->wait_for_prior_commit())
       return HA_ERR_GENERIC;
     myduck::let_checkpoint_go_first();
     ctx->set_began_in_program(thd->spcont && !thd->transaction->all.ha_list);
@@ -3313,9 +3312,41 @@ int ha_duckdb::rnd_end()
   DBUG_RETURN(0);
 }
 
+/** A stored value is no error, even if sql_mode refuses to write it now */
+class KeepsStoredValues
+{
+public:
+  explicit KeepsStoredValues(THD *thd)
+      : m_thd(thd), m_mode(thd->variables.sql_mode),
+        m_check(thd->count_cuted_fields), m_abort(thd->abort_on_warning)
+  {
+    thd->variables.sql_mode= (m_mode | MODE_INVALID_DATES) &
+                             ~(MODE_NO_ZERO_DATE | MODE_NO_ZERO_IN_DATE |
+                               MODE_STRICT_TRANS_TABLES |
+                               MODE_STRICT_ALL_TABLES);
+    thd->count_cuted_fields= CHECK_FIELD_IGNORE;
+    thd->abort_on_warning= false;
+  }
+  ~KeepsStoredValues()
+  {
+    m_thd->variables.sql_mode= m_mode;
+    m_thd->count_cuted_fields= m_check;
+    m_thd->abort_on_warning= m_abort;
+  }
+  KeepsStoredValues(const KeepsStoredValues &)= delete;
+  KeepsStoredValues &operator=(const KeepsStoredValues &)= delete;
+
+private:
+  THD *m_thd;
+  const sql_mode_t m_mode;
+  const enum_check_fields m_check;
+  const bool m_abort;
+};
+
 void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
                           const std::vector<Field *> &fields, uchar *buf)
 {
+  const KeepsStoredValues keeps(ha_thd());
   /* store the fields of a tuple */
   for (size_t col_idx= 0; col_idx < fields.size(); ++col_idx)
   {
@@ -3727,6 +3758,11 @@ bool ha_duckdb::can_run_in_duckdb()
   std::vector<duckdb::Value> parameters;
   if (statement_uses_inet_fields(table) || !duckdb_can_read_statement(thd) ||
       !get_statement_parameters(thd, parameters))
+#if MYSQL_VERSION_ID >= 110200
+  /* An ALTER that copies the table now learns of changes row by row */
+  if (table->s->online_alter_binlog)
+    return true;
+#endif
     return false;
   const LEX_STRING *source= thd_query_string(thd);
   m_direct_statement= myduck::parse_direct_dml(
@@ -3886,9 +3922,13 @@ repeat_after_conflicts(THD *thd,
           Clock::now() +
           std::chrono::duration_cast<Clock::duration>(
               pause * (0.5 + my_rnd(&thd->rand)));
+      /* Transactions on other tables end all the time */
+      const auto earliest= Clock::now() + 4 * (Clock::now() - started);
       while (tries && !thd->killed && Clock::now() < std::min(again, end) &&
-             myduck::ended_transactions.count() == ended)
-        myduck::ended_transactions.wait(ended, std::chrono::milliseconds(100));
+             (Clock::now() < earliest ||
+              myduck::ended_transactions.count() == ended))
+        myduck::ended_transactions.wait(myduck::ended_transactions.count(),
+                                        std::chrono::milliseconds(20));
       if (myduck::ended_transactions.count() != ended)
         pause= Clock::duration::zero();
       if (!thd->killed)
@@ -4319,36 +4359,52 @@ static bool check_alter_foreign_keys(
 }
 
 /**
-  Put the copy that ALTER TABLE made of a table with FOREIGN KEYs in the place
-  of the table. No other session may write to the tables that depend on it.
+  Keep other sessions from writing to the tables that change with this one. A
+  DuckDB transaction sees what was committed before it began, so this must come
+  before the transaction that replaces the table.
 */
-static bool replace_table(duckdb::Connection &con, THD *thd,
-                          const std::string &db, const std::string &table,
-                          const std::string &copy)
+static bool lock_changed_tables(THD *thd, const std::string &db,
+                                const std::string &table)
+{
+  auto con= myduck::DuckdbManager::CreateConnection();
+  if (!con)
+    return true;
+  for (std::vector<std::string> locked;;)
+  {
+    const auto tables= myduck::changed_with_table(*con, db, table);
+    if (tables == locked)
+      return false;
+    locked= tables;
+    MDL_request_list locks;
+    for (std::string name : tables)
+    {
+      std::string lock_db= db;
+      if (lower_case_table_names)
+      {
+        name= duckdb::StringUtil::Lower(name);
+        lock_db= duckdb::StringUtil::Lower(db);
+      }
+      MDL_request *request= new (thd->mem_root) MDL_request;
+      MDL_REQUEST_INIT(request, MDL_key::TABLE, lock_db.c_str(), name.c_str(),
+                       MDL_SHARED_NO_WRITE, MDL_TRANSACTION);
+      locks.push_front(request);
+    }
+    if (!locks.is_empty() &&
+        thd->mdl_context.acquire_locks(&locks,
+                                       thd->variables.lock_wait_timeout))
+      return true;
+  }
+}
+
+/**
+  Put the copy that ALTER TABLE made of a table with FOREIGN KEYs in the place
+  of the table, in the open transaction.
+*/
+static bool replace_table(duckdb::Connection &con, const std::string &db,
+                          const std::string &table, const std::string &copy)
 {
   try
   {
-    if (thd)
-    {
-      MDL_request_list locks;
-      for (std::string name : myduck::dependent_tables(con, db, table))
-      {
-        std::string lock_db= db;
-        if (lower_case_table_names)
-        {
-          name= duckdb::StringUtil::Lower(name);
-          lock_db= duckdb::StringUtil::Lower(db);
-        }
-        MDL_request *request= new (thd->mem_root) MDL_request;
-        MDL_REQUEST_INIT(request, MDL_key::TABLE, lock_db.c_str(),
-                         name.c_str(), MDL_SHARED_NO_WRITE, MDL_TRANSACTION);
-        locks.push_front(request);
-      }
-      if (!locks.is_empty() &&
-          thd->mdl_context.acquire_locks(&locks,
-                                         thd->variables.lock_wait_timeout))
-        return true;
-    }
     const std::string sequence= myduck::find_autoinc_sequence(con, db, table);
     myduck::replace_table(con, db, table, copy);
     std::string error;
@@ -4869,11 +4925,25 @@ int ha_duckdb::create_in_duckdb(const char *name, TABLE *form,
   DBUG_RETURN(0);
 }
 
+/**
+  An applier has to run an ALTER with LOCK=NONE that the source could run. The
+  server refuses it for a copy in DuckDB, so ask for a shared lock.
+*/
+static void replace_lock_none(THD *thd, HA_CREATE_INFO *create_info)
+{
+  if (myduck::thd_is_replication_applier(thd) &&
+      thd_sql_command(thd) == SQLCOM_ALTER_TABLE && create_info->alter_info &&
+      create_info->alter_info->requested_lock ==
+          Alter_info::ALTER_TABLE_LOCK_NONE)
+    create_info->alter_info->requested_lock= Alter_info::ALTER_TABLE_LOCK_SHARED;
+}
+
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
 {
   DBUG_ENTER("ha_duckdb::create");
   THD *thd= ha_thd();
+  replace_lock_none(thd, create_info);
   DatabaseTableNames dt(name);
   auto *ctx= get_duckdb_context(thd);
   auto &stmt= begin_ddl_statement(thd);
@@ -5518,7 +5588,7 @@ static int recover_rename(const myduck::TableRename &call)
       {
         if (duckdb_run(*con, "BEGIN"))
           return HA_DUCKDB_RENAME_ERROR;
-        if (!replace_table(*con, nullptr, call.db, call.to, call.from) &&
+        if (!replace_table(*con, call.db, call.to, call.from) &&
             !duckdb_run(*con, "COMMIT"))
           return 0;
         if (con->HasActiveTransaction())
@@ -5750,10 +5820,20 @@ static int rename_in_statement(THD *thd, myduck::DdlStatement &stmt,
         thd->lex->sql_command != SQLCOM_CREATE_TABLE &&
         duckdb::StringUtil::StartsWith(call.to, "#sql-backup") &&
         myduck::has_foreign_keys(con, call.db, call.from);
-    if (!goes_later &&
-        (myduck::has_noted_foreign_keys(con, call.db, call.from)
-             ? replace_table(con, thd, call.db, call.to, call.from)
-             : rename_in_duckdb(thd, old_t, new_t)))
+    if (myduck::has_noted_foreign_keys(con, call.db, call.from))
+    {
+      /* Nothing has changed in this transaction yet, see above */
+      if (ctx->duckdb_trans_rollback(error_msg) ||
+          lock_changed_tables(thd, call.db, call.to) ||
+          ctx->duckdb_trans_begin(error_msg))
+      {
+        if (!error_msg.empty())
+          push_duckdb_query_error(error_msg);
+        return fail();
+      }
+      if (replace_table(con, call.db, call.to, call.from))
+        return fail();
+    }
     else if (!goes_later &&
              rename_in_duckdb(thd, stmt, old_t, new_t,
                               renamed_again(thd, stmt, call.db, call.to)))
@@ -5892,10 +5972,48 @@ static inline bool database_changed(const char *old_schema,
   return strcasecmp(old_schema, new_schema) != 0;
 }
 
+/**
+  The server lets others write while it copies the rows to another engine, and
+  applies their changes to the copy. It can do so before DuckDB refuses their
+  COMMIT. This lock stays when the server gives up its own.
+*/
+static bool keep_out_writers(THD *thd, const TABLE *table)
+{
+  if (thd->lex->alter_info.requested_lock == Alter_info::ALTER_TABLE_LOCK_NONE &&
+      !myduck::thd_is_replication_applier(thd))
+  {
+    my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0), "LOCK=NONE",
+             "DUCKDB", "LOCK=SHARED");
+    return true;
+  }
+  MDL_request request;
+  MDL_REQUEST_INIT(&request, MDL_key::TABLE, table->s->db.str,
+                   table->s->table_name.str, MDL_SHARED_NO_WRITE,
+                   MDL_TRANSACTION);
+  return thd->mdl_context.acquire_lock(&request,
+                                       thd->variables.lock_wait_timeout);
+}
+
 bool ha_duckdb::can_switch_engines()
 {
   DBUG_ENTER("ha_duckdb::can_switch_engines");
   THD *thd= ha_thd();
+
+  /*
+    ALTER does not have its lock yet, and must read the rows that others commit
+    until then: do not keep the snapshot of this look.
+  */
+  struct OwnTransaction
+  {
+    myduck::DuckdbThdContext &ctx;
+    const bool own= !ctx.has_transaction();
+    ~OwnTransaction()
+    {
+      std::string error;
+      if (own && ctx.duckdb_trans_rollback(error))
+        sql_print_warning("DuckDB: rollback failed: %s", error.c_str());
+    }
+  } transaction{*get_duckdb_context(thd)};
 
   if (duckdb_register_trx(thd))
     DBUG_RETURN(false);
@@ -5924,7 +6042,7 @@ bool ha_duckdb::can_switch_engines()
                     MYF(0), name.c_str());
     DBUG_RETURN(false);
   }
-  DBUG_RETURN(true);
+  DBUG_RETURN(!keep_out_writers(thd, table));
 }
 
 static bool is_in_key(const TABLE *table, const Field *field)
@@ -6055,22 +6173,39 @@ static bool changes_values(THD *thd, const TABLE *table,
   return chunk && chunk->size();
 }
 
-/** Whether DuckDB refuses the ALTER for a table that has FOREIGN KEYs */
-static bool changes_columns(const TABLE *table,
-                            const Alter_inplace_info *ha_alter_info)
+/**
+  Whether DuckDB refuses the ALTER because of a FOREIGN KEY: a parent only gets
+  new columns and defaults, a child keeps the columns of its keys. May throw.
+*/
+static bool changes_foreign_key(THD *thd, const TABLE *table,
+                                const Alter_inplace_info *ha_alter_info)
 {
-  if (ha_alter_info->handler_flags & ALTER_DROP_COLUMN)
-    return true;
+  std::set<std::string> changed;
+  bool adds_not_null= false;
+  for (Field **field= table->field; *field; field++)
+    changed.insert(duckdb::StringUtil::Lower((*field)->field_name.str));
   List_iterator<Create_field> it(ha_alter_info->alter_info->create_list);
   while (const Create_field *column= it++)
   {
     const Field *old= column->field;
-    if (!old ? column->flags & NOT_NULL_FLAG
-             : !old->is_equal(*column) ||
-                   (old->flags ^ column->flags) & NOT_NULL_FLAG ||
-                   !old->field_name.streq(column->field_name))
-      return true;
+    if (!old)
+      adds_not_null|= column->flags & NOT_NULL_FLAG;
+    else if (old->is_equal(*column) &&
+             !((old->flags ^ column->flags) & NOT_NULL_FLAG) &&
+             !strcmp(old->field_name.str, column->field_name.str))
+      changed.erase(duckdb::StringUtil::Lower(old->field_name.str));
   }
+  if (changed.empty() && !adds_not_null)
+    return false;
+
+  auto &con= get_duckdb_context(thd)->get_connection();
+  const DatabaseTableNames dt(table->s->normalized_path.str);
+  if (!myduck::dependent_tables(con, dt.db_name, dt.table_name).empty())
+    return true;
+  for (const auto &column :
+       myduck::foreign_key_columns(con, dt.db_name, dt.table_name, true))
+    if (changed.count(duckdb::StringUtil::Lower(column)))
+      return true;
   return false;
 }
 
@@ -6110,14 +6245,15 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
   if (changes_values(ha_thd(), table, altered_table, ha_alter_info))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
-  bool has_keys= false;
-  if (changes_columns(table, ha_alter_info))
+  try
   {
-    THD *thd= ha_thd();
-    if (table_in_foreign_key(thd, table, &has_keys))
-      DBUG_RETURN(HA_ALTER_ERROR);
-    if (has_keys)
+    if (changes_foreign_key(ha_thd(), table, ha_alter_info))
       DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(HA_ALTER_ERROR);
   }
 
   if (!AddColumnConvertor::has_constant_values(altered_table,
@@ -6210,6 +6346,20 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     DBUG_RETURN(true);
   }
 
+  auto con= myduck::DuckdbManager::CreateConnection();
+  if (!con)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+             "DuckDB connection is not available", "DuckDB");
+    DBUG_RETURN(true);
+  }
+  /*
+    Not in the transaction of the session: it ends later, and DuckDB cannot
+    replay a change of a sequence that is dropped before it is committed.
+  */
+  if (table->found_next_number_field)
+    return_ids(*con);
+
   ulonglong handler_flags= ha_alter_info->handler_flags;
   ulonglong sql_flags= ha_alter_info->alter_info->flags;
 
@@ -6256,7 +6406,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     When adding a primary key, set NOT NULL on the corresponding columns
     in DuckDB (DuckDB doesn't have indexes, but needs the constraint).
   */
-  if (sql_flags & ALTER_ADD_INDEX)
+  if (handler_flags & ALTER_ADD_PK_INDEX)
   {
     convertor= std::make_unique<ChangeColumnForPrimaryKeyConvertor>(
         schema_name, table_name, altered_table);
@@ -6288,21 +6438,6 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
 
   /* A single MariaDB ALTER TABLE can produce multiple DuckDB statements.
      Execute the generated operations atomically on a dedicated connection. */
-  auto con= myduck::DuckdbManager::CreateConnection();
-  if (!con)
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
-             "DuckDB connection is not available", "DuckDB");
-    DBUG_RETURN(true);
-  }
-
-  /*
-    Not in the transaction of the session: it ends later, and DuckDB cannot
-    replay a change of a sequence that is dropped before it is committed.
-  */
-  if (table->found_next_number_field)
-    return_ids(*con);
-
   std::string pk_exprs;
   if (get_pk_index_exprs(*con, schema_name, table_name, pk_exprs))
     DBUG_RETURN(true);

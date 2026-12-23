@@ -1,0 +1,35 @@
+# A copying ALTER keeps old values that sql_mode does not allow now
+SET sql_mode= '';
+CREATE TABLE t (id INT PRIMARY KEY, e ENUM('a','b') NOT NULL, s SET('a','b'), d DATE NOT NULL, dt DATETIME, c CHAR(3)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 'zz', 'zz', '2026-01-01', NULL, 'a'), (2, 'b', 'a,b', '2026-01-02', NULL, 'b');
+SET sql_mode= 'STRICT_ALL_TABLES';
+ALTER TABLE t ADD COLUMN x INT AFTER id;
+ALTER TABLE t FORCE, ALGORITHM=COPY;
+SELECT id, x, e, e + 0, s, d, dt, c FROM t ORDER BY id;
+id	x	e	e + 0	s	d	dt	c
+1	NULL		0		2026-01-01	NULL	a
+2	NULL	b	2	a,b	2026-01-02	NULL	b
+SHOW WARNINGS;
+Level	Code	Message
+ALTER TABLE t MODIFY e ENUM('c') NOT NULL;
+ERROR 01000: Data truncated for column 'e' at row 2
+DROP TABLE t;
+SET sql_mode= '';
+CREATE TABLE t (id INT PRIMARY KEY, e ENUM('a','b') NOT NULL, s SET('a','b'), d DATE NOT NULL, dt DATETIME, c CHAR(3)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 'zz', 'zz', '2026-01-01', NULL, 'a'), (2, 'b', 'a,b', '2026-01-02', NULL, 'b');
+SET sql_mode= 'STRICT_ALL_TABLES';
+ALTER TABLE t ADD COLUMN x INT AFTER id;
+ALTER TABLE t FORCE, ALGORITHM=COPY;
+SELECT id, x, e, e + 0, s, d, dt, c FROM t ORDER BY id;
+id	x	e	e + 0	s	d	dt	c
+1	NULL		0		2026-01-01	NULL	a
+2	NULL	b	2	a,b	2026-01-02	NULL	b
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types '+(VARCHAR, INTEGER_LITERAL)'. You might need to add explicit type casts.)
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types '+(VARCHAR, INTEGER_LITERAL)'. You might need to add explicit type casts.)
+ALTER TABLE t MODIFY e ENUM('c') NOT NULL;
+ERROR 01000: Data truncated for column 'e' at row 2
+DROP TABLE t;
+SET sql_mode= DEFAULT;

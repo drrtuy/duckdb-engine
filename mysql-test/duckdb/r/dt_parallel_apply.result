@@ -22,6 +22,25 @@ SELECT COUNT(*), SUM(v), MAX(id) FROM t;
 COUNT(*)	SUM(v)	MAX(id)
 40	80	40
 include/stop_slave.inc
+connection master;
+DELETE FROM t;
+connection slave;
+SET GLOBAL slave_parallel_mode= 'conservative';
+connection master;
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	80	40
+include/save_master_gtid.inc
+connection slave;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	80	40
+include/stop_slave.inc
+connection master;
+DELETE FROM t;
+connection slave;
 SET GLOBAL slave_parallel_threads= @saved_threads;
 SET GLOBAL slave_parallel_mode= @saved_mode;
 include/start_slave.inc

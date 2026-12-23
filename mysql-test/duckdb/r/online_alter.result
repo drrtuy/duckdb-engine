@@ -1,0 +1,68 @@
+# ALTER that copies a DuckDB table keeps out writers
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(20)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'x'), (3, 3, 'x'), (4, 4, 'x');
+ALTER TABLE t ADD COLUMN c INT FIRST, ALGORITHM=COPY, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: DUCKDB. Try LOCK=SHARED
+ALTER TABLE t ADD COLUMN c INT FIRST, ALGORITHM=COPY, LOCK=SHARED;
+# So does one that moves the rows to InnoDB
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+INSERT INTO t SELECT NULL, seq, seq, 'y' FROM seq_1001_to_300000;
+ALTER TABLE t ENGINE=InnoDB, LOCK=NONE;
+ERROR 0A000: LOCK=NONE is not supported. Reason: DUCKDB. Try LOCK=SHARED
+connect  reader, localhost, root,,;
+BEGIN;
+SELECT a FROM t WHERE id = 1;
+a
+1
+connect  alter, localhost, root,,;
+ALTER TABLE t ENGINE=InnoDB;
+connection reader;
+connection default;
+BEGIN;
+DELETE FROM t WHERE id = 1;
+connection reader;
+COMMIT;
+disconnect reader;
+connection default;
+UPDATE t SET a = a + 100 WHERE id = 2;
+UPDATE t SET b = 'z' WHERE id = 3;
+INSERT INTO t VALUES (0, 60, 60, 'new');
+COMMIT;
+connection alter;
+disconnect alter;
+connection default;
+SELECT engine FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't';
+engine
+InnoDB
+SELECT id, a, b FROM t WHERE b <> 'y' ORDER BY id;
+id	a	b
+2	102	x
+3	3	z
+4	4	x
+60	60	new
+SELECT COUNT(*) FROM t WHERE b = 'y';
+COUNT(*)
+299000
+DROP TABLE t;
+# It also has the changes that end its wait for the lock
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+BEGIN;
+DELETE FROM t WHERE id = 1;
+UPDATE t SET a = 22 WHERE id = 2;
+INSERT INTO t VALUES (4, 4);
+connect  alter, localhost, root,,;
+ALTER TABLE t ENGINE=InnoDB;
+connection default;
+COMMIT;
+connection alter;
+disconnect alter;
+connection default;
+SELECT * FROM t ORDER BY id;
+id	a
+2	22
+3	3
+4	4
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;

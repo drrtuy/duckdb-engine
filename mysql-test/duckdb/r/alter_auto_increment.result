@@ -234,12 +234,12 @@ strict	innodb	duckdb	different
 # MODIFY a INT NOT NULL
 id	a	b	d
 1	1	one	1.25
-1020	NULL	x	9.00
-1021	NULL	x	10.00
 2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
 5	7	a longer text	2.50
 strict	innodb	duckdb	different
-1	1265	1265	4
+1	1265	1265	0
 id	a	b	d
 1	1	one	1.25
 2	0	two	-3.75
@@ -252,12 +252,12 @@ strict	innodb	duckdb	different
 # MODIFY b VARCHAR(3)
 id	a	b	d
 1	1	one	1.25
-1020	NULL	x	9.00
-1021	NULL	x	10.00
 2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
 5	7	a longer text	2.50
 strict	innodb	duckdb	different
-1	1265	1265	4
+1	1265	1265	0
 id	a	b	d
 1	1	one	1.25
 2	NULL	two	-3.75

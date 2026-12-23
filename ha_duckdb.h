@@ -133,7 +133,13 @@ public:
 
   ulonglong table_flags() const override
   {
-    return (HA_BINLOG_STMT_CAPABLE | HA_BINLOG_ROW_CAPABLE |
+#ifdef HA_NO_ONLINE_ALTER
+    /* The changes of other sessions would have to be found by key in the copy */
+    static constexpr ulonglong ONLINE_ALTER= HA_NO_ONLINE_ALTER;
+#else
+    static constexpr ulonglong ONLINE_ALTER= 0;
+#endif
+    return (ONLINE_ALTER | HA_BINLOG_STMT_CAPABLE | HA_BINLOG_ROW_CAPABLE |
             HA_NULL_IN_KEY | HA_CAN_INDEX_BLOBS |
             HA_PRIMARY_KEY_REQUIRED_FOR_DELETE |
             HA_PRIMARY_KEY_REQUIRED_FOR_POSITION |
