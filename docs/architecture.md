@@ -588,6 +588,14 @@ copies the table gives the copy a sequence of its own, which goes on where the
 old one stood (`ha_duckdb::next_id()`). A sequence ends at
 9223372036854775807; ids above it, in a BIGINT UNSIGNED column, follow `max(id)`.
 
+DuckDB 2.0.1 keeps a pointer to the last value of a sequence in the undo buffer
+of the transaction, also after that block was written to disk for lack of memory.
+A later `nextval()` of the same transaction then wrote into other data, and
+`COMMIT` could crash the server. `runtime/duckdb_sequence_usage.cc` replaces
+`DuckTransaction::PushSequenceUsage()` and keeps the block in memory until the
+transaction ends. Remove it with a DuckDB that has
+[29763](https://github.com/duckdb/duckdb/pull/29763).
+
 ### Path 3: Row-by-Row DML
 
 ```

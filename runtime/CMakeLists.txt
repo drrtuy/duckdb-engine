@@ -12,6 +12,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_table_changes.cc
   duckdb_null_order.cc
   duckdb_foreign_key_claims.cc
+  duckdb_sequence_usage.cc
   duckdb_time_cast.cc
   duckdb_write_conflicts.cc
   duckdb_query.cc
@@ -50,6 +51,8 @@ TARGET_INCLUDE_DIRECTORIES(duckdb_runtime PRIVATE
 TARGET_LINK_LIBRARIES(duckdb_runtime PUBLIC duckdb_convertor duckdb_common)
 TARGET_LINK_LIBRARIES(duckdb_runtime PUBLIC quack_guard)
 TARGET_LINK_LIBRARIES(duckdb_runtime INTERFACE
+  -Wl,-u,__wrap__ZN6duckdb15DuckTransaction17PushSequenceUsageERNS_20SequenceCatalogEntryERKNS_12SequenceDataE
+  -Wl,--wrap=_ZN6duckdb15DuckTransaction17PushSequenceUsageERNS_20SequenceCatalogEntryERKNS_12SequenceDataE
   -Wl,-u,__wrap__ZN6duckdb9DataTable6DeleteERNS_16TableDeleteStateERNS_13ClientContextERNS_14DuckTableEntryERNS_6VectorEm
   -Wl,--wrap=_ZN6duckdb9DataTable6DeleteERNS_16TableDeleteStateERNS_13ClientContextERNS_14DuckTableEntryERNS_6VectorEm
   -Wl,--wrap=_ZN6duckdb9DataTable11LocalAppendERNS_14DuckTableEntryERNS_13ClientContextERNS_9DataChunkERKNS_6vectorINS_10unique_ptrINS_15BoundConstraintESt14default_deleteIS9_ELb1EEELb1ESaISC_EEEb
