@@ -101,6 +101,8 @@ says why, if
   `AVG(date)`, an INTERVAL with a fraction, text from a column or two units such as `YEAR_MONTH`,
 - a quotient or average becomes text without `ROUND()`, or `a || b` is used without
   `PIPES_AS_CONCAT`, which is `OR` in MariaDB;
+- it reads a DECIMAL column with more than 38 digits and a scale above 18, or puts a VARBINARY or BLOB column
+  into `CONCAT()`;
 - it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
 
 This is slower on large tables. An error while DuckDB runs the query, for example a
@@ -235,7 +237,9 @@ Rows written by the batch appender before this change hold wall-clock time inste
 
 ### DECIMAL with more than 38 digits
 
-DuckDB holds up to 38 digits. By default (`duckdb_use_double_for_decimal=ON`) a wider column is a DuckDB `DOUBLE`, which keeps about 15 digits; `CREATE TABLE` and `ALTER TABLE` give a note. With `OFF` the column is `DECIMAL(38,scale)`: values are exact, and one that does not fit is refused with an error. The setting counts when the column is created and when rows are written.
+DuckDB holds up to 38 digits. A wider column with a scale up to 18 is a `DECIMAL(38,scale)`: queries run in DuckDB, and a number with more than 38 - scale digits before the point is refused with an error. So is one next to a number with more digits after the point (`big + 0.5`), if both together need more than 38. MariaDB runs a query with a product of such columns that has a scale above 18. With a larger scale the column is a `VARCHAR` with the number as MariaDB prints it: no leading zeros, all digits of the scale, and no sign for zero, such as `-0.50` for a scale of 2. All digits stay, and a primary key works, because equal numbers have equal text. A SELECT that reads such a column runs in MariaDB row by row, and so do UPDATE and DELETE with a condition on it. That holds for every wide column of a table of another engine. Quack sessions see the text.
+
+`duckdb_use_double_for_decimal=ON` stores a new column as `DOUBLE`, which keeps about 15 digits. This was the default before, and such columns keep working; the error log names them once, and `ALTER TABLE ... FORCE` changes them to text. Digits that are lost already do not come back.
 
 ### INET6 and INET4
 

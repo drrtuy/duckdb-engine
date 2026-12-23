@@ -594,15 +594,12 @@ static void append_stmt_table_rename(std::ostringstream &output,
 
 static void note_wide_decimal(const Field *field)
 {
-  if (field->real_type() == MYSQL_TYPE_NEWDECIMAL &&
-      myduck::use_double_for_decimal &&
-      static_cast<const Field_new_decimal *>(field)->precision > 38)
+  if (is_long_decimal(field) && myduck::use_double_for_decimal)
     push_warning_printf(
         current_thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
         "DuckDB: DECIMAL column '%s' has more than 38 digits and is stored as "
         "DOUBLE, which keeps about 15 of them; "
-        "duckdb_use_double_for_decimal=OFF stores 38 digits and refuses "
-        "longer values",
+        "duckdb_use_double_for_decimal=OFF keeps them exactly",
         field->field_name.str);
 }
 
@@ -747,22 +744,14 @@ std::string FieldConvertor::convert_type(const Field *field)
   case MYSQL_TYPE_NEWDECIMAL: {
     const Field_new_decimal *decimal_field=
         static_cast<const Field_new_decimal *>(field);
-    uint precision= decimal_field->precision;
-    uint dec= decimal_field->dec;
-    if (precision <= 38)
-    {
-      ret= "decimal(" + std::to_string(precision) + "," + std::to_string(dec) +
-           ")";
-    }
-    else if (myduck::use_double_for_decimal)
-    {
-      ret= "double";
-    }
+    if (!is_long_decimal(field))
+      ret= "decimal(" + std::to_string(decimal_field->precision) + "," +
+           std::to_string(decimal_field->dec) + ")";
     else
-    {
-      /* Clamp to max DuckDB precision */
-      ret= "decimal(38," + std::to_string(std::min((uint) 38, dec)) + ")";
-    }
+      ret= myduck::use_double_for_decimal ? "double"
+           : is_decimal_text(field)
+               ? "varchar COLLATE " + myduck::COLLATION_BINARY
+               : "decimal(38," + std::to_string(decimal_field->dec) + ")";
     break;
   }
   case MYSQL_TYPE_TIMESTAMP:

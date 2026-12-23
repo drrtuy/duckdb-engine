@@ -55,8 +55,6 @@ while ($batch)
     (2, '-0.123456789012345678901234567891', -5);
   UPDATE f SET x = x + 1 WHERE id = 2;
   SELECT * FROM f ORDER BY id;
-  --replace_regex /Conversion Error.*DECIMAL\(38,30\)\n\n.*' from/too long' from/ /'Decimal value out of range.*' from/'too long' from/
-  --error ER_GET_ERRMSG
   INSERT INTO f VALUES (3, '123456789.1', 1);
   SELECT COUNT(*) FROM f;
   DROP TABLE f;

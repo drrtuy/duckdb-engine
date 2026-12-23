@@ -1,0 +1,202 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+call mtr.add_suppression("DuckDB: DECIMAL column .* has more than 38 digits");
+call mtr.add_suppression("DuckDB: Appender error: .* to DECIMAL.38,0.");
+
+--echo #
+--echo # DECIMAL with more than 38 digits is exact, and so is a key of it
+--echo #
+
+set @saved_batch= @@global.duckdb_dml_in_batch;
+let $n= 3;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'duckdb', 'innodb')`;
+  let $batch= `SELECT $n = 2`;
+  eval set global duckdb_dml_in_batch= $batch;
+  --disable_warnings
+  eval create table t(id int primary key, a decimal(65,30), b decimal(65,19) not null default 7, c decimal(40,2) unsigned, d decimal(12,2)) engine=$e;
+  insert into t values(1,-12345678901234567890123456789012345.123,1234567890123456789012345678901234567890123456,1.5,1),(2,0.5,-1,0,2),(3,-0.0,0,999999999999999999999999999999999999.99,3),(4,null,-9999999999999999999999999999999999999999999999,null,4),(5,0.000000000000000000000000000001,default,0.10,5);
+  eval create table k(p decimal(65,30), q int, v varchar(20), primary key(p,q)) engine=$e;
+  insert into k values(1.5,1,'a'),(-12345678901234567890123456789012345.123,1,'b'),(0,1,'c'),(1.500000000000000000000000000001,1,'d'),(2,2,'e');
+  create table i(id int primary key, a decimal(65,30), t varchar(80)) engine=innodb;
+  insert into i values(1,0.5,'0.5'),(2,-12345678901234567890123456789012345.123,'-12345678901234567890123456789012345.123');
+  select * from t order by id;
+  select a from t order by a;
+  select id from t where a<0 order by id;
+  select id from t where a=0.5 or b=7 order by id;
+  select sum(a),avg(b),max(c),min(b),sum(b) from t;
+  select a+1,b*2,a/3,round(a,2) from t order by id;
+  select count(*),sum(d) from t;
+  select b,count(*) from t group by b order by b;
+  select concat(a),concat(b),length(c) from t order by id;
+  select t.id,i.id from t join i using(a) order by 1;
+  select t.id,i.a from t join i on i.id=t.id order by 1;
+  select a from t union select a from i order by 1;
+  select * from k order by p,q;
+  select v from k where p=1.5;
+  select v from k where p='-12345678901234567890123456789012345.123';
+  --error ER_DUP_ENTRY,ER_GET_ERRMSG
+  insert into k values(1.50,1,'x');
+  --error ER_DUP_ENTRY,ER_GET_ERRMSG
+  insert into k values(-0,1,'x');
+  replace into k values(1.5,1,'r');
+  select * from k order by p,q;
+  insert into k values(1.5,1,'u') on duplicate key update v='odku';
+  select * from k order by p,q;
+  update k set v='upd' where p=1.500000000000000000000000000001;
+  select * from k order by p,q;
+  update k set p=p+1 where q=2;
+  update k set p=-p where v='b';
+  select * from k order by p,q;
+  delete from k where p=0;
+  delete from k where p>12345678901234567890123456789012345;
+  select * from k order by p,q;
+  update t set a=a+0.000000000000000000000000000001,b=b+1 where id in (1,2);
+  select * from t order by id;
+  update t set a=d,d=a where id=2;
+  select * from t order by id;
+  update t set d=d+1 where a is not null;
+  select id,d from t order by id;
+  delete from t where a=-12345678901234567890123456789012345.122999999999999999999999999999;
+  select id from t order by id;
+  insert into t(id,a) select id+10,a*2 from t;
+  select id,a,b from t order by id;
+  insert into t select id+20,a,1,2,3 from i;
+  select * from t order by id;
+  insert into i select id+100,a,a from t;
+  select * from i order by id;
+  alter table t modify a decimal(60,20);
+  select * from t order by id;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  alter table t modify a decimal(30,4);
+  select id,a from t order by id;
+  set sql_mode='';
+  alter table t modify a decimal(30,4);
+  select id,a from t order by id;
+  alter table t modify a decimal(45,6);
+  select id,a from t order by id;
+  select sum(a) from t;
+  alter table t modify d decimal(39,3);
+  select id,d from t order by id;
+  alter table t add e decimal(45,10) default 1.5, add f decimal(45,0) not null;
+  select id,e,f from t order by id;
+  alter table t modify a varchar(100);
+  select id,a from t order by id;
+  alter table t modify a double;
+  select id,a from t order by id;
+  alter table t change b bb decimal(65,19) default 3;
+  insert into t(id) values(50);
+  select id,bb from t order by id;
+  alter table t force;
+  select * from t order by id;
+  eval create table z(id int primary key,a decimal(45,5) zerofill) engine=$e;
+  insert into z values(1,1.5),(2,0);
+  select * from z order by id;
+  prepare s from 'select id from t where a=?';
+  set @x=0.5;
+  execute s using @x;
+  begin;
+  insert into t(id,a) values(9,1.25);
+  update t set a=a*3 where id=9;
+  select a from t where id=9;
+  rollback;
+  select count(*) from t;
+  set sql_mode=default;
+  --enable_warnings
+  drop table t,k,i,z;
+  dec $n;
+}
+set global duckdb_dml_in_batch= @saved_batch;
+
+--echo #
+--echo # With a scale up to 18 DuckDB has a DECIMAL(38, scale): fast, but not for all
+--echo # numbers
+--echo #
+let $n= 4;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'duckdb', 'innodb', 'innodb')`;
+  let $batch= `SELECT $n IN (2, 4)`;
+  eval set global duckdb_dml_in_batch= $batch;
+  eval create table t(id int primary key, a decimal(65,10), b decimal(45,0), c decimal(40,18) unsigned) engine=$e;
+  eval create table k(p decimal(45,2) primary key, v int) engine=$e;
+  insert into t values(1,1234567890123456789012345678.0123456789,12345678901234567890123456789012345678,1.5),(2,-0.5,-1,0),(3,null,null,null),(4,9999999999999999999999999999.9999999999,0,12345678901234567890.123456789012345678);
+  select * from t order by a;
+  select sum(b),max(a),min(c),count(*) from t;
+  select id from t where a>0 and b<>0 order by id;
+  select a,count(*) from t group by a order by a;
+  select a+1,b*2 from t where id<>4 order by id;
+  update t set a=a+1,b=b-1 where id<3;
+  update t set a=a*2 where id=2;
+  delete from t where a=99.5;
+  select * from t order by id;
+  begin;
+  insert into k values(12345678901234567890123456789012345.01,1);
+  insert into k values(12345678901234567890123456789012345.02,2),(1.5,3);
+  --error ER_DUP_ENTRY
+  insert into k values(1.50,4);
+  commit;
+  replace into k values(1.5,5);
+  insert ignore into k values(1.5,6),(1.51,7);
+  select * from k order by p;
+  drop table t,k;
+  eval create table t(id int primary key, a decimal(65,18), b decimal(65,18), c decimal(45,4)) engine=$e;
+  insert into t values(1,10,10,2.5),(2,1234.5,-2,4);
+  select a*b,a*c,c*c,a*b/c,round(a*b,2) from t order by id;
+  select sum(a*b),sum(a*2),sum(a),max(c) from t;
+  select id from t where a*b>1;
+  select (select max(a) from t)*b from t order by id;
+  select id from t where b*(select max(a) from t)>5;
+  drop table t;
+  set names utf8mb4;
+  eval create table t(id int primary key, `Ä` decimal(50,10), b decimal(50,25)) engine=$e;
+  insert into t values(1,1.5,2),(2,2.5,3);
+  select sum(`Ä`) from t;
+  select sum(b) from t;
+  drop table t;
+  set names default;
+  dec $n;
+}
+create table t(id int primary key, b decimal(45,0)) engine=duckdb;
+let $n= 2;
+while ($n)
+{
+  dec $n;
+  eval set global duckdb_dml_in_batch= $n;
+  --error ER_GET_ERRMSG,ER_WARN_DATA_OUT_OF_RANGE,ER_DATA_OUT_OF_RANGE
+  insert into t values(1,123456789012345678901234567890123456789);
+  select count(*) from t;
+}
+drop table t;
+set global duckdb_dml_in_batch= @saved_batch;
+
+--echo #
+--echo # A column that is a DOUBLE keeps working until the table is rebuilt
+--echo #
+set global duckdb_use_double_for_decimal= ON;
+create table o(id int primary key, a decimal(50,20)) engine=duckdb;
+create table o2(id int primary key, a decimal(50,10)) engine=duckdb;
+set global duckdb_use_double_for_decimal= default;
+insert into o2 values(1,0.1),(2,0.2),(3,0.3);
+--disable_warnings
+select id from o2 where a+0.2=0.3;
+select x.id from o2 x join o2 y on x.a+0.1=y.a order by 1;
+select sum(a),mod(max(a),0.1) from o2;
+alter table o2 force;
+select id from o2 where a+0.2=0.3;
+select sum(a),mod(max(a),0.1) from o2;
+--enable_warnings
+drop table o2;
+insert into o values(1,1.5),(2,12345678901234567890.123);
+--disable_warnings
+select * from o order by id;
+select sum(a) from o;
+alter table o force;
+insert into o values(3,12345678901234567890.123);
+select * from o order by id;
+--enable_warnings
+drop table o;
+--source ../include/restore_test_db.inc

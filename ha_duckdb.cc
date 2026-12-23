@@ -1012,6 +1012,85 @@ ha_duckdb::~ha_duckdb() { my_bitmap_free(&m_blob_map); }
 
 /* ----- Basic handler methods ----- */
 
+/* A DECIMAL column that is a DOUBLE in DuckDB, because the table is old */
+static void warn_about_doubles(const TABLE *table)
+{
+  static std::mutex mutex;
+  static std::set<std::string> known;
+  if (myduck::use_double_for_decimal || table->s->tmp_table ||
+      std::none_of(table->field, table->field + table->s->fields,
+                   is_long_decimal))
+    return;
+  const std::string schema(table->s->db.str, table->s->db.length),
+      name(table->s->table_name.str, table->s->table_name.length);
+  std::lock_guard<std::mutex> guard(mutex);
+  if (!known.insert(schema + "." + name).second)
+    return;
+  try
+  {
+    auto connection= myduck::DuckdbManager::CreateConnection();
+    for (Field **field= table->field; connection && *field; field++)
+    {
+      if (!is_long_decimal(*field))
+        continue;
+      const std::string column((*field)->field_name.str,
+                               (*field)->field_name.length);
+      auto found= connection->Query(
+          "SELECT 1 FROM duckdb_columns() WHERE schema_name = " +
+          duckdb::SQLString::ToString(schema) + " AND table_name = " +
+          duckdb::SQLString::ToString(name) + " AND column_name = " +
+          duckdb::SQLString::ToString(column) + " AND data_type = 'DOUBLE'");
+      if (!found->HasError() && found->RowCount())
+        sql_print_warning(
+            "DuckDB: DECIMAL column `%s`.`%s`.`%s` has more than 38 digits and "
+            "keeps about 15 of them. ALTER TABLE ... FORCE stores all digits "
+            "of new values",
+            schema.c_str(), name.c_str(), column.c_str());
+    }
+  }
+  catch (const std::exception &)
+  {
+    /* Only a warning */
+  }
+}
+
+/* Older tables have DOUBLE for a DECIMAL with more than 38 digits */
+bool has_exact_decimals(const TABLE *table)
+{
+  auto *share= static_cast<Duckdb_share *>(table->s->ha_share);
+  if (share && share->has_exact_decimals.load())
+    return true;
+  std::set<std::string> wide;
+  for (Field **field= table->field; *field; field++)
+    if (is_long_decimal(*field) && !is_decimal_text(*field))
+      wide.insert(duckdb::StringUtil::Lower((*field)->field_name.str));
+  try
+  {
+    auto connection= myduck::DuckdbManager::CreateConnection();
+    auto types= connection->Query(
+        "SELECT column_name FROM duckdb_columns() WHERE schema_name = " +
+        duckdb::SQLString::ToString(
+            std::string(table->s->db.str, table->s->db.length)) +
+        " AND table_name = " +
+        duckdb::SQLString::ToString(std::string(
+            table->s->table_name.str, table->s->table_name.length)) +
+        " AND starts_with(data_type, 'DECIMAL')");
+    if (types->HasError())
+      return false;
+    while (const auto chunk= types->Fetch())
+      for (duckdb::idx_t row= 0; row < chunk->size(); row++)
+        wide.erase(
+            duckdb::StringUtil::Lower(chunk->GetValue(0, row).ToString()));
+  }
+  catch (const std::exception &)
+  {
+    return false;
+  }
+  if (wide.empty() && share)
+    share->has_exact_decimals.store(true);
+  return wide.empty();
+}
+
 int ha_duckdb::open(const char *, int, uint)
 {
   DBUG_ENTER("ha_duckdb::open");
@@ -1019,6 +1098,7 @@ int ha_duckdb::open(const char *, int, uint)
   if (!(share= get_share()))
     DBUG_RETURN(1);
   thr_lock_data_init(&share->lock, &lock, nullptr);
+  warn_about_doubles(table);
 
   DBUG_RETURN(0);
 }
@@ -4366,6 +4446,20 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
   if (ha_alter_info->error_if_not_empty)
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
+  /* The text of a long DECIMAL has the digits of its type */
+  List_iterator<Create_field> decimals(ha_alter_info->alter_info->create_list);
+  for (uint i= 0; const Create_field *column= decimals++; i++)
+  {
+    const Field *old_field= column->field, *new_field= altered_table->field[i];
+    if (old_field &&
+        (is_long_decimal(old_field) || is_long_decimal(new_field)) &&
+        !(old_field->real_type() == new_field->real_type() &&
+          old_field->pack_length() == new_field->pack_length() &&
+          old_field->field_length == new_field->field_length &&
+          old_field->decimals() == new_field->decimals()))
+      DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+  }
+
   if (ha_alter_info->handler_flags &
       (ALTER_ADD_PK_INDEX | ALTER_DROP_PK_INDEX))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
@@ -4856,8 +4950,8 @@ static MYSQL_SYSVAR_BOOL(use_double_for_decimal,
                          myduck::use_double_for_decimal, PLUGIN_VAR_RQCMDARG,
                          "Store DECIMAL columns with more than 38 digits as "
                          "DOUBLE, which keeps about 15 digits. OFF stores "
-                         "38 digits and refuses longer values", NULL, NULL,
-                         TRUE);
+                         "them exactly, up to 38 digits, or as text if the "
+                         "scale is above 18", NULL, NULL, FALSE);
 
 static MYSQL_SYSVAR_BOOL(require_primary_key, myduck::require_primary_key,
                          PLUGIN_VAR_RQCMDARG,

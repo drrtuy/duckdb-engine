@@ -36,7 +36,7 @@ ulonglong checkpoint_threshold= 268435456; /* 256 MB */
 char *disabled_compression_methods= nullptr;
 my_bool global_use_dio= FALSE;
 my_bool global_scheduler_process_partial= TRUE;
-my_bool use_double_for_decimal= TRUE;
+my_bool use_double_for_decimal= FALSE;
 my_bool require_primary_key= TRUE;
 my_bool ignore_pk= FALSE;
 

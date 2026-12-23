@@ -78,11 +78,13 @@ DROP TABLE n, i;
 SET GLOBAL duckdb_use_double_for_decimal= ON;
 CREATE TABLE f (id INT PRIMARY KEY, x DECIMAL(65,30), y DECIMAL(38,2)) ENGINE=DuckDB;
 Warnings:
-Note	1105	DuckDB: DECIMAL column 'x' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'x' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF keeps them exactly
 INSERT INTO f VALUES (1, 1.5, 1.5);
 SELECT * FROM f;
 id	x	y
 1	1.500000000000000000000000000000	1.50
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 DROP TABLE f;
 SET GLOBAL duckdb_use_double_for_decimal= OFF;
 CREATE TABLE f (id INT PRIMARY KEY, x DECIMAL(65,30), z DECIMAL(50,0)) ENGINE=DuckDB;
@@ -94,11 +96,12 @@ SELECT * FROM f ORDER BY id;
 id	x	z
 1	12345678.100000000000000000000000000000	12345678901234567890123456789012345678
 2	0.876543210987654321098765432109	-5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 INSERT INTO f VALUES (3, '123456789.1', 1);
-ERROR HY000: Got error 168 'too long' from DuckDB Appender
 SELECT COUNT(*) FROM f;
 COUNT(*)
-2
+3
 DROP TABLE f;
 SET GLOBAL duckdb_use_double_for_decimal= @saved_double;
 SET GLOBAL duckdb_dml_in_batch= 0;
@@ -179,11 +182,13 @@ DROP TABLE n, i;
 SET GLOBAL duckdb_use_double_for_decimal= ON;
 CREATE TABLE f (id INT PRIMARY KEY, x DECIMAL(65,30), y DECIMAL(38,2)) ENGINE=DuckDB;
 Warnings:
-Note	1105	DuckDB: DECIMAL column 'x' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'x' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF keeps them exactly
 INSERT INTO f VALUES (1, 1.5, 1.5);
 SELECT * FROM f;
 id	x	y
 1	1.500000000000000000000000000000	1.50
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 DROP TABLE f;
 SET GLOBAL duckdb_use_double_for_decimal= OFF;
 CREATE TABLE f (id INT PRIMARY KEY, x DECIMAL(65,30), z DECIMAL(50,0)) ENGINE=DuckDB;
@@ -195,11 +200,12 @@ SELECT * FROM f ORDER BY id;
 id	x	z
 1	12345678.100000000000000000000000000000	12345678901234567890123456789012345678
 2	0.876543210987654321098765432109	-5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 INSERT INTO f VALUES (3, '123456789.1', 1);
-ERROR HY000: Got error 168 'too long' from DuckDB
 SELECT COUNT(*) FROM f;
 COUNT(*)
-2
+3
 DROP TABLE f;
 SET GLOBAL duckdb_use_double_for_decimal= @saved_double;
 SET GLOBAL duckdb_dml_in_batch= @saved_batch;
@@ -208,21 +214,15 @@ SET GLOBAL duckdb_dml_in_batch= @saved_batch;
 # columns that ALTER changes
 #
 CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(60), x DECIMAL(65,30)) ENGINE=DuckDB;
-Warnings:
-Note	1105	DuckDB: DECIMAL column 'x' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
 INSERT INTO t VALUES (1, '0:0::1', 1), (2, '::1', 2);
 ALTER TABLE t RENAME COLUMN s TO a;
 ALTER TABLE t MODIFY a INET6;
-Warnings:
-Note	1105	DuckDB: DECIMAL column 'x' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
 INSERT INTO t VALUES (3, '::1', 3);
 SELECT DISTINCT a FROM t;
 a
 ::1
 UPDATE t SET a = NULL WHERE id = 3;
 ALTER TABLE t MODIFY a VARCHAR(60);
-Warnings:
-Note	1105	DuckDB: DECIMAL column 'x' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
 UPDATE t SET a = 'hello' WHERE id = 1;
 ALTER TABLE t MODIFY a INET6;
 ERROR 22007: Incorrect inet6 value: 'hello' for column `test`.`t`.`a` at row 1
@@ -231,4 +231,6 @@ id	a	x
 1	hello	1.000000000000000000000000000000
 2	::1	2.000000000000000000000000000000
 3	NULL	3.000000000000000000000000000000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (tables are not eligible for pushdown)
 DROP TABLE t;

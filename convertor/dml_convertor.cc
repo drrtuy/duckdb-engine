@@ -30,7 +30,6 @@
 #include "tztime.h"
 #include "duckdb_timezone.h"
 
-namespace myduck { extern my_bool use_double_for_decimal; }
 
 static const uint sizeof_trailing_comma= sizeof(", ") - 1;
 static const uint sizeof_trailing_and= sizeof(" AND ") - 1;
@@ -107,19 +106,21 @@ void append_field_value_to_sql(String &target_str, Field *field)
       char buff[DECIMAL_MAX_STR_LENGTH + 1];
       int string_length= DECIMAL_MAX_STR_LENGTH + 1;
       decimal2string(&value, buff, &string_length, precision, dec, '0');
+      /* DuckDB counts the 0 in 0.123 as a digit, and has a DOUBLE for 39 */
+      const bool as_text= precision == 38;
+      if (as_text)
+        target_str.append('\'');
       target_str.append(buff, string_length);
-    }
-    else if (myduck::use_double_for_decimal)
-    {
-      /* DuckDB column is DOUBLE for precision >38 — emit as double literal */
-      char buff[64];
-      snprintf(buff, sizeof(buff), "%.17e", field->val_real());
-      target_str.append(buff, strlen(buff));
+      if (as_text)
+        target_str.append('\'');
     }
     else
     {
-      field->val_str(&field_value);
-      target_str.append(field_value);
+      /* A string for a column of any type */
+      target_str.append(STRING_WITH_LEN("'"));
+      const std::string text= long_decimal_text(field);
+      target_str.append(text.data(), text.size());
+      target_str.append(STRING_WITH_LEN("'"));
     }
     break;
   }

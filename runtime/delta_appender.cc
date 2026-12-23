@@ -449,24 +449,13 @@ int DeltaAppender::append_mysql_field(const Field *field_arg,
             get_duckdb_decimal<duckdb::hugeint_t>(value, dec), precision_val,
             dec));
     }
-    else if (myduck::use_double_for_decimal)
-    {
-      double dval= decimal_field->val_real();
-      appender->Append<double>(dval);
-    }
     else
     {
-      /* Append as decimal(38, dec) — truncate intg to fit */
-      decimal_field->val_decimal(&value);
-      int real_intg= my_decimal_actual_intg(&value);
-      if (real_intg + (int) dec > 38)
-      {
-        my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-                 "Decimal value out of range for DECIMAL(38,...)", "DuckDB Appender");
-        return HA_DUCKDB_APPEND_ERROR;
-      }
-      appender->Append(duckdb::Value::DECIMAL(
-          get_duckdb_decimal<duckdb::hugeint_t>(value, dec), 38, dec));
+      /* An older column is a DOUBLE or a DECIMAL(38, dec) */
+      appender->Append(
+          duckdb::Value(long_decimal_text(field))
+              .DefaultCastAs(appender->GetActiveTypes().at(
+                  field->field_index)));
     }
     break;
   }

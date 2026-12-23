@@ -69,6 +69,31 @@ static inline bool is_inet_type(const Type_handler *type)
          (collection == collections[0] || collection == collections[1]);
 }
 
+/*
+  More digits than a DECIMAL of DuckDB has. With a scale up to 18 the column is
+  a DECIMAL(38, scale) there, which refuses larger numbers. Otherwise it is text
+  as MariaDB prints the number: '-0.50' with a scale of 2.
+*/
+static inline bool is_long_decimal(const Field *field)
+{
+  return field->real_type() == MYSQL_TYPE_NEWDECIMAL &&
+         static_cast<const Field_new_decimal *>(field)->precision > 38;
+}
+
+static inline bool is_decimal_text(const Field *field)
+{
+  return is_long_decimal(field) && field->decimals() > 18;
+}
+
+/* Without the zeros of ZEROFILL, so that equal numbers have equal text */
+static inline std::string long_decimal_text(Field *field)
+{
+  my_decimal buffer;
+  StringBuffer<DECIMAL_MAX_STR_LENGTH + 1> text;
+  field->val_decimal(&buffer)->to_string(&text, 0, 0, 0);
+  return std::string(text.ptr(), text.length());
+}
+
 static inline bool is_inet_field(const Field *field)
 {
   return is_inet_type(field->type_handler());

@@ -624,6 +624,18 @@ static bool is_source_table(const TABLE_LIST *table)
   replacement-scan mechanism before executing the DuckDB query.
 */
 
+/* DuckDB has it as text, or as DECIMAL(38) if the table is not its own */
+static bool reads_long_decimal(const TABLE *table)
+{
+  const bool is_own= table->file->ht == duckdb_hton;
+  for (Field **field= table->field; *field; field++)
+    if (is_long_decimal(*field) &&
+        bitmap_is_set(table->read_set, (*field)->field_index) &&
+        (!is_own || is_decimal_text(*field) || !has_exact_decimals(table)))
+      return true;
+  return false;
+}
+
 static bool can_pushdown_to_duckdb(THD *thd,
                                    std::vector<std::string> &external_tables,
                                    bool &has_duckdb_table,
@@ -634,6 +646,7 @@ static bool can_pushdown_to_duckdb(THD *thd,
     if (!is_source_table(tbl))
       continue;
 
+    if (reads_changing_column(tbl->table) || reads_long_decimal(tbl->table))
     if (tbl->table->file->ht == duckdb_hton)
       has_duckdb_table= true;
     else
