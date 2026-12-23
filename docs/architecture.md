@@ -633,6 +633,9 @@ transactions never wait for each other. If a key is taken all the same, the erro
 A plain INSERT in a stored program or trigger looks for its primary key first, too:
 from the batch the error would come too late for a handler.
 
+A key that a transaction inserts itself for the second time is found without DuckDB,
+by a table of 64-bit hash values (`InsertedKeys`, up to a million keys).
+
 The rows of a batch are written set by set: first the old keys of the statement
 go, then its new rows come. Rows of row events are valid one after another
 instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
@@ -961,6 +964,17 @@ other transaction, up to `duckdb_lock_wait_timeout` seconds, and starts again
 application repeats the transaction. That includes every UPDATE and DELETE while
 the binary log has row events, for MariaDB passes the rows one by one then. After
 a DuckDB bump check the two mangled names in `runtime/CMakeLists.txt`.
+
+Another session can also change the table itself after a transaction has begun.
+The server then uses the new definition, but the snapshot of the transaction
+still has the old table. `register_table()` therefore asks `changed_by_others()`
+(`runtime/duckdb_table_changes.cc`) before each statement of an older
+transaction: a table that it writes to must not have changed at all. One that it
+reads must have the same columns, and the server must not have put another table
+under its name, or altered it, as
+`RENAME`, `CREATE` and `ALTER` do (`note_replaced_table()`). Otherwise the statement gets error 1213. Online
+compaction replaces tables too, but with the same rows, so it does not disturb a
+long read. After `TRUNCATE` a transaction still reads the rows of its snapshot.
 
 ---
 

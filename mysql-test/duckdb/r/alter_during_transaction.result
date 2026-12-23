@@ -1,0 +1,147 @@
+# A transaction that is older than a change of the table by another session
+# gets a conflict when it uses the table
+CREATE TABLE other_table (id INT PRIMARY KEY) ENGINE=DuckDB;
+connect  other, localhost, root,,;
+connection default;
+# ALTER TABLE t ADD COLUMN y INT, then UPDATE t SET v = v + 1 WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t ADD COLUMN y INT, then UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t ADD COLUMN y INT, then INSERT INTO t (id, v) VALUES (9, 9)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t ADD COLUMN y INT, then REPLACE INTO t (id, v) VALUES (1, 7)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t ADD COLUMN y INT, then DELETE FROM t WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t ADD COLUMN y INT, then SELECT * FROM t
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t DROP COLUMN s, then UPDATE t SET v = v + 1 WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t DROP COLUMN s, then UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t DROP COLUMN s, then INSERT INTO t (id, v) VALUES (9, 9)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t DROP COLUMN s, then REPLACE INTO t (id, v) VALUES (1, 7)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t DROP COLUMN s, then DELETE FROM t WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t DROP COLUMN s, then SELECT * FROM t
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t RENAME COLUMN s TO s2, then UPDATE t SET v = v + 1 WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t RENAME COLUMN s TO s2, then UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t RENAME COLUMN s TO s2, then INSERT INTO t (id, v) VALUES (9, 9)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t RENAME COLUMN s TO s2, then REPLACE INTO t (id, v) VALUES (1, 7)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t RENAME COLUMN s TO s2, then DELETE FROM t WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t RENAME COLUMN s TO s2, then SELECT * FROM t
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t MODIFY s VARCHAR(30), ALGORITHM=COPY, then UPDATE t SET v = v + 1 WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t MODIFY s VARCHAR(30), ALGORITHM=COPY, then UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t MODIFY s VARCHAR(30), ALGORITHM=COPY, then INSERT INTO t (id, v) VALUES (9, 9)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t MODIFY s VARCHAR(30), ALGORITHM=COPY, then REPLACE INTO t (id, v) VALUES (1, 7)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t MODIFY s VARCHAR(30), ALGORITHM=COPY, then DELETE FROM t WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# ALTER TABLE t MODIFY s VARCHAR(30), ALGORITHM=COPY, then SELECT * FROM t
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, q INT) ENGINE=DuckDB, then UPDATE t SET v = v + 1 WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, q INT) ENGINE=DuckDB, then UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, q INT) ENGINE=DuckDB, then INSERT INTO t (id, v) VALUES (9, 9)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, q INT) ENGINE=DuckDB, then REPLACE INTO t (id, v) VALUES (1, 7)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, q INT) ENGINE=DuckDB, then DELETE FROM t WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, q INT) ENGINE=DuckDB, then SELECT * FROM t
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# RENAME TABLE t TO x, u TO t, x TO u, then UPDATE t SET v = v + 1 WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# RENAME TABLE t TO x, u TO t, x TO u, then UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# RENAME TABLE t TO x, u TO t, x TO u, then INSERT INTO t (id, v) VALUES (9, 9)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# RENAME TABLE t TO x, u TO t, x TO u, then REPLACE INTO t (id, v) VALUES (1, 7)
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# RENAME TABLE t TO x, u TO t, x TO u, then DELETE FROM t WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# RENAME TABLE t TO x, u TO t, x TO u, then SELECT * FROM t
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+# TRUNCATE t, then UPDATE t SET v = v + 1 WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on update: another transaction has deleted the row; try restarting transaction
+# TRUNCATE t, then UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on update: another transaction has deleted the row; try restarting transaction
+# TRUNCATE t, then INSERT INTO t (id, v) VALUES (9, 9)
+# TRUNCATE t, then REPLACE INTO t (id, v) VALUES (1, 7)
+ERROR 40001: TransactionContext Error: Conflict on update: another transaction has deleted the row; try restarting transaction
+# TRUNCATE t, then DELETE FROM t WHERE id = 1
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion!; try restarting transaction
+# TRUNCATE t, then SELECT * FROM t
+id	v	s
+1	1	a
+# A table that the other session creates, and one that is only read
+BEGIN;
+INSERT INTO other_table VALUES (1);
+connection other;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+connection default;
+INSERT INTO t VALUES (1);
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+ROLLBACK;
+BEGIN;
+SELECT * FROM other_table;
+id
+connection other;
+ALTER TABLE t ADD COLUMN v INT;
+connection default;
+SELECT * FROM other_table;
+id
+INSERT INTO other_table VALUES (2);
+COMMIT;
+SELECT * FROM other_table;
+id
+2
+DROP TABLE t;
+# The rows of a table that was swapped out do not come under the name of the new one
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=DuckDB;
+CREATE TABLE n LIKE t;
+CREATE TABLE report (v VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 'old');
+INSERT INTO n VALUES (1, 'new');
+BEGIN;
+SELECT * FROM other_table;
+id
+2
+connection other;
+RENAME TABLE t TO t_old, n TO t;
+connection default;
+INSERT INTO report SELECT v FROM t;
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+INSERT INTO report SELECT v FROM t;
+RENAME TABLE t TO n, t_old TO t;
+BEGIN;
+SELECT * FROM other_table;
+id
+2
+connection other;
+RENAME TABLE t TO t_old, n TO t;
+connection default;
+SELECT v FROM t;
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+SELECT v FROM t;
+v
+new
+RENAME TABLE t TO n, t_old TO t;
+SELECT * FROM report;
+v
+new
+disconnect other;
+DROP TABLE t, n, report, other_table;

@@ -8,9 +8,9 @@ CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
 INSERT INTO t VALUES (1, 1);
 # A failed CREATE ... SELECT leaves no table and keeps the replaced one
 CREATE TABLE n (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
-ERROR HY000: Got error 168 '...' from DuckDB
+ERROR 23000: Duplicate entry '...'
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
-ERROR HY000: Got error 168 '...' from DuckDB
+ERROR 23000: Duplicate entry '...'
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT INVISIBLE) ENGINE=DuckDB;
 ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
 SELECT * FROM t;
@@ -157,7 +157,7 @@ INSERT INTO other VALUES (x);
 RETURN 1;
 END|
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT f(id) AS id FROM d;
-ERROR HY000: Got error 168 '...' from DuckDB
+ERROR 23000: Duplicate entry '...'
 SELECT * FROM other;
 id
 SELECT * FROM t ORDER BY id;
@@ -169,7 +169,7 @@ DROP TABLE other;
 # The replaced table is dropped first and the SELECT fails
 SET autocommit=0, drop_before_create_or_replace=1;
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT 1 AS id FROM d;
-ERROR HY000: Got error 168 '...' from DuckDB
+ERROR 23000: Duplicate entry '...'
 SET autocommit=1, drop_before_create_or_replace=DEFAULT;
 SHOW TABLES;
 Tables_in_db_cat

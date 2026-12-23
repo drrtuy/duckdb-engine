@@ -9,6 +9,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_checkpoint.cc
   duckdb_commit_order.cc
   duckdb_macro.cc
+  duckdb_table_changes.cc
   duckdb_null_order.cc
   duckdb_time_cast.cc
   duckdb_write_conflicts.cc

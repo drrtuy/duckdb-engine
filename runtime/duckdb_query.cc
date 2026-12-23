@@ -287,6 +287,11 @@ stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
     */
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
+    /* An error of throw_out_of_range() leaves the transaction as it is */
+    if (connection.context->transaction.HasActiveTransaction())
+      connection.context->transaction.SetInvalidationPolicy(
+          duckdb::TransactionInvalidationPolicy::
+              SYNTACTIC_ERRORS_DO_NOT_INVALIDATE);
     const KeepTextConstants keep;
     const UseDecimalPlan decimals(statement.get() == last_bound.statement
                                       ? last_bound.decimals

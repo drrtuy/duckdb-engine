@@ -1,12 +1,14 @@
 #ifndef DUCKDB_KEY_LOCKS_H
 #define DUCKDB_KEY_LOCKS_H
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace myduck
@@ -77,6 +79,90 @@ private:
 };
 
 inline KeyLocks key_locks;
+
+/**
+  The primary keys that a transaction has inserted. DuckDB would find a key that
+  comes twice only when the batch is written.
+*/
+class InsertedKeys
+{
+public:
+  /** Later rows are not checked. They take 16 MB. */
+  static constexpr size_t MOST= 1000000;
+
+  /** @return whether the key is there already */
+  bool add(uint64_t key)
+  {
+    m_last_is_new= false;
+    if (m_count >= MOST)
+      return false;
+    if ((m_count + 1) * 2 > m_slots.size())
+      grow();
+    key= key ? key : 1;
+    if (!insert(key) && !m_undone.erase(key))
+      return true;
+    m_last_is_new= true;
+    m_of_statement.push_back(key);
+    return false;
+  }
+
+  /** The row of the last add() was not inserted */
+  void undo_last()
+  {
+    if (!m_last_is_new)
+      return;
+    m_last_is_new= false;
+    m_undone.insert(m_of_statement.back());
+    m_of_statement.pop_back();
+  }
+
+  void undo_statement()
+  {
+    m_undone.insert(m_of_statement.begin(), m_of_statement.end());
+    end_statement();
+  }
+
+  void end_statement()
+  {
+    m_last_is_new= false;
+    m_of_statement.clear();
+  }
+
+  /** Rows were deleted or changed: a key that is there can be free again */
+  void may_have_lost_rows() { m_is_exact= false; }
+  bool is_exact() const { return m_is_exact; }
+
+  void clear() { *this= {}; }
+
+private:
+  bool insert(uint64_t key)
+  {
+    const size_t mask= m_slots.size() - 1;
+    size_t slot= key & mask;
+    for (; m_slots[slot]; slot= (slot + 1) & mask)
+      if (m_slots[slot] == key)
+        return false;
+    m_slots[slot]= key;
+    m_count++;
+    return true;
+  }
+
+  void grow()
+  {
+    std::vector<uint64_t> old(std::max<size_t>(m_slots.size() * 2, 64));
+    old.swap(m_slots);
+    m_count= 0;
+    for (const auto key : old)
+      if (key)
+        insert(key);
+  }
+
+  std::vector<uint64_t> m_slots;
+  size_t m_count= 0;
+  bool m_is_exact= true, m_last_is_new= false;
+  std::vector<uint64_t> m_of_statement;
+  std::unordered_set<uint64_t> m_undone;
+};
 
 } // namespace myduck
 

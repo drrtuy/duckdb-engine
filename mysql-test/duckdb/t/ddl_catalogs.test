@@ -21,10 +21,10 @@ INSERT INTO t VALUES (1, 1);
 
 --echo # A failed CREATE ... SELECT leaves no table and keeps the replaced one
 --replace_regex /'.*'/'...'/
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 CREATE TABLE n (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
 --replace_regex /'.*'/'...'/
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
 --error ER_ILLEGAL_HA_CREATE_OPTION
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT INVISIBLE) ENGINE=DuckDB;
@@ -88,7 +88,7 @@ BEGIN
 END|
 DELIMITER ;|
 --replace_regex /'.*'/'...'/
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT f(id) AS id FROM d;
 SELECT * FROM other;
 SELECT * FROM t ORDER BY id;
@@ -98,7 +98,7 @@ DROP TABLE other;
 --echo # The replaced table is dropped first and the SELECT fails
 SET autocommit=0, drop_before_create_or_replace=1;
 --replace_regex /'.*'/'...'/
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT 1 AS id FROM d;
 SET autocommit=1, drop_before_create_or_replace=DEFAULT;
 --source $MYSQL_TMP_DIR/catalogs.inc

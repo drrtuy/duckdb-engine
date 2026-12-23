@@ -56,7 +56,13 @@ extern handlerton *duckdb_hton;
 void duckdb_mark_side_effect_call(THD *thd);
 
 /* Raises a DuckDB error, or the kill message if the THD was killed. */
-void report_duckdb_error(THD *thd, const std::string &error);
+/**
+  Reports an error text of DuckDB: a duplicate key as ER_DUP_ENTRY, a number out
+  of range as ER_DATA_OUT_OF_RANGE, a conflict with another transaction as
+  ER_LOCK_DEADLOCK, else ER_GET_ERRMSG with the given number.
+*/
+void report_duckdb_error(THD *thd, const std::string &error,
+                         int number= HA_ERR_INTERNAL_ERROR);
 
 /** @brief
   Duckdb_share is a class that will be shared among all open handlers.
@@ -112,6 +118,13 @@ public:
   ~ha_duckdb();
 
   const char *table_type() const override { return "DUCKDB"; }
+
+  /* Those of DuckDB are reported where they happen, with their text */
+  void print_error(int error, myf errflag) override
+  {
+    if (error != HA_ERR_GENERIC || !ha_thd()->is_error())
+      handler::print_error(error, errflag);
+  }
 
   const char *index_type(uint) override { return "BTREE"; }
 
@@ -262,6 +275,7 @@ private:
   int find_duplicate(THD *thd);
   bool has_checked_primary_key(THD *thd) const;
   int lock_new_keys(THD *thd);
+  int check_inserted_keys(THD *thd);
   std::shared_ptr<myduck::KeyFilter> m_key_filter;
   int fill_key_filter(THD *thd);
   int check_key_filter(THD *thd, bool *may_be_taken);

@@ -23,6 +23,7 @@
 #include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
+#include "duckdb_table_changes.h"
 #include "duckdb_mariadb_round.h"
 #include "duckdb_change_log.h"
 #include "duckdb_key_locks.h"
@@ -190,6 +191,15 @@ public:
     }
   }
 
+  uint64_t replaced_before() const { return m_replaced_before; }
+  /** A stored program has started the transaction, with no change before it */
+  bool began_in_program() const { return m_began_in_program; }
+  void set_began_in_program(bool in_program)
+  {
+    m_began_in_program= in_program;
+  }
+  void snapshot_begins() { m_replaced_before= replaced_tables(); }
+
   bool duckdb_trans_begin(std::string &error_msg)
   {
     if (!m_con)
@@ -203,12 +213,14 @@ public:
         return false;
 
       m_ended_before= ended_transactions.count();
+      const uint64_t replaced_before= replaced_tables();
       auto result= duckdb_query(*m_con, "BEGIN");
       if (result->HasError())
       {
         error_msg= result->GetError();
         return true;
       }
+      m_replaced_before= replaced_before;
       return false;
     }
     catch (const std::exception &e)
@@ -264,6 +276,8 @@ public:
       m_earlier_changes= false;
       end_statement(false);
       m_earlier_statements= m_repeats_duplicates= false;
+      m_inserted_keys.clear();
+      m_key_filters.clear();
       return false;
     }
     catch (const std::exception &e)
@@ -311,6 +325,8 @@ public:
       m_earlier_changes= false;
       end_statement(false);
       m_earlier_statements= m_repeats_duplicates= false;
+      m_inserted_keys.clear();
+      m_key_filters.clear();
       return false;
     }
     catch (const std::exception &e)
@@ -473,6 +489,20 @@ public:
     return names;
   }
 
+  InsertedKeys &inserted_keys() { return m_inserted_keys; }
+  /** What handlers know about the unique keys of a table, by its path, for the
+      rest of the transaction */
+  std::map<std::string, std::shared_ptr<KeyFilter>> &key_filters()
+  {
+    return m_key_filters;
+  }
+
+  bool has_lost_snapshot() const
+  {
+    return duckdb_trans_invalidated() && !m_earlier_changes &&
+           !m_savepoints.are_set();
+  }
+
   /** The statement changed a table in DuckDB, not only the buffer */
   void statement_wrote() { m_statement_wrote= true; }
 
@@ -489,6 +519,7 @@ public:
     m_earlier_changes|= changed;
     m_earlier_statements= true;
     m_statement_started= m_statement_wrote= false;
+    m_inserted_keys.end_statement();
   }
 
   /**
@@ -556,6 +587,9 @@ private:
   bool m_rows_in_order= false;
   bool m_statement_started= false;
   bool m_statement_wrote= false;
+  uint64_t m_replaced_before= 0;
+  bool begin_in_duckdb(std::string &error_msg);
+  bool m_began_in_program= false;
   bool m_earlier_changes= false;
   bool m_earlier_statements= false;
   /** A statement of the transaction handles duplicate keys itself */
@@ -563,6 +597,9 @@ private:
   bool m_restarting= false;
   uint64_t m_ended_before= 0;
   std::vector<uint64_t> m_locked_keys;
+  InsertedKeys m_inserted_keys;
+  std::map<std::string, std::shared_ptr<KeyFilter>> m_key_filters;
+  std::set<std::string> m_written_tables, m_committed_tables;
   ulonglong m_select_rejection_query_id= 0;
   std::string m_select_rejection_reason;
   ulonglong m_select_fallback_warning_query_id= 0;

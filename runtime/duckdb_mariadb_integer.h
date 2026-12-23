@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <string>
+
 namespace duckdb
 {
 class DatabaseInstance;
@@ -26,6 +28,12 @@ class DatabaseInstance;
 
 namespace myduck
 {
+
+/*
+  Error 1690. DuckDB ends the transaction after its own errors of this kind, but
+  not after one of a kind that has nothing to do with the data.
+*/
+[[noreturn]] void throw_out_of_range(const std::string &message);
 
 /* A function: the difference with an UNSIGNED number, an error below 0 */
 #define MARIADB_UNSIGNED "mariadb_unsigned"

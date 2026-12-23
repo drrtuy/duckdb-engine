@@ -31,11 +31,13 @@ COUNT(*)
 SELECT COUNT(*) FROM x;
 COUNT(*)
 0
-connection default;
-RENAME TABLE t TO t3, t2 TO t, t3 TO t2;
-connection other;
 INSERT INTO i VALUES (2);
 INSERT INTO t VALUES (2,2);
+connection default;
+SELECT run_in_duckdb("BEGIN; ALTER TABLE db_conflict.t RENAME TO t3; ALTER TABLE db_conflict.t2 RENAME TO t; ALTER TABLE db_conflict.t3 RENAME TO t2; COMMIT") LIKE '%rror%' AS failed;
+failed
+0
+connection other;
 COMMIT;
 ERROR HY000: Got error 168 'TransactionContext Error: Failed to commit: Attempting to modify table "t2" but another transaction has no changes this table' from DuckDB
 SELECT * FROM t;

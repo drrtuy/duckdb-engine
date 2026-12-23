@@ -91,7 +91,7 @@ SELECT COUNT(*) FROM c;
 connection default;
 RENAME TABLE a TO tmp, b TO a, tmp TO b;
 connection old_snapshot;
---error ER_AUTOINC_READ_FAILED
+--error ER_LOCK_DEADLOCK
 INSERT INTO a(v) VALUES (4);
 ROLLBACK;
 disconnect old_snapshot;

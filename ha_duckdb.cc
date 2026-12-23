@@ -54,6 +54,7 @@
 #include "duckdb_foreign_key.h"
 #include "duckdb_autoinc.h"
 #include "duckdb_foreign_key_tables.h"
+#include "duckdb_table_changes.h"
 #include "sql_update.h"
 #include "duckdb_change_log.h"
 #include "duckdb_checkpoint.h"
@@ -314,6 +315,9 @@ static bool commit_ddl(THD *thd, std::string &error)
     return ctx->duckdb_trans_commit(error);
   if (log_uncommitted_ddl(thd, error) || ctx->duckdb_trans_commit(error))
     return true;
+  for (const auto &change : stmt.uncommitted)
+    if (!change.to.empty() && change.to[0] != '#')
+      myduck::note_replaced_table(change.db, change.to);
   stmt.keep_log();
   stmt.uncommitted.clear();
   stmt.state= myduck::DdlStatement::COMMITTED;
@@ -1016,6 +1020,44 @@ static int duckdb_start_consistent_snapshot(HTON_ARGUMENT THD *thd)
   return 0;
 }
 
+static int register_table(THD *thd, const TABLE *table, bool writes)
+{
+  auto *ctx= get_duckdb_context(thd);
+  const bool may_be_old=
+      ctx->has_transaction() && !ctx->duckdb_trans_invalidated();
+  if (int ret= duckdb_register_trx(thd))
+    return ret;
+  if (writes)
+    ctx->note_written_table(std::string(table->s->db.str, table->s->db.length) +
+                            "." +
+                            std::string(table->s->table_name.str,
+                                        table->s->table_name.length));
+  if (!may_be_old || table->s->tmp_table != NO_TMP_TABLE)
+    return 0;
+  if (!myduck::has_snapshot(ctx->get_connection()))
+  {
+    ctx->snapshot_begins();
+    return 0;
+  }
+  const std::string db(table->s->db.str, table->s->db.length);
+  const std::string name(table->s->table_name.str, table->s->table_name.length);
+  try
+  {
+    if (!myduck::changed_by_others(ctx->get_connection(), db, name, writes,
+                                   ctx->replaced_before()))
+      return 0;
+    report_duckdb_error(thd,
+                        "TransactionContext Error: Conflict on table \"" + db +
+                            "." + name +
+                            "\": another transaction has changed it");
+  }
+  catch (const std::exception &e)
+  {
+    report_duckdb_error(thd, duckdb::ErrorData(e).Message());
+  }
+  return HA_ERR_GENERIC;
+}
+
 /*
   The tables of a DROP DATABASE that delete_table() could not drop because
   DuckDB refuses to drop a parent before its child. duckdb_drop_database()
@@ -1592,7 +1634,8 @@ static int execute_dml(THD *thd, DMLConvertor *convertor,
 
   if (query_result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, query_result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, query_result->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     return HA_DUCKDB_DML_ERROR;
   }
 
@@ -1724,8 +1767,8 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
                            std::string(table->s->db.str) + "." +
                            table->s->table_name.str +
                            " takes part in a FOREIGN KEY";
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error_msg.c_str(),
-             "DuckDB");
+    report_duckdb_error(current_thd, error_msg,
+                        HA_DUCKDB_DML_ERROR);
     return HA_DUCKDB_DML_ERROR;
   }
   if (in_fk || one_by_one)
@@ -1733,8 +1776,8 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
     std::string error_msg;
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-               error_msg.c_str(), "DuckDB");
+      report_duckdb_error(current_thd, error_msg,
+                          HA_DUCKDB_APPEND_ERROR);
       return HA_DUCKDB_APPEND_ERROR;
     }
     ctx->start_statement();
@@ -1757,8 +1800,8 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
     std::string error_msg;
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-               error_msg.c_str(), "DuckDB");
+      report_duckdb_error(current_thd, error_msg,
+                          HA_DUCKDB_APPEND_ERROR);
       return HA_DUCKDB_APPEND_ERROR;
     }
     *batch_state= myduck::BatchState::UNDEFINED;
@@ -1862,6 +1905,16 @@ static void hash_key_part(Field *field, Hasher *hasher)
   return hash_bytes(key.data(), key.size());
 }
 
+/** Each column has a hash of its own: ('ab', 'c') is not ('a', 'bc') */
+static uint64_t hash_key(const KEY &key, bool has_weights, bool is_exact)
+{
+  uint64_t hash= 0;
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+    hash= duckdb::CombineHash(
+        hash, hash_key_part(key.key_part[i].field, has_weights, is_exact));
+  return hash;
+}
+
 /** Hash values of the unique keys in record[0] */
 static std::vector<uint64_t> hash_keys(const TABLE *table,
                                        bool primary_has_weights)
@@ -1872,12 +1925,10 @@ static std::vector<uint64_t> hash_keys(const TABLE *table,
     const KEY &key= table->key_info[index];
     if (!is_checked_key(key) || has_null_part(key))
       continue;
-    Hasher hasher(my_hasher_crc32c());
-    for (uint i= 0; i < key.user_defined_key_parts; i++)
-      hash_key_part(key.key_part[i].field,
-                    index != table->s->primary_key || primary_has_weights,
-                    &hasher);
-    hashes.push_back(duckdb::Hash<uint64_t>(hasher.finalize() + index));
+    hashes.push_back(duckdb::Hash<uint64_t>(
+        hash_key(key, index != table->s->primary_key || primary_has_weights,
+                 false) +
+        index));
   }
   return hashes;
 }
@@ -1976,8 +2027,8 @@ int ha_duckdb::fill_key_filter(THD *thd)
       "." + quote_duckdb_identifier(names.table_name));
   if (result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
-             result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, result->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     return HA_DUCKDB_DML_ERROR;
   }
   auto stream=
@@ -2007,8 +2058,8 @@ int ha_duckdb::fill_key_filter(THD *thd)
   memcpy(table->record[0], new_row.data(), new_row.size());
   if (!error && stream->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
-             stream->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, stream->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     error= HA_DUCKDB_DML_ERROR;
   }
   return error;
@@ -2092,8 +2143,8 @@ int ha_duckdb::find_duplicate(THD *thd)
         get_duckdb_context(thd)->get_connection(), convertor.translate());
     if (result->HasError())
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
-               result->GetError().c_str(), "DuckDB");
+      report_duckdb_error(current_thd, result->GetError(),
+                          HA_DUCKDB_DML_ERROR);
       return HA_DUCKDB_DML_ERROR;
     }
     auto row= result->Fetch();
@@ -2210,6 +2261,34 @@ int ha_duckdb::lock_new_keys(THD *thd)
   return get_duckdb_context(thd)->lock_keys(thd, keys, m_reports_duplicates);
 }
 
+/**
+  Whether a transaction inserts a primary key for the second time. If it has
+  deleted rows meanwhile, find_duplicate() has the last word. A single statement
+  need not know, for it fails as a whole.
+*/
+int ha_duckdb::check_inserted_keys(THD *thd)
+{
+  if (!(thd->spcont ||
+        thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN)) ||
+      myduck::CdcStage::Active() || !has_checked_primary_key(thd) ||
+      thd_sql_command(thd) == SQLCOM_ALTER_TABLE)
+    return 0;
+  const uint64_t hash= hash_key(table->key_info[table->s->primary_key], true, true);
+  const uint64_t name= duckdb::Hash(table->s->normalized_path.str,
+                                    table->s->normalized_path.length);
+  auto &keys= get_duckdb_context(thd)->inserted_keys();
+  const bool is_new= !keys.add(hash ^ name);
+  if (is_new || m_reports_duplicates)
+    return 0;
+  if (!keys.is_exact())
+  {
+    m_looks_for_padded_key= true;
+    return 0;
+  }
+  m_duplicate_key= table->s->primary_key;
+  return HA_ERR_FOUND_DUPP_KEY;
+}
+
 int ha_duckdb::write_row(const uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::write_row");
@@ -2247,6 +2326,8 @@ int ha_duckdb::write_row(const uchar *buf)
     m_may_handle_errors= may_handle_errors(thd);
   }
   ret= lock_new_keys(thd);
+  if (!ret)
+    ret= check_inserted_keys(thd);
   if (!ret && m_reports_duplicates)
     ret= check_key_filter(thd, &may_be_taken);
   if (!ret)
@@ -2259,6 +2340,7 @@ int ha_duckdb::write_row(const uchar *buf)
   }
   if (ret)
   {
+    get_duckdb_context(thd)->inserted_keys().undo_last();
     dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
     DBUG_RETURN(ret);
   }
@@ -2298,6 +2380,8 @@ int ha_duckdb::write_row(const uchar *buf)
     note_given_id();
     if (m_reports_duplicates && !m_key_filter->bits.empty())
   }
+  else
+    get_duckdb_context(thd)->inserted_keys().undo_last();
   dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
   DBUG_RETURN(ret);
 }
@@ -2733,8 +2817,7 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
 }
 
 static int gives_taken_key(THD *thd, const uchar *old_row,
-                           const uchar *new_row, TABLE *table,
-                           bool report_duplicate)
+                           const uchar *new_row, TABLE *table)
 {
   if (table->s->primary_key == MAX_KEY || myduck::thd_is_row_injection(thd))
     return 0;
@@ -2752,19 +2835,13 @@ static int gives_taken_key(THD *thd, const uchar *old_row,
   FindKeyConvertor convertor(table);
   auto result= myduck::duckdb_query(
       get_duckdb_context(thd)->get_connection(), convertor.translate());
-  std::string error= "Constraint Error: Duplicate key in UPDATE";
   if (result->HasError())
-    error= result->GetError();
-  else
   {
-    auto chunk= result->Fetch();
-    if (!chunk || !chunk->size())
-      return 0;
-    if (report_duplicate)
-      return HA_ERR_FOUND_DUPP_KEY;
+    report_duckdb_error(current_thd, result->GetError(), HA_DUCKDB_DML_ERROR);
+    return HA_DUCKDB_DML_ERROR;
   }
-  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error.c_str(), "DuckDB");
-  return HA_DUCKDB_DML_ERROR;
+  auto chunk= result->Fetch();
+  return chunk && chunk->size() ? HA_ERR_FOUND_DUPP_KEY : 0;
 }
 
 int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
@@ -2772,6 +2849,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   DBUG_ENTER("ha_duckdb::update_row");
   int ret= 0;
   THD *thd= ha_thd();
+  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
 
   /*
     The batch path writes the whole record[0] as the new row version, so
@@ -2806,7 +2884,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
 
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
-    ret= gives_taken_key(thd, old_row, new_row, table, m_reports_duplicates);
+    ret= gives_taken_key(thd, old_row, new_row, table);
     if (ret == HA_ERR_FOUND_DUPP_KEY)
       m_duplicate_key= table->s->primary_key;
     if (ret)
@@ -2853,6 +2931,7 @@ int ha_duckdb::delete_row(const uchar *buf)
   DBUG_ENTER("ha_duckdb::delete_row");
   int ret= 0;
   THD *thd= ha_thd();
+  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
 
   ret= duckdb_register_trx(thd);
   if (ret)
@@ -3084,8 +3163,8 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-             error_msg.c_str(), "DuckDB");
+    report_duckdb_error(current_thd, error_msg,
+                        HA_DUCKDB_APPEND_ERROR);
     DBUG_RETURN(HA_DUCKDB_APPEND_ERROR);
   }
 
@@ -3426,9 +3505,14 @@ static int commit_created_rows(THD *thd, const TABLE *created)
   if (!duckdb_transaction_invalid(thd))
   {
     if (!ctx->flush_appenders(error_msg) && !commit_ddl(thd, error_msg))
+    {
+      const DatabaseTableNames dt(created->s->normalized_path.str);
+      if (dt.table_name[0] != '#')
+        myduck::note_replaced_table(dt.db_name, dt.table_name);
       return 0;
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(),
-             "DuckDB");
+    }
+    report_duckdb_error(current_thd, error_msg,
+                        HA_DUCKDB_APPEND_ERROR);
   }
   return HA_DUCKDB_APPEND_ERROR;
 }
@@ -3471,6 +3555,7 @@ int ha_duckdb::delete_all_rows()
   DBUG_ENTER("ha_duckdb::delete_all_rows");
   int ret= 0;
   THD *thd= ha_thd();
+  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
 
   ret= duckdb_register_trx(thd);
   if (ret)
@@ -3490,7 +3575,8 @@ int ha_duckdb::delete_all_rows()
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
   if (query_result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, query_result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, query_result->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 
@@ -3633,6 +3719,8 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   {
     my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, result->GetError().c_str(), "DuckDB");
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+    report_duckdb_error(current_thd, error,
+                        HA_DUCKDB_APPEND_ERROR);
   }
 
   /* DuckDB returns a single row with the count of affected rows */
@@ -3732,6 +3820,7 @@ repeat_after_conflicts(THD *thd,
   ctx->statement_wrote();
   srv_duckdb_status.duckdb_rows_delete+= *delete_rows;
 
+  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
   if (int ret= repeat_after_conflicts(
           thd, [&](bool, std::string *conflict) {
             return run_direct_dml(thd, m_direct_statement, *delete_rows,
@@ -3758,6 +3847,8 @@ int ha_duckdb::find_updated_rows(std::string *conflict)
   THD *thd= ha_thd();
   const auto &[set, changed, misfits, where]= m_direct_update;
   const std::string update= "UPDATE " + qualified_name(table) + " SET " + set;
+      report_duckdb_error(current_thd, duckdb::ErrorData(e).Message(),
+                          HA_DUCKDB_DML_ERROR);
                       ") FILTER (WHERE " + changed + ")"
           },
           conflict))
@@ -3769,6 +3860,7 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   DBUG_ENTER("ha_duckdb::direct_update_rows");
   int ret= 0;
   THD *thd= ha_thd();
+  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
   LEX_STRING *source_query= thd_query_string(thd);
   if (myduck::mariadb_query_has_lexical_mismatch(
           thd, source_query->str, source_query->length))
@@ -3880,7 +3972,7 @@ int ha_duckdb::start_stmt(THD *thd, thr_lock_type lock_type)
   /* DuckDB does not support XA transactions. Reject DML early. */
   if (myduck::reject_xa_if_active(thd))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
-  DBUG_RETURN(duckdb_register_trx(thd));
+  DBUG_RETURN(register_table(thd, table, lock_type >= TL_FIRST_WRITE));
 }
 
 int ha_duckdb::external_lock(THD *thd, int lock_type)
@@ -3901,7 +3993,7 @@ int ha_duckdb::external_lock(THD *thd, int lock_type)
     if (myduck::reject_xa_if_active(thd))
       DBUG_RETURN(HA_ERR_WRONG_COMMAND);
 
-    int ret= duckdb_register_trx(thd);
+    int ret= register_table(thd, table, lock_type == F_WRLCK);
     if (ret)
       DBUG_RETURN(ret);
   }
@@ -4723,6 +4815,8 @@ int ha_duckdb::create(const char *name, TABLE *form,
   int error= create_in_duckdb(name, form, create_info, own_transaction);
   if (own_transaction)
     error= finish_own_transaction(thd, error);
+  if (!error && own_transaction && dt.table_name[0] != '#')
+    myduck::note_replaced_table(dt.db_name, dt.table_name);
   DBUG_RETURN(error);
 }
 
@@ -6214,6 +6308,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     DBUG_RETURN(true);
   }
 
+  myduck::note_replaced_table(schema_name, table_name);
   DBUG_RETURN(false);
 }
 

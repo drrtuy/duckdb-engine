@@ -18,7 +18,7 @@ DROP TABLE t;
 # The same with the primary key enforced.
 SET GLOBAL duckdb_ignore_pk= OFF;
 CREATE TABLE t (c1 INT KEY) ENGINE=DuckDB;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO t VALUES (1),(1);
 INSERT INTO t VALUES (1),(2);
 ALTER TABLE t ADD c2 INT NOT NULL;

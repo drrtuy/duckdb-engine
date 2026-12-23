@@ -204,7 +204,7 @@ connection default;
 RENAME TABLE a TO tmp, b TO a, tmp TO b;
 connection old_snapshot;
 INSERT INTO a(v) VALUES (4);
-ERROR HY000: Failed to read auto-increment value from storage engine
+ERROR 40001: TransactionContext Error: Conflict on table "db_ren.a": another transaction has changed it; try restarting transaction
 ROLLBACK;
 disconnect old_snapshot;
 connection default;

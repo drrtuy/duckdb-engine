@@ -28,7 +28,7 @@ CREATE TABLE t1 (
 
 INSERT INTO t1 VALUES (1, '1');
 # The primary key is enforced, so a duplicate PK insert fails
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO t1 VALUES (1, '1');
 
 # -----------------------------------------------------------------

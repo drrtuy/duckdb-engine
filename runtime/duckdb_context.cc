@@ -461,6 +461,7 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
 
 bool DuckdbThdContext::undo_statement(std::string &error_msg)
 {
+  m_inserted_keys.undo_statement();
   try
   {
     if (!m_statement_started && !m_statement_wrote && !duckdb_trans_invalidated())
@@ -567,6 +568,7 @@ bool DuckdbThdContext::begin_in_duckdb(std::string &error_msg)
   return false;
 }
 
+  m_inserted_keys.may_have_lost_rows();
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 {
   if (!m_con)

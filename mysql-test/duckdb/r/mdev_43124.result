@@ -11,9 +11,8 @@ BEGIN;
 INSERT INTO t1 VALUES (2, 2);
 INSERT INTO t2 VALUES (2);
 UPDATE t1 SET b = 2 WHERE a = 1;
-ERROR HY000: Got error 168 'Conflict on update' from DuckDB
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
 COMMIT;
-ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
 connection con1;
 COMMIT;
 connection default;
@@ -32,9 +31,8 @@ BEGIN;
 INSERT INTO t1 VALUES (3, 3);
 INSERT INTO t2 VALUES (3);
 UPDATE t1 SET b = 20 WHERE a = 1;
-ERROR HY000: Got error 168 'Conflict on update' from DuckDB
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
 COMMIT;
-ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
 connection con1;
 COMMIT;
 connection default;
@@ -52,9 +50,8 @@ connection con2;
 BEGIN;
 INSERT INTO t1 VALUES (4, 4);
 UPDATE t1 SET b = 200 WHERE a = 1;
-ERROR HY000: Got error 168 'Conflict on update' from DuckDB
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
 COMMIT;
-ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
 connection con1;
 COMMIT;
 connection default;
@@ -70,9 +67,8 @@ BEGIN;
 INSERT INTO t1 VALUES (5, 5);
 INSERT INTO t2 VALUES (5);
 DELETE FROM t1 WHERE a = 1;
-ERROR HY000: Got error 168 'Conflict on tuple deletion' from DuckDB
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion!; try restarting transaction
 COMMIT;
-ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
 connection con1;
 ROLLBACK;
 connection default;
@@ -89,8 +85,8 @@ INSERT INTO t1 VALUES (6, 6);
 INSERT INTO t2 VALUES (6);
 UPDATE t1 SET b = CAST('not_an_int' AS INT) WHERE a = 1;
 ERROR HY000: Got error 168 'Conversion Error' from DuckDB
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
 COMMIT;
-ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
 UNLOCK TABLES;
 SET autocommit= 1;
 connection default;
@@ -107,7 +103,7 @@ connection con2;
 BEGIN;
 INSERT INTO t2 VALUES (7);
 UPDATE t1 SET b = 5000 WHERE a = 1;
-ERROR HY000: Got error 168 'Conflict on update' from DuckDB
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
 COMMIT;
 connection con1;
 COMMIT;
@@ -117,7 +113,6 @@ a	b
 1	4000
 SELECT * FROM t2 ORDER BY a;
 a
-7
 # 7. Connection is clean for subsequent transactions after a failed COMMIT
 connection con2;
 BEGIN;
@@ -131,7 +126,6 @@ a	b
 8	8
 SELECT * FROM t2 ORDER BY a;
 a
-7
 8
 disconnect con1;
 disconnect con2;

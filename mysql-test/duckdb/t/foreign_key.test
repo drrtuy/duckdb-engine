@@ -31,13 +31,13 @@ INSERT INTO exams VALUES (1, 1, 1, 10);
 
 --echo # Child row without a parent is rejected
 --replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO exams VALUES (2, 1, 2, 10);
 SELECT * FROM exams;
 
 --echo # Parent row referenced by a child cannot be deleted
 --replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_ROW_IS_REFERENCED_2
 DELETE FROM students WHERE id = 1;
 
 --echo # Column names are matched case-insensitively
@@ -50,7 +50,7 @@ DROP TABLE exams_case;
 BEGIN;
 INSERT INTO students VALUES (2, 'Student 2');
 --replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO exams VALUES (3, 1, 3, 10);
 --replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
 --error ER_GET_ERRMSG
@@ -62,7 +62,7 @@ CREATE TABLE inno_log (id INT PRIMARY KEY) ENGINE=InnoDB;
 BEGIN;
 INSERT INTO inno_log VALUES (1);
 --replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO exams VALUES (3, 1, 3, 10);
 COMMIT;
 SELECT * FROM inno_log;
@@ -73,7 +73,7 @@ BEGIN;
 INSERT INTO inno_log VALUES (2);
 INSERT INTO students VALUES (2, 'Student 2');
 --replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO exams VALUES (3, 1, 3, 10);
 --replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
 --error ER_GET_ERRMSG
@@ -86,7 +86,7 @@ SET autocommit=0;
 LOCK TABLES students WRITE, exams WRITE;
 INSERT INTO students VALUES (2, 'Student 2');
 --replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO exams VALUES (3, 1, 3, 10);
 --replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
 --error ER_GET_ERRMSG

@@ -209,6 +209,11 @@ static duckdb::ScalarFunctionSet unary_operator(const char *name)
   return set;
 }
 
+void throw_out_of_range(const std::string &message)
+{
+  throw duckdb::ParameterNotAllowedException(message);
+}
+
 static uint64_t same_bits(uint64_t a) { return a; }
 
 template <class T>
@@ -218,8 +223,7 @@ static void unsigned_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
   duckdb::UnaryExecutor::Execute<T, T>(
       args.data[0], result, args.size(), [](T value) {
         if (value < T(0))
-          throw duckdb::OutOfRangeException(
-              "BIGINT UNSIGNED value is out of range");
+          throw_out_of_range("BIGINT UNSIGNED value is out of range");
         return value;
       });
 }
@@ -228,8 +232,8 @@ static void unsigned_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
 static double finite(double value, const char *name)
 {
   if (!std::isfinite(value))
-    throw duckdb::OutOfRangeException("DOUBLE value is out of range in '%s'",
-                                      name);
+    throw_out_of_range("DOUBLE value is out of range in '" + std::string(name) +
+                       "'");
   return value;
 }
 

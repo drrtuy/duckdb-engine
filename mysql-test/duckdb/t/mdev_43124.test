@@ -22,10 +22,8 @@ BEGIN;
 INSERT INTO t1 VALUES (2, 2);
 INSERT INTO t2 VALUES (2);
 --replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 2 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -47,10 +45,8 @@ BEGIN;
 INSERT INTO t1 VALUES (3, 3);
 INSERT INTO t2 VALUES (3);
 --replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 20 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -71,10 +67,8 @@ UPDATE t1 SET b = 100 WHERE a = 1;
 BEGIN;
 INSERT INTO t1 VALUES (4, 4);
 --replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 200 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -93,10 +87,8 @@ BEGIN;
 INSERT INTO t1 VALUES (5, 5);
 INSERT INTO t2 VALUES (5);
 --replace_regex /'.*(Conflict on tuple deletion).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 DELETE FROM t1 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -113,10 +105,8 @@ LOCK TABLES t1 WRITE, t2 WRITE;
 INSERT INTO t1 VALUES (6, 6);
 INSERT INTO t2 VALUES (6);
 --replace_regex /'.*(Conversion Error).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = CAST('not_an_int' AS INT) WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 UNLOCK TABLES;
 SET autocommit= 1;
@@ -134,7 +124,7 @@ UPDATE t1 SET b = 4000 WHERE a = 1;
 BEGIN;
 INSERT INTO t2 VALUES (7);
 --replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 5000 WHERE a = 1;
 COMMIT;
 

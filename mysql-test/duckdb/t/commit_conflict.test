@@ -30,11 +30,11 @@ SELECT * FROM i;
 BEGIN;
 SELECT COUNT(*) FROM i;
 SELECT COUNT(*) FROM x;
-connection default;
-RENAME TABLE t TO t3, t2 TO t, t3 TO t2;
-connection other;
 INSERT INTO i VALUES (2);
 INSERT INTO t VALUES (2,2);
+connection default;
+SELECT run_in_duckdb("BEGIN; ALTER TABLE db_conflict.t RENAME TO t3; ALTER TABLE db_conflict.t2 RENAME TO t; ALTER TABLE db_conflict.t3 RENAME TO t2; COMMIT") LIKE '%rror%' AS failed;
+connection other;
 --error ER_GET_ERRMSG
 COMMIT;
 SELECT * FROM t;

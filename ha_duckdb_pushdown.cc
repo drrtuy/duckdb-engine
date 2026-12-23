@@ -27,6 +27,7 @@
 
 #undef UNKNOWN
 
+#include "ha_duckdb.h"
 #include "ha_duckdb_pushdown.h"
 #include "duckdb_select.h"
 #include "duckdb_query.h"
@@ -3236,8 +3237,42 @@ void ha_duckdb_select_handler::end_interruptible()
   }
 }
 
-void report_duckdb_error(THD *thd, const std::string &error)
+/* The values in a text as "id: 1, name: a", joined as MariaDB does: 1-a */
+static std::string values_of_key(const std::string &key)
 {
+  std::string values;
+  size_t begin= 0;
+  while (true)
+  {
+    const size_t value= key.find(": ", begin);
+    if (value == std::string::npos)
+      return key;
+    const size_t end= key.find(", ", value);
+    values+= key.substr(value + 2, end - value - 2);
+    if (end == std::string::npos)
+      return values;
+    values+= "-";
+    begin= end + 2;
+  }
+}
+
+void report_duckdb_error(THD *thd, const std::string &error, int number)
+{
+  using duckdb::StringUtil;
+  static const std::string flush= "DeltaAppender flush failed: ",
+                           duplicate= "uplicate key \"",
+                           foreign_key= "foreign key constraint because key \"";
+  std::string text= error.substr(0, error.find('\n'));
+  if (StringUtil::StartsWith(text, flush))
+    text.erase(0, flush.size());
+  const std::string type= text.substr(0, text.find(':'));
+  const size_t quote= text.find('"');
+  const std::string phrase= text.substr(
+      0, quote == std::string::npos ? std::string::npos : quote + 1);
+  const bool is_conflict= type == "TransactionContext Error",
+             is_number= StringUtil::StartsWith(text, type + ": Type ") &&
+                        (type == "Invalid Input Error" ||
+                         type == "Conversion Error");
   if (thd->killed)
     thd->send_kill_message();
   else if (is_duplicate_key_error(error) &&
@@ -3249,11 +3284,35 @@ void report_duckdb_error(THD *thd, const std::string &error)
                     "transaction",
                     MYF(0), text.c_str());
   }
+  else if (is_constraint && StringUtil::EndsWith(phrase, duplicate))
+  {
+    const std::string values= values_of_key(
+        text.substr(phrase.size(), text.rfind('"') - phrase.size()));
+    my_printf_error(ER_DUP_ENTRY, ER_THD(thd, ER_DUP_ENTRY_WITH_KEY_NAME),
+                    MYF(0), values.c_str(), "PRIMARY");
+  }
   else if (is_constraint_error(text) &&
            StringUtil::EndsWith(phrase, foreign_key))
+    my_error(StringUtil::Contains(text.substr(text.rfind('"')),
+                                  "does not exist")
+                 ? ER_NO_REFERENCED_ROW_2
+                 : ER_ROW_IS_REFERENCED_2,
+             MYF(0),
+             text.substr(quote, text.rfind('"') - quote + 1).c_str());
+  else if (type == "Out of Range Error" ||
+           type == "Parameter Not Allowed Error" ||
+           (is_number && StringUtil::Contains(text, "is out of range for")))
+    my_printf_error(ER_DATA_OUT_OF_RANGE, "%s", MYF(0),
+                    text.substr(type.size() + 2).c_str());
+  else if (is_conflict && StringUtil::Contains(text, "onflict"))
+  {
+    /* DuckDB has ended the transaction, as InnoDB does after a deadlock */
+    thd->mark_transaction_to_rollback(true);
+    my_printf_error(ER_LOCK_DEADLOCK, "%s; try restarting transaction", MYF(0),
+                    text.c_str());
+  }
   else
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR, error.c_str(),
-             "DuckDB");
+    my_error(ER_GET_ERRMSG, MYF(0), number, error.c_str(), "DuckDB");
 }
 
 void ha_duckdb_select_handler::set_user_variable_statement(
