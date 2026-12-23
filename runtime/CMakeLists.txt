@@ -20,6 +20,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   delta_appender.cc
   cross_engine_scan.cc
   duckdb_mysql_compat.cc
+  duckdb_mariadb_enum.cc
   duckdb_mariadb_tz.cc
   fiber_context.cpp
   fiber_scan.cc
@@ -42,10 +43,12 @@ TARGET_LINK_LIBRARIES(duckdb_runtime INTERFACE
 
 ADD_EXECUTABLE(mariadb_dialect_test EXCLUDE_FROM_ALL
   mariadb_dialect_test.cc mariadb_dialect_expression_test.cc
-  mariadb_dialect_select_test.cc ${DUCKDB_STATIC_EXTENSION_LOADER})
+  mariadb_dialect_select_test.cc duckdb_time_cast.cc
+  ${DUCKDB_STATIC_EXTENSION_LOADER})
 duckdb_setup_target(mariadb_dialect_test)
 TARGET_INCLUDE_DIRECTORIES(mariadb_dialect_test PRIVATE
-  ${DUCKDB_SUBMODULE_DIR}/third_party/utf8proc/include)
+  ${DUCKDB_SUBMODULE_DIR}/third_party/utf8proc/include
+  ${DUCKDB_SUBMODULE_DIR}/third_party/fmt/include)
 TARGET_LINK_LIBRARIES(mariadb_dialect_test PRIVATE duckdb_runtime ${DUCKDB_LIBRARY}
   pthread dl
   -Wl,--wrap=_ZN6duckdb21PEGTransformerFactory26TransformTopLevelStatementERNS_13TokenIteratorERNS_13ParserOptionsERKNS_15CompiledGrammarE)

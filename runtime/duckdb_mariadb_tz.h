@@ -21,7 +21,9 @@
 
 namespace duckdb
 {
+class ClientContext;
 class DatabaseInstance;
+class Expression;
 }
 
 namespace myduck
@@ -40,5 +42,13 @@ namespace myduck
   Quack sessions do not set the variable and keep DuckDB's rules.
 */
 void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db);
+
+/**
+  Whether an operand of a comparison is a string constant that DuckDB cannot
+  convert to the number type, or would round: qty <> '' or qty > '1.5'. The
+  optimizer extension compares it as DOUBLE, like MariaDB; *number is its value.
+*/
+bool is_compared_as_double(duckdb::ClientContext &context,
+                           const duckdb::Expression &operand, double *number);
 
 } // namespace myduck

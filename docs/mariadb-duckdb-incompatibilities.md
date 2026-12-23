@@ -34,13 +34,17 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `ord(VARCHAR)` | DuckDB returns Unicode codepoint; MariaDB returns multibyte byte-value | Overridden for MariaDB semantics |
 | `hex()` | DuckDB builtin missing several type overloads | Full overload set (VARCHAR, BLOB, BIGINT, UBIGINT, HUGEINT, UHUGEINT, DOUBLE, FLOAT) |
 | `oct()` | Not in DuckDB | Full implementation with all numeric + string overloads |
+| `round()`, `floor()`, `ceil()` of a quotient or average, cast of DOUBLE to DECIMAL | DuckDB divides and averages integers and DECIMAL in DOUBLE, so `ROUND(2.01/2, 2)` is 1.00 | `duckdb_mariadb_round.cc` takes a DOUBLE for the short decimal number it is a few units in the last place away from, unless it is calculated from a FLOAT or DOUBLE column. Quotients still have 15 to 17 digits |
 | `name_const(name, value)` | Not in DuckDB; MariaDB writes procedure variables this way | SQL macro that returns the value |
 | `bin()` | Not in DuckDB | Full implementation with all numeric + string overloads |
-| `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations that follow the collation and count characters; `instr()` and `position()` use them too |
+| `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations that ignore case if the collation does, and count characters; `instr()` and `position()` use them too |
 | `substring_index(str, delim, count)` | Not in DuckDB | Custom implementation |
 | `json_value(doc, path)` | Returns JSON, so a string has quotes | SQL macro that returns the text, and 1 or 0 for `true` and `false`. A number is printed anew: 1.50 becomes 1.5 |
 | Condition as text, e.g. `CONCAT(a > 1)` | `true` or `false` | 1 or 0: the cast from BOOLEAN to VARCHAR is replaced |
 | `now()`, `current_date` and the like | The start of the transaction | The start of the statement; `SET timestamp` counts |
+| Text compared with a number, `WHERE text` | Converts the text to the type of the number, an error for `5abc` | Compared as DOUBLE, with the number that the text starts with (`duckdb_mariadb_tz.cc`) |
+| `CAST(x AS SIGNED)` | 32 bits, an error for `5abc` | 64 bits; text gives the number that it starts with. `UNSIGNED` of an integer works, too |
+| `ORDER BY` an ENUM or SET, also in window functions and `GROUP_CONCAT()` | By its text | By its number (`duckdb_mariadb_enum.cc`) |
 | DATE compared with a string that has a time | Drops the time | Compared as DATETIME (`duckdb_mariadb_tz.cc`) |
 | `mid(s, p [, n])` | Not in DuckDB | SQL macro delegating to `substr()` |
 | `addtime(TIMESTAMP/TIME, VARCHAR)` | DuckDB INTERVAL doesn't parse MariaDB `'D H:M:S.us'` format | Custom implementation parsing MariaDB interval strings |
@@ -82,13 +86,16 @@ says why, if
   `TIMESTAMPDIFF()`, `LAST_INSERT_ID()`), `GROUP_CONCAT(... SEPARATOR ...)`, types
   it refuses to mix. `duckdb_can_bind()` (`runtime/duckdb_query.cc`) finds out
   before the query starts;
-- it compares a number, DATE or DATETIME with a string constant that is not
-  one, such as `qty <> ''`, or that DuckDB would round, such as `qty > '1.5'`;
-- it sorts by an ENUM or SET column, whose number DuckDB does not know;
+- a string constant is used as a number, DATE or TIME that it is not, except in a
+  comparison with a number, or loses its form, as in `IFNULL(number, '07')`;
+- it uses the number of an ENUM or SET other than to sort by it, or sorts by one in a
+  way that DuckDB's plan does not show, for example one of another engine's table;
+- it compares rows, as in `(a, b) = (1, 2)`, or a DATE with a number;
+- it is an `INSERT ... SELECT` that converts text to numbers and `sql_mode` is strict;
 - it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
 
 This is slower on large tables. An error while DuckDB runs the query, for example a
-VARCHAR column with other text compared with a number, still fails the query.
+VARCHAR column with other text compared with a DATE, still fails the query.
 
 ### Potentially incompatible (not yet triggered)
 

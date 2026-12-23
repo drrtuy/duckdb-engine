@@ -130,6 +130,12 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
     case MYSQL_TYPE_VARCHAR:
     case MYSQL_TYPE_STRING:
     case MYSQL_TYPE_VAR_STRING: {
+      if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ)
+      {
+        myduck::store_epoch_us(
+            thd, field, value.GetValueUnsafe<duckdb::timestamp_tz_t>().value);
+        break;
+      }
       if (is_uuid_field(field) || is_inet_field(field))
       {
         auto str= duckdb_value_as_string(value);
@@ -142,7 +148,7 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
         auto str= duckdb_value_as_string(value);
         auto varchar= str.c_str();
         auto varchar_len= str.size();
-        field->store(varchar, varchar_len, field->charset());
+        field->store(varchar, varchar_len, &my_charset_utf8mb4_general_ci);
         break;
       }
       else
@@ -165,20 +171,15 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       field->store(varchar, varchar_len, system_charset_info);
       break;
     }
-    case MYSQL_TYPE_TINY: {
-      int64_t v= value.GetValue<int64_t>();
-      field->store(v, field->is_unsigned());
-      break;
-    }
+    case MYSQL_TYPE_TINY:
     case MYSQL_TYPE_YEAR:
-    case MYSQL_TYPE_SHORT: {
-      int64_t v= value.GetValue<int64_t>();
-      field->store(v, field->is_unsigned());
-      break;
-    }
+    case MYSQL_TYPE_SHORT:
     case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG: {
       int64_t v= value.GetValue<int64_t>();
+      if (v < 0 && field->is_unsigned())
+        throw duckdb::OutOfRangeException(
+            "BIGINT UNSIGNED value is out of range");
       field->store(v, field->is_unsigned());
       break;
     }

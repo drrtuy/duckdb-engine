@@ -264,45 +264,199 @@ static bool is_enum_column(Item *item)
                    field->real_type() == MYSQL_TYPE_SET);
 }
 
-/* GROUP_CONCAT() with ORDER BY, whose keys follow the other arguments */
-static bool concatenates_by_enum(Item *item)
+/* MariaDB sorts by the number of an ENUM or SET, also by that of MAX(it) */
+static bool is_enum_key(Item *item)
 {
   item= item->real_item();
-  if (item->type() == Item::FUNC_ITEM)
+  if (item->type() != Item::SUM_FUNC_ITEM)
+    return is_enum_column(item);
+  auto *sum= static_cast<Item_sum *>(item);
+  return (sum->sum_func() == Item_sum::MIN_FUNC ||
+          sum->sum_func() == Item_sum::MAX_FUNC) &&
+         is_enum_column(sum->get_arg(0));
+}
+
+/* GROUP_CONCAT() with ORDER BY, whose keys follow the other arguments */
+static size_t enum_keys_in_group_concat(Item *item)
+{
+  if (!item)
+    return 0;
+  size_t keys= 0;
+  item= item->real_item();
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      keys+= enum_keys_in_group_concat(argument);
+  }
+  else if (item->type() == Item::FUNC_ITEM)
   {
     auto *function= static_cast<Item_func *>(item);
     for (uint i= 0; i < function->argument_count(); i++)
-      if (concatenates_by_enum(function->arguments()[i]))
-        return true;
-    return false;
+      keys+= enum_keys_in_group_concat(function->arguments()[i]);
   }
-  if (item->type() != Item::SUM_FUNC_ITEM)
-    return false;
-  auto *sum= static_cast<Item_sum *>(item);
-  if (sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC)
+  else if (item->type() == Item::SUM_FUNC_ITEM &&
+           static_cast<Item_sum *>(item)->sum_func() ==
+               Item_sum::GROUP_CONCAT_FUNC)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
     for (uint i= 1; i < sum->get_arg_count(); i++)
-      if (is_enum_column(sum->get_arg(i)))
-        return true;
-  return false;
+      keys+= is_enum_column(sum->get_arg(i));
+  }
+  return keys;
 }
 
-/* DuckDB has the text of an ENUM or SET, MariaDB sorts by its number */
-static bool query_sorts_by_enum(THD *thd)
+static size_t count_enum_sort_keys(THD *thd)
 {
+  size_t keys= 0;
   for (SELECT_LEX *sl : resolved_selects(thd))
   {
     for (ORDER *order= sl->order_list.first; order; order= order->next)
-      if (is_enum_column(*order->item))
-        return true;
-    List_iterator_fast<Window_spec> windows(sl->window_specs);
-    while (Window_spec *window= windows++)
-      for (ORDER *order= window->order_list->first; order; order= order->next)
-        if (is_enum_column(*order->item))
-          return true;
+      keys+= is_enum_key(*order->item) +
+             enum_keys_in_group_concat(*order->item);
+    /* The query itself is sorted by its groups then, see sort_rollup() */
+    if (sl == thd->lex->first_select_lex() && !sl->next_select() &&
+        sl->olap == ROLLUP_TYPE && !sl->order_list.first &&
+        !(sl->options & SELECT_DISTINCT))
+      for (ORDER *group= sl->group_list.first; group; group= group->next)
+        keys+= is_enum_key(*group->item);
+    List_iterator_fast<Item_window_func> functions(sl->window_funcs);
+    while (const Item_window_func *function= functions++)
+      for (ORDER *order= function->window_spec->order_list->first; order;
+           order= order->next)
+        keys+= is_enum_key(*order->item);
     List_iterator_fast<Item> items(sl->item_list);
     while (Item *item= items++)
-      if (concatenates_by_enum(item))
+      keys+= enum_keys_in_group_concat(item);
+    keys+= enum_keys_in_group_concat(sl->having);
+  }
+  return keys;
+}
+
+static myduck::EnumColumns read_enum_columns(THD *thd)
+{
+  myduck::EnumColumns columns;
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+  {
+    if (!tbl->table || tbl->is_view_or_derived())
+      continue;
+    const TABLE_SHARE *share= tbl->table->s;
+    for (Field **f= tbl->table->field; *f; f++)
+    {
+      const Field *field= *f;
+      if ((field->real_type() != MYSQL_TYPE_ENUM &&
+           field->real_type() != MYSQL_TYPE_SET) ||
+          !bitmap_is_set(tbl->table->read_set, field->field_index))
+        continue;
+      myduck::EnumColumn column;
+      column.is_set= field->real_type() == MYSQL_TYPE_SET;
+      if (tbl->table->file->ht != duckdb_hton)
+      {
+        columns.push_back(std::move(column));
+        continue;
+      }
+      column.schema.assign(share->db.str, share->db.length);
+      column.table.assign(share->table_name.str, share->table_name.length);
+      column.column.assign(field->field_name.str, field->field_name.length);
+      const TYPELIB *labels= myduck::labels_of(static_cast<const Field_enum *>(field));
+      for (uint i= 0; i < labels->count; i++)
+      {
+        String label;
+        uint errors;
+        label.copy(labels->type_names[i], labels->type_lengths[i],
+                   field->charset(), &my_charset_utf8mb4_bin, &errors);
+        column.labels.emplace_back(label.ptr(), label.length());
+      }
+      columns.push_back(std::move(column));
+    }
+  }
+  return columns;
+}
+
+static bool is_number_or_condition(Item *item)
+{
+  return item->cmp_type() != STRING_RESULT;
+}
+
+/* An ENUM or SET as a condition or compared with a number */
+static bool takes_enum_as_number(Item *item)
+{
+  if (!item)
+    return false;
+  item= item->real_item();
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      if (is_enum_column(argument) || takes_enum_as_number(argument))
         return true;
+    return false;
+  }
+  if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      if (takes_enum_as_number(sum->get_arg(i)))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  bool has_enum= false, has_number= false;
+  for (uint i= 0; i < own_argument_count(function); i++)
+  {
+    Item *argument= function->arguments()[i];
+    if (takes_enum_as_number(argument))
+      return true;
+    has_enum|= is_enum_key(argument);
+    has_number|= is_number_or_condition(argument);
+  }
+  if (!has_enum)
+    return false;
+  switch (function->functype())
+  {
+  case Item_func::EQ_FUNC:
+  case Item_func::EQUAL_FUNC:
+  case Item_func::NE_FUNC:
+  case Item_func::LT_FUNC:
+  case Item_func::LE_FUNC:
+  case Item_func::GE_FUNC:
+  case Item_func::GT_FUNC:
+  case Item_func::BETWEEN:
+  case Item_func::IN_FUNC:
+    return has_number;
+  case Item_func::NOT_FUNC:
+    return true;
+  default:
+    if (dynamic_cast<Item_func_truth *>(function))
+      return true;
+    return !strcmp(function->func_name(), "if") &&
+           is_enum_column(function->arguments()[0]);
+  }
+}
+
+static bool query_takes_enum_as_number(THD *thd)
+{
+  for (SELECT_LEX *sl : resolved_selects(thd))
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      if (takes_enum_as_number(item))
+        return true;
+    for (Item *condition : {sl->where, sl->having})
+      if (condition && (is_enum_column(condition) ||
+                        takes_enum_as_number(condition)))
+        return true;
+    for (auto *keys : {&sl->group_list, &sl->order_list})
+      for (ORDER *order= keys->first; order; order= order->next)
+        if (takes_enum_as_number(*order->item))
+          return true;
+    if (any_window_key(sl, takes_enum_as_number) ||
+        any_join_condition(sl, takes_enum_as_number))
+      return true;
   }
   return false;
 }
@@ -1246,11 +1400,14 @@ static bool reads_rows(THD *thd)
 static bool
 duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
                 duckdb::unique_ptr<duckdb::SQLStatement> &statement,
-                std::string &error)
+                myduck::EnumColumns &enums, std::string &error)
 {
+  const size_t enum_sort_keys= count_enum_sort_keys(thd);
+  enums= read_enum_columns(thd);
   if (has_external_tables)
     register_external_tables(thd);
-  const bool result= myduck::duckdb_can_bind(thd, query, statement, error);
+  const bool result= myduck::duckdb_can_bind(thd, query, statement, enums,
+                                             enum_sort_keys, error);
   bool result= myduck::duckdb_can_bind(
   if (result && has_external_tables && reads_rows(thd) &&
       myduck::external_tables_have_incomplete_dates(thd))
@@ -1294,8 +1451,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (query_computes_with_inet_fields(thd))
       return reject_select_pushdown(
           thd, "INET4 and INET6 columns are text in DuckDB");
-    if (query_sorts_by_enum(thd))
-      return reject_select_pushdown(thd, "the query sorts by an ENUM or SET");
+    if (query_takes_enum_as_number(thd))
+      return reject_select_pushdown(
+          thd, "the query compares an ENUM or SET with a number");
 
     std::string query;
     if (!extract_source_query(thd, query))
@@ -1327,13 +1485,15 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
     std::string error;
+    myduck::EnumColumns enums;
     if (!duckdb_can_bind(thd, query, !external_tables.empty(), statement,
-                         error))
+                         enums, error))
       return reject_select_pushdown(thd, error.c_str());
 
     auto *handler=
         new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
     handler->set_user_variable_statement(std::move(statement));
+    handler->sort_by_number(std::move(enums));
     if (!external_tables.empty())
     {
       handler->set_cross_engine(std::move(external_tables));
@@ -1374,8 +1534,9 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     if (query_computes_with_inet_fields(thd))
       return reject_select_pushdown(
           thd, "INET4 and INET6 columns are text in DuckDB");
-    if (query_sorts_by_enum(thd))
-      return reject_select_pushdown(thd, "the query sorts by an ENUM or SET");
+    if (query_takes_enum_as_number(thd))
+      return reject_select_pushdown(
+          thd, "the query compares an ENUM or SET with a number");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
       return reject_select_pushdown(thd, "query unit is being prepared");
@@ -1411,13 +1572,15 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
     std::string error;
+    myduck::EnumColumns enums;
     if (!duckdb_can_bind(thd, query, !external_tables.empty(), statement,
-                         error))
+                         enums, error))
       return reject_select_pushdown(thd, error.c_str());
 
     auto *handler=
         new ha_duckdb_select_handler(thd, sel_unit, std::move(query));
     handler->set_user_variable_statement(std::move(statement));
+    handler->sort_by_number(std::move(enums));
     if (!external_tables.empty())
     {
       handler->set_cross_engine(std::move(external_tables));
@@ -1514,6 +1677,7 @@ int ha_duckdb_select_handler::init_scan()
   interruptible_ctx= myduck::get_thd_context(thd);
 
   std::string error;
+  const myduck::SortedEnums sorted(enums);
   if (!has_cross_engine || !myduck::read_external_tables(thd, error))
     query_stream= myduck::duckdb_stream_mariadb_query(
         thd, sql, error, true, std::move(user_variable_statement));
@@ -1631,6 +1795,10 @@ int ha_duckdb_select_handler::end_scan()
   if (has_cross_engine)
     myduck::clear_external_tables();
   thd->limit_found_rows= returned_rows;
+  /* The rows that OFFSET skipped count, too */
+  Item *offset= thd->lex->unit.global_parameters()->limit_params.offset_limit;
+  if (returned_rows && offset)
+    thd->limit_found_rows+= offset->val_uint();
 
   current_chunk.reset();
   query_stream.reset();

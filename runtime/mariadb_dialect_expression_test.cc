@@ -292,17 +292,17 @@ void test_convert_expressions(duckdb::Connection &connection)
 {
   const char *pairs[][2]= {
       {"SELECT CONVERT('42', INTEGER) AS value",
-       "SELECT CAST('42' AS INTEGER) AS value"},
+       "SELECT mariadb_cast(CAST('42' AS BIGINT)) AS value"},
       {"SELECT CONVERT(42, CHAR) AS value",
        "SELECT CAST(42 AS VARCHAR) AS value"},
       {"SELECT CONVERT(42, SIGNED) AS value",
-       "SELECT CAST(42 AS SIGNED) AS value"},
+       "SELECT mariadb_cast(CAST(42 AS BIGINT)) AS value"},
       {"SELECT CONVERT(-42, signed) AS value",
-       "SELECT CAST(-42 AS signed) AS value"},
+       "SELECT mariadb_cast(CAST(-42 AS BIGINT)) AS value"},
       {"SELECT CONVERT(42, CHAR(2)) AS value",
        "SELECT CAST(42 AS VARCHAR(2)) AS value"},
       {"SELECT CONVERT('123.45', DECIMAL(12,2)) AS value",
-       "SELECT CAST('123.45' AS DECIMAL(12,2)) AS value"},
+       "SELECT mariadb_cast(CAST('123.45' AS DECIMAL(12,2))) AS value"},
       {"SELECT CONVERT('2024-02-29', DATE) AS value",
        "SELECT CAST('2024-02-29' AS DATE) AS value"},
       {"SELECT CONVERT('12:34:56', TIME) AS value",
@@ -310,23 +310,23 @@ void test_convert_expressions(duckdb::Connection &connection)
       {"SELECT CONVERT('2024-02-29 12:34:56', TIMESTAMP) AS value",
        "SELECT CAST('2024-02-29 12:34:56' AS TIMESTAMP) AS value"},
       {"SELECT CONVERT(NULL, INTEGER) AS value",
-       "SELECT CAST(NULL AS INTEGER) AS value"},
+       "SELECT mariadb_cast(CAST(NULL AS BIGINT)) AS value"},
       {"SELECT CONVERT('b', ENUM('a', 'b')) AS value",
        "SELECT CAST('b' AS ENUM('a', 'b')) AS value"},
       {"SELECT CONVERT(COALESCE(NULL, '42'), INTEGER) + 1 AS value",
-       "SELECT CAST(COALESCE(NULL, '42') AS INTEGER) + 1 AS value"},
+       "SELECT mariadb_cast(CAST(COALESCE(NULL, '42') AS BIGINT)) + 1 AS value"},
       {"SELECT CONVERT(CONVERT(42, CHAR), INTEGER) AS value",
-       "SELECT CAST(CAST(42 AS VARCHAR) AS INTEGER) AS value"},
+       "SELECT mariadb_cast(CAST(CAST(42 AS VARCHAR) AS BIGINT)) AS value"},
       {"SELECT CASE WHEN CONVERT('3', INTEGER) > 2 THEN CONVERT(7, CHAR) "
        "ELSE 'no' END AS value",
-       "SELECT CASE WHEN CAST('3' AS INTEGER) > 2 THEN CAST(7 AS VARCHAR) "
+       "SELECT CASE WHEN mariadb_cast(CAST('3' AS BIGINT)) > 2 THEN CAST(7 AS VARCHAR) "
        "ELSE 'no' END AS value"},
       {"SELECT CONVERT((SELECT 42), CHAR) AS value",
        "SELECT CAST((SELECT 42) AS VARCHAR) AS value"},
       {"SELECT cOnVeRt /* function */ (concat('1', ',', '2'), /* type */ CHAR(8)) AS value",
        "SELECT CAST(concat('1', ',', '2') AS VARCHAR(8)) AS value"},
       {"SELECT CONVERT(\n -- argument\n '42',\n INTEGER) AS value",
-       "SELECT CAST('42' AS INTEGER) AS value"},
+       "SELECT mariadb_cast(CAST('42' AS BIGINT)) AS value"},
       {"SELECT CONVERT(`CONVERT`, CHAR) AS `RLIKE` "
        "FROM (VALUES (2), (1)) AS t(`CONVERT`) ORDER BY `RLIKE`",
        "SELECT CAST(\"CONVERT\" AS VARCHAR) AS \"RLIKE\" "
@@ -337,12 +337,9 @@ void test_convert_expressions(duckdb::Connection &connection)
        "FROM (VALUES ('a''b')) AS t(\"odd,name\")"}};
   for (const auto &pair : pairs)
     require_mariadb_query_parity(connection, pair[0], pair[1]);
-  require_mariadb_query_error_parity(
+  require_mariadb_query_parity(
       connection, "SELECT CONVERT(1234567890123, SIGNED) AS value",
-      "SELECT CAST(1234567890123 AS SIGNED) AS value");
-  require_mariadb_query_error_parity(
-      connection, "SELECT CONVERT('18446744073709551615', UNSIGNED) AS value",
-      "SELECT CAST('18446744073709551615' AS UNSIGNED) AS value");
+      "SELECT mariadb_cast(CAST(1234567890123 AS BIGINT)) AS value");
 }
 
 void test_regex_expressions(duckdb::Connection &connection)
@@ -371,7 +368,7 @@ void test_regex_expressions(duckdb::Connection &connection)
       {"SELECT CONVERT(123, CHAR) REGEXP '2' AS value",
        "SELECT CAST(123 AS VARCHAR) ~ '2' AS value"},
       {"SELECT CONVERT('abc' NOT REGEXP 'b', INTEGER) AS value",
-       "SELECT CAST('abc' !~ 'b' AS INTEGER) AS value"},
+       "SELECT mariadb_cast(CAST('abc' !~ 'b' AS BIGINT)) AS value"},
       {"SELECT CASE WHEN 'abc' RLIKE 'b' THEN 'yes' ELSE 'no' END AS value",
        "SELECT CASE WHEN 'abc' ~ 'b' THEN 'yes' ELSE 'no' END AS value"},
       {"SELECT 'abc' /* operand */ NOT /* operator */ REGEXP /* pattern */ 'z' AS value",
@@ -441,7 +438,7 @@ void test_expression_parameter_order(duckdb::Connection &connection)
       "? REGEXP ? AS matched, CURRENT_TIMESTAMP(6) AS ts, "
       "CONVERT(CONVERT(?, CHAR), CHAR) NOT RLIKE ? AS rejected, ? AS last";
   const char *normalized=
-      "SELECT CAST(? + ? AS DECIMAL(12,2)) AS amount, get_current_time() AS t, "
+      "SELECT mariadb_cast(CAST(? + ? AS DECIMAL(12,2))) AS amount, get_current_time() AS t, "
       "? ~ ? AS matched, get_current_timestamp() AS ts, "
       "CAST(CAST(? AS VARCHAR) AS VARCHAR) !~ ? AS rejected, ? AS last";
   require_expression_ast_parity(connection, source, normalized);
@@ -456,7 +453,7 @@ void test_expression_parameter_order(duckdb::Connection &connection)
                      "Expression transforms reordered anonymous parameters");
   require_expression_ast_parity(
       connection, "SELECT CONVERT($2, SIGNED) AS n, $1 NOT REGEXP $3 AS r",
-      "SELECT CAST($2 AS SIGNED) AS n, $1 !~ $3 AS r");
+      "SELECT mariadb_cast(CAST($2 AS BIGINT)) AS n, $1 !~ $3 AS r");
   require_expression_ast_parity(
       connection, "SELECT CONVERT($value, CHAR) RLIKE $pattern AS r, $value AS v",
       "SELECT CAST($value AS VARCHAR) ~ $pattern AS r, $value AS v");

@@ -254,8 +254,8 @@ decline pushdown for:
 - a source that fails lexical preflight or cannot be retained as a SELECT/WITH source tail;
 - any MariaDB view in the statement's resolved table list; views stay in MariaDB
   rather than being expanded into generated CTE text;
-- a query that DuckDB cannot bind, that compares a number or date with a string
-  that is not one, or that sorts by an ENUM or SET column;
+- a query that DuckDB cannot bind or answers differently, see "Left to MariaDB" in
+  [`mariadb-duckdb-incompatibilities.md`](mariadb-duckdb-incompatibilities.md);
 - `SQL_CALC_FOUND_ROWS` with a row limit in a UNION or with a table of another engine;
 - an explicit `FOR SYSTEM_TIME` clause, because DuckDB does not implement
   MariaDB system-versioning syntax;

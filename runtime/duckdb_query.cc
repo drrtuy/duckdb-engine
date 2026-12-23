@@ -26,18 +26,23 @@
 #undef UNKNOWN
 
 #include "duckdb_query.h"
+#include <cmath>
 #include "duckdb/common/exception.hpp"
 #include "duckdb_context.h"
 #include "duckdb_manager.h"
 #include "duckdb_log.h"
+#include "duckdb_mariadb_tz.h"
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -336,44 +341,198 @@ duckdb_query(THD *thd, const std::string &query, bool need_config)
   A string constant that DuckDB cannot convert, or only by changing its value:
   MariaDB compares qty with '' or '1.5' as DOUBLE.
 */
-static bool loses_text(duckdb::ClientContext &context,
-                       const duckdb::Expression &expression)
+static bool is_cast(const duckdb::Expression &expression)
 {
-  if (expression.GetExpressionClass() !=
-          duckdb::ExpressionClass::BOUND_FUNCTION ||
-      !duckdb::BoundCastExpression::IsCast(expression))
+  return expression.GetExpressionClass() ==
+             duckdb::ExpressionClass::BOUND_FUNCTION &&
+         duckdb::BoundCastExpression::IsCast(expression);
+}
+
+/* text IN ('5', 10): MariaDB compares each one in its own type */
+static bool mixes_text_and_numbers(const duckdb::Expression &expression)
+{
+  const auto type= expression.GetExpressionType();
+  if (type != duckdb::ExpressionType::COMPARE_IN &&
+      type != duckdb::ExpressionType::COMPARE_NOT_IN)
+    return false;
+  duckdb::idx_t children= 0, texts= 0;
+  bool numbers= false;
+  duckdb::ExpressionIterator::EnumerateChildren(
+      expression, [&](const duckdb::Expression &child) {
+        children++;
+        if (!is_cast(child))
+          return;
+        const auto &cast= child.Cast<duckdb::BoundFunctionExpression>();
+        texts+= duckdb::BoundCastExpression::SourceType(cast).id() ==
+                duckdb::LogicalTypeId::VARCHAR;
+        numbers|= children == 1 && texts &&
+                  duckdb::BoundCastExpression::TargetType(cast).IsNumeric();
+      });
+  return numbers && texts > 1 && texts < children;
+}
+
+enum class TextUse
+{
+  COMPARED, /* its value counts, also one that is not of this type */
+  OPERAND,  /* the function gets the converted value */
+  CAST,     /* a CAST of the query, which may round */
+  RETURNED  /* its text counts, as in IFNULL(number, '07') */
+};
+
+/* DuckDB knows more dates than MariaDB: infinity, epoch, 24:00:00 */
+static bool is_special_time(const std::string &text,
+                            const duckdb::LogicalType &type)
+{
+  if (type.id() == duckdb::LogicalTypeId::TIME &&
+      text.find('-', 1) != std::string::npos)
+    return true;
+  /* '01-04-15' is of the year 2001 in MariaDB */
+  if (type.id() != duckdb::LogicalTypeId::TIME &&
+      std::count_if(text.begin(), text.begin() + std::min<size_t>(text.size(), 4),
+                    [](unsigned char c) { return isdigit(c); }) < 4)
+    return true;
+  for (const char c : text)
+    if (((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) && c != 'T')
+      return true;
+  return text.find("24:00:00") != std::string::npos;
+}
+
+static bool loses_text(duckdb::ClientContext &context,
+                       const duckdb::Expression &expression, TextUse use)
+{
+  if (mixes_text_and_numbers(expression))
+    return true;
+  if (!is_cast(expression))
     return false;
   const auto &cast= expression.Cast<duckdb::BoundFunctionExpression>();
   const auto &child= duckdb::BoundCastExpression::Child(cast);
   const auto &type= duckdb::BoundCastExpression::TargetType(cast);
-  if (child.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT)
-    return false;
-  const auto &text= child.Cast<duckdb::BoundConstantExpression>().GetValue();
-  if (text.type().id() != duckdb::LogicalTypeId::VARCHAR || text.IsNull() ||
-      (!type.IsNumeric() && type.id() != duckdb::LogicalTypeId::BOOLEAN &&
-       type.id() != duckdb::LogicalTypeId::DATE &&
-       type.id() != duckdb::LogicalTypeId::TIME &&
-       type.id() != duckdb::LogicalTypeId::TIMESTAMP))
-    return false;
-  if (type.id() == duckdb::LogicalTypeId::BOOLEAN)
+  const auto &source= duckdb::BoundCastExpression::SourceType(cast);
+  if ((type.IsNumeric() && source.IsTemporal()) ||
+      (type.IsTemporal() && source.IsNumeric()))
     return true;
+  if (!child.IsFoldable())
+    return false;
+  const bool boolean= type.id() == duckdb::LogicalTypeId::BOOLEAN;
+  if (source.id() != duckdb::LogicalTypeId::VARCHAR ||
+      (!type.IsNumeric() && !type.IsTemporal() && !boolean))
+    return false;
+  duckdb::Value text;
+  if (!duckdb::ExpressionExecutor::TryEvaluateScalar(context, child, text))
+    return true;
+  if (text.IsNull())
+    return false;
+  if (boolean)
+    return true;
+  double number;
+  if (use == TextUse::COMPARED &&
+      is_compared_as_double(context, expression, &number))
+    return false;
   const auto value= text.TryCastAs(context, type);
-  if (!value)
+  if (!value || (type.IsTemporal() && is_special_time(text.ToString(), type)))
     return true;
+  if (use == TextUse::RETURNED)
+    return value->ToString() != text.ToString();
   if (!type.IsNumeric())
     return false;
   const auto given= text.TryCastAs(context, duckdb::LogicalType::DOUBLE);
   const auto taken= value->TryCastAs(context, duckdb::LogicalType::DOUBLE);
-  return !given || !taken || *given != *taken;
+  if (!given || !taken || !std::isfinite(given->GetValue<double>()))
+    return true;
+  if (use == TextUse::CAST)
+    return false;
+  /* A DOUBLE does not tell these numbers apart */
+  if (type.IsIntegral() && std::fabs(given->GetValue<double>()) >= 1e15)
+    return value->ToString() != text.ToString();
+  return *given != *taken;
+}
+
+static TextUse use_of_arguments(const duckdb::Expression &expression)
+{
+  const auto type= expression.GetExpressionType();
+  if (duckdb::BoundComparisonExpression::IsComparison(expression) ||
+      type == duckdb::ExpressionType::COMPARE_BETWEEN ||
+      type == duckdb::ExpressionType::COMPARE_IN ||
+      type == duckdb::ExpressionType::COMPARE_NOT_IN)
+    return TextUse::COMPARED;
+  if (expression.GetExpressionClass() ==
+      duckdb::ExpressionClass::BOUND_FUNCTION)
+  {
+    if (expression.Cast<duckdb::BoundFunctionExpression>()
+            .Function()
+            .GetName() == duckdb::Identifier(MARIADB_CAST_MARKER))
+      return TextUse::CAST;
+    return TextUse::OPERAND;
+  }
+  if (type == duckdb::ExpressionType::OPERATOR_COALESCE ||
+      expression.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CASE)
+    return TextUse::RETURNED;
+  return TextUse::OPERAND;
+}
+
+static bool has_integers(const duckdb::Expression &row)
+{
+  if (row.GetReturnType().InternalType() != duckdb::PhysicalType::STRUCT)
+    return false;
+  for (const auto &column :
+       duckdb::StructType::GetChildTypes(row.GetReturnType()))
+    if (!column.second.IsIntegral())
+      return false;
+  return !is_cast(row) ||
+         has_integers(duckdb::BoundCastExpression::Child(
+             row.Cast<duckdb::BoundFunctionExpression>()));
+}
+
+static bool has_constants(duckdb::ClientContext &context,
+                          const duckdb::Expression &row)
+{
+  duckdb::Value value;
+  if (!row.IsFoldable() ||
+      !duckdb::ExpressionExecutor::TryEvaluateScalar(context, row, value) ||
+      value.IsNull())
+    return false;
+  for (const auto &column : duckdb::StructValue::GetChildren(value))
+    if (column.IsNull())
+      return false;
+  return true;
+}
+
+/*
+  DuckDB compares rows as a whole, with another result for NULL and for values
+  of different types. A filter gives the same for integers and constants.
+*/
+static bool compares_rows(duckdb::ClientContext &context,
+                          const duckdb::Expression &expression, bool filter)
+{
+  const auto type= expression.GetExpressionType();
+  if (type != duckdb::ExpressionType::COMPARE_IN &&
+      type != duckdb::ExpressionType::COMPARE_NOT_IN &&
+      !duckdb::BoundComparisonExpression::IsComparison(expression))
+    return false;
+  bool rows= false, same= filter &&
+                          (type == duckdb::ExpressionType::COMPARE_IN ||
+                           type == duckdb::ExpressionType::COMPARE_EQUAL);
+  size_t count= 0;
+  duckdb::ExpressionIterator::EnumerateChildren(
+      expression, [&](const duckdb::Expression &operand) {
+        rows|= operand.GetReturnType().IsNested();
+        same= same && has_integers(operand) &&
+              (!count++ || has_constants(context, operand));
+      });
+  return rows && !same;
 }
 
 static bool loses_text_below(duckdb::ClientContext &context,
-                             const duckdb::Expression &expression)
+                             const duckdb::Expression &expression, TextUse use,
+                             bool filter)
 {
-  bool found= loses_text(context, expression);
+  bool found= loses_text(context, expression, use) || compares_rows(context, expression, filter);
+  const TextUse arguments= use_of_arguments(expression);
+  filter= filter && expression.GetExpressionType() ==
+                        duckdb::ExpressionType::CONJUNCTION_AND;
   duckdb::ExpressionIterator::EnumerateChildren(
       expression, [&](const duckdb::Expression &child) {
-        found= found || loses_text_below(context, child);
+        found= found || loses_text_below(context, child, arguments, filter);
       });
   return found;
 }
@@ -381,13 +540,54 @@ static bool loses_text_below(duckdb::ClientContext &context,
 static bool loses_text(duckdb::ClientContext &context,
                        duckdb::LogicalOperator &plan)
 {
+  const bool filter= plan.type == duckdb::LogicalOperatorType::LOGICAL_FILTER;
   bool found= false;
+  if (plan.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+      plan.type == duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN)
+    for (const auto &condition :
+         plan.Cast<duckdb::LogicalComparisonJoin>().conditions)
+      found|= condition.IsComparison() &&
+              condition.GetLHS().GetReturnType().IsNested();
   duckdb::LogicalOperatorVisitor::EnumerateExpressions(
       plan, [&](duckdb::unique_ptr<duckdb::Expression> *expression) {
-        found= found || loses_text_below(context, **expression);
+        found= found ||
+                loses_text_below(context, **expression, TextUse::OPERAND, filter);
       });
   for (auto &child : plan.children)
     found= found || loses_text(context, *child);
+  return found;
+}
+
+/* Text that a strict sql_mode does not let an INSERT ... SELECT convert */
+static bool converts_text(const duckdb::Expression &expression)
+{
+  bool found= false;
+  if (is_cast(expression))
+  {
+    const auto &cast= expression.Cast<duckdb::BoundFunctionExpression>();
+    const auto &type= duckdb::BoundCastExpression::TargetType(cast);
+    found|= duckdb::BoundCastExpression::SourceType(cast).id() ==
+                duckdb::LogicalTypeId::VARCHAR &&
+            (type.IsNumeric() ||
+             type.id() == duckdb::LogicalTypeId::BOOLEAN) &&
+            !duckdb::BoundCastExpression::Child(cast).IsFoldable();
+  }
+  duckdb::ExpressionIterator::EnumerateChildren(
+      expression, [&](const duckdb::Expression &child) {
+        found= found || converts_text(child);
+      });
+  return found;
+}
+
+static bool converts_text(duckdb::LogicalOperator &plan)
+{
+  bool found= false;
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+      plan, [&](duckdb::unique_ptr<duckdb::Expression> *expression) {
+        found= found || converts_text(**expression);
+      });
+  for (auto &child : plan.children)
+    found= found || converts_text(*child);
   return found;
 }
 
@@ -398,6 +598,7 @@ static bool loses_text(duckdb::ClientContext &context,
 */
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
+                     const EnumColumns &enums, size_t enum_sort_keys,
                      std::string &error)
 {
   try
@@ -411,7 +612,19 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
     context.RunFunctionInTransaction([&]() {
       auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
       if (loses_text(context, *bound.plan))
-        error= "a string is compared with another type";
+        error= "a string is used as another type";
+      else if (thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
+               thd->is_strict_mode() && !thd->lex->ignore &&
+               converts_text(*bound.plan))
+        error= "a strict sql_mode may refuse the text";
+      else if (enum_sort_keys || !enums.empty())
+      {
+        const EnumUse use= sort_enums_by_number(context, *bound.plan, enums);
+        if (use.sort_keys != enum_sort_keys)
+          error= "the query sorts by an ENUM or SET";
+        else if (use.as_number)
+          error= "the query uses the number of an ENUM or SET";
+      }
     });
     return error.empty();
   }

@@ -33,6 +33,7 @@
 #undef UNKNOWN
 
 #include "duckdb_mysql_compat.h"
+#include "duckdb_mariadb_enum.h"
 #include "duckdb_time_cast.h"
 #include "mariadb_dialect.h"
 
@@ -54,6 +55,7 @@
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/function/scalar/string_functions.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
@@ -894,6 +896,24 @@ static int64_t locate(duckdb::string_t needle, duckdb::string_t haystack,
                                   starts_character);
 }
 
+/*
+  In a collation without case. Accents count: MariaDB compares pieces with the
+  same number of bytes, so it does not find 'e' in 'é'.
+*/
+static int64_t locate_any_case(duckdb::string_t needle,
+                               duckdb::string_t haystack, int64_t position)
+{
+  thread_local std::string lower_needle, lower_haystack;
+  auto to_lower= [](duckdb::string_t text, std::string &out) {
+    out.resize(duckdb::LowerLength(text.GetData(), text.GetSize()));
+    duckdb::LowerCase(text.GetData(), text.GetSize(), out.data());
+    return duckdb::string_t(out.data(), (uint32_t) out.size());
+  };
+  return locate(to_lower(needle, lower_needle),
+                to_lower(haystack, lower_haystack), position);
+}
+
+template <int64_t (*LOCATE)(duckdb::string_t, duckdb::string_t, int64_t)>
 static void locate_2arg_func(duckdb::DataChunk &args,
                              duckdb::ExpressionState &,
                              duckdb::Vector &result)
@@ -902,17 +922,56 @@ static void locate_2arg_func(duckdb::DataChunk &args,
                                   int64_t>(
       args.data[0], args.data[1], result, args.size(),
       [](duckdb::string_t needle, duckdb::string_t haystack) {
-        return locate(needle, haystack, 1);
+        return LOCATE(needle, haystack, 1);
       });
 }
 
+template <int64_t (*LOCATE)(duckdb::string_t, duckdb::string_t, int64_t)>
 static void locate_3arg_func(duckdb::DataChunk &args,
                              duckdb::ExpressionState &,
                              duckdb::Vector &result)
 {
   duckdb::TernaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
                                    int64_t, int64_t>(
-      args.data[0], args.data[1], args.data[2], result, locate);
+      args.data[0], args.data[1], args.data[2], result, LOCATE);
+}
+
+/* A binary collation wins, and literals have the one of the session */
+static bool ignores_case(duckdb::ClientContext &context,
+                         const duckdb::Expression &first,
+                         const duckdb::Expression &second)
+{
+  bool any_case= false, binary= false;
+  auto note= [&](const std::string &collation) {
+    if (!collation.empty())
+      (duckdb::StringUtil::Contains(duckdb::StringUtil::Lower(collation),
+                                    "nocase")
+           ? any_case
+           : binary)= true;
+  };
+  for (const auto *text : {&first, &second})
+    if (text->GetReturnType().id() == duckdb::LogicalTypeId::VARCHAR)
+      note(duckdb::StringType::GetCollation(text->GetReturnType()));
+  duckdb::Value collation;
+  if (!any_case && !binary &&
+      context.TryGetCurrentSetting("default_collation", collation))
+    note(collation.ToString());
+  return any_case && !binary;
+}
+
+static duckdb::unique_ptr<duckdb::FunctionData>
+bind_locate(duckdb::BindScalarFunctionInput &input)
+{
+  auto &arguments= input.GetArguments();
+  const bool any_case=
+      ignores_case(input.GetClientContext(), *arguments[0], *arguments[1]);
+  if (any_case && arguments.size() == 3)
+    input.GetBoundFunction().SetFunctionCallback(
+        locate_3arg_func<locate_any_case>);
+  else if (any_case)
+    input.GetBoundFunction().SetFunctionCallback(
+        locate_2arg_func<locate_any_case>);
+  return nullptr;
 }
 
 /* The text before (after, for a negative count) the count-th delimiter */
@@ -2140,14 +2199,11 @@ static void register_locate_functions(duckdb::Catalog &catalog,
     duckdb::ScalarFunctionSet set("locate");
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
-        duckdb::LogicalType::BIGINT, locate_2arg_func));
+        duckdb::LogicalType::BIGINT, locate_2arg_func<locate>, bind_locate));
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
          duckdb::LogicalType::BIGINT},
-        duckdb::LogicalType::BIGINT, locate_3arg_func));
-    for (auto &function : set.functions)
-      function->SetCollationHandling(
-          duckdb::FunctionCollationHandling::PUSH_COMBINABLE_COLLATIONS);
+        duckdb::LogicalType::BIGINT, locate_3arg_func<locate>, bind_locate));
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2590,7 +2646,8 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_mariadb_datetime_function(catalog, transaction);
   register_str_to_date_rand_functions(catalog, transaction);
   register_date_number_arith_functions(catalog, transaction);
-  register_mariadb_xor_function(db);
+  register_mariadb_dialect_functions(db);
+  register_mariadb_enum_functions(db);
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "

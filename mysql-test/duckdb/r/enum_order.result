@@ -1,0 +1,1232 @@
+#
+# ENUM and SET sort and compare by their number
+#
+set names utf8mb4;
+set sql_mode='';
+# Sorting
+create table n(id int primary key, g int, e enum('0','1'), st enum('z','m','a','b','x'), se set('q','c','b'), q int, d decimal(5,2), ts timestamp null, dt datetime, day date, tm time, s varchar(40)) engine=innodb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values (1,1,'0','z','q',1,1.5,'2026-12-22 10:00:00','2026-12-22 10:00:00','2026-12-22','10:00:00','Café'),(2,1,'1','m','c,q',2,2.5,'2026-12-23 00:00:00',null,null,null,'cafe'),(3,2,'1','a','b',null,null,null,'2026-01-01 00:00:00','2026-01-01','23:59:59','Müller GmbH'),(4,2,null,null,'',4,0,null,null,null,null,'ÀÉ x'),(5,3,'0','b','q,c,b',7,7,null,null,null,null,null),(6,3,'0','','c',7,7,null,null,null,null,'éxY');
+select id,st from n order by st,id;
+id	st
+4	NULL
+6	
+1	z
+2	m
+3	a
+5	b
+select id,st from n order by st desc,id limit 3;
+id	st
+5	b
+3	a
+2	m
+select id from n order by se,id;
+id
+4
+1
+6
+2
+3
+5
+select id,se from n order by se desc,id;
+id	se
+5	q,c,b
+3	b
+2	q,c
+6	c
+1	q
+4	
+select st,count(*) from n group by st order by st;
+st	count(*)
+NULL	1
+	1
+z	1
+m	1
+a	1
+b	1
+select st s2,count(*) c from n group by s2 order by s2 desc;
+s2	c
+b	1
+a	1
+m	1
+z	1
+	1
+NULL	1
+select g,max(st) m from n group by g order by m;
+g	m
+1	z
+2	a
+3	b
+select g from n group by g order by min(st),g;
+g
+3
+1
+2
+select g,rank() over (order by max(st)) r from n group by g order by g;
+g	r
+1	1
+2	2
+3	3
+select id,row_number() over (order by st desc,id) r from n order by id;
+id	r
+1	4
+2	3
+3	2
+4	6
+5	1
+6	5
+select id,sum(q) over (partition by g order by st) r from n order by id;
+id	r
+1	1
+2	3
+3	4
+4	4
+5	14
+6	7
+select g,group_concat(id order by st) from n group by g order by g;
+g	group_concat(id order by st)
+1	1,2
+2	4,3
+3	6,5
+select g from n group by g having group_concat(id order by st)='1,2';
+g
+1
+select group_concat(id order by st)='6,1,2,3,5' and 1 from n where st is not null;
+group_concat(id order by st)='6,1,2,3,5' and 1
+1
+select group_concat(distinct st order by st) from n;
+group_concat(distinct st order by st)
+,z,m,a,b
+select group_concat(st order by st separator '|') from n;
+group_concat(st order by st separator '|')
+|z|m|a|b
+select distinct st from n order by st;
+st
+NULL
+
+z
+m
+a
+b
+select x.st from (select st from n where id<4) x order by x.st;
+st
+z
+m
+a
+select x.st from (select st,count(*) c from n group by st) x order by x.st;
+st
+NULL
+
+z
+m
+a
+b
+with c as (select id,st from n) select st from c order by st,id;
+st
+NULL
+
+z
+m
+a
+b
+select a.id,b.id from n a join n b on a.id=b.id order by b.st,a.id;
+id	id
+4	4
+6	6
+1	1
+2	2
+3	3
+5	5
+select lower(st) l from n order by l;
+l
+NULL
+
+a
+b
+m
+z
+select id from n order by lower(st),id;
+id
+4
+6
+3
+5
+2
+1
+select id from n order by concat(st),id;
+id
+4
+6
+3
+5
+2
+1
+select id from n order by ifnull(st,'q'),id;
+id
+6
+3
+5
+2
+4
+1
+select st from n union select 'zz' order by st;
+st
+NULL
+
+a
+b
+m
+z
+zz
+select st from n where id=1 union select st from n order by 1;
+st
+NULL
+
+a
+b
+m
+z
+select id from n where st in (select st from n order by st) order by id;
+id
+1
+2
+3
+5
+6
+select id from n order by (select x.st from n x where x.id=n.id),id;
+id
+4
+6
+3
+5
+2
+1
+select id from n order by e desc,id;
+id
+2
+3
+1
+5
+6
+4
+select id from n order by field(st,'a','m'),id;
+id
+1
+4
+5
+6
+3
+2
+select st,se from n group by st,se order by st,se;
+st	se
+NULL	
+	c
+z	q
+m	q,c
+a	b
+b	q,c,b
+select id from n where instr(s,'e')>0 order by id;
+id
+2
+3
+select locate('u',s),locate('cafe',s),locate('CAFÉ',s),locate('É',s),locate('g',s),locate('xY',s),locate('x',s,3),position('B' in s) from n order by id;
+locate('u',s)	locate('cafe',s)	locate('CAFÉ',s)	locate('É',s)	locate('g',s)	locate('xY',s)	locate('x',s,3)	position('B' in s)
+0	0	1	4	0	0	0	0
+0	1	0	0	0	0	0	0
+0	0	0	0	8	0	0	10
+0	0	0	2	0	0	4	0
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+0	0	0	1	0	2	0	0
+select cast('1.236' as decimal(5,2)), id from n order by id;
+cast('1.236' as decimal(5,2))	id
+1.24	1
+1.24	2
+1.24	3
+1.24	4
+1.24	5
+1.24	6
+select id from n order by id limit 1,1;
+id
+2
+select found_rows();
+found_rows()
+2
+select id from n order by id limit 2 offset 4;
+id
+5
+6
+select found_rows();
+found_rows()
+6
+select id from n where ts='' order by id;
+id
+select id from n where ts<>'0000-00-00 00:00:00' order by id;
+id
+1
+2
+select id from n where ts>'20260101' order by id;
+id
+1
+2
+select id from n where ts>'2026-01-01 10' order by id;
+id
+1
+2
+select id from n where ts>='2026-12-23' order by id;
+id
+2
+select id from n where ts between '2026-12-22 00:00:00' and '2026-12-22 23:59:59';
+id
+1
+select id,coalesce(ts,'2026-01-01') from n order by id;
+id	coalesce(ts,'2026-01-01')
+1	2026-12-22 10:00:00
+2	2026-12-23 00:00:00
+3	2026-01-01
+4	2026-01-01
+5	2026-01-01
+6	2026-01-01
+select id,ifnull(ts,'') from n order by id;
+id	ifnull(ts,'')
+1	2026-12-22 10:00:00
+2	2026-12-23 00:00:00
+3	
+4	
+5	
+6	
+select id,if(id=1,ts,'x'),if(id=1,ts,null),concat(ts),coalesce(ts,dt) from n order by id;
+id	if(id=1,ts,'x')	if(id=1,ts,null)	concat(ts)	coalesce(ts,dt)
+1	2026-12-22 10:00:00	2026-12-22 10:00:00	2026-12-22 10:00:00	2026-12-22 10:00:00
+2	x	NULL	2026-12-23 00:00:00	2026-12-23 00:00:00
+3	x	NULL	NULL	2026-01-01 00:00:00
+4	x	NULL	NULL	NULL
+5	x	NULL	NULL	NULL
+6	x	NULL	NULL	NULL
+select id,coalesce(q,'07'),concat(coalesce(q,'007'),'x'),if(id=1,q,'1e2'),ifnull(d,'0'),ifnull(d,'0.00') from n order by id;
+id	coalesce(q,'07')	concat(coalesce(q,'007'),'x')	if(id=1,q,'1e2')	ifnull(d,'0')	ifnull(d,'0.00')
+1	1	1x	1	1.50	1.50
+2	2	2x	1e2	2.50	2.50
+3	07	007x	1e2	0	0.00
+4	4	4x	1e2	0.00	0.00
+5	7	7x	1e2	7.00	7.00
+6	7	7x	1e2	7.00	7.00
+select id,if(id=1,day,'2026-12-22 09:00:00') from n order by id;
+id	if(id=1,day,'2026-12-22 09:00:00')
+1	2026-12-22
+2	2026-12-22 09:00:00
+3	2026-12-22 09:00:00
+4	2026-12-22 09:00:00
+5	2026-12-22 09:00:00
+6	2026-12-22 09:00:00
+select id,case when id=1 then q else '5' end from n order by id;
+id	case when id=1 then q else '5' end
+1	1
+2	5
+3	5
+4	5
+5	5
+6	5
+select id from n where q=lower('abc') order by id;
+id
+select id from n where q='nan' or d='infinity' order by id;
+id
+4
+select id from n where tm='2026-12-22 10:00:00' order by id;
+id
+select id from n where dt='2026-12-21 24:00:00' order by id;
+id
+select id from n where dt='2026-12-22T10:00:00' order by id;
+id
+1
+select id from n where dt>'today' order by id;
+id
+1
+3
+select id from n where q='9223372036854775806.4' order by id;
+id
+select id from n where e=1 order by id;
+id
+1
+5
+6
+select id from n where day='2026-12-22' and tm>='10:00' order by id;
+id
+1
+select id from n where q in ('1','2') and d='2.50' order by id;
+id
+2
+select id from n where q>'1.5' order by id;
+id
+2
+4
+5
+6
+select nullif(q,'7'),greatest(q,'3'),least(q,'3') from n order by id;
+nullif(q,'7')	greatest(q,'3')	least(q,'3')
+1	3	1
+2	3	2
+NULL	NULL	NULL
+4	4	3
+NULL	7	3
+NULL	7	3
+select id from n where q<>'' order by id;
+id
+1
+2
+4
+5
+6
+select id from n where q='' order by id;
+id
+select id from n where q in ('1','x','2.5') order by id;
+id
+1
+select id from n where q between '1.5' and '7.2' order by id;
+id
+2
+4
+5
+6
+select id from n where d>'2.499' order by id;
+id
+2
+5
+6
+select id from n where q+'1'>3 order by id;
+id
+4
+5
+6
+select id from n where q*'1.5'>3 order by id;
+id
+4
+5
+6
+select id,q='1.0',q='abc',q<>'1x' from n order by id;
+id	q='1.0'	q='abc'	q<>'1x'
+1	1	0	0
+2	0	0	1
+3	NULL	NULL	NULL
+4	0	0	1
+5	0	0	1
+6	0	0	1
+select a.id,b.id from n a join n b on a.q='1.5'+b.q order by 1,2;
+id	id
+select id,sum(q)>'1.5' from n group by id having sum(q)>'0.5' order by id;
+id	sum(q)>'1.5'
+1	0
+2	1
+4	1
+5	1
+6	1
+select id from n where '1.5'<q and q<'5' order by id;
+id
+2
+4
+select id from n where ifnull(q,0)='' order by id;
+id
+3
+drop table n;
+# As a number or condition
+create table n(id int primary key, st enum('b','a','5'), se set('x','y'), s varchar(5)) engine=innodb;
+insert into n values(1,'b','x','b'),(2,'a','x,y','1'),(3,'5','','5'),(4,null,null,null);
+select id from n where st=2 order by id;
+id
+2
+select id from n where st='5' order by id;
+id
+3
+select id from n where st=5 order by id;
+id
+select id from n where st in (1,2) order by id;
+id
+1
+2
+select id from n where st order by id;
+id
+1
+2
+3
+select id from n where not se order by id;
+id
+3
+select id,if(se,1,0) from n order by id;
+id	if(se,1,0)
+1	1
+2	1
+3	0
+4	0
+select id,st+0 from n order by id;
+id	st+0
+1	1
+2	2
+3	3
+4	NULL
+select id from n where st>1 order by id;
+id
+2
+3
+select id from n where se&2 order by id;
+id
+2
+select id from n where st=s order by id;
+id
+1
+3
+select id,st=1 from n order by id;
+id	st=1
+1	1
+2	0
+3	0
+4	NULL
+select id from n where st>'a' order by id;
+id
+1
+select a.id,b.id from n a join n b on a.st=b.id order by 1,2;
+id	id
+1	1
+2	2
+3	3
+select count(*) from n where st is not null and se<>'';
+count(*)
+2
+select st,max(se) from n group by st having st='a';
+st	max(se)
+a	x,y
+drop table n;
+# Its number elsewhere
+create table n(id int primary key, st enum('z','m','a')) engine=innodb;
+insert into n values(1,'z'),(2,'m'),(3,'a');
+create table other(id int primary key, st enum('z','m','a')) engine=innodb;
+insert into other values(1,'a'),(2,'m'),(3,'z');
+select case st when 1 then 'new' when 2 then 'paid' else '?' end c,count(*) from n group by st order by 2,1;
+c	count(*)
+?	1
+new	1
+paid	1
+select sum(case st when 1 then 1 else 0 end),sum(case when st then 1 else 0 end) from n;
+sum(case st when 1 then 1 else 0 end)	sum(case when st then 1 else 0 end)
+1	3
+select cast(st as signed) k,id from n order by k;
+k	id
+1	1
+2	2
+3	3
+select cast(st as decimal(5,1)),nullif(st,1) from n order by id;
+cast(st as decimal(5,1))	nullif(st,1)
+1.0	NULL
+2.0	m
+3.0	a
+select id from n where (st,id)=(1,1);
+id
+1
+select max(st) from n having max(st)=2;
+max(st)
+select id from n where st in (select id from n) order by id;
+id
+1
+2
+3
+select id from n where id in (select st from n) order by id;
+id
+1
+2
+3
+select id,rank() over w a,row_number() over w b from n join other using(id) window w as (order by n.st) order by other.st;
+id	a	b
+3	3	3
+2	2	2
+1	1	1
+select id,rank() over(order by n.st) a from n join other using(id) order by other.st;
+id	a
+3	3
+2	2
+1	1
+select st,rank() over w a,row_number() over w b,id from (select st,id from n union select st,id from other) x window w as (order by st,id) order by st,id;
+st	a	b	id
+a	1	1	1
+a	2	2	3
+m	3	3	2
+z	4	4	1
+z	5	5	3
+select n.id from n join other using(id) where other.st=1;
+id
+3
+select other.id,cast(other.st as signed) from n join other using(id) order by 1;
+id	cast(other.st as signed)
+1	3
+2	2
+3	1
+with c as (select st,id from n) select id,cast(st as signed) from c order by id;
+id	cast(st as signed)
+1	1
+2	2
+3	3
+with c as (select st,id from n) select a.id,case b.st when 1 then 'x' else 'y' end from c a join c b using(id) order by a.id;
+id	case b.st when 1 then 'x' else 'y' end
+1	x
+2	y
+3	y
+with c as (select st,id from n) select a.id from c a join c b using(id) order by b.st desc;
+id
+3
+2
+1
+select id,cast(st as signed) from (with c as (select id,st from n) select * from c) x order by id;
+id	cast(st as signed)
+1	1
+2	2
+3	3
+select a.id,b.id from n a join n b on (a.st,1)=(b.id,1) order by 1,2;
+id	id
+1	1
+2	2
+3	3
+with recursive c as (select id,st from n where id=1 union all select n.id,n.st from n join c on n.id=c.id+1) select id,cast(st as signed) from c order by id;
+id	cast(st as signed)
+1	1
+2	2
+3	3
+select id%2 g,cast(max(st) as signed),case min(st) when 1 then 'a' else 'b' end from n group by g order by g;
+g	cast(max(st) as signed)	case min(st) when 1 then 'a' else 'b' end
+0	2	b
+1	1	b
+select id%2 g from n group by g having max(st)=3;
+g
+select id%2 g from n group by g order by max(st) desc;
+g
+0
+1
+select id,cast(m as signed) from (select id,max(st) over(partition by id%2) m from n) x order by id;
+id	cast(m as signed)
+1	0
+2	0
+3	0
+select id,cast(lag(st) over(order by id) as signed) from n order by id;
+id	cast(lag(st) over(order by id) as signed)
+1	NULL
+2	0
+3	0
+select id from n where (st,id) in ((1,1),(2,2),('a',3)) order by id;
+id
+1
+2
+select id from n where (st,id) not in ((1,1),(5,2)) order by id;
+id
+2
+3
+drop table n,other;
+set sql_mode=default;
+set sql_mode='';
+# Sorting
+create table n(id int primary key, g int, e enum('0','1'), st enum('z','m','a','b','x'), se set('q','c','b'), q int, d decimal(5,2), ts timestamp null, dt datetime, day date, tm time, s varchar(40)) engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values (1,1,'0','z','q',1,1.5,'2026-12-22 10:00:00','2026-12-22 10:00:00','2026-12-22','10:00:00','Café'),(2,1,'1','m','c,q',2,2.5,'2026-12-23 00:00:00',null,null,null,'cafe'),(3,2,'1','a','b',null,null,null,'2026-01-01 00:00:00','2026-01-01','23:59:59','Müller GmbH'),(4,2,null,null,'',4,0,null,null,null,null,'ÀÉ x'),(5,3,'0','b','q,c,b',7,7,null,null,null,null,null),(6,3,'0','','c',7,7,null,null,null,null,'éxY');
+select id,st from n order by st,id;
+id	st
+4	NULL
+6	
+1	z
+2	m
+3	a
+5	b
+select id,st from n order by st desc,id limit 3;
+id	st
+5	b
+3	a
+2	m
+select id from n order by se,id;
+id
+4
+1
+6
+2
+3
+5
+select id,se from n order by se desc,id;
+id	se
+5	q,c,b
+3	b
+2	q,c
+6	c
+1	q
+4	
+select st,count(*) from n group by st order by st;
+st	count(*)
+NULL	1
+	1
+z	1
+m	1
+a	1
+b	1
+select st s2,count(*) c from n group by s2 order by s2 desc;
+s2	c
+b	1
+a	1
+m	1
+z	1
+	1
+NULL	1
+select g,max(st) m from n group by g order by m;
+g	m
+1	z
+2	a
+3	b
+select g from n group by g order by min(st),g;
+g
+3
+1
+2
+select g,rank() over (order by max(st)) r from n group by g order by g;
+g	r
+1	1
+2	2
+3	3
+select id,row_number() over (order by st desc,id) r from n order by id;
+id	r
+1	4
+2	3
+3	2
+4	6
+5	1
+6	5
+select id,sum(q) over (partition by g order by st) r from n order by id;
+id	r
+1	1
+2	3
+3	4
+4	4
+5	14
+6	7
+select g,group_concat(id order by st) from n group by g order by g;
+g	group_concat(id order by st)
+1	1,2
+2	4,3
+3	6,5
+select g from n group by g having group_concat(id order by st)='1,2';
+g
+1
+select group_concat(id order by st)='6,1,2,3,5' and 1 from n where st is not null;
+group_concat(id order by st)='6,1,2,3,5' and 1
+1
+select group_concat(distinct st order by st) from n;
+group_concat(distinct st order by st)
+,z,m,a,b
+select group_concat(st order by st separator '|') from n;
+group_concat(st order by st separator '|')
+|z|m|a|b
+select distinct st from n order by st;
+st
+NULL
+
+z
+m
+a
+b
+select x.st from (select st from n where id<4) x order by x.st;
+st
+z
+m
+a
+select x.st from (select st,count(*) c from n group by st) x order by x.st;
+st
+NULL
+
+z
+m
+a
+b
+with c as (select id,st from n) select st from c order by st,id;
+st
+NULL
+
+z
+m
+a
+b
+select a.id,b.id from n a join n b on a.id=b.id order by b.st,a.id;
+id	id
+4	4
+6	6
+1	1
+2	2
+3	3
+5	5
+select lower(st) l from n order by l;
+l
+NULL
+
+a
+b
+m
+z
+select id from n order by lower(st),id;
+id
+4
+6
+3
+5
+2
+1
+select id from n order by concat(st),id;
+id
+4
+6
+3
+5
+2
+1
+select id from n order by ifnull(st,'q'),id;
+id
+6
+3
+5
+2
+4
+1
+select st from n union select 'zz' order by st;
+st
+NULL
+
+a
+b
+m
+z
+zz
+select st from n where id=1 union select st from n order by 1;
+st
+NULL
+
+a
+b
+m
+z
+select id from n where st in (select st from n order by st) order by id;
+id
+1
+2
+3
+5
+6
+select id from n order by (select x.st from n x where x.id=n.id),id;
+id
+4
+6
+3
+5
+2
+1
+select id from n order by e desc,id;
+id
+2
+3
+1
+5
+6
+4
+select id from n order by field(st,'a','m'),id;
+id
+1
+4
+5
+6
+3
+2
+select st,se from n group by st,se order by st,se;
+st	se
+NULL	
+	c
+z	q
+m	q,c
+a	b
+b	q,c,b
+select id from n where instr(s,'e')>0 order by id;
+id
+2
+3
+select locate('u',s),locate('cafe',s),locate('CAFÉ',s),locate('É',s),locate('g',s),locate('xY',s),locate('x',s,3),position('B' in s) from n order by id;
+locate('u',s)	locate('cafe',s)	locate('CAFÉ',s)	locate('É',s)	locate('g',s)	locate('xY',s)	locate('x',s,3)	position('B' in s)
+0	0	1	4	0	0	0	0
+0	1	0	0	0	0	0	0
+0	0	0	0	8	0	0	10
+0	0	0	2	0	0	4	0
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+0	0	0	1	0	2	0	0
+select cast('1.236' as decimal(5,2)), id from n order by id;
+cast('1.236' as decimal(5,2))	id
+1.24	1
+1.24	2
+1.24	3
+1.24	4
+1.24	5
+1.24	6
+select id from n order by id limit 1,1;
+id
+2
+select found_rows();
+found_rows()
+2
+select id from n order by id limit 2 offset 4;
+id
+5
+6
+select found_rows();
+found_rows()
+6
+select id from n where ts='' order by id;
+id
+select id from n where ts<>'0000-00-00 00:00:00' order by id;
+id
+1
+2
+select id from n where ts>'20260101' order by id;
+id
+1
+2
+select id from n where ts>'2026-01-01 10' order by id;
+id
+1
+2
+select id from n where ts>='2026-12-23' order by id;
+id
+2
+select id from n where ts between '2026-12-22 00:00:00' and '2026-12-22 23:59:59';
+id
+1
+select id,coalesce(ts,'2026-01-01') from n order by id;
+id	coalesce(ts,'2026-01-01')
+1	2026-12-22 10:00:00
+2	2026-12-23 00:00:00
+3	2026-01-01
+4	2026-01-01
+5	2026-01-01
+6	2026-01-01
+select id,ifnull(ts,'') from n order by id;
+id	ifnull(ts,'')
+1	2026-12-22 10:00:00
+2	2026-12-23 00:00:00
+3	
+4	
+5	
+6	
+select id,if(id=1,ts,'x'),if(id=1,ts,null),concat(ts),coalesce(ts,dt) from n order by id;
+id	if(id=1,ts,'x')	if(id=1,ts,null)	concat(ts)	coalesce(ts,dt)
+1	2026-12-22 10:00:00	2026-12-22 10:00:00	2026-12-22 10:00:00	2026-12-22 10:00:00
+2	x	NULL	2026-12-23 00:00:00	2026-12-23 00:00:00
+3	x	NULL	NULL	2026-01-01 00:00:00
+4	x	NULL	NULL	NULL
+5	x	NULL	NULL	NULL
+6	x	NULL	NULL	NULL
+select id,coalesce(q,'07'),concat(coalesce(q,'007'),'x'),if(id=1,q,'1e2'),ifnull(d,'0'),ifnull(d,'0.00') from n order by id;
+id	coalesce(q,'07')	concat(coalesce(q,'007'),'x')	if(id=1,q,'1e2')	ifnull(d,'0')	ifnull(d,'0.00')
+1	1	1x	1	1.50	1.50
+2	2	2x	1e2	2.50	2.50
+3	07	007x	1e2	0	0.00
+4	4	4x	1e2	0.00	0.00
+5	7	7x	1e2	7.00	7.00
+6	7	7x	1e2	7.00	7.00
+select id,if(id=1,day,'2026-12-22 09:00:00') from n order by id;
+id	if(id=1,day,'2026-12-22 09:00:00')
+1	2026-12-22
+2	2026-12-22 09:00:00
+3	2026-12-22 09:00:00
+4	2026-12-22 09:00:00
+5	2026-12-22 09:00:00
+6	2026-12-22 09:00:00
+select id,case when id=1 then q else '5' end from n order by id;
+id	case when id=1 then q else '5' end
+1	1
+2	5
+3	5
+4	5
+5	5
+6	5
+select id from n where q=lower('abc') order by id;
+id
+select id from n where q='nan' or d='infinity' order by id;
+id
+4
+select id from n where tm='2026-12-22 10:00:00' order by id;
+id
+select id from n where dt='2026-12-21 24:00:00' order by id;
+id
+select id from n where dt='2026-12-22T10:00:00' order by id;
+id
+1
+select id from n where dt>'today' order by id;
+id
+1
+3
+select id from n where q='9223372036854775806.4' order by id;
+id
+select id from n where e=1 order by id;
+id
+1
+5
+6
+select id from n where day='2026-12-22' and tm>='10:00' order by id;
+id
+1
+select id from n where q in ('1','2') and d='2.50' order by id;
+id
+2
+select id from n where q>'1.5' order by id;
+id
+2
+4
+5
+6
+select nullif(q,'7'),greatest(q,'3'),least(q,'3') from n order by id;
+nullif(q,'7')	greatest(q,'3')	least(q,'3')
+1	3	1
+2	3	2
+NULL	NULL	NULL
+4	4	3
+NULL	7	3
+NULL	7	3
+select id from n where q<>'' order by id;
+id
+1
+2
+4
+5
+6
+select id from n where q='' order by id;
+id
+select id from n where q in ('1','x','2.5') order by id;
+id
+1
+select id from n where q between '1.5' and '7.2' order by id;
+id
+2
+4
+5
+6
+select id from n where d>'2.499' order by id;
+id
+2
+5
+6
+select id from n where q+'1'>3 order by id;
+id
+4
+5
+6
+select id from n where q*'1.5'>3 order by id;
+id
+4
+5
+6
+select id,q='1.0',q='abc',q<>'1x' from n order by id;
+id	q='1.0'	q='abc'	q<>'1x'
+1	1	0	0
+2	0	0	1
+3	NULL	NULL	NULL
+4	0	0	1
+5	0	0	1
+6	0	0	1
+select a.id,b.id from n a join n b on a.q='1.5'+b.q order by 1,2;
+id	id
+select id,sum(q)>'1.5' from n group by id having sum(q)>'0.5' order by id;
+id	sum(q)>'1.5'
+1	0
+2	1
+4	1
+5	1
+6	1
+select id from n where '1.5'<q and q<'5' order by id;
+id
+2
+4
+select id from n where ifnull(q,0)='' order by id;
+id
+3
+drop table n;
+# As a number or condition
+create table n(id int primary key, st enum('b','a','5'), se set('x','y'), s varchar(5)) engine=duckdb;
+insert into n values(1,'b','x','b'),(2,'a','x,y','1'),(3,'5','','5'),(4,null,null,null);
+select id from n where st=2 order by id;
+id
+2
+select id from n where st='5' order by id;
+id
+3
+select id from n where st=5 order by id;
+id
+select id from n where st in (1,2) order by id;
+id
+1
+2
+select id from n where st order by id;
+id
+1
+2
+3
+select id from n where not se order by id;
+id
+3
+select id,if(se,1,0) from n order by id;
+id	if(se,1,0)
+1	1
+2	1
+3	0
+4	0
+select id,st+0 from n order by id;
+id	st+0
+1	1
+2	2
+3	3
+4	NULL
+select id from n where st>1 order by id;
+id
+2
+3
+select id from n where se&2 order by id;
+id
+2
+select id from n where st=s order by id;
+id
+1
+3
+select id,st=1 from n order by id;
+id	st=1
+1	1
+2	0
+3	0
+4	NULL
+select id from n where st>'a' order by id;
+id
+1
+select a.id,b.id from n a join n b on a.st=b.id order by 1,2;
+id	id
+1	1
+2	2
+3	3
+select count(*) from n where st is not null and se<>'';
+count(*)
+2
+select st,max(se) from n group by st having st='a';
+st	max(se)
+a	x,y
+drop table n;
+# Its number elsewhere
+create table n(id int primary key, st enum('z','m','a')) engine=duckdb;
+insert into n values(1,'z'),(2,'m'),(3,'a');
+create table other(id int primary key, st enum('z','m','a')) engine=innodb;
+insert into other values(1,'a'),(2,'m'),(3,'z');
+select case st when 1 then 'new' when 2 then 'paid' else '?' end c,count(*) from n group by st order by 2,1;
+c	count(*)
+?	1
+new	1
+paid	1
+select sum(case st when 1 then 1 else 0 end),sum(case when st then 1 else 0 end) from n;
+sum(case st when 1 then 1 else 0 end)	sum(case when st then 1 else 0 end)
+1	3
+select cast(st as signed) k,id from n order by k;
+k	id
+1	1
+2	2
+3	3
+select cast(st as decimal(5,1)),nullif(st,1) from n order by id;
+cast(st as decimal(5,1))	nullif(st,1)
+1.0	NULL
+2.0	m
+3.0	a
+select id from n where (st,id)=(1,1);
+id
+1
+select max(st) from n having max(st)=2;
+max(st)
+select id from n where st in (select id from n) order by id;
+id
+1
+2
+3
+select id from n where id in (select st from n) order by id;
+id
+1
+2
+3
+select id,rank() over w a,row_number() over w b from n join other using(id) window w as (order by n.st) order by other.st;
+id	a	b
+3	3	3
+2	2	2
+1	1	1
+select id,rank() over(order by n.st) a from n join other using(id) order by other.st;
+id	a
+3	3
+2	2
+1	1
+select st,rank() over w a,row_number() over w b,id from (select st,id from n union select st,id from other) x window w as (order by st,id) order by st,id;
+st	a	b	id
+a	1	1	1
+a	2	2	3
+m	3	3	2
+z	4	4	1
+z	5	5	3
+select n.id from n join other using(id) where other.st=1;
+id
+3
+select other.id,cast(other.st as signed) from n join other using(id) order by 1;
+id	cast(other.st as signed)
+1	3
+2	2
+3	1
+with c as (select st,id from n) select id,cast(st as signed) from c order by id;
+id	cast(st as signed)
+1	1
+2	2
+3	3
+with c as (select st,id from n) select a.id,case b.st when 1 then 'x' else 'y' end from c a join c b using(id) order by a.id;
+id	case b.st when 1 then 'x' else 'y' end
+1	x
+2	y
+3	y
+with c as (select st,id from n) select a.id from c a join c b using(id) order by b.st desc;
+id
+3
+2
+1
+select id,cast(st as signed) from (with c as (select id,st from n) select * from c) x order by id;
+id	cast(st as signed)
+1	1
+2	2
+3	3
+select a.id,b.id from n a join n b on (a.st,1)=(b.id,1) order by 1,2;
+id	id
+1	1
+2	2
+3	3
+with recursive c as (select id,st from n where id=1 union all select n.id,n.st from n join c on n.id=c.id+1) select id,cast(st as signed) from c order by id;
+id	cast(st as signed)
+1	1
+2	2
+3	3
+select id%2 g,cast(max(st) as signed),case min(st) when 1 then 'a' else 'b' end from n group by g order by g;
+g	cast(max(st) as signed)	case min(st) when 1 then 'a' else 'b' end
+0	2	b
+1	1	b
+select id%2 g from n group by g having max(st)=3;
+g
+select id%2 g from n group by g order by max(st) desc;
+g
+0
+1
+select id,cast(m as signed) from (select id,max(st) over(partition by id%2) m from n) x order by id;
+id	cast(m as signed)
+1	0
+2	0
+3	0
+select id,cast(lag(st) over(order by id) as signed) from n order by id;
+id	cast(lag(st) over(order by id) as signed)
+1	NULL
+2	0
+3	0
+select id from n where (st,id) in ((1,1),(2,2),('a',3)) order by id;
+id
+1
+2
+select id from n where (st,id) not in ((1,1),(5,2)) order by id;
+id
+2
+3
+drop table n,other;
+set sql_mode=default;

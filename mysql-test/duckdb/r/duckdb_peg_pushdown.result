@@ -83,7 +83,7 @@ CONVERT(v, UNSIGNED)
 0
 0
 Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Catalog Error: Type with name UNSIGNED does not exist!)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types 'mariadb_bits(VARCHAR)'. You might need to add explicit type casts.)
 Warning	1292	Truncated incorrect INTEGER value: 'a'
 Warning	1292	Truncated incorrect INTEGER value: 'b'
 Warning	1292	Truncated incorrect INTEGER value: 'a'

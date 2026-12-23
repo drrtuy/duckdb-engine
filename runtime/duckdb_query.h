@@ -30,6 +30,8 @@
 
 class THD;
 
+#include "duckdb_mariadb_enum.h"
+
 namespace myduck
 {
 
@@ -69,6 +71,7 @@ duckdb_query(THD *thd, const std::string &query, bool need_config= true);
 
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
+                     const EnumColumns &enums, size_t enum_sort_keys,
                      std::string &error);
 
 /*

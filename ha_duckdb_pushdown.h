@@ -57,6 +57,7 @@ public:
   ~ha_duckdb_select_handler() override;
 
   void set_user_variable_statement(duckdb::unique_ptr<duckdb::SQLStatement> statement);
+  void sort_by_number(myduck::EnumColumns &&columns) { enums= std::move(columns); }
   void set_cross_engine(std::vector<std::string> &&tables);
   size_t external_table_count() const;
 
@@ -72,6 +73,7 @@ private:
   myduck::DuckdbThdContext *interruptible_ctx= nullptr;
   std::unique_ptr<myduck::DuckdbChunkStream> query_stream;
   duckdb::unique_ptr<duckdb::SQLStatement> user_variable_statement;
+  myduck::EnumColumns enums;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index;
 

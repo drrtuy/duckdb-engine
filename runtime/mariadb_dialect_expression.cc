@@ -288,8 +288,31 @@ duckdb::arena_ptr<duckdb::TransformResultValue> finalize_convert(
   auto expression=
       process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0);
   auto type= process.TakeResult<duckdb::LogicalType>(1);
-  auto result= duckdb::make_uniq<duckdb::CastExpression>(
-      type, std::move(expression));
+  /* SIGNED, INT and UNSIGNED have 64 bits */
+  const std::string name= duckdb::StringUtil::Lower(type.ToString());
+  if (name == "unsigned")
+  {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    children.push_back(std::move(expression));
+    return transformer
+        .MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+            duckdb::make_uniq<duckdb::FunctionExpression>(
+                "mariadb_bits", std::move(children)));
+  }
+  if (name == "signed" || name == "int" || name == "integer")
+    type= duckdb::LogicalType::BIGINT;
+  duckdb::unique_ptr<duckdb::ParsedExpression> result=
+      duckdb::make_uniq<duckdb::CastExpression>(type, std::move(expression));
+  bool numeric= type.IsNumeric();
+  for (const char *numeric_name : {"decimal", "numeric", "double", "float"})
+    numeric|= duckdb::StringUtil::StartsWith(name, numeric_name);
+  if (numeric)
+  {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    children.push_back(std::move(result));
+    result= duckdb::make_uniq<duckdb::FunctionExpression>(
+        MARIADB_CAST_MARKER, std::move(children));
+  }
   return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
       std::move(result));
 }
@@ -392,8 +415,34 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_current_time(
 
 }
 
-void register_mariadb_xor_function(duckdb::DatabaseInstance &db)
+static void cast_marker_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
+                             duckdb::Vector &result)
 {
+  result.Reference(args.data[0]);
+}
+
+static void resolve_cast_marker(duckdb::ResolveScalarFunctionTypesInput &input)
+{
+  auto &function= input.GetBoundFunction();
+  function.GetArguments()[0]= input.GetArgumentType(0);
+  function.SetReturnType(input.GetArgumentType(0));
+}
+
+static void register_cast_marker(duckdb::DatabaseInstance &db)
+{
+  duckdb::ScalarFunction marker({duckdb::LogicalType::ANY},
+                                duckdb::LogicalType::ANY, cast_marker_func);
+  marker.SetResolveTypesCallback(resolve_cast_marker);
+  duckdb::ScalarFunctionSet functions(MARIADB_CAST_MARKER);
+  functions.AddFunction(std::move(marker));
+  duckdb::CreateScalarFunctionInfo info(std::move(functions));
+  duckdb::Catalog::GetSystemCatalog(db).CreateFunction(
+      duckdb::CatalogTransaction::GetSystemTransaction(db), info);
+}
+
+void register_mariadb_dialect_functions(duckdb::DatabaseInstance &db)
+{
+  register_cast_marker(db);
   duckdb::ScalarFunction function(
       duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::ANY, duckdb::LogicalType::ANY},
       duckdb::LogicalType::UBIGINT, nullptr);
@@ -426,6 +475,12 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   grammar.SetExpressionDepth("MariadbConvertExpression",
                              duckdb::ExpressionDepthKind::NESTING);
   grammar.PrependChoice("SingleExpression", "MariadbConvertExpression");
+  grammar.AddRule(
+      "MariadbCastExpression <- 'CAST' '(' Expression 'AS' Type ')'",
+      start_convert);
+  grammar.SetExpressionDepth("MariadbCastExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression", "MariadbCastExpression");
   grammar.AddChoice("RegexMatchToken", "'REGEXP'");
   grammar.AddChoice("RegexMatchToken", "'RLIKE'");
   grammar.AddRule("MariadbInvalidRegexExpression <- 'REGEXP' / 'RLIKE'",
