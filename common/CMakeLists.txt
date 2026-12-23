@@ -3,6 +3,7 @@ INCLUDE(${PROJECT_SOURCE_DIR}/cmake/duckdb_target_setup.cmake)
 SET(DUCKDB_COMMON_SOURCES
   duckdb_types.cc
   duckdb_log.cc
+  duckdb_lake.cc
   duckdb_charset_collation.cc
   duckdb_timezone.cc
   mariadb_lexical_guard.cc
