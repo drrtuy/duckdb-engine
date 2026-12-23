@@ -207,6 +207,8 @@ Limits:
 - A table whose size cannot be read is logged once and skipped, not guessed. This
   covers a WAL file whose size cannot be read (a missing file is an empty WAL).
 - A table above the row limit is never compacted, however many of its rows are dead.
+- Online compaction skips a table with a column named `rowid`, with one warning: the
+  copy reads by the row id of DuckDB, which such a column hides.
 - Offline mode runs on the apply thread: data transfer stops while the tables are
   counted and measured and the chosen one is copied.
 

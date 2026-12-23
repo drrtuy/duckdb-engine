@@ -306,6 +306,7 @@ Checkpointer::~Checkpointer()
     thread_.join();
   if (compactor_.joinable())
     compactor_.join();
+  DisownCopy();
   if (online_)
   {
     try
@@ -553,8 +554,11 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
     error = "DuckDB connection unavailable";
     return false;
   }
+  DropLeftoverCopies(*connection);
   auto listed = connection->Query(
-      "SELECT table_name, sql, estimated_size, table_oid FROM duckdb_tables() WHERE database_name = current_database() "
+      "SELECT table_name, sql, estimated_size, table_oid, table_oid IN (SELECT table_oid FROM duckdb_columns() "
+      "WHERE database_name = current_database() AND lower(column_name) = 'rowid') "
+      "FROM duckdb_tables() WHERE database_name = current_database() "
       "AND schema_name = " + QuoteText(swap_schema_) + " AND NOT temporary AND NOT internal "
       "AND table_oid NOT IN (SELECT table_oid FROM duckdb_indexes() WHERE database_name = current_database()) "
       "ORDER BY table_name");
@@ -564,11 +568,12 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
     return false;
   }
   std::vector<std::tuple<std::string, std::string, uint64_t, uint64_t>> tables;
-  std::set<std::string> present;
+  std::set<std::string> present, hides_row_id;
   while (auto chunk = listed->Fetch())
     for (duckdb::idx_t row = 0; row < chunk->size(); ++row)
     {
       present.insert(chunk->GetValue(0, row).ToString());
+      if (chunk->GetValue(4, row).GetValue<bool>()) hides_row_id.insert(chunk->GetValue(0, row).ToString());
       tables.emplace_back(chunk->GetValue(0, row).ToString(), chunk->GetValue(1, row).ToString(),
                           chunk->GetValue(2, row).GetValue<int64_t>(), chunk->GetValue(3, row).GetValue<int64_t>());
     }
@@ -617,6 +622,14 @@ bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid
   const uint64_t free_bytes = FreeBytes();
   for (const auto &candidate : candidates)
   {
+    /* CopyTable() reads by the row id, which such a column hides */
+    if (online_ && hides_row_id.count(candidate.name))
+    {
+      if (row_id_warned_.insert(candidate.name).second)
+        sql_print_warning("DuckDB DT: table %s is not compacted online, it has a column named rowid",
+                          candidate.name.c_str());
+      continue;
+    }
     uint64_t needed = 0;
     bool measured = false;
     std::string size_error;
@@ -845,6 +858,55 @@ static uint64_t Elapsed(std::chrono::steady_clock::time_point started)
       .count();
 }
 
+/*
+  The copies that online compactions of this server work on. Whoever looks for
+  leftovers holds the lock, so a copy is either in the set or not made yet.
+*/
+static std::mutex running_copies_mutex;
+static std::set<std::string> running_copies;
+
+void Checkpointer::OwnCopy()
+{
+  std::lock_guard<std::mutex> guard(running_copies_mutex);
+  if (running_copies.insert(CopyName()).second)
+    owned_copy_ = CopyName();
+}
+
+void Checkpointer::DisownCopy()
+{
+  std::lock_guard<std::mutex> guard(running_copies_mutex);
+  running_copies.erase(owned_copy_);
+  owned_copy_.clear();
+}
+
+/*
+  Drops the copies of compactions that a crash or stop of the server ended.
+  Without this their tables would not be compacted again.
+*/
+void Checkpointer::DropLeftoverCopies(duckdb::Connection &connection)
+{
+  std::lock_guard<std::mutex> guard(running_copies_mutex);
+  auto listed = connection.Query(
+      "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = " +
+      QuoteText(swap_schema_) + " AND suffix(table_name, '__cdc_compact') AND comment IN (" +
+      QuoteText(copy_marker) + ", 'DT online compaction copy')");
+  if (listed->HasError()) return;
+  std::vector<std::string> names;
+  while (auto chunk = listed->Fetch())
+    for (duckdb::idx_t row = 0; row < chunk->size(); ++row)
+      names.push_back(QuoteName(swap_schema_) + "." + QuoteName(chunk->GetValue(0, row).ToString()));
+  for (const auto &name : names)
+  {
+    if (running_copies.count(name)) continue;
+    auto dropped = connection.Query("DROP TABLE IF EXISTS " + name);
+    if (dropped->HasError())
+      sql_print_warning("DuckDB: cannot drop %s, the copy of an interrupted compaction: %s", name.c_str(),
+                        dropped->GetError().c_str());
+    else
+      sql_print_information("DuckDB: dropped %s, the copy of an interrupted compaction", name.c_str());
+  }
+}
+
 std::string Checkpointer::CopyName() const
 {
   return QuoteName(swap_schema_) + "." + QuoteName(online_table_ + "__cdc_compact");
@@ -974,27 +1036,6 @@ bool Checkpointer::TableIdentity(duckdb::Connection &connection, uint64_t &oid, 
 
 void Checkpointer::Compact()
 {
-  try
-  {
-    auto connection = DuckdbManager::CreateConnection();
-    if (connection)
-    {
-      auto listed = connection->Query(
-          "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = " +
-          QuoteText(swap_schema_) + " AND suffix(table_name, '__cdc_compact') AND comment = " +
-          QuoteText(copy_marker));
-      std::vector<std::string> names;
-      if (!listed->HasError())
-        while (auto chunk = listed->Fetch())
-          for (duckdb::idx_t row = 0; row < chunk->size(); ++row)
-            names.push_back(chunk->GetValue(0, row).ToString());
-      for (const auto &name : names)
-        connection->Query("DROP TABLE IF EXISTS " + QuoteName(swap_schema_) + "." + QuoteName(name));
-    }
-  }
-  catch (...)
-  {
-  }
   std::unique_lock<std::mutex> guard(mutex_);
   idle_since_ = completed_;
   while (!stopping_)
@@ -1034,6 +1075,7 @@ void Checkpointer::CompactOnce(std::unique_lock<std::mutex> &guard)
     guard.lock();
     return;
   }
+  DisownCopy();
   std::string table, body, sql_text, error;
   uint64_t oid = 0;
   bool picked = false;
@@ -1060,6 +1102,7 @@ void Checkpointer::CompactOnce(std::unique_lock<std::mutex> &guard)
     online_oid_ = oid;
     online_sql_ = sql_text;
     ++online_serial_;
+    OwnCopy();
     auto connection = DuckdbManager::CreateConnection();
     if (!connection)
       throw std::runtime_error(table + ": DuckDB connection unavailable");
