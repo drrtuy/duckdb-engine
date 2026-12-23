@@ -144,6 +144,68 @@ static std::string appender_error_message(const std::exception &ex,
   }
 }
 
+void UndoableAppender::keep_first(duckdb::idx_t rows)
+{
+  column= 0;
+  const duckdb::idx_t collected= collection->Count();
+  if (rows >= collected)
+  {
+    for (auto &vector : chunk.data)
+      for (duckdb::idx_t i= rows - collected; i < STANDARD_VECTOR_SIZE; i++)
+        duckdb::FlatVector::SetNull(vector, i, false);
+    chunk.SetCardinalityUnsafe(rows - collected);
+    return;
+  }
+  auto kept= duckdb::make_uniq<duckdb::ColumnDataCollection>(allocator,
+                                                             GetActiveTypes());
+  duckdb::DataChunk part;
+  duckdb::ColumnDataScanState scan;
+  collection->InitializeScanChunk(part);
+  collection->InitializeScan(scan);
+  while (kept->Count() < rows && collection->Scan(scan, part))
+  {
+    if (kept->Count() + part.size() > rows)
+      part.SetCardinality(rows - kept->Count());
+    kept->Append(part);
+  }
+  collection= std::move(kept);
+  chunk.Reset();
+}
+
+bool DeltaAppender::undo_statement()
+{
+  if (m_appender->flushes() == m_earlier_flushes)
+  {
+    m_appender->keep_first(m_earlier_rows);
+    return false;
+  }
+  if (!m_use_tmp_table)
+    return true;
+  m_appender->Clear();
+  auto ret= myduck::duckdb_query(
+      *m_con, "DELETE FROM main." + quote_duckdb_identifier(m_tmp_table_name) +
+                  " WHERE \"#mdb_row_no\" > " +
+                  std::to_string(m_earlier_row_no));
+  return ret->HasError();
+}
+
+bool DeltaAppenders::undo_statement()
+{
+  for (auto it= m_append_infos.begin(); it != m_append_infos.end();)
+  {
+    if (it->second->undo_statement())
+      return true;
+    if (it->second->has_earlier_rows())
+      ++it;
+    else
+    {
+      it->second->discard();
+      it= m_append_infos.erase(it);
+    }
+  }
+  return false;
+}
+
 int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
                                      const MY_BITMAP *blob_type_map,
                                      bool replaces_old)
@@ -301,7 +363,7 @@ bool DeltaAppender::Initialize(TABLE *table)
       }
       try
       {
-        m_appender= std::make_unique<duckdb::Appender>(
+        m_appender= std::make_unique<UndoableAppender>(
             *m_con, duckdb::Identifier("cdc_stage"), duckdb::Identifier("main"),
             duckdb::Identifier(m_tmp_table_name));
       }
@@ -330,7 +392,7 @@ bool DeltaAppender::Initialize(TABLE *table)
     std::string schema_name("main");
     try
     {
-      m_appender= std::make_unique<duckdb::Appender>(
+      m_appender= std::make_unique<UndoableAppender>(
           *m_con, duckdb::Identifier(schema_name),
           duckdb::Identifier(m_tmp_table_name));
     }
@@ -373,7 +435,7 @@ bool DeltaAppender::Initialize(TABLE *table)
   {
     try
     {
-      m_appender= std::make_unique<duckdb::Appender>(
+      m_appender= std::make_unique<UndoableAppender>(
           *m_con, duckdb::Identifier(m_schema_name),
           duckdb::Identifier(m_table_name));
     }

@@ -598,7 +598,16 @@ The rows of a batch are written set by set: first the old keys of the statement
 go, then its new rows come. Rows of row events are valid one after another
 instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
 An UPDATE that gives a row the key of a row it changes only later is refused:
-its row events could not be applied one by one. InnoDB refuses it too.
+its row events could not be applied one by one. InnoDB refuses it too, but goes
+in key order, while DuckDB goes in the order in which the rows were written.
+
+INSERTs of one transaction share a batch. If one fails, its rows are taken out
+of the batch again. DuckDB has no savepoints: if a failed statement has already
+changed DuckDB (a batch of more than 204800 rows, `duckdb_dml_in_batch=OFF`, a
+duplicate key, a DuckDB table read row by row while the statement writes), the
+whole DuckDB transaction is undone. If it had earlier changes, it is marked
+invalid: later statements and COMMIT return an error
+(`DuckdbThdContext::undo_statement()`).
 
 ### Path 3a: Row-Based Replication Apply
 

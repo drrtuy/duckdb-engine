@@ -438,6 +438,35 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
   }
 }
 
+bool DuckdbThdContext::undo_statement(std::string &error_msg)
+{
+  if (!m_earlier_changes)
+    return duckdb_trans_rollback(error_msg);
+  try
+  {
+    if (!m_statement_started && !m_statement_wrote)
+      return false;
+    if (m_statement_wrote || (m_appenders && m_appenders->undo_statement()))
+    {
+      if (!duckdb_trans_invalidated())
+        duckdb::ValidChecker::Invalidate(
+            m_con->context->ActiveTransaction(),
+            "a failed statement cannot be undone alone");
+      if (m_appenders)
+        m_appenders->discard_all();
+    }
+    if (!has_buffered_rows())
+      set_batch_state(BatchState::UNDEFINED);
+    end_statement(false);
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    error_msg= e.what();
+    return true;
+  }
+}
+
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 {
   if (!m_con)

@@ -1783,6 +1783,13 @@ int ha_duckdb_select_handler::init_scan()
 {
   DBUG_ENTER("ha_duckdb_select_handler::init_scan");
 
+  std::string flush_error;
+  if (myduck::get_thd_context(thd)->flush_appenders(flush_error))
+  {
+    report_duckdb_error(thd, flush_error);
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
+
   if (has_cross_engine)
     register_external_tables(thd);
 

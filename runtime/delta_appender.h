@@ -19,10 +19,40 @@
 
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include "duckdb_manager.h"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/main/appender.hpp"
 #include "field.h"
+
+/** An Appender whose last rows can be taken back while they are buffered */
+class UndoableAppender : public duckdb::Appender
+{
+public:
+  using duckdb::Appender::Appender;
+
+  duckdb::idx_t buffered_rows() const
+  {
+    return collection->Count() + chunk.size();
+  }
+
+  /** How often rows went to the table */
+  uint64_t flushes() const { return m_flushes; }
+
+  void keep_first(duckdb::idx_t rows);
+
+protected:
+  void FlushInternal(duckdb::ColumnDataCollection &rows) override
+  {
+    m_flushes++;
+    duckdb::Appender::FlushInternal(rows);
+  }
+
+private:
+  uint64_t m_flushes= 0;
+};
 
 class DeltaAppender
 {
@@ -58,6 +88,20 @@ public:
   ~DeltaAppender() { cleanup(); }
 
   bool flush(bool idempotent_flag);
+
+  /** The rows from here on belong to a new statement */
+  void start_statement()
+  {
+    m_earlier_rows= m_appender->buffered_rows();
+    m_earlier_flushes= m_appender->flushes();
+    m_earlier_row_no= m_row_count;
+  }
+
+  bool has_earlier_rows() const { return m_earlier_row_no > 0; }
+  bool has_statement_rows() const { return m_row_count > m_earlier_row_no; }
+
+  /** @return true if rows of the statement are in the table already */
+  bool undo_statement();
 
   /** DuckDB error of the last failed flush(), e.g. a constraint violation. */
   const std::string &last_error() const { return m_last_error; }
@@ -102,7 +146,11 @@ private:
 
   std::shared_ptr<duckdb::Connection> m_con;
 
-  std::unique_ptr<duckdb::Appender> m_appender;
+  uint64_t m_earlier_rows{0};
+  uint64_t m_earlier_flushes{0};
+  uint64_t m_earlier_row_no{0};
+
+  std::unique_ptr<UndoableAppender> m_appender;
 };
 
 class DeltaAppenders
@@ -120,6 +168,23 @@ public:
   bool flush_all(bool idempotent_flag, std::string &error_msg);
 
   void discard_all();
+
+  void start_statement()
+  {
+    for (auto &info : m_append_infos)
+      info.second->start_statement();
+  }
+
+  bool has_statement_rows() const
+  {
+    return std::any_of(m_append_infos.begin(), m_append_infos.end(),
+                       [](const auto &info) {
+                         return info.second->has_statement_rows();
+                       });
+  }
+
+  /** @return true if rows of the statement are in a table already */
+  bool undo_statement();
 
   bool is_empty() const { return m_append_infos.empty(); }
 

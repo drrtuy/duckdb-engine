@@ -218,6 +218,8 @@ public:
       }
       set_batch_state(BatchState::UNDEFINED);
       m_fk_tables.clear();
+      m_earlier_changes= false;
+      end_statement(false);
       return false;
     }
     catch (const std::exception &e)
@@ -256,6 +258,8 @@ public:
       }
       set_batch_state(BatchState::UNDEFINED);
       m_fk_tables.clear();
+      m_earlier_changes= false;
+      end_statement(false);
       return false;
     }
     catch (const std::exception &e)
@@ -315,8 +319,10 @@ public:
     }
     try
     {
-      if (m_appenders && !m_appenders->is_empty())
+      if (has_buffered_rows())
       {
+        m_statement_wrote|=
+            m_statement_started && m_appenders->has_statement_rows();
         const auto started= std::chrono::steady_clock::now();
         const bool failed= m_appenders->flush_all(false, error_msg);
         const uint64_t elapsed= ElapsedUs(started);
@@ -378,6 +384,31 @@ public:
     return waits || m_locked_keys.size() < KeyLocks::MOST;
   }
 
+  /** The statement changed a table in DuckDB, not only the buffer */
+  void statement_wrote() { m_statement_wrote= true; }
+
+  void start_statement()
+  {
+    if (!m_statement_started && m_appenders)
+      m_appenders->start_statement();
+    m_statement_started= true;
+  }
+
+  /** A statement of a longer transaction succeeded */
+  void end_statement(bool changed)
+  {
+    m_earlier_changes|= changed;
+    m_statement_started= m_statement_wrote= false;
+  }
+
+  /**
+    Undo a failed statement of a longer transaction. DuckDB has no savepoints:
+    rows that are not in the buffer only can go with the whole transaction. If
+    earlier statements changed something, the transaction becomes invalid and
+    its COMMIT fails.
+  */
+  bool undo_statement(std::string &error_msg);
+
   DeltaAppender *get_appender(TABLE *table);
 
   int append_row_insert(TABLE *table, const MY_BITMAP *blob_map);
@@ -424,6 +455,9 @@ private:
   BatchState batch_state;
   std::unique_ptr<DeltaAppenders> m_appenders;
   bool m_rows_in_order= false;
+  bool m_statement_started= false;
+  bool m_statement_wrote= false;
+  bool m_earlier_changes= false;
   ulonglong m_select_rejection_query_id= 0;
   std::string m_select_rejection_reason;
   ulonglong m_select_fallback_warning_query_id= 0;
