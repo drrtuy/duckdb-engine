@@ -43,6 +43,7 @@
 #include "duckdb_query.h"
 #include "duckdb_config.h"
 #include "ddl_convertor.h"
+#include "dml_convertor.h"
 #include "duckdb_timezone.h"
 #include "duckdb_handler_errors.h"
 #include "my_decimal.h"
@@ -521,6 +522,7 @@ int DeltaAppender::append_mysql_field(const Field *field_arg,
     char buf[128];
     String tmp(buf, sizeof(buf), &my_charset_bin);
     field->val_str(&tmp);
+    trim_char(field, tmp);
 
     if (is_uuid_field(field))
     {

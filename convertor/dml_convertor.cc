@@ -53,6 +53,13 @@ static void append_quoted_identifier(String &target, const char *name,
   target.append(STRING_WITH_LEN("\""));
 }
 
+void trim_char(const Field *field, String &value)
+{
+  if (field->real_type() == MYSQL_TYPE_STRING && field->has_charset())
+    value.length((uint32) field->charset()->lengthsp(value.ptr(),
+                                                     value.length()));
+}
+
 void append_field_value_to_sql(String &target_str, Field *field)
 {
   if (field->is_null())
@@ -207,6 +214,7 @@ void append_field_value_to_sql(String &target_str, Field *field)
   case MYSQL_TYPE_MEDIUM_BLOB:
   case MYSQL_TYPE_LONG_BLOB: {
     field->val_str(&field_value);
+    trim_char(field, field_value);
 
     if (is_uuid_field(field))
     {
@@ -300,6 +308,7 @@ void DMLConvertor::generate_where_clause(String &query)
 {
   std::vector<Field *> fields;
   fill_index_fields_for_where(fields);
+  const bool may_be_null= m_table->s->primary_key == MAX_KEY;
   assert(fields.size());
 
   if (!fields.size())
@@ -309,11 +318,28 @@ void DMLConvertor::generate_where_clause(String &query)
 
   for (auto field : fields)
   {
-    append_quoted_identifier(query, field->field_name.str,
-                             field->field_name.length);
-    query.append(STRING_WITH_LEN(" = "));
-
-    append_where_value(query, field);
+    if (!may_be_null)
+    {
+      append_quoted_identifier(query, field->field_name.str,
+                               field->field_name.length);
+      query.append(STRING_WITH_LEN(" = "));
+      append_where_value(query, field);
+    }
+    else
+    {
+      const bool text= field->has_charset() && !is_uuid_field(field);
+      if (text)
+        query.append(STRING_WITH_LEN("encode("));
+      append_quoted_identifier(query, field->field_name.str,
+                               field->field_name.length);
+      if (text)
+        query.append(STRING_WITH_LEN("::VARCHAR) IS NOT DISTINCT FROM encode(("));
+      else
+        query.append(STRING_WITH_LEN(" IS NOT DISTINCT FROM "));
+      append_where_value(query, field);
+      if (text)
+        query.append(STRING_WITH_LEN(")::VARCHAR)"));
+    }
 
     query.append(STRING_WITH_LEN(" AND "));
   }

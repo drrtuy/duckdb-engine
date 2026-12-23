@@ -40,6 +40,7 @@
 #include "sql_table.h"
 #include "sql_acl.h"
 #include "sql_parse.h"
+#include "key.h"
 
 #include "duckdb_manager.h"
 #include "dt_stage.h"
@@ -62,7 +63,11 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/sequence_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/row_group.hpp"
 #include "duckdb/storage/table/row_group_segment_tree.hpp"
@@ -947,8 +952,29 @@ static handler *duckdb_create_handler(handlerton *hton, TABLE_SHARE *table,
 struct ha_duckdb::NativeScan
 {
   duckdb::shared_ptr<duckdb::DataTable> storage;
+  duckdb::TableFilterSet filters;
   duckdb::TableScanState cursor;
   std::vector<Field *> fields;
+};
+
+struct ha_duckdb::SavedRows
+{
+  SavedRows(duckdb::ClientContext &context,
+            const duckdb::vector<duckdb::LogicalType> &types)
+      : rows(duckdb::BufferManager::GetBufferManager(context), types)
+  {
+  }
+
+  std::vector<Field *> fields;
+  duckdb::ColumnDataCollection rows;
+  struct LoadedChunk
+  {
+    duckdb::DataChunk rows;
+    duckdb::idx_t index= duckdb::DConstants::INVALID_INDEX;
+  };
+  std::array<LoadedChunk, 256> loaded;
+  duckdb::shared_ptr<duckdb::RowGroupSegmentTree> tree;
+  std::unordered_map<int64_t, duckdb::idx_t> places;
 };
 
 ha_duckdb::ha_duckdb(handlerton *hton, TABLE_SHARE *table_arg)
@@ -976,6 +1002,7 @@ int ha_duckdb::close(void)
 {
   DBUG_ENTER("ha_duckdb::close");
   rnd_end();
+  m_saved_rows.reset();
   DBUG_RETURN(0);
 }
 
@@ -1737,13 +1764,52 @@ int ha_duckdb::delete_row(const uchar *)
   DBUG_RETURN(ret);
 }
 
-/* ----- Index stubs (not supported) ----- */
+/* ----- Index access: equality only, as a scan with the key as filter ----- */
 
-int ha_duckdb::index_read_map(uchar *, const uchar *, key_part_map,
-                              enum ha_rkey_function)
+int ha_duckdb::next_row_with_key(uchar *buf)
+{
+  int error;
+  while (!(error= rnd_next(buf)))
+    if (!key_cmp_if_same(table,
+                         reinterpret_cast<const uchar *>(m_lookup_key.data()),
+                         active_index, (uint) m_lookup_key.size()))
+      break;
+  return error;
+}
+
+int ha_duckdb::index_read_map(uchar *buf, const uchar *key,
+                              key_part_map keypart_map,
+                              enum ha_rkey_function find_flag)
 {
   DBUG_ENTER("ha_duckdb::index_read_map");
-  DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  if (find_flag != HA_READ_KEY_EXACT || !key || buf != table->record[0])
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+
+  const uint length= calculate_key_len(table, active_index, key, keypart_map);
+  m_lookup_key.assign(reinterpret_cast<const char *>(key), length);
+  key_restore(table->record[0], key, table->key_info + active_index, length);
+  int error= start_scan(keypart_map);
+  if (!error)
+    error= next_row_with_key(buf);
+  DBUG_RETURN(error == HA_ERR_END_OF_FILE ? HA_ERR_KEY_NOT_FOUND : error);
+}
+
+int ha_duckdb::index_next_same(uchar *buf, const uchar *, uint)
+{
+  DBUG_ENTER("ha_duckdb::index_next_same");
+  if (!scan_state || buf != table->record[0])
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  DBUG_RETURN(next_row_with_key(buf));
+}
+
+int ha_duckdb::index_end()
+{
+  DBUG_ENTER("ha_duckdb::index_end");
+  if (scan_state)
+    m_last_lookup_place= save_current_row();
+  rnd_end();
+  m_lookup_key.clear();
+  DBUG_RETURN(0);
 }
 
 int ha_duckdb::index_next(uchar *)
@@ -1778,7 +1844,8 @@ void ha_duckdb::open_native_scan(
 {
   auto &storage= *scan.storage;
   auto table_lock= transaction.SharedLockTable(*storage.GetDataTableInfo());
-  storage.InitializeScan(context, transaction, scan.cursor, columns);
+  storage.InitializeScan(context, transaction, scan.cursor, columns,
+                         scan.filters.HasFilters() ? &scan.filters : nullptr);
   auto &row_groups= scan.cursor.table_state.row_groups;
   if (m_loaded_row_groups.lock() == row_groups)
     return;
@@ -1794,12 +1861,73 @@ void ha_duckdb::open_native_scan(
   m_loaded_row_groups= row_groups;
 }
 
-int ha_duckdb::rnd_init(bool)
+static bool is_integer_field(const Field *field)
+{
+  switch (field->real_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void add_key_filters(const TABLE *table, const KEY &key,
+                            key_part_map lookup_parts,
+                            const std::vector<Field *> &fields,
+                            const duckdb::vector<duckdb::LogicalType> &types,
+                            duckdb::TableFilterSet &filters)
+{
+  for (uint part= 0; part < key.user_defined_key_parts; part++)
+  {
+    Field *field= key.key_part[part].field;
+    if (!(lookup_parts & ((key_part_map) 1 << part)) || field->is_null() ||
+        !is_integer_field(field))
+      continue;
+    const auto column= std::find(fields.begin(), fields.end(), field);
+    if (column == fields.end())
+      continue;
+    const size_t position= column - fields.begin();
+    const duckdb::Value value=
+        (field->is_unsigned()
+             ? duckdb::Value::UBIGINT((ulonglong) field->val_int())
+             : duckdb::Value::BIGINT(field->val_int()))
+            .DefaultCastAs(types[position]);
+    filters.PushFilter(
+        duckdb::ProjectionIndex(position),
+        duckdb::ExpressionFilter::CreateComparisonFilter(
+            duckdb::ExpressionType::COMPARE_EQUAL, value));
+  }
+}
+
+int ha_duckdb::rnd_init(bool scan)
 {
   DBUG_ENTER("ha_duckdb::rnd_init");
+  if (scan)
+    DBUG_RETURN(start_scan(0));
+  rnd_end();
+  DBUG_RETURN(0);
+}
+
+int ha_duckdb::reset()
+{
+  DBUG_ENTER("ha_duckdb::reset");
   m_in_bulk_insert= false;
   m_highest_written_id= 0;
+  m_saved_rows.reset();
+  m_last_lookup_place= duckdb::DConstants::INVALID_INDEX;
+  DBUG_RETURN(0);
+}
+
+int ha_duckdb::start_scan(key_part_map lookup_parts)
+{
+  DBUG_ENTER("ha_duckdb::start_scan");
   rnd_end();
+  m_last_lookup_place= duckdb::DConstants::INVALID_INDEX;
   THD *thd= ha_thd();
   std::string schema_name;
   std::string table_name;
@@ -1849,8 +1977,13 @@ int ha_duckdb::rnd_init(bool)
         types.push_back(column.Type());
         scan->fields.push_back(*field);
       }
+      columns.emplace_back(duckdb::COLUMN_IDENTIFIER_ROW_ID);
+      types.push_back(duckdb::LogicalType::ROW_TYPE);
       auto chunk= std::make_unique<duckdb::DataChunk>();
       chunk->Initialize(context, types);
+      if (lookup_parts)
+        add_key_filters(table, table->key_info[active_index], lookup_parts,
+                        scan->fields, types, scan->filters);
       open_native_scan(context, transaction, *scan, columns);
       current_chunk= std::move(chunk);
       scan_state= std::move(scan);
@@ -1885,6 +2018,35 @@ int ha_duckdb::rnd_end()
   DBUG_RETURN(0);
 }
 
+void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
+                          const std::vector<Field *> &fields, uchar *buf)
+{
+  /* store the fields of a tuple */
+  for (size_t col_idx= 0; col_idx < fields.size(); ++col_idx)
+  {
+    store_duckdb_vector_in_mysql_format(fields[col_idx], chunk.data[col_idx],
+                                        row, ha_thd());
+  }
+
+  /*
+    The record holds pointers into the fields' own buffers. UPDATE stores the
+    new text there, so the text of the row that was read moves out of the way.
+  */
+  m_read_blobs.resize(table->s->blob_fields);
+  for (uint i= 0; i < table->s->blob_fields; i++)
+    static_cast<Field_blob *>(table->field[table->s->blob_field[i]])
+        ->swap(m_read_blobs[i], false);
+
+  /* update NULL field tag */
+  if (table->s->null_bytes > 0)
+  {
+    if (table->null_flags)
+      memcpy(buf, table->null_flags, table->s->null_bytes);
+    else
+      memset(buf, 0, table->s->null_bytes);
+  }
+}
+
 int ha_duckdb::rnd_next(uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::rnd_next");
@@ -1899,8 +2061,6 @@ int ha_duckdb::rnd_next(uchar *buf)
     report_duckdb_error(thd, "Query interrupted");
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
-
-  memset(buf, 0, table->s->reclength);
 
   try
   {
@@ -1919,13 +2079,8 @@ int ha_duckdb::rnd_next(uchar *buf)
         DBUG_RETURN(HA_ERR_END_OF_FILE);
     }
 
-    /* store the fields of a tuple */
-    for (size_t col_idx= 0; col_idx < current_chunk->ColumnCount(); ++col_idx)
-    {
-      duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
-      Field *field= scan_state->fields[col_idx];
-      store_duckdb_field_in_mysql_format(field, value, thd);
-    }
+    memset(buf, 0, table->s->reclength);
+    store_row(*current_chunk, current_row_index, scan_state->fields, buf);
   }
   catch (std::exception &e)
   {
@@ -1940,29 +2095,119 @@ int ha_duckdb::rnd_next(uchar *buf)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
 
-  /* update NULL field tag */
-  if (table->s->null_bytes > 0)
-  {
-    if (table->null_flags)
-      memcpy(buf, table->null_flags, table->s->null_bytes);
-    else
-      memset(buf, 0, table->s->null_bytes);
-  }
-
   current_row_index++;
   DBUG_RETURN(0);
+}
+
+/*
+  UPDATE of several tables: a kept row does not show what the statement changed
+  through another alias of the table, and with ORDER BY the server reads columns
+  of the other tables after their scans have ended.
+*/
+static bool updates_joined_rows_wrongly(THD *thd, const TABLE *table)
+{
+  if (thd->lex->sql_command != SQLCOM_UPDATE_MULTI)
+    return false;
+  const SELECT_LEX *select= thd->lex->first_select_lex();
+  if (select->order_list.elements || select->limit_params.explicit_limit)
+    return true;
+  for (const TABLE *other= thd->open_tables; other; other= other->next)
+    if (other != table && other->s == table->s &&
+        other->reginfo.lock_type >= TL_FIRST_WRITE)
+      return true;
+  return false;
+}
+
+/*
+  A checkpoint can move rows, so a row id is no address. The rows that the
+  server wants to see again are kept until the end of the statement instead.
+  The row id only tells whether a row was kept already.
+*/
+ulonglong ha_duckdb::save_current_row()
+{
+  if (!scan_state || !current_row_index)
+    return duckdb::DConstants::INVALID_INDEX;
+  try
+  {
+    const size_t row= current_row_index - 1;
+    const size_t row_id_column= scan_state->fields.size();
+    if (!m_saved_rows)
+    {
+      auto &context=
+          *get_duckdb_context(ha_thd())->get_connection().context;
+      m_saved_rows=
+          std::make_unique<SavedRows>(context, current_chunk->GetTypes());
+      m_saved_rows->fields= scan_state->fields;
+    }
+    auto &saved= *m_saved_rows;
+    const auto &tree= scan_state->cursor.table_state.row_groups;
+    if (saved.tree != tree)
+    {
+      saved.places.clear();
+      saved.tree= tree;
+    }
+    const auto place= saved.places.try_emplace(
+        current_chunk->GetValue(row_id_column, row).GetValue<int64_t>(),
+        saved.rows.Count());
+    if (place.second)
+    {
+      duckdb::SelectionVector selection(1);
+      selection.set_index(0, row);
+      duckdb::DataChunk kept;
+      kept.InitializeEmpty(current_chunk->GetTypes());
+      kept.Slice(*current_chunk, selection, 1);
+      saved.rows.Append(kept);
+      const duckdb::idx_t chunk= place.first->second / STANDARD_VECTOR_SIZE;
+      saved.loaded[chunk % saved.loaded.size()].index=
+          duckdb::DConstants::INVALID_INDEX;
+    }
+    return place.first->second;
+  }
+  catch (std::exception &e)
+  {
+    report_duckdb_error(ha_thd(), duckdb::ErrorData(e).Message());
+    return duckdb::DConstants::INVALID_INDEX;
+  }
 }
 
 void ha_duckdb::position(const uchar *)
 {
   DBUG_ENTER("ha_duckdb::position");
+  int8store(ref, scan_state ? save_current_row() : m_last_lookup_place);
   DBUG_VOID_RETURN;
 }
 
-int ha_duckdb::rnd_pos(uchar *, uchar *)
+int ha_duckdb::rnd_pos(uchar *buf, uchar *pos)
 {
   DBUG_ENTER("ha_duckdb::rnd_pos");
-  DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  const duckdb::idx_t place= uint8korr(pos);
+  if (!m_saved_rows || place >= m_saved_rows->rows.Count() ||
+      updates_joined_rows_wrongly(ha_thd(), table))
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  auto &saved= *m_saved_rows;
+  try
+  {
+    const duckdb::idx_t chunk= place / STANDARD_VECTOR_SIZE;
+    auto &loaded= saved.loaded[chunk % saved.loaded.size()];
+    if (loaded.index != chunk)
+    {
+      if (!loaded.rows.ColumnCount())
+        saved.rows.InitializeScanChunk(loaded.rows);
+      saved.rows.FetchChunk(chunk, loaded.rows);
+      loaded.index= chunk;
+    }
+    memset(buf, 0, table->s->reclength);
+    for (Field **field= table->field; *field; ++field)
+      bitmap_set_bit(table->write_set, (*field)->field_index);
+    store_row(loaded.rows, place % STANDARD_VECTOR_SIZE, saved.fields, buf);
+    m_last_lookup_place= place;
+  }
+  catch (std::exception &e)
+  {
+    report_duckdb_error(ha_thd(), duckdb::ErrorData(e).Message());
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
+  DBUG_RETURN(0);
 }
 
 /*
@@ -2108,6 +2353,35 @@ const COND *ha_duckdb::cond_push(const COND *)
   DBUG_RETURN(NULL);
 }
 
+static bool has_key_in_duckdb(THD *thd, const TABLE *table)
+{
+  if (table->s->primary_key == MAX_KEY)
+    return false;
+  const std::string name(table->s->table_name.str, table->s->table_name.length);
+  const std::string where=
+      " WHERE lower(schema_name)=" +
+      duckdb_lower_literal(std::string(table->s->db.str, table->s->db.length)) +
+      " AND lower(table_name)=" + duckdb_lower_literal(name);
+  auto result= myduck::duckdb_query(
+      get_duckdb_context(thd)->get_connection(),
+      "SELECT 1 FROM duckdb_constraints()" + where +
+          " AND constraint_type='PRIMARY KEY' UNION ALL "
+          "SELECT 1 FROM duckdb_indexes()" +
+          where + " AND is_unique");
+  if (result->HasError())
+    return false;
+  auto chunk= result->Fetch();
+  return chunk && chunk->size();
+}
+
+static bool needs_single_rows(THD *thd, const TABLE *table)
+{
+  const SELECT_LEX *select= thd->lex->first_select_lex();
+  return (select->order_list.elements ||
+          select->limit_params.explicit_limit) &&
+         has_key_in_duckdb(thd, table);
+}
+
 static bool statement_uses_inet_fields(const TABLE *table)
 {
   for (Field **field= table->field; *field; field++)
@@ -2121,7 +2395,10 @@ static bool statement_uses_inet_fields(const TABLE *table)
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
-  DBUG_RETURN(statement_uses_inet_fields(table) ? HA_ERR_WRONG_COMMAND : 0);
+  DBUG_RETURN(statement_uses_inet_fields(table) ||
+                      needs_single_rows(ha_thd(), table)
+                  ? HA_ERR_WRONG_COMMAND
+                  : 0);
 }
 
 int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
@@ -2196,7 +2473,10 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
                                        __attribute__((unused)))
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
-  DBUG_RETURN(statement_uses_inet_fields(table) ? HA_ERR_WRONG_COMMAND : 0);
+  DBUG_RETURN(statement_uses_inet_fields(table) ||
+                      needs_single_rows(ha_thd(), table)
+                  ? HA_ERR_WRONG_COMMAND
+                  : 0);
 }
 
 int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)

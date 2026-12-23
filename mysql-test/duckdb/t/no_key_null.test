@@ -1,0 +1,30 @@
+--source ../include/have_duckdb.inc
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # UPDATE and DELETE row by row in a table without a key find rows that
+--echo # contain NULL
+--echo #
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE t (id INT, a INET4, c INT, s VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, '1.1.1.1', 1, 'a'), (2, '2.2.2.2', NULL, 'b'),
+  (3, NULL, 3, NULL), (4, NULL, NULL, NULL);
+DELETE FROM t WHERE id = 2;
+UPDATE t SET c = 30 WHERE id = 3;
+UPDATE t SET s = 'x' WHERE id = 4;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+--echo # Text is compared byte by byte, old text is not mixed up with new text
+CREATE TABLE t (k INT, a VARCHAR(10), b TEXT) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO t VALUES (1, 'a', 'aaa'), (1, 'A', 'aaa'), (2, 'b', 'bbbb'), (3, 'c', NULL);
+DELETE FROM t WHERE CAST(a AS BINARY) = CAST('A' AS BINARY) AND k = 1;
+UPDATE t SET b = 'zz' WHERE k = 1;
+UPDATE t SET b = 'a longer value' WHERE k = 2;
+UPDATE t SET b = 'new' WHERE k = 3;
+SELECT * FROM t ORDER BY k;
+DROP TABLE t;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+--source ../include/restore_test_db.inc

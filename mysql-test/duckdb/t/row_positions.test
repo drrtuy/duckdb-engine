@@ -1,0 +1,103 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Statements that read a row again by its position: sorting with TEXT
+--echo # columns, UPDATE and DELETE with ORDER BY, LIMIT, joins and subqueries
+--echo #
+let $e= DuckDB;
+let $n= 2;
+while ($n)
+{
+  --disable_warnings
+  eval CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT) ENGINE=$e;
+  INSERT INTO t VALUES (1, 3, 'x'), (2, 1, 'y'), (3, 2, NULL);
+  select * from t where sleep(0)=0 order by a;
+  select distinct b from t where sleep(0)=0 order by b desc;
+  update t set a=a+10 order by a desc limit 2;
+  select * from t order by id;
+  update t set id=id+1 order by id desc;
+  select * from t order by id;
+  delete from t order by a limit 1;
+  update t set a=0 where a>1 limit 1;
+  select sum(a=0), count(*) from t;
+  delete from t where id=(select max(id) from t);
+  begin;
+  insert into t values(20,20,'new'),(21,21,'newer');
+  update t set a=a+1 order by a desc limit 1;
+  delete from t order by a limit 1;
+  select * from t where sleep(0)=0 order by id;
+  commit;
+  select * from t order by id;
+  create temporary table n (x int);
+  insert into n values(20),(20),(21);
+  update t join n on n.x=t.id set t.a=t.a+1 where sleep(0)=0;
+  select * from t order by id;
+  delete t from t join n on n.x=t.id where sleep(0)=0;
+  select count(*) from t;
+  drop temporary table n;
+  eval create table u (id int primary key, ip inet4, s text, v varchar(10)) engine=$e;
+  insert into u values (1,'1.1.1.1','aaa','x'),(2,'2.2.2.2',null,'y'),(3,'1.1.1.1','ccc','z');
+  update u set s='bbb' where ip='1.1.1.1';
+  select * from u order by id;
+  update u set s=reverse(concat(s,'12')), v='w' where ip='1.1.1.1';
+  update u set s=concat(ifnull(s,''),'!') order by id limit 2;
+  select * from u order by id;
+  create trigger tu before update on u for each row set new.v=concat(left(old.s,3),'>',left(new.s,3));
+  update u set s='new' where id=1;
+  update u set s='' where ip='2.2.2.2';
+  select * from u order by id;
+  delete from u where id in (select id from (select id from u where v is not null) q) order by s limit 1;
+  select id from u order by id;
+  drop table u;
+  insert into t select seq, 5000-seq, concat('t',seq) from seq_1_to_5000;
+  select md5(group_concat(b order by a)) from (select a,b from t where sleep(0)=0 order by a limit 100) q;
+  update t set a=0 order by a desc limit 2100;
+  select count(*), sum(id) from t where a=0;
+  delete from t order by b limit 3000;
+  select count(*), sum(id) from t;
+  DROP TABLE t;
+  --enable_warnings
+  let $e= InnoDB;
+  dec $n;
+}
+
+--echo # Without a primary key rows cannot be told apart
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE t (a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1), (1), (2);
+--replace_regex /'Parser Error.*' from/'Parser Error' from/
+--error ER_GET_ERRMSG
+DELETE FROM t LIMIT 1;
+SELECT COUNT(*) FROM t;
+DROP TABLE t;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+
+--echo # Joined UPDATE that could go wrong stays an error
+CREATE TABLE a (id INT PRIMARY KEY, c INT, s VARCHAR(10)) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, aid INT, c INT) ENGINE=DuckDB;
+INSERT INTO a VALUES (1, 1, 'a'), (2, 2, 'b');
+INSERT INTO b VALUES (1, 1, 10), (2, 2, 20);
+--error ER_ILLEGAL_HA
+UPDATE a x JOIN a y ON x.id = y.id SET x.c = 100, y.s = 'new';
+--error ER_ILLEGAL_HA
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c ORDER BY b.id LIMIT 2;
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c;
+SELECT * FROM a ORDER BY id;
+DROP TABLE a, b;
+
+--echo # Rows with the same key cannot be told apart either
+SET @saved_ignore= @@GLOBAL.duckdb_ignore_pk;
+SET GLOBAL duckdb_ignore_pk= ON;
+CREATE TABLE t (id INT PRIMARY KEY, c INT) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk= @saved_ignore;
+INSERT INTO t VALUES (1, 1), (1, 10);
+--replace_regex /'Parser Error.*' from/'Parser Error' from/
+--error ER_GET_ERRMSG
+DELETE FROM t ORDER BY c LIMIT 1;
+SELECT COUNT(*) FROM t;
+DROP TABLE t;
+--source ../include/restore_test_db.inc

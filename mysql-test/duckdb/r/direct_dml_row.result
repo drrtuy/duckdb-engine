@@ -1,0 +1,16 @@
+UPDATE n SET q = q + 1 ORDER BY id;
+INSERT INTO n (id, q, c) VALUES (3, 7, 'c');
+1	0.10	12
+2	1.10	201
+3	NULL	7
+SELECT id FROM n WHERE c LIKE 'c';
+id
+3
+UPDATE n SET q = q + 1 ORDER BY id;
+INSERT INTO n (id, q, c) VALUES (3, 7, 'c');
+1	0.10	12
+2	1.10	201
+3	NULL	7
+SELECT id FROM n WHERE c LIKE 'c';
+id
+3

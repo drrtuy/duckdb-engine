@@ -1,0 +1,237 @@
+#
+# Statements that read a row again by its position: sorting with TEXT
+# columns, UPDATE and DELETE with ORDER BY, LIMIT, joins and subqueries
+#
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 3, 'x'), (2, 1, 'y'), (3, 2, NULL);
+select * from t where sleep(0)=0 order by a;
+id	a	b
+2	1	y
+3	2	NULL
+1	3	x
+select distinct b from t where sleep(0)=0 order by b desc;
+b
+y
+x
+NULL
+update t set a=a+10 order by a desc limit 2;
+select * from t order by id;
+id	a	b
+1	13	x
+2	1	y
+3	12	NULL
+update t set id=id+1 order by id desc;
+select * from t order by id;
+id	a	b
+2	13	x
+3	1	y
+4	12	NULL
+delete from t order by a limit 1;
+update t set a=0 where a>1 limit 1;
+select sum(a=0), count(*) from t;
+sum(a=0)	count(*)
+1	2
+delete from t where id=(select max(id) from t);
+begin;
+insert into t values(20,20,'new'),(21,21,'newer');
+update t set a=a+1 order by a desc limit 1;
+delete from t order by a limit 1;
+select * from t where sleep(0)=0 order by id;
+id	a	b
+20	20	new
+21	22	newer
+commit;
+select * from t order by id;
+id	a	b
+20	20	new
+21	22	newer
+create temporary table n (x int);
+insert into n values(20),(20),(21);
+update t join n on n.x=t.id set t.a=t.a+1 where sleep(0)=0;
+select * from t order by id;
+id	a	b
+20	21	new
+21	23	newer
+delete t from t join n on n.x=t.id where sleep(0)=0;
+select count(*) from t;
+count(*)
+0
+drop temporary table n;
+create table u (id int primary key, ip inet4, s text, v varchar(10)) engine=DuckDB;
+insert into u values (1,'1.1.1.1','aaa','x'),(2,'2.2.2.2',null,'y'),(3,'1.1.1.1','ccc','z');
+update u set s='bbb' where ip='1.1.1.1';
+select * from u order by id;
+id	ip	s	v
+1	1.1.1.1	bbb	x
+2	2.2.2.2	NULL	y
+3	1.1.1.1	bbb	z
+update u set s=reverse(concat(s,'12')), v='w' where ip='1.1.1.1';
+update u set s=concat(ifnull(s,''),'!') order by id limit 2;
+select * from u order by id;
+id	ip	s	v
+1	1.1.1.1	21bbb!	w
+2	2.2.2.2	!	y
+3	1.1.1.1	21bbb	w
+create trigger tu before update on u for each row set new.v=concat(left(old.s,3),'>',left(new.s,3));
+update u set s='new' where id=1;
+update u set s='' where ip='2.2.2.2';
+select * from u order by id;
+id	ip	s	v
+1	1.1.1.1	new	21b>new
+2	2.2.2.2		!>
+3	1.1.1.1	21bbb	w
+delete from u where id in (select id from (select id from u where v is not null) q) order by s limit 1;
+select id from u order by id;
+id
+1
+3
+drop table u;
+insert into t select seq, 5000-seq, concat('t',seq) from seq_1_to_5000;
+select md5(group_concat(b order by a)) from (select a,b from t where sleep(0)=0 order by a limit 100) q;
+md5(group_concat(b order by a))
+ccce426b86dd95f9d3ac53ccf4cc5ce9
+update t set a=0 order by a desc limit 2100;
+select count(*), sum(id) from t where a=0;
+count(*)	sum(id)
+2101	2211050
+delete from t order by b limit 3000;
+select count(*), sum(id) from t;
+count(*)	sum(id)
+2000	6094908
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 3, 'x'), (2, 1, 'y'), (3, 2, NULL);
+select * from t where sleep(0)=0 order by a;
+id	a	b
+2	1	y
+3	2	NULL
+1	3	x
+select distinct b from t where sleep(0)=0 order by b desc;
+b
+y
+x
+NULL
+update t set a=a+10 order by a desc limit 2;
+select * from t order by id;
+id	a	b
+1	13	x
+2	1	y
+3	12	NULL
+update t set id=id+1 order by id desc;
+select * from t order by id;
+id	a	b
+2	13	x
+3	1	y
+4	12	NULL
+delete from t order by a limit 1;
+update t set a=0 where a>1 limit 1;
+select sum(a=0), count(*) from t;
+sum(a=0)	count(*)
+1	2
+delete from t where id=(select max(id) from t);
+begin;
+insert into t values(20,20,'new'),(21,21,'newer');
+update t set a=a+1 order by a desc limit 1;
+delete from t order by a limit 1;
+select * from t where sleep(0)=0 order by id;
+id	a	b
+20	20	new
+21	22	newer
+commit;
+select * from t order by id;
+id	a	b
+20	20	new
+21	22	newer
+create temporary table n (x int);
+insert into n values(20),(20),(21);
+update t join n on n.x=t.id set t.a=t.a+1 where sleep(0)=0;
+select * from t order by id;
+id	a	b
+20	21	new
+21	23	newer
+delete t from t join n on n.x=t.id where sleep(0)=0;
+select count(*) from t;
+count(*)
+0
+drop temporary table n;
+create table u (id int primary key, ip inet4, s text, v varchar(10)) engine=InnoDB;
+insert into u values (1,'1.1.1.1','aaa','x'),(2,'2.2.2.2',null,'y'),(3,'1.1.1.1','ccc','z');
+update u set s='bbb' where ip='1.1.1.1';
+select * from u order by id;
+id	ip	s	v
+1	1.1.1.1	bbb	x
+2	2.2.2.2	NULL	y
+3	1.1.1.1	bbb	z
+update u set s=reverse(concat(s,'12')), v='w' where ip='1.1.1.1';
+update u set s=concat(ifnull(s,''),'!') order by id limit 2;
+select * from u order by id;
+id	ip	s	v
+1	1.1.1.1	21bbb!	w
+2	2.2.2.2	!	y
+3	1.1.1.1	21bbb	w
+create trigger tu before update on u for each row set new.v=concat(left(old.s,3),'>',left(new.s,3));
+update u set s='new' where id=1;
+update u set s='' where ip='2.2.2.2';
+select * from u order by id;
+id	ip	s	v
+1	1.1.1.1	new	21b>new
+2	2.2.2.2		!>
+3	1.1.1.1	21bbb	w
+delete from u where id in (select id from (select id from u where v is not null) q) order by s limit 1;
+select id from u order by id;
+id
+1
+3
+drop table u;
+insert into t select seq, 5000-seq, concat('t',seq) from seq_1_to_5000;
+select md5(group_concat(b order by a)) from (select a,b from t where sleep(0)=0 order by a limit 100) q;
+md5(group_concat(b order by a))
+ccce426b86dd95f9d3ac53ccf4cc5ce9
+update t set a=0 order by a desc limit 2100;
+select count(*), sum(id) from t where a=0;
+count(*)	sum(id)
+2101	2211050
+delete from t order by b limit 3000;
+select count(*), sum(id) from t;
+count(*)	sum(id)
+2000	6094908
+DROP TABLE t;
+# Without a primary key rows cannot be told apart
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE t (a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1), (1), (2);
+DELETE FROM t LIMIT 1;
+ERROR HY000: Got error 168 'Parser Error' from DuckDB
+SELECT COUNT(*) FROM t;
+COUNT(*)
+3
+DROP TABLE t;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+# Joined UPDATE that could go wrong stays an error
+CREATE TABLE a (id INT PRIMARY KEY, c INT, s VARCHAR(10)) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, aid INT, c INT) ENGINE=DuckDB;
+INSERT INTO a VALUES (1, 1, 'a'), (2, 2, 'b');
+INSERT INTO b VALUES (1, 1, 10), (2, 2, 20);
+UPDATE a x JOIN a y ON x.id = y.id SET x.c = 100, y.s = 'new';
+ERROR HY000: Storage engine DUCKDB of the table `test`.`a` doesn't have this option
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c ORDER BY b.id LIMIT 2;
+ERROR HY000: Storage engine DUCKDB of the table `test`.`a` doesn't have this option
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c;
+SELECT * FROM a ORDER BY id;
+id	c	s
+1	10	a
+2	20	b
+DROP TABLE a, b;
+# Rows with the same key cannot be told apart either
+SET @saved_ignore= @@GLOBAL.duckdb_ignore_pk;
+SET GLOBAL duckdb_ignore_pk= ON;
+CREATE TABLE t (id INT PRIMARY KEY, c INT) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk= @saved_ignore;
+INSERT INTO t VALUES (1, 1), (1, 10);
+DELETE FROM t ORDER BY c LIMIT 1;
+ERROR HY000: Got error 168 'Parser Error' from DuckDB
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2
+DROP TABLE t;

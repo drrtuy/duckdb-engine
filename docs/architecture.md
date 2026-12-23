@@ -715,6 +715,25 @@ After an UPDATE, a DDL or a `nextval()` commits, DuckDB keeps its share of the
 database lock until every older transaction has ended. A long SELECT therefore
 still holds checkpoints back once something was updated during it.
 
+#### Key lookups
+
+The server reads a table with a constant key, and some joins, through
+`index_read_map()` even though `index_flags()` offers no index. The engine
+answers only equality on the leading columns of a key, as a scan: integer key
+columns become DuckDB filters, so whole row groups are skipped, and
+`key_cmp_if_same()` checks every row that is left. A lookup by a string key reads
+the whole table. Other index calls still return `HA_ERR_WRONG_COMMAND`.
+
+#### Row positions
+
+A sort with a TEXT column, a join in UPDATE or DELETE and similar plans read a row
+again through `rnd_pos()`. A checkpoint can move rows, so the engine does not use
+the DuckDB row id as an address: `position()` keeps the row in a
+`ColumnDataCollection`, which DuckDB can move to disk, and `reset()` frees them at
+the end of the statement. UPDATE and DELETE with ORDER BY or LIMIT run this way in
+MariaDB, because DuckDB has no such syntax. In a table without a primary key they
+find their rows by row id, see path 3.
+
 #### Fallback warning
 
 The factories record a refusal reason through

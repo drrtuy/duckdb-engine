@@ -168,11 +168,14 @@ public:
 
   int index_read_map(uchar *buf, const uchar *key, key_part_map keypart_map,
                      enum ha_rkey_function find_flag) override;
+  int index_next_same(uchar *buf, const uchar *key, uint length) override;
+  int index_end() override;
   int index_next(uchar *buf) override;
   int index_prev(uchar *buf) override;
   int index_first(uchar *buf) override;
   int index_last(uchar *buf) override;
 
+  int reset() override;
   int rnd_init(bool scan) override;
   int rnd_end() override;
   int rnd_next(uchar *buf) override;
@@ -224,6 +227,16 @@ private:
   int drop_in_duckdb(const char *name);
 
   struct NativeScan;
+  int start_scan(key_part_map lookup_parts);
+  int next_row_with_key(uchar *buf);
+  std::string m_lookup_key;
+  std::vector<String> m_read_blobs;
+  struct SavedRows;
+  std::unique_ptr<SavedRows> m_saved_rows;
+  ulonglong save_current_row();
+  ulonglong m_last_lookup_place= ULONGLONG_MAX;
+  void store_row(const duckdb::DataChunk &chunk, size_t row,
+                 const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;
   duckdb::weak_ptr<duckdb::RowGroupSegmentTree> m_loaded_row_groups;
   void note_given_id();

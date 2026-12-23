@@ -1,0 +1,3 @@
+  UPDATE n SET q = q + 1 ORDER BY id;
+  INSERT INTO n (id, q, c) VALUES (3, 7, 'c');
+  SELECT id FROM n WHERE c LIKE 'c';

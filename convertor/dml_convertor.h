@@ -23,6 +23,9 @@
 
 void append_field_value_to_sql(String &target_str, Field *field);
 
+/** CHAR has no trailing spaces in DuckDB, also with PAD_CHAR_TO_FULL_LENGTH */
+void trim_char(const Field *field, String &value);
+
 class DMLConvertor : public BaseConvertor
 {
 public:
@@ -40,6 +43,14 @@ protected:
   virtual void generate_where_clause(String &query);
 
   virtual void append_where_value(String &query, Field *field) {}
+
+  void append_row_value(String &query, Field *field, const uchar *row)
+  {
+    const my_ptrdiff_t offset= row - m_table->record[0];
+    field->move_field_offset(offset);
+    append_field_value_to_sql(query, field);
+    field->move_field_offset(-offset);
+  }
 
   TABLE *m_table;
 
@@ -81,11 +92,7 @@ protected:
 
   void append_where_value(String &query, Field *field) override
   {
-    uchar *saved_ptr= field->ptr;
-    field->ptr=
-        const_cast<uchar *>(m_old_row + field->offset(m_table->record[0]));
-    append_field_value_to_sql(query, field);
-    field->ptr= saved_ptr;
+    append_row_value(query, field, m_old_row);
   }
 
 private:
@@ -105,18 +112,7 @@ protected:
 
   void append_where_value(String &query, Field *field) override
   {
-    if (!m_old_row)
-    {
-      append_field_value_to_sql(query, field);
-    }
-    else
-    {
-      uchar *saved_ptr= field->ptr;
-      field->ptr=
-          const_cast<uchar *>(m_old_row + field->offset(m_table->record[0]));
-      append_field_value_to_sql(query, field);
-      field->ptr= saved_ptr;
-    }
+    append_row_value(query, field, m_old_row ? m_old_row : m_table->record[0]);
   }
 
 private:
