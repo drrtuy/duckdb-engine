@@ -198,6 +198,14 @@ Limits: the rewrite does not run when DuckDB's optimizer or its `extension` opti
 
 Rows written by the batch appender before this change hold wall-clock time instead of the instant, and read back shifted by the writer's offset.
 
+### DECIMAL with more than 38 digits
+
+DuckDB holds up to 38 digits. By default (`duckdb_use_double_for_decimal=ON`) a wider column is a DuckDB `DOUBLE`, which keeps about 15 digits; `CREATE TABLE` and `ALTER TABLE` give a note. With `OFF` the column is `DECIMAL(38,scale)`: values are exact, and one that does not fit is refused with an error. The setting counts when the column is created and when rows are written.
+
+### INET6 and INET4
+
+They are stored in DuckDB as text in a `BLOB`. DuckDB cannot order them as addresses or compare them with other types. A query runs in DuckDB only if it shows, counts or groups by such a column, tests it for NULL or joins it to a column of the same type; any other query runs in MariaDB row by row, and so do UPDATE and DELETE on it.
+
 ### Text types
 
 MariaDB `MEDIUMTEXT`, `LONGTEXT`, `TEXT`, `TINYTEXT` all map to DuckDB `VARCHAR`.

@@ -2108,10 +2108,20 @@ const COND *ha_duckdb::cond_push(const COND *)
   DBUG_RETURN(NULL);
 }
 
+static bool statement_uses_inet_fields(const TABLE *table)
+{
+  for (Field **field= table->field; *field; field++)
+    if (is_inet_field(*field) &&
+        (bitmap_is_set(table->read_set, (*field)->field_index) ||
+         bitmap_is_set(table->write_set, (*field)->field_index)))
+      return true;
+  return false;
+}
+
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
-  DBUG_RETURN(0);
+  DBUG_RETURN(statement_uses_inet_fields(table) ? HA_ERR_WRONG_COMMAND : 0);
 }
 
 int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
@@ -2186,7 +2196,7 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
                                        __attribute__((unused)))
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
-  DBUG_RETURN(0);
+  DBUG_RETURN(statement_uses_inet_fields(table) ? HA_ERR_WRONG_COMMAND : 0);
 }
 
 int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
@@ -3997,6 +4007,15 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
       (ALTER_ADD_PK_INDEX | ALTER_DROP_PK_INDEX))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
+  List_iterator_fast<Create_field> columns(
+      ha_alter_info->alter_info->create_list);
+  while (const Create_field *column= columns++)
+    if (column->field &&
+        column->type_handler() != column->field->type_handler() &&
+        (is_inet_type(column->type_handler()) ||
+         is_inet_field(column->field)))
+      DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
   /*
     DuckDB indexes address table columns by position and are not rebuilt by
     ALTER TABLE, so DuckDB refuses to drop a column that stands before an
@@ -4472,7 +4491,9 @@ static MYSQL_SYSVAR_STR(disabled_compression_methods,
 
 static MYSQL_SYSVAR_BOOL(use_double_for_decimal,
                          myduck::use_double_for_decimal, PLUGIN_VAR_RQCMDARG,
-                         "Use DOUBLE for DECIMAL precision > 38", NULL, NULL,
+                         "Store DECIMAL columns with more than 38 digits as "
+                         "DOUBLE, which keeps about 15 digits. OFF stores "
+                         "38 digits and refuses longer values", NULL, NULL,
                          TRUE);
 
 static MYSQL_SYSVAR_BOOL(require_primary_key, myduck::require_primary_key,

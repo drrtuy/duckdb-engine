@@ -130,7 +130,7 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
     case MYSQL_TYPE_VARCHAR:
     case MYSQL_TYPE_STRING:
     case MYSQL_TYPE_VAR_STRING: {
-      if (is_uuid_field(field))
+      if (is_uuid_field(field) || is_inet_field(field))
       {
         auto str= duckdb_value_as_string(value);
         field->store(str.c_str(), str.size(), system_charset_info);

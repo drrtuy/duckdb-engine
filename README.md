@@ -228,7 +228,7 @@ DuckDB handles the join, aggregation, and sorting; InnoDB rows are produced on d
 
 ## Current Limitations
 
-- **DECIMAL precision > 38** — DuckDB supports up to 38 digits; wider MariaDB DECIMALs will fail on DDL conversion.
+- **DECIMAL precision > 38** — DuckDB holds up to 38 digits. By default a wider column is stored as DOUBLE, which keeps about 15 digits, and `CREATE TABLE` says so in a note. With `duckdb_use_double_for_decimal=OFF` it is stored as `DECIMAL(38,scale)`: exact, and a value that does not fit is an error.
 - **Some MariaDB functions are yet not pushdown-compatible** — `GROUP_CONCAT()`, `DATE_FORMAT()`, `JSON_CONTAINS()`, `FOUND_ROWS()`, `LAST_INSERT_ID()`, and a few others have no DuckDB equivalent or differ in syntax. Factory refusal leaves execution to MariaDB's normal row interface, which is not guaranteed to succeed. Once pushdown is accepted, a late parse, bind, or execution error is returned to the caller; incompatible functions do not trigger an error-time fallback.
 - **Strict GROUP BY** — DuckDB rejects `SELECT` columns not in `GROUP BY` and not aggregated, even when MariaDB's `sql_mode` allows it.
 - **XA transactions** — `XA PREPARE` is not supported by the engine.

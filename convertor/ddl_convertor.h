@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,30 @@ static inline bool is_uuid_field(const Field *field)
   const Type_collection *uuid_coll= duckdb_uuid_type_collection();
   return uuid_coll &&
          field->type_handler()->type_collection() == uuid_coll;
+}
+
+static inline bool is_inet_type(const Type_handler *type)
+{
+  static const std::array<const Type_collection *, 2> collections= [] {
+    std::array<const Type_collection *, 2> found{};
+    static const LEX_CSTRING names[]= {{STRING_WITH_LEN("inet6")},
+                                       {STRING_WITH_LEN("inet4")}};
+    for (size_t i= 0; i < found.size(); i++)
+    {
+      const Type_handler *th=
+          Type_handler::handler_by_name(current_thd, names[i]);
+      found[i]= th ? th->type_collection() : nullptr;
+    }
+    return found;
+  }();
+  const auto *collection= type->type_collection();
+  return collection &&
+         (collection == collections[0] || collection == collections[1]);
+}
+
+static inline bool is_inet_field(const Field *field)
+{
+  return is_inet_type(field->type_handler());
 }
 
 /**

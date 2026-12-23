@@ -592,6 +592,20 @@ static void append_stmt_table_rename(std::ostringstream &output,
 
 /* ----- FieldConvertor ----- */
 
+static void note_wide_decimal(const Field *field)
+{
+  if (field->real_type() == MYSQL_TYPE_NEWDECIMAL &&
+      myduck::use_double_for_decimal &&
+      static_cast<const Field_new_decimal *>(field)->precision > 38)
+    push_warning_printf(
+        current_thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
+        "DuckDB: DECIMAL column '%s' has more than 38 digits and is stored as "
+        "DOUBLE, which keeps about 15 of them; "
+        "duckdb_use_double_for_decimal=OFF stores 38 digits and refuses "
+        "longer values",
+        field->field_name.str);
+}
+
 bool FieldConvertor::check()
 {
   /*
@@ -820,6 +834,7 @@ bool CreateTableConvertor::check()
   {
     if (FieldConvertor(field, ddl_error_context::CREATE).check())
       return true;
+    note_wide_decimal(field);
   }
 
   /*
@@ -1109,6 +1124,7 @@ bool AddColumnConvertor::check()
   {
     if (FieldConvertor(pair.second).check())
       return true;
+    note_wide_decimal(pair.second);
   }
   return false;
 }
@@ -1515,6 +1531,8 @@ bool ChangeColumnConvertor::check()
     if (FieldConvertor(new_field).check())
       return true;
   }
+  for (auto &pair : m_columns_to_change_type)
+    note_wide_decimal(pair.second);
   return false;
 }
 

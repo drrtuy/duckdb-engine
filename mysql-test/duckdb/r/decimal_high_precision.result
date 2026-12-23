@@ -7,6 +7,10 @@ USE innodb_db;
 create table t_decimal (id int primary key, a decimal(65, 30),b decimal(65, 15),c decimal(65, 0),d decimal(38,30),e decimal(38,18),f decimal(38,0),g decimal(9,9),h decimal(9,4),i decimal(9,0)) engine = innodb;
 USE duckdb_db;
 create table t_decimal (id int primary key, a decimal(65, 30),b decimal(65, 15),c decimal(65, 0),d decimal(38,30),e decimal(38,18),f decimal(38,0),g decimal(9,9),h decimal(9,4),i decimal(9,0)) engine = duckdb;
+Warnings:
+Note	1105	DuckDB: DECIMAL column 'a' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'b' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'c' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
 # display innodb table structure
 desc innodb_db.t_decimal;
 Field	Type	Null	Key	Default	Extra
@@ -49,6 +53,10 @@ duckdb_result : 1	99999999999999999999999999999999999.99999999999999999999999999
 # decimal(2): high precision(>38)  with low precision value(<=38) and duckdb_use_double_for_decimal=on
 #
 set global duckdb_use_double_for_decimal=on;
+Warnings:
+Note	1105	DuckDB: DECIMAL column 'c1' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'c2' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'c3' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
 # display innodb table structure
 desc innodb_db.t1;
 Field	Type	Null	Key	Default	Extra
@@ -71,6 +79,10 @@ set global duckdb_use_double_for_decimal=default;
 # decimal(3): high precision(>38)  with high precision value(>38)  and duckdb_use_double_for_decimal=on
 #
 set global duckdb_use_double_for_decimal=on;
+Warnings:
+Note	1105	DuckDB: DECIMAL column 'c1' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'c2' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'c3' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
 # display innodb table structure
 desc innodb_db.t1;
 Field	Type	Null	Key	Default	Extra

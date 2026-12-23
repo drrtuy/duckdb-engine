@@ -70,6 +70,10 @@ col7 decimal(9,9),
 col8 decimal(9,4),
 col9 decimal(9,0)
 ) ENGINE = DuckDB;
+Warnings:
+Note	1105	DuckDB: DECIMAL column 'col1' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'col2' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
+Note	1105	DuckDB: DECIMAL column 'col3' has more than 38 digits and is stored as DOUBLE, which keeps about 15 of them; duckdb_use_double_for_decimal=OFF stores 38 digits and refuses longer values
 insert into t1 values (1,
 99999999999999999999999999999999999.999999999999999999999999999999,
 99999999999999999999999999999999999999999999999999.999999999999999,

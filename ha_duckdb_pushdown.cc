@@ -32,6 +32,7 @@
 #include "duckdb_query.h"
 #include "duckdb_context.h"
 #include "cross_engine_scan.h"
+#include "ddl_convertor.h"
 #include "duckdb_config.h"
 #include "duckdb_log.h"
 #include "mariadb_dialect.h"
@@ -61,7 +62,7 @@ public:
     m_found= true;
   }
 
-  bool found() const { return m_found; }
+  const bool &found() const { return m_found; }
 
 private:
   bool is_implicit_versioning_field(Item_field *item) const
@@ -93,50 +94,164 @@ static void walk_field_refs(ItemType *item, Field_enumerator *enumerator)
     item->walk(&Item::enumerate_field_refs_processor, false, enumerator);
 }
 
-static void inspect_item_for_invisible_fields(
-    Item *item, Invisible_field_enumerator &enumerator)
+template <typename VISITOR>
+static bool any_join_condition(SELECT_LEX *sl, VISITOR visit)
 {
-  if (item && !enumerator.found())
-    walk_field_refs(item, &enumerator);
+  for (TABLE_LIST *leaf= sl->get_table_list(); leaf; leaf= leaf->next_local)
+    for (TABLE_LIST *tbl= leaf; tbl; tbl= tbl->embedding)
+      if (tbl->on_expr && visit(tbl->on_expr))
+        return true;
+  return false;
+}
+
+template <typename VISITOR>
+static bool any_window_key(SELECT_LEX *sl, VISITOR visit)
+{
+  List_iterator_fast<Window_spec> windows(sl->window_specs);
+  while (Window_spec *window= windows++)
+    for (auto *keys : {window->partition_list, window->order_list})
+      for (ORDER *order= keys->first; order; order= order->next)
+        if (visit(*order->item))
+          return true;
+  return false;
 }
 
 static bool query_references_invisible_fields(THD *thd)
 {
   Invisible_field_enumerator enumerator(thd);
+  auto inspect= [&](Item *item) {
+    if (item && !enumerator.found())
+      walk_field_refs(item, &enumerator);
+    return enumerator.found();
+  };
 
-  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl && !enumerator.found();
        sl= sl->next_select_in_list())
+  for (SELECT_LEX *sl : resolved_selects(thd))
   {
     List_iterator_fast<Item> items(sl->item_list);
-    Item *item;
-    while ((item= items++))
-      inspect_item_for_invisible_fields(item, enumerator);
-
-    inspect_item_for_invisible_fields(sl->where, enumerator);
-    inspect_item_for_invisible_fields(sl->having, enumerator);
-
+    while (Item *item= items++)
+      inspect(item);
+    inspect(sl->where);
+    inspect(sl->having);
     for (ORDER *order= sl->group_list.first; order; order= order->next)
-      inspect_item_for_invisible_fields(*order->item, enumerator);
+      inspect(*order->item);
     for (ORDER *order= sl->order_list.first; order; order= order->next)
-      inspect_item_for_invisible_fields(*order->item, enumerator);
+      inspect(*order->item);
+    if (any_window_key(sl, inspect) || any_join_condition(sl, inspect) ||
+        enumerator.found())
+      return true;
+  }
+  return false;
+}
 
-    List_iterator_fast<Window_spec> windows(sl->window_specs);
-    Window_spec *window;
-    while ((window= windows++))
-    {
-      for (ORDER *order= window->partition_list->first; order;
-           order= order->next)
-        inspect_item_for_invisible_fields(*order->item, enumerator);
-      for (ORDER *order= window->order_list->first; order;
-           order= order->next)
-        inspect_item_for_invisible_fields(*order->item, enumerator);
-    }
-
-    for (TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_local)
-      inspect_item_for_invisible_fields(tbl->on_expr, enumerator);
+class Inet_field_enumerator : public Field_enumerator
+{
+public:
+  void visit_field(Item_field *item) override
+  {
+    if (item->field && is_inet_field(item->field))
+      m_found= true;
   }
 
+  const bool &found() const { return m_found; }
+
+private:
+  bool m_found= false;
+};
+
+static bool is_inet_column(Item *item)
+{
+  Item *real= item->real_item();
+  return real->type() == Item::FIELD_ITEM &&
+         is_inet_type(real->type_handler());
+}
+
+static bool computes_with_inet(Item *item)
+{
+  if (!item)
+    return false;
+  item= item->real_item();
+  if (is_inet_type(item->type_handler()))
+    return true;
+
+  switch (item->type())
+  {
+  case Item::COND_ITEM: {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      if (computes_with_inet(argument))
+        return true;
+    return false;
+  }
+  case Item::FUNC_ITEM: {
+    auto *function= static_cast<Item_func *>(item);
+    Item **arguments= function->arguments();
+    const uint count= function->argument_count();
+    const auto type= function->functype();
+    if ((type == Item_func::ISNULL_FUNC || type == Item_func::ISNOTNULL_FUNC) &&
+        count == 1 && is_inet_column(arguments[0]))
+      return false;
+    if (type == Item_func::EQ_FUNC && count == 2 &&
+        is_inet_column(arguments[0]) && is_inet_column(arguments[1]) &&
+        arguments[0]->type_handler() == arguments[1]->type_handler())
+      return false;
+    for (uint i= 0; i < own_argument_count(function); i++)
+      if (computes_with_inet(arguments[i]))
+        return true;
+    return false;
+  }
+  case Item::SUM_FUNC_ITEM: {
+    auto *sum= static_cast<Item_sum *>(item);
+    const bool counts= sum->get_arg_count() == 1 &&
+                       (sum->sum_func() == Item_sum::COUNT_FUNC ||
+                        sum->sum_func() == Item_sum::COUNT_DISTINCT_FUNC);
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      if (!(counts && is_inet_column(sum->get_arg(i))) &&
+          computes_with_inet(sum->get_arg(i)))
+        return true;
+    return false;
+  }
+  default:
+    break;
+  }
+
+  Inet_field_enumerator enumerator;
+  walk_field_refs(item, &enumerator);
   return enumerator.found();
+}
+
+static bool selects_only_show_inet(SELECT_LEX *sl)
+{
+  SELECT_LEX_UNIT *unit= sl->master_unit();
+  if (unit->first_select()->next_select())
+    return false;
+  return !unit->item ||
+         unit->item->substype() == Item_subselect::EXISTS_SUBS;
+}
+
+static bool query_computes_with_inet_fields(THD *thd)
+{
+  for (SELECT_LEX *sl : resolved_selects(thd))
+  {
+    const bool shown= selects_only_show_inet(sl);
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      if (!(shown && is_inet_column(item)) && computes_with_inet(item))
+        return true;
+    if (computes_with_inet(sl->where) || computes_with_inet(sl->having))
+      return true;
+    for (ORDER *order= sl->group_list.first; order; order= order->next)
+      if (!is_inet_column(*order->item) && computes_with_inet(*order->item))
+        return true;
+    for (ORDER *order= sl->order_list.first; order; order= order->next)
+      if (computes_with_inet(*order->item))
+        return true;
+    if (any_window_key(sl, computes_with_inet) ||
+        any_join_condition(sl, computes_with_inet))
+      return true;
+  }
+  return false;
 }
 
 static bool query_has_explicit_system_time(THD *thd)
@@ -1040,6 +1155,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
+    if (query_computes_with_inet_fields(thd))
+      return reject_select_pushdown(
+          thd, "INET4 and INET6 columns are text in DuckDB");
 
     std::string query;
     if (!extract_source_query(thd, query))
@@ -1111,6 +1229,9 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
+    if (query_computes_with_inet_fields(thd))
+      return reject_select_pushdown(
+          thd, "INET4 and INET6 columns are text in DuckDB");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
       return reject_select_pushdown(thd, "query unit is being prepared");
