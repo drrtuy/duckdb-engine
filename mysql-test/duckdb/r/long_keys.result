@@ -1,0 +1,226 @@
+#
+# Keys of up to 3072 bytes, as in InnoDB
+#
+set names utf8mb4;
+create table a(k varchar(768) character set utf8mb4 collate utf8mb4_bin primary key,v int) engine=innodb;
+insert into a values(repeat('é',768),1),(concat(repeat('é',767),'z'),2);
+insert into a values(repeat('é',768),3);
+ERROR 23000: Duplicate entry 'éééééééééééééééééééééééééééééé...' for key 'PRIMARY'
+update a set v=9 where k=repeat('é',768);
+select length(k),v from a order by v;
+length(k)	v
+1535	2
+1536	9
+replace into a values(repeat('é',768),5);
+select length(k),v from a order by v;
+length(k)	v
+1535	2
+1536	5
+delete from a where k=repeat('é',768);
+select count(*) from a;
+count(*)
+1
+drop table a;
+create table b(k varchar(768) character set utf8mb4 collate utf8mb4_uca1400_ai_ci primary key,v int) engine=innodb;
+insert into b values(repeat('é',768),1),(concat(repeat('é',767),'z'),2);
+insert into b values(repeat('E',768),3);
+ERROR 23000: Duplicate entry 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE...' for key 'PRIMARY'
+update b set v=9 where k=repeat('e',768);
+select length(k),v from b order by v;
+length(k)	v
+1535	2
+1536	9
+replace into b values(repeat('E',768),5);
+select length(k),v from b order by v;
+length(k)	v
+1535	2
+768	5
+insert into b values(repeat('e',768),1) on duplicate key update v=v+1;
+select k=repeat('e',768),v from b order by v;
+k=repeat('e',768)	v
+0	2
+1	6
+delete from b where k=repeat('é',768);
+select count(*) from b;
+count(*)
+1
+drop table b;
+create table c(k varchar(769) character set utf8mb4 primary key,v int) engine=innodb;
+ERROR 42000: Specified key was too long; max key length is 3072 bytes
+create table c(a varchar(500) character set utf8mb4 collate utf8mb4_general_ci,b varchar(268) character set utf8mb4 collate utf8mb4_bin,v int,primary key(a,b)) engine=innodb;
+insert into c values(repeat('ж',500),repeat('Ж',268),1),(repeat('ж',500),repeat('ж',268),2);
+insert into c values(repeat('Ж',500),repeat('Ж',268),3);
+ERROR 23000: Duplicate entry 'ЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖ...' for key 'PRIMARY'
+update c set v=v+10 where a=repeat('Ж',500) and b=repeat('ж',268);
+select char_length(a),char_length(b),v from c order by v;
+char_length(a)	char_length(b)	v
+500	268	1
+500	268	12
+replace into c values(repeat('Ж',500),repeat('Ж',268),7);
+select left(a,1),left(b,1),v from c order by v;
+left(a,1)	left(b,1)	v
+Ж	Ж	7
+ж	ж	12
+drop table c;
+create table d(a varchar(500) character set utf8mb4,b varchar(269) character set utf8mb4,primary key(a,b)) engine=innodb;
+ERROR 42000: Specified key was too long; max key length is 3072 bytes
+create table e(a int primary key,b varchar(768) character set utf8mb4,c varchar(200) character set utf8mb4,unique(b),key(c),unique(c,a)) engine=innodb;
+insert into e values(1,repeat('q',768),'x'),(2,repeat('w',768),'y');
+replace into e values(3,repeat('Q',768),'z');
+select a,left(b,2),c from e order by a;
+a	left(b,2)	c
+2	ww	y
+3	QQ	z
+select a from e where b=repeat('W',768);
+a
+2
+drop table e;
+create table f(k varbinary(3072) primary key,v int) engine=innodb;
+insert into f values(repeat(x'ff',3072),1),(repeat(x'00',3072),2);
+insert into f values(repeat(x'ff',3072),1);
+ERROR 23000: Duplicate entry '\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\...' for key 'PRIMARY'
+select length(k),v from f order by v;
+length(k)	v
+3072	1
+3072	2
+update f set v=5 where k=repeat(x'00',3072);
+select length(k),v from f order by v;
+length(k)	v
+3072	1
+3072	5
+drop table f;
+create table g(k varbinary(3073) primary key,v int) engine=innodb;
+ERROR 42000: Specified key was too long; max key length is 3072 bytes
+create table h(k varchar(200) character set utf8mb4 primary key,v int) engine=innodb;
+insert into h select concat('Key ',seq),seq from seq_1_to_3000;
+update h set k=concat('KEY ',v) where v<100;
+select count(*),sum(v) from h where k like 'key 1%';
+count(*)	sum(v)
+1111	1514596
+alter table h add x int;
+alter table h engine=innodb,force;
+insert into h values('key 5',1,1);
+ERROR 23000: Duplicate entry 'key 5' for key 'PRIMARY'
+select * from h where k='kEY 7';
+k	v	x
+KEY 7	7	NULL
+drop table h;
+create table i(k char(255) character set utf8mb4 collate utf8mb4_general_ci primary key,v int) engine=innodb;
+insert into i values(repeat('я',255),1);
+insert into i values(repeat('Я',255),1);
+ERROR 23000: Duplicate entry 'ЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯ...' for key 'PRIMARY'
+select char_length(k),v from i;
+char_length(k)	v
+255	1
+drop table i;
+create table a(k varchar(768) character set utf8mb4 collate utf8mb4_bin primary key,v int) engine=duckdb;
+insert into a values(repeat('é',768),1),(concat(repeat('é',767),'z'),2);
+insert into a values(repeat('é',768),3);
+ERROR 23000: Duplicate entry 'éééééééééééééééééééééééééééééé...' for key 'PRIMARY'
+update a set v=9 where k=repeat('é',768);
+select length(k),v from a order by v;
+length(k)	v
+1535	2
+1536	9
+replace into a values(repeat('é',768),5);
+select length(k),v from a order by v;
+length(k)	v
+1535	2
+1536	5
+delete from a where k=repeat('é',768);
+select count(*) from a;
+count(*)
+1
+drop table a;
+create table b(k varchar(768) character set utf8mb4 collate utf8mb4_uca1400_ai_ci primary key,v int) engine=duckdb;
+insert into b values(repeat('é',768),1),(concat(repeat('é',767),'z'),2);
+insert into b values(repeat('E',768),3);
+ERROR 23000: Duplicate entry 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE...' for key 'PRIMARY'
+update b set v=9 where k=repeat('e',768);
+select length(k),v from b order by v;
+length(k)	v
+1535	2
+1536	9
+replace into b values(repeat('E',768),5);
+select length(k),v from b order by v;
+length(k)	v
+1535	2
+768	5
+insert into b values(repeat('e',768),1) on duplicate key update v=v+1;
+select k=repeat('e',768),v from b order by v;
+k=repeat('e',768)	v
+0	2
+1	6
+delete from b where k=repeat('é',768);
+select count(*) from b;
+count(*)
+1
+drop table b;
+create table c(k varchar(769) character set utf8mb4 primary key,v int) engine=duckdb;
+ERROR 42000: Specified key was too long; max key length is 3072 bytes
+create table c(a varchar(500) character set utf8mb4 collate utf8mb4_general_ci,b varchar(268) character set utf8mb4 collate utf8mb4_bin,v int,primary key(a,b)) engine=duckdb;
+insert into c values(repeat('ж',500),repeat('Ж',268),1),(repeat('ж',500),repeat('ж',268),2);
+insert into c values(repeat('Ж',500),repeat('Ж',268),3);
+ERROR 23000: Duplicate entry 'ЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖ...' for key 'PRIMARY'
+update c set v=v+10 where a=repeat('Ж',500) and b=repeat('ж',268);
+select char_length(a),char_length(b),v from c order by v;
+char_length(a)	char_length(b)	v
+500	268	1
+500	268	12
+replace into c values(repeat('Ж',500),repeat('Ж',268),7);
+select left(a,1),left(b,1),v from c order by v;
+left(a,1)	left(b,1)	v
+Ж	Ж	7
+ж	ж	12
+drop table c;
+create table d(a varchar(500) character set utf8mb4,b varchar(269) character set utf8mb4,primary key(a,b)) engine=duckdb;
+ERROR 42000: Specified key was too long; max key length is 3072 bytes
+create table e(a int primary key,b varchar(768) character set utf8mb4,c varchar(200) character set utf8mb4,unique(b),key(c),unique(c,a)) engine=duckdb;
+insert into e values(1,repeat('q',768),'x'),(2,repeat('w',768),'y');
+replace into e values(3,repeat('Q',768),'z');
+select a,left(b,2),c from e order by a;
+a	left(b,2)	c
+2	ww	y
+3	QQ	z
+select a from e where b=repeat('W',768);
+a
+2
+drop table e;
+create table f(k varbinary(3072) primary key,v int) engine=duckdb;
+insert into f values(repeat(x'ff',3072),1),(repeat(x'00',3072),2);
+insert into f values(repeat(x'ff',3072),1);
+ERROR 23000: Duplicate entry '\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\...' for key 'PRIMARY'
+select length(k),v from f order by v;
+length(k)	v
+3072	1
+3072	2
+update f set v=5 where k=repeat(x'00',3072);
+select length(k),v from f order by v;
+length(k)	v
+3072	1
+3072	5
+drop table f;
+create table g(k varbinary(3073) primary key,v int) engine=duckdb;
+ERROR 42000: Specified key was too long; max key length is 3072 bytes
+create table h(k varchar(200) character set utf8mb4 primary key,v int) engine=duckdb;
+insert into h select concat('Key ',seq),seq from seq_1_to_3000;
+update h set k=concat('KEY ',v) where v<100;
+select count(*),sum(v) from h where k like 'key 1%';
+count(*)	sum(v)
+1111	1514596
+alter table h add x int;
+alter table h engine=duckdb,force;
+insert into h values('key 5',1,1);
+ERROR 23000: Duplicate entry 'key 5' for key 'PRIMARY'
+select * from h where k='kEY 7';
+k	v	x
+KEY 7	7	NULL
+drop table h;
+create table i(k char(255) character set utf8mb4 collate utf8mb4_general_ci primary key,v int) engine=duckdb;
+insert into i values(repeat('я',255),1);
+insert into i values(repeat('Я',255),1);
+ERROR 23000: Duplicate entry 'ЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯ...' for key 'PRIMARY'
+select char_length(k),v from i;
+char_length(k)	v
+255	1
+drop table i;

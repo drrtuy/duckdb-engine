@@ -143,6 +143,12 @@ public:
 
   uint max_supported_key_length() const override { return 10240; }
 
+  /* As InnoDB */
+  uint max_supported_key_part_length() const override
+  {
+    return MAX_DATA_LENGTH_FOR_KEY;
+  }
+
   IO_AND_CPU_COST scan_time() override
   {
     IO_AND_CPU_COST cost;
