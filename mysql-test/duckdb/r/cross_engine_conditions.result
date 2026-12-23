@@ -1,3 +1,4 @@
+call mtr.add_suppression("schema 'main' is not dropped");
 #
 # Queries that join DuckDB with other tables: the same statements with
 # table d, t2 and w in InnoDB and in DuckDB must give the same rows
@@ -560,6 +561,15 @@ id	v
 502	1
 601	7
 602	7
+# DuckDB looks for unqualified names in a database called main, too
+create database main;
+create table main.i (id int primary key, v varchar(9)) engine=duckdb;
+insert into main.i values (1,'wrong'),(2,'wrong'),(3,'wrong');
+select d.id,i.v from d join i on i.id=d.id order by 1;
+id	v
+1	x1
+2	x1
+drop database main;
 create table tb(id int) engine=innodb;
 create trigger tt after insert on tb for each row insert into w values(new.id+900,1);
 insert into tb select id from i where id<3;
@@ -1134,6 +1144,10 @@ id	v
 502	1
 601	7
 602	7
+select d.id,i.v from d join i on i.id=d.id order by 1;
+id	v
+1	x1
+2	x1
 create table tb(id int) engine=innodb;
 create trigger tt after insert on tb for each row insert into w values(new.id+900,1);
 insert into tb select id from i where id<3;

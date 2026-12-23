@@ -522,6 +522,22 @@ knows, recovery removes that leftover table.
 The server empties a table before it writes `TRUNCATE TABLE` to the binary log.
 A crash between the two leaves an empty table and no log entry, as with InnoDB.
 
+#### Table names
+
+DuckDB keeps the case of a name but compares names without it. With
+`lower_case_table_names=0` MariaDB can ask for `orders` when DuckDB has `Orders`.
+`find_in_catalog()` returns the stored name, and only an exact match is dropped,
+in recovery too. Databases that differ only in case share a DuckDB schema, which
+keeps the name of the first one. A match belongs to the other database if
+MariaDB has a DuckDB table of that name there, and is not exact then. While such
+a second database exists, `DROP TABLE` does not touch a table that MariaDB does
+not know in the first one: it may be a table of the second that is being renamed.
+
+`CREATE TABLE`, and `ALTER TABLE` with a table copy, refuse a name that DuckDB
+already has. So rows left over from a crash of an older version do not come back
+in a new table. `DROP TABLE` removes such a table if MariaDB has none of that
+name.
+
 #### AUTO_INCREMENT sequences
 
 An AUTO_INCREMENT column takes its ids from a DuckDB sequence named

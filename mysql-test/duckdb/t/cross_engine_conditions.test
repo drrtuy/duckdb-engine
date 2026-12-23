@@ -1,6 +1,8 @@
 --source ../include/have_duckdb.inc
 --source include/have_innodb.inc
 
+call mtr.add_suppression("schema 'main' is not dropped");
+
 --echo #
 --echo # Queries that join DuckDB with other tables: the same statements with
 --echo # table d, t2 and w in InnoDB and in DuckDB must give the same rows
@@ -218,6 +220,18 @@ while ($n)
   insert into o with c as (select id from i where id<3) select c.id+500,1 from c join d on d.id=c.id;
   insert into o select d.id+600,(select max(id) from i) from d where d.id<3;
   select * from o order by id;
+  if ($n == 2)
+  {
+    --echo # DuckDB looks for unqualified names in a database called main, too
+    create database main;
+    create table main.i (id int primary key, v varchar(9)) engine=duckdb;
+    insert into main.i values (1,'wrong'),(2,'wrong'),(3,'wrong');
+  }
+  select d.id,i.v from d join i on i.id=d.id order by 1;
+  if ($n == 2)
+  {
+    drop database main;
+  }
   create table tb(id int) engine=innodb;
   create trigger tt after insert on tb for each row insert into w values(new.id+900,1);
   insert into tb select id from i where id<3;

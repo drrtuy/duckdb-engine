@@ -79,7 +79,11 @@ struct CatalogName
   std::string db, table;
 };
 
+/** A table whose engine cannot be read counts as a DuckDB table */
 bool table_in_server(const std::string &db, const std::string &table);
+
+/** Whether MariaDB has a database whose name differs only in case */
+bool has_twin_database(const std::string &db);
 
 CatalogName find_in_catalog(duckdb::Connection &con, const std::string &db,
                             const std::string &table);

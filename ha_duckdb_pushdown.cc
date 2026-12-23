@@ -1118,8 +1118,7 @@ static const char *external_name_conflict(THD *thd)
   {
     if (!is_source_table(tbl) || tbl->table->file->ht == duckdb_hton)
       continue;
-    if ((tbl->table->s->tmp_table != NO_TMP_TABLE || !lower_case_table_names) &&
-        duckdb_has_table(thd, tbl))
+    if (duckdb_has_table(thd, tbl))
       return "DuckDB has another table with the name of an external table";
     for (TABLE_LIST *other= first; other; other= other->next_global)
       if (other != tbl && other->select_lex == tbl->select_lex &&

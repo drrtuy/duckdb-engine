@@ -571,8 +571,6 @@ static void appendLatestRowsQuery(std::stringstream &ss,
 void DeltaAppender::generateQuery(std::stringstream &ss, bool delete_flag)
 {
   ss.str("");
-  ss << "USE " << quote_duckdb_identifier(m_schema_name) << "; ";
-
   if (!delete_flag)
   {
     ss << "INSERT INTO " << quote_duckdb_identifier(m_schema_name) << "."

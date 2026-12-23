@@ -41,7 +41,7 @@ int CatalogSnapshot(const char *database, const char *table, uint32_t folded,
         std::string(folded ? "lower(table_schema)=? AND lower(table_name)=?" : "table_schema=? AND table_name=?") +
         " ORDER BY ordinal_position");
     if (prepared->HasError()) return DUCKDB_API_ERROR;
-    auto result = prepared->Execute(std::string(database), std::string(table));
+    auto result = prepared->Execute(duckdb::Value(std::string(database)), duckdb::Value(std::string(table)));
     if (result->HasError()) return DUCKDB_API_ERROR;
     std::string snapshot;
     while (auto chunk = result->Fetch())

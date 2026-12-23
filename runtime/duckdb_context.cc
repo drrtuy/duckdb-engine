@@ -30,7 +30,12 @@
 #include "duckdb_types.h"
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/main/valid_checker.hpp"
 
 #include <algorithm>
@@ -180,32 +185,37 @@ static std::string quote_sql_string(const std::string &str);
 
 void DuckdbThdContext::config_duckdb_env(const std::string &schema)
 {
-  if (!m_con || schema.empty() || schema == m_current_schema)
+  if (!m_con || schema.empty())
     return;
 
   try
   {
-    auto listed= duckdb_query(
-        get_connection(),
-        "SELECT 1 FROM duckdb_schemas() WHERE database_name = current_database() "
-        "AND lower(schema_name) = lower(" + quote_sql_string(schema) + ")");
-    auto chunk= listed->HasError() ? nullptr : listed->Fetch();
-    const bool schema_exists= chunk && chunk->size() > 0;
+    /* DuckDB leaves the schema by itself when the session drops it */
+    auto &context= *m_con->context;
+    const auto &paths=
+        duckdb::ClientData::Get(context).catalog_search_path->GetSetPaths();
+    const std::string current=
+        paths.size() == 1 ? paths[0].GetSchema().GetIdentifierName() : "main";
+    if (duckdb::StringUtil::CIEquals(current, schema))
+      return;
 
-    std::string sql1= schema_exists ? std::string()
-                                    : "CREATE SCHEMA IF NOT EXISTS " +
-                                          quote_duckdb_identifier(schema);
-    std::string sql2= "USE " + quote_duckdb_identifier(schema);
-    m_current_schema= schema;
-
-    for (auto &sql : {sql1, sql2})
+    /* A database without DuckDB tables has no schema, CREATE TABLE makes it */
+    bool exists= false;
+    context.RunFunctionInTransaction([&]() {
+      exists= duckdb::Catalog::GetSchema(
+                  context,
+                  duckdb::DatabaseManager::GetDefaultDatabase(context),
+                  duckdb::Identifier(schema),
+                  duckdb::OnEntryNotFound::RETURN_NULL) != nullptr;
+    });
+    if (!exists && current == "main")
+      return;
+    auto res= duckdb_query(
+        *m_con, "USE " + (exists ? quote_duckdb_identifier(schema) : "main"));
+    if (res->HasError())
     {
-      if (sql.empty())
-        continue;
-      auto res= duckdb_query(get_connection(), sql);
-      if (res && res->HasError())
-        sql_print_warning("DuckDB: config_duckdb_env failed: %s (sql=%s)",
-                          res->GetError().c_str(), sql.c_str());
+      sql_print_warning("DuckDB: USE failed: %s", res->GetError().c_str());
+      duckdb_query(*m_con, "USE main");
     }
   }
   catch (const std::exception &e)

@@ -104,8 +104,24 @@ SET autocommit=1, drop_before_create_or_replace=DEFAULT;
 --source $MYSQL_TMP_DIR/catalogs.inc
 CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
 
+--echo # A table that only DuckDB knows is not taken over with its rows
+SELECT run_in_duckdb("CREATE TABLE db_cat.left_over AS SELECT 9 AS id");
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE left_over (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE left_over;
+CREATE TABLE left_over (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT * FROM left_over;
+--echo # A name that DuckDB uses for a view of its own
+call mtr.add_suppression("DuckDB: schema 'main' is not dropped");
+CREATE DATABASE main;
+CREATE TABLE main.duckdb_tables (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE main.duckdb_tables;
+--disable_warnings
+DROP DATABASE main;
+--enable_warnings
+
 --echo # DROP TABLE of several tables, DROP DATABASE with a FOREIGN KEY
-DROP TABLE src, t;
+DROP TABLE left_over, src, t;
 CREATE TABLE a_parent (id INT PRIMARY KEY) ENGINE=DuckDB;
 CREATE TABLE b_child (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES a_parent (id)) ENGINE=DuckDB;
 --error ER_ALTER_OPERATION_NOT_SUPPORTED
@@ -129,5 +145,10 @@ USE db_cat;
 --source $MYSQL_TMP_DIR/catalogs.inc
 DROP TABLE test.outside;
 DROP DATABASE db_cat;
+SELECT run_in_duckdb("CREATE TABLE main.mdb_change_log_999999999999999999999999999999999999999999999999999999999999(seq BIGINT, db VARCHAR, old_name VARCHAR, new_name VARCHAR, done BOOLEAN)") IS NULL AS failed;
+--source include/restart_mysqld.inc
+call mtr.add_suppression("DuckDB: schema 'main' is not dropped");
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name='main' AND table_name='mdb_change_log_999999999999999999999999999999999999999999999999999999999999'") LIKE '%Rows: 1]%1%' AS kept;
+SELECT run_in_duckdb("DROP TABLE IF EXISTS main.mdb_change_log_999999999999999999999999999999999999999999999999999999999999") IS NULL AS failed;
 --remove_file $MYSQL_TMP_DIR/catalogs.inc
 --source ../include/restore_test_db.inc

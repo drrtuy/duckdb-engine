@@ -471,8 +471,8 @@ static void append_stmt_alter_table(std::ostringstream &output,
                                     const std::string &schema_name,
                                     const std::string &table_name)
 {
-  output << "USE " << quote_duckdb_identifier(schema_name) << ";";
-  output << ALTER_TABLE_OP_STR << quote_duckdb_identifier(table_name);
+  output << ALTER_TABLE_OP_STR << quote_duckdb_identifier(schema_name) << "."
+         << quote_duckdb_identifier(table_name);
 }
 
 static void append_stmt_column_add(std::ostringstream &output,
@@ -1008,8 +1008,6 @@ std::string CreateTableConvertor::translate()
   result << "CREATE SCHEMA IF NOT EXISTS "
          << quote_duckdb_identifier(m_schema_name) << ";";
 
-  result << "USE " << quote_duckdb_identifier(m_schema_name) << ";";
-
   /*
     The sequence must exist before the table, because the AUTO_INCREMENT
     column default resolves it at CREATE TABLE bind time.
@@ -1035,7 +1033,8 @@ std::string CreateTableConvertor::translate()
      Always use IF NOT EXISTS for safety in DuckDB. */
   result << IF_NOT_EXISTS_STR;
 
-  result << quote_duckdb_identifier(m_table_name);
+  result << quote_duckdb_identifier(m_schema_name) << "."
+         << quote_duckdb_identifier(m_table_name);
   result << " (";
 
   append_column_definition(result);
