@@ -594,6 +594,12 @@ events): the WHERE clause then lists every column, and
 
 Keep `duckdb_require_primary_key=ON` (the default) for such workloads.
 
+The rows of a batch are written set by set: first the old keys of the statement
+go, then its new rows come. Rows of row events are valid one after another
+instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
+An UPDATE that gives a row the key of a row it changes only later is refused:
+its row events could not be applied one by one. InnoDB refuses it too.
+
 ### Path 3a: Row-Based Replication Apply
 
 A replica applies `Update_rows`/`Delete_rows` events through the same

@@ -1266,8 +1266,15 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
 
   *batch_state= ctx->get_batch_state();
 
-  if (*batch_state == myduck::BatchState::IN_INSERT_ONLY_BATCH &&
-      !insert_only)
+  const bool in_order=
+      myduck::thd_is_row_injection(thd) || myduck::CdcStage::Active();
+  const bool mixes_orders=
+      ctx->has_buffered_rows() && ctx->rows_in_order() != in_order;
+  ctx->set_rows_in_order(in_order);
+
+  if ((*batch_state == myduck::BatchState::IN_INSERT_ONLY_BATCH &&
+       !insert_only) ||
+      mixes_orders)
   {
     std::string error_msg;
     if (ctx->flush_appenders(error_msg))
@@ -1759,6 +1766,38 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
   }
 }
 
+static bool gives_taken_key(THD *thd, const uchar *old_row,
+                            const uchar *new_row, TABLE *table)
+{
+  if (table->s->primary_key == MAX_KEY || myduck::thd_is_row_injection(thd))
+    return false;
+  const KEY &key= table->key_info[table->s->primary_key];
+  bool changed= false, same_key= true;
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+  {
+    Field *field= key.key_part[i].field;
+    changed|= calc_field_difference(old_row, new_row, table, field);
+    same_key&= !field->cmp_offset(old_row - new_row);
+  }
+  if (!changed || same_key)
+    return false;
+
+  FindKeyConvertor convertor(table);
+  auto result= myduck::duckdb_query(
+      get_duckdb_context(thd)->get_connection(), convertor.translate());
+  std::string error= "Constraint Error: Duplicate key in UPDATE";
+  if (result->HasError())
+    error= result->GetError();
+  else
+  {
+    auto chunk= result->Fetch();
+    if (!chunk || !chunk->size())
+      return false;
+  }
+  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error.c_str(), "DuckDB");
+  return true;
+}
+
 int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
 {
   DBUG_ENTER("ha_duckdb::update_row");
@@ -1793,6 +1832,8 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
 
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
+    if (gives_taken_key(thd, old_row, new_row, table))
+      DBUG_RETURN(HA_DUCKDB_DML_ERROR);
     if (update_modified_column_only &&
         calc_row_difference(old_row, new_row, table))
     {

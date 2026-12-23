@@ -77,6 +77,21 @@ private:
   bool idempotent_flag;
 };
 
+/** Looks for a row with the primary key of record[0] */
+class FindKeyConvertor : public DMLConvertor
+{
+public:
+  using DMLConvertor::DMLConvertor;
+
+protected:
+  void generate_prefix(String &query) override;
+
+  void append_where_value(String &query, Field *field) override
+  {
+    append_field_value_to_sql(query, field);
+  }
+};
+
 class UpdateConvertor : public DMLConvertor
 {
 public:

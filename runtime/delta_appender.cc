@@ -145,7 +145,8 @@ static std::string appender_error_message(const std::exception &ex,
 }
 
 int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
-                                     const MY_BITMAP *blob_type_map)
+                                     const MY_BITMAP *blob_type_map,
+                                     bool replaces_old)
 {
   ++m_row_count;
   m_has_insert= true;
@@ -163,7 +164,10 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
 
     if (m_use_tmp_table)
     {
-      m_appender->Append<int64_t>(0);
+      if (replaces_old && !m_in_order)
+        m_appender->Append(nullptr);
+      else
+        m_appender->Append<int64_t>(0);
       m_appender->Append<int64_t>(m_stage ? myduck::CdcStage::NextRow() : m_row_count);
       m_appender->Append<int64_t>(trx_no);
     }
@@ -196,7 +200,12 @@ int DeltaAppender::append_row_update(TABLE *table, ulonglong trx_no,
   }
   if (key_changed && append_row_delete(table, trx_no, old_row))
     return HA_DUCKDB_APPEND_ERROR;
-  return append_row_insert(table, trx_no, nullptr) ? HA_DUCKDB_APPEND_ERROR : 0;
+  m_changes_keys|= key_changed;
+  if (key_changed)
+    m_has_order|= current_thd->lex->first_select_lex()->order_list.elements;
+  return append_row_insert(table, trx_no, nullptr, !key_changed)
+             ? HA_DUCKDB_APPEND_ERROR
+             : 0;
 }
 
 int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
@@ -348,6 +357,7 @@ bool DeltaAppender::Initialize(TABLE *table)
       const bool text= !m_stage && m_appender->GetActiveTypes().at(field->field_index).id() ==
                                       duckdb::LogicalTypeId::VARCHAR;
       m_pk_list+= text ? "encode(" + name + ")" : name;
+      m_pk_names.emplace_back(field->field_name.str, field->field_name.length);
       bitmap_set_bit(&m_pk_bitmap, key_part->field->field_index);
     }
 
@@ -564,7 +574,12 @@ void DeltaAppender::generateQuery(std::stringstream &ss, bool delete_flag)
   {
     ss << "INSERT INTO " << quote_duckdb_identifier(m_schema_name) << "."
        << quote_duckdb_identifier(m_table_name) << " ";
-    appendLatestRowsQuery(ss, m_col_list, m_pk_list, m_tmp_table_name);
+    if (m_in_order)
+      appendLatestRowsQuery(ss, m_col_list, m_pk_list, m_tmp_table_name);
+    else
+      ss << "SELECT " << m_col_list << " FROM main."
+         << quote_duckdb_identifier(m_tmp_table_name)
+         << " WHERE \"#mdb_delete_flag\" IS NOT TRUE";
     ss << ";";
   }
   else
@@ -572,9 +587,52 @@ void DeltaAppender::generateQuery(std::stringstream &ss, bool delete_flag)
     ss << "DELETE FROM " << quote_duckdb_identifier(m_schema_name) << "."
        << quote_duckdb_identifier(m_table_name) << " WHERE (" << m_pk_list
        << ") IN (SELECT " << m_pk_list << " FROM main."
-       << quote_duckdb_identifier(m_tmp_table_name) << " GROUP BY "
-       << m_pk_list << ");";
+       << quote_duckdb_identifier(m_tmp_table_name)
+       << (m_in_order ? ""
+                      : " WHERE \"#mdb_delete_flag\" IS DISTINCT FROM FALSE")
+       << " GROUP BY " << m_pk_list << ");";
   }
+}
+
+/*
+  UPDATE t SET id= id + 1: the first row takes the key of the second one. Without
+  ORDER BY it is the order of the keys that counts, as in InnoDB, and not the
+  one in which DuckDB returns the rows. The old key of a changed row is in the
+  row before it.
+*/
+bool DeltaAppender::takes_key_too_early()
+{
+  const std::string table= "main." + quote_duckdb_identifier(m_tmp_table_name);
+  std::string names;
+  for (const auto &name : m_pk_names)
+    names+= (names.empty() ? "" : ", ") + quote_duckdb_identifier(name);
+  auto rows= [&](const char *flag) {
+    return "(SELECT row(" + m_pk_list + ") AS k, \"#mdb_row_no\" AS n, " +
+           names + " FROM " + table + " WHERE " + flag +
+           "\"#mdb_delete_flag\")";
+  };
+  auto ret= myduck::duckdb_query(
+      *m_con,
+      "SELECT next.* EXCLUDE (k, n) FROM " + rows("NOT ") + " taker JOIN " +
+          rows("") + " next ON taker.k = next.k" +
+          (m_has_order ? " AND taker.n < next.n"
+                       : " JOIN " + rows("") +
+                             " own ON own.n = taker.n - 1 AND own.k < next.k") +
+          " LIMIT 1");
+  if (ret->HasError())
+  {
+    m_last_error= ret->GetError();
+    return true;
+  }
+  auto chunk= ret->Fetch();
+  if (!chunk || !chunk->size())
+    return false;
+  m_last_error= "Constraint Error: Duplicate key \"";
+  for (size_t i= 0; i < m_pk_names.size(); i++)
+    m_last_error+= (i ? ", " : "") + m_pk_names[i] + ": " +
+                   chunk->GetValue(i, 0).ToString();
+  m_last_error+= "\": UPDATE gives it to a row before it changes this one";
+  return true;
 }
 
 bool DeltaAppender::flush(bool idempotent_flag)
@@ -593,6 +651,9 @@ bool DeltaAppender::flush(bool idempotent_flag)
   if (m_use_tmp_table)
   {
     std::stringstream ss;
+
+    if (!m_in_order && m_changes_keys && takes_key_too_early())
+      return true;
 
     if (m_has_delete || m_has_update || idempotent_flag)
     {
@@ -703,7 +764,8 @@ bool DeltaAppenders::flush_all(bool idempotent_flag, std::string &error_msg)
 }
 
 DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
-                                            bool insert_only, TABLE *table)
+                                            bool insert_only, bool in_order,
+                                            TABLE *table)
 {
   auto key= std::make_pair(db, tb);
   auto it= m_append_infos.find(key);
@@ -711,7 +773,7 @@ DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
     return it->second.get();
 
   auto appender= std::make_unique<DeltaAppender>(
-      m_con, db, tb, !insert_only || myduck::CdcStage::Active());
+      m_con, db, tb, !insert_only || myduck::CdcStage::Active(), in_order);
   try
   {
     if (appender->Initialize(table))

@@ -363,6 +363,21 @@ public:
     }
   }
 
+  bool has_buffered_rows() const
+  {
+    return m_appenders && !m_appenders->is_empty();
+  }
+
+  /** Whether buffered rows are images of row events, see DeltaAppender */
+  bool rows_in_order() const { return m_rows_in_order; }
+  void set_rows_in_order(bool in_order) { m_rows_in_order= in_order; }
+
+  /** Whether lock_keys() has anything to do */
+  bool may_lock_keys(bool waits) const
+  {
+    return waits || m_locked_keys.size() < KeyLocks::MOST;
+  }
+
   DeltaAppender *get_appender(TABLE *table);
 
   int append_row_insert(TABLE *table, const MY_BITMAP *blob_map);
@@ -408,6 +423,7 @@ private:
   bool in_copy_ddl= false;
   BatchState batch_state;
   std::unique_ptr<DeltaAppenders> m_appenders;
+  bool m_rows_in_order= false;
   ulonglong m_select_rejection_query_id= 0;
   std::string m_select_rejection_reason;
   ulonglong m_select_fallback_warning_query_id= 0;

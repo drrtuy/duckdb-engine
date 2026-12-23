@@ -28,7 +28,8 @@ class DeltaAppender
 {
 public:
   int append_row_insert(TABLE *table, ulonglong trx_no,
-                        const MY_BITMAP *blob_type_map);
+                        const MY_BITMAP *blob_type_map,
+                        bool replaces_old= false);
 
   int append_row_update(TABLE *table, ulonglong trx_no, const uchar *old_row);
 
@@ -41,9 +42,9 @@ public:
   }
 
   DeltaAppender(std::shared_ptr<duckdb::Connection> con, std::string db,
-                std::string tb, bool use_tmp_table)
-      : m_use_tmp_table(use_tmp_table), m_schema_name(db), m_table_name(tb),
-        m_con(con)
+                std::string tb, bool use_tmp_table, bool in_order)
+      : m_use_tmp_table(use_tmp_table), m_in_order(in_order),
+        m_schema_name(db), m_table_name(tb), m_con(con)
   {
   }
 
@@ -68,7 +69,15 @@ public:
 private:
   void generateQuery(std::stringstream &ss, bool delete_flag);
 
+  bool takes_key_too_early();
+
   bool m_use_tmp_table;
+  /**
+    The rows are images of row events, valid one after another: the last one of
+    a key wins. Otherwise they come from one statement, whose old keys are all
+    gone before its new rows are there.
+  */
+  bool m_in_order{true};
 
   std::string m_last_error;
 
@@ -78,6 +87,7 @@ private:
 
   MY_BITMAP m_pk_bitmap{};
   std::string m_pk_list{""};
+  std::vector<std::string> m_pk_names;
   std::string m_col_list{""};
 
   uint64_t m_row_count{0};
@@ -86,6 +96,9 @@ private:
   bool m_has_insert{false};
   bool m_has_update{false};
   bool m_has_delete{false};
+  bool m_changes_keys{false};
+  /** UPDATE ... ORDER BY: the rows change in this order */
+  bool m_has_order{false};
 
   std::shared_ptr<duckdb::Connection> m_con;
 
@@ -108,10 +121,10 @@ public:
 
   void discard_all();
 
-  bool is_empty() { return m_append_infos.empty(); }
+  bool is_empty() const { return m_append_infos.empty(); }
 
   DeltaAppender *get_appender(std::string &db, std::string &tb,
-                              bool insert_only, TABLE *table);
+                              bool insert_only, bool in_order, TABLE *table);
 
 private:
   std::shared_ptr<duckdb::Connection> m_con;

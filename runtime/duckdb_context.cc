@@ -452,7 +452,8 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
     std::string tb= dt.table_name;
 
     return m_appenders->get_appender(
-        db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH, table);
+        db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH,
+        m_rows_in_order, table);
   }
   catch (const std::exception &e)
   {

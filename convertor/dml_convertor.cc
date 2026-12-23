@@ -405,6 +405,12 @@ void UpdateConvertor::generate_fields_and_values(String &query)
   query.length(query.length() - sizeof_trailing_comma);
 }
 
+void FindKeyConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT 1 FROM "));
+  append_table_name(m_table, query);
+}
+
 void DeleteConvertor::generate_prefix(String &query)
 {
   query.append(STRING_WITH_LEN("DELETE FROM "));
