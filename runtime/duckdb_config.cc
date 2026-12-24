@@ -175,12 +175,6 @@ void update_checkpoint_threshold_cb(MYSQL_THD thd,
                                     void *var_ptr, const void *save)
 {
   *(ulonglong *) var_ptr= *(const ulonglong *) save;
-  apply_global_setting([] {
-    std::ostringstream oss;
-    oss << "SET GLOBAL checkpoint_threshold = '";
-    oss << BytesToHumanReadableString(checkpoint_threshold) << "'";
-    return oss.str();
-  });
 }
 
 } // namespace myduck

@@ -1,0 +1,42 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo # The binary log refuses a transaction that DuckDB has committed: the server
+--echo # goes on, and a warning names the tables that have rows too many
+call mtr.add_suppression("DuckDB has committed the changes of a transaction");
+call mtr.add_suppression("Error writing file .mysqld-bin. .errno: 1950");
+SELECT @@GLOBAL.duckdb_commit_error_action;
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE e (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+SET @saved_strict= @@GLOBAL.gtid_strict_mode, @saved_count= @@GLOBAL.binlog_commit_wait_count, @saved_usec= @@GLOBAL.binlog_commit_wait_usec;
+SET GLOBAL gtid_strict_mode= ON, binlog_commit_wait_count= 2, binlog_commit_wait_usec= 20000000;
+connect (first, localhost, root,,);
+SET SESSION gtid_seq_no= 2000;
+--send INSERT INTO i VALUES (1)
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'INSERT INTO i%' AND state LIKE '%ommit%';
+--source include/wait_condition.inc
+SET SESSION gtid_seq_no= 1000;
+BEGIN;
+INSERT INTO d VALUES (1);
+INSERT INTO e VALUES (1);
+INSERT INTO i VALUES (2);
+--replace_regex /GTID [-0-9]+/GTID/
+--error ER_GTID_STRICT_OUT_OF_ORDER
+COMMIT;
+--replace_regex /GTID [-0-9]+/GTID/
+SHOW WARNINGS;
+connection first;
+--reap
+disconnect first;
+connection default;
+SET GLOBAL gtid_strict_mode= @saved_strict, binlog_commit_wait_count= @saved_count, binlog_commit_wait_usec= @saved_usec;
+SELECT * FROM i;
+SELECT * FROM d;
+SELECT * FROM e;
+SET SESSION gtid_seq_no= 0;
+INSERT INTO d VALUES (2);
+--source include/restart_mysqld.inc
+SELECT * FROM d ORDER BY id;
+DROP TABLE d, e, i;

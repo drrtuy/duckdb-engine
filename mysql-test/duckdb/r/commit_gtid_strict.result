@@ -1,0 +1,29 @@
+# The binary log refuses a sequence number: nothing is committed
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+SET @saved_strict= @@GLOBAL.gtid_strict_mode;
+SET GLOBAL gtid_strict_mode= ON;
+SET SESSION gtid_seq_no= 1000;
+BEGIN;
+INSERT INTO d VALUES (1);
+INSERT INTO i VALUES (1);
+connect  other, localhost, root,,;
+SET SESSION gtid_seq_no= 2000;
+INSERT INTO d VALUES (2);
+disconnect other;
+connection default;
+COMMIT;
+ERROR HY000: An attempt was made to binlog GTID which would create an out-of-order sequence number with existing GTID, and gtid strict mode is enabled
+SELECT * FROM d;
+id
+2
+SELECT * FROM i;
+id
+SET SESSION gtid_seq_no= 3000;
+INSERT INTO d VALUES (3);
+SELECT * FROM d ORDER BY id;
+id
+2
+3
+SET GLOBAL gtid_strict_mode= @saved_strict;
+DROP TABLE d, i;

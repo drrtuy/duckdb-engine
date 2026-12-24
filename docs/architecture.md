@@ -688,8 +688,10 @@ Requirements and limitations:
   `duckdb_ignore_pk=ON` or before primary key generation (unless a FOREIGN KEY
   child added one) can retain duplicates.
   `slave_exec_mode=STRICT` is therefore not enforced for DuckDB tables.
-- **Not crash-safe.** The replica position (`mysql.gtid_slave_pos`) and the
-  DuckDB data are committed separately.
+- **Crash-safe with GTID positions.** The position in `mysql.gtid_slave_pos` and
+  the DuckDB data are one transaction, see
+  [Two-phase commit and crash recovery](#two-phase-commit-and-crash-recovery).
+  The position in `relay-log.info` (`MASTER_USE_GTID=no`) is not part of it.
 
 ### Path 4: Direct UPDATE/DELETE (Statement Pushdown)
 
@@ -868,13 +870,17 @@ MariaDB THD
   │
   ├─ write_row / update_row / …
   │
-  ├─ duckdb_prepare()
+  ├─ duckdb_prepare()                   // binary log or another engine too
   │    ├─ duckdb_transaction_invalid()  // fail 2PC if DuckDB aborted
-  │    └─ flush_appenders()
+  │    ├─ flush_appenders()
+  │    └─ commit_in_prepare()           // COMMIT in DuckDB, see below
   │
+  ├─ duckdb_prepare_ordered() / duckdb_commit_ordered()
+  │                                     // the order of the binary log
   ├─ duckdb_commit()
-  │    ├─ duckdb_transaction_invalid()  // single-engine path
-  │    ├─ flush_appenders()             // safety net if prepare was skipped
+  │    ├─ end_prepared_commit()         // after commit_in_prepare(), or else:
+  │    ├─ duckdb_transaction_invalid()
+  │    ├─ flush_appenders()
   │    └─ DuckdbThdContext::duckdb_trans_commit()
   │
   └─ duckdb_rollback()
@@ -882,6 +888,54 @@ MariaDB THD
 ```
 
 XA transactions are rejected (`reject_xa_if_active`).
+
+#### Two-phase commit and crash recovery
+
+DuckDB finds conflicts only in its COMMIT and cannot prepare a transaction. So it
+commits in `prepare()`, before the binary log and the other engines: a conflict
+then rolls back everything. After a crash DuckDB can have transactions that the
+binary log lacks, and they are undone at the next start
+(`runtime/duckdb_commit_order.cc`):
+
+- `CommitOrder` gives each such transaction a ticket. The binary log gets them in
+  the same order, so what it lacks is always at the end of DuckDB's log. MariaDB
+  writes a very large transaction past the queue of the binary log, so one of more
+  than 1 MB waits until all earlier ones are decided.
+- The transaction writes its ticket and MariaDB's transaction number to the
+  sequence `main.mdb_commit_order`, which puts them into DuckDB's log.
+- `<database>.commits` says up to which ticket everything is decided, at most a
+  second late. Any other
+  COMMIT in DuckDB (DDL, `run_in_duckdb()`, staged apply) waits for the undecided
+  transactions before it, for it must not be undone with them. So does a
+  checkpoint. DuckDB's own automatic checkpoints are therefore off, and
+  `AutomaticCheckpoints` runs them in a thread.
+- At start `CommitRecovery` reads DuckDB's log before the database is opened. The
+  server asks for the undecided transactions as for prepared ones of InnoDB
+  (`recover()`, `commit_by_xid()`, `rollback_by_xid()`). Then the log is cut before
+  the first transaction that was rolled back, and the database is opened. That
+  happens after the plugins are initialized.
+- The binary log does not have every transaction: it can be off, also for a session,
+  and a target without `log_slave_updates` does not log what it applies. For these
+  the other engines decide. DuckDB is the last to prepare and to commit
+  (`move_to_end()`). So if InnoDB does not list such a transaction as prepared, it
+  has committed it, and DuckDB keeps it. This needs
+  `innodb_flush_log_at_trx_commit=1` if the machine can fail and not only the server.
+
+If the binary log cannot be written after the COMMIT in DuckDB,
+`duckdb_commit_error_action` decides. `WARNING` (default) keeps it in DuckDB only.
+Warning 1196 and a line in the error log name the tables, which need to be loaded
+again. `ABORT_SERVER` stops the server, and the next start undoes the transaction in
+DuckDB. A full disk is not such an
+error at first, for MariaDB waits for free space; killing the session that waits
+is. Errors of the binary log cache are found before the COMMIT.
+
+The turns cost time if many sessions commit only DuckDB tables: about 15 % with
+`sync_binlog=0`, nothing with `sync_binlog=1` or with one session.
+
+Other sessions can see the changes in DuckDB a moment before those in InnoDB. DDL,
+the staged apply, Galera and a binary log inside InnoDB (`--binlog-storage-engine`)
+do not commit in `prepare()`. With the last two a crash can leave the engines
+different.
 
 #### Write conflicts
 

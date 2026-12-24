@@ -338,6 +338,14 @@ public:
 
   duckdb::Connection &get_connection() { return *m_con; }
 
+  /**
+    Set from the COMMIT in prepare() until MariaDB has committed too, see
+    CommitOrder.
+  */
+  uint64_t commit_ticket= 0;
+  /** The transaction gets a place in the binary log, and is there already */
+  bool commit_to_log= false, commit_logged= false;
+
   DdlStatement &ddl_statement() { return m_ddl_statement; }
 
   /** Set DuckDB current schema, "main" if the database has none in DuckDB. */

@@ -1,0 +1,27 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo # The binary log refuses a sequence number: nothing is committed
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+SET @saved_strict= @@GLOBAL.gtid_strict_mode;
+SET GLOBAL gtid_strict_mode= ON;
+SET SESSION gtid_seq_no= 1000;
+BEGIN;
+INSERT INTO d VALUES (1);
+INSERT INTO i VALUES (1);
+connect (other, localhost, root,,);
+SET SESSION gtid_seq_no= 2000;
+INSERT INTO d VALUES (2);
+disconnect other;
+connection default;
+--replace_regex /GTID [-0-9]+/GTID/
+--error ER_GTID_STRICT_OUT_OF_ORDER
+COMMIT;
+SELECT * FROM d;
+SELECT * FROM i;
+SET SESSION gtid_seq_no= 3000;
+INSERT INTO d VALUES (3);
+SELECT * FROM d ORDER BY id;
+SET GLOBAL gtid_strict_mode= @saved_strict;
+DROP TABLE d, i;

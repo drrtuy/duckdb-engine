@@ -32,6 +32,7 @@
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
 #include "duckdb_macro.h"
+#include "duckdb_commit_order.h"
 #include "duckdb_null_order.h"
 #include "duckdb_time_cast.h"
 #include "duckdb_mariadb_tz.h"
@@ -104,6 +105,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   register_mariadb_time_zone_functions(instance);
   register_null_order_optimizer(instance);
   register_mariadb_casts(instance);
+  watch_commits(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);
   duckdb::Connection con(instance);
@@ -195,7 +197,8 @@ bool DuckdbManager::Initialize()
   if (global_max_temp_directory_size != 0)
     config.options.maximum_swap_space= global_max_temp_directory_size;
 
-  config.options.checkpoint_wal_size= checkpoint_threshold;
+  /* The engine starts them, see CommitOrder::run_checkpoint() */
+  config.options.checkpoint_wal_size= duckdb::NumericLimits<duckdb::idx_t>::Maximum();
 
   /* Temp directory: user-specified or default (data directory) */
   {
@@ -252,6 +255,8 @@ bool DuckdbManager::Initialize()
     /* Enable autoloading of statically-linked extensions (core_functions etc.) */
     auto con= std::make_shared<duckdb::Connection>(*m_database);
     parse_mariadb_statement(*con, "SELECT 1");
+    create_commit_marker(*con);
+    commit_order.start(m_recovery.last_ticket(), &m_recovery.file());
     auto init_query= [&con](const std::string &sql) {
       auto result= con->Query(sql);
       if (!result)
@@ -394,12 +399,13 @@ bool DuckdbManager::Initialize()
     init_query("SET allowed_configs=["
                "'memory_limit', 'max_temp_directory_size', 'threads', "
                "'async_threads', 'scheduler_process_partial', "
-               "'allocator_flush_threshold', 'checkpoint_threshold', "
+               "'allocator_flush_threshold', "
                "'TimeZone', 'default_collation', 'merge_join_threshold', "
                "'disabled_optimizers', 'explain_output']");
     init_query("SET lock_configuration=true");
 
-    sql_print_information("DuckDB: DuckdbManager::Initialize succeed, path=%s",
+    automatic_checkpoints.start();
+  sql_print_information("DuckDB: DuckdbManager::Initialize succeed, path=%s",
                           path);
     return false;
   }
@@ -436,9 +442,21 @@ bool DuckdbManager::CreateInstance()
     return true;
   }
 
+  char path[FN_REFLEN];
+  fn_format(path, DUCKDB_FILE_NAME, mysql_real_data_home, "", MYF(0));
+  bool failed= m_instance->m_recovery.read(path);
+  if (!failed && !m_instance->m_recovery.undecided().empty())
+  {
+    if (!mysqld_server_started)
+      return false; /* FinishRecovery() opens the database */
+    sql_print_warning("DuckDB: keeping %zu transactions of a crashed server "
+                      "that may be missing in the binary log",
+                      m_instance->m_recovery.undecided().size());
+  }
+
   /* Eagerly initialize DuckDB so that errors are caught during plugin init
      rather than later when the first query arrives. */
-  if (m_instance->Initialize())
+  if (failed || m_instance->m_recovery.finish() || m_instance->Initialize())
   {
     sql_print_error("DuckDB: DuckdbManager::Initialize failed during "
                     "CreateInstance");
@@ -448,6 +466,12 @@ bool DuckdbManager::CreateInstance()
   }
 
   return false;
+}
+
+bool DuckdbManager::FinishRecovery()
+{
+  return m_instance && !m_instance->m_database &&
+         (m_instance->m_recovery.finish() || m_instance->Initialize());
 }
 
 DuckdbManager::~DuckdbManager()
@@ -473,6 +497,11 @@ void DuckdbManager::Cleanup()
 {
   if (m_instance == nullptr)
     return;
+  if (IsInitialized())
+  {
+    automatic_checkpoints.stop();
+    commit_order.store_all_decided();
+  }
   delete m_instance;
   m_instance= nullptr;
 }

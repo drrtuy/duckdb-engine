@@ -38,6 +38,7 @@
 #include "ha_duckdb.h"
 #include "duckdb_query.h"
 #include "duckdb_manager.h"
+#include "duckdb_commit_order.h"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
@@ -47,8 +48,7 @@ static bool runs_force_checkpoint(duckdb::Connection &con,
                                   const std::string &sql)
 {
   const std::string text= duckdb::StringUtil::Lower(sql);
-  if (text.find("force") == std::string::npos ||
-      text.find("checkpoint") == std::string::npos)
+  if (text.find("checkpoint") == std::string::npos)
     return false;
   try
   {
@@ -125,6 +125,16 @@ public:
         return NULL;
       }
 
+      if (duckdb::StringUtil::Contains(duckdb::StringUtil::Lower(sql),
+                                       "mdb_commit_order"))
+      {
+        my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+                 "the engine needs mdb_commit_order for crash recovery",
+                 "DuckDB");
+        null_value= 1;
+        return NULL;
+      }
+
       if (runs_force_checkpoint(*conn, sql))
       {
         my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
@@ -134,7 +144,14 @@ public:
         return NULL;
       }
 
-      auto res= myduck::duckdb_query(*conn, sql);
+      duckdb::unique_ptr<duckdb::QueryResult> res;
+      auto run= [&] { res= myduck::duckdb_query(*conn, sql); };
+      /* Better one statement too many than a checkpoint that nobody notices */
+      if (duckdb::StringUtil::Contains(duckdb::StringUtil::Lower(sql),
+                                       "checkpoint"))
+        myduck::commit_order.run_checkpoint(run);
+      else
+        run();
 
       output= res->HasError() ? res->GetError() : res->ToString();
     }

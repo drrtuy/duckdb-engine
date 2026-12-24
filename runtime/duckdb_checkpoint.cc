@@ -4,6 +4,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb_checkpoint.h"
+#include "duckdb_commit_order.h"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -69,10 +70,12 @@ bool try_checkpoint(duckdb::Connection &con, CheckpointTurn *turn)
       return;
     if (turn)
       turn->end();
-    duckdb::CheckpointOptions options;
-    if (manager.GetLastCommit() >= manager.LowestVisibilityBound())
-      options.type= duckdb::CheckpointType::CONCURRENT_CHECKPOINT;
-    db->GetStorageManager().CreateCheckpoint(context, options);
+    commit_order.run_checkpoint([&] {
+      duckdb::CheckpointOptions options;
+      if (manager.GetLastCommit() >= manager.LowestVisibilityBound())
+        options.type= duckdb::CheckpointType::CONCURRENT_CHECKPOINT;
+      db->GetStorageManager().CreateCheckpoint(context, options);
+    });
     done= true;
   });
   return done;

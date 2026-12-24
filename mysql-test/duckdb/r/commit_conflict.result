@@ -1,0 +1,51 @@
+#
+# A conflict that DuckDB finds in COMMIT undoes the whole transaction
+#
+RESET MASTER;
+CREATE DATABASE db_conflict;
+USE db_conflict;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE t2 LIKE t;
+CREATE TABLE x LIKE t;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+# Two sessions insert the same key
+connect  other,localhost,root,,db_conflict;
+BEGIN;
+INSERT INTO t VALUES (1,1);
+INSERT INTO i VALUES (1);
+connection default;
+INSERT INTO t VALUES (1,2);
+connection other;
+COMMIT;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+SELECT * FROM t;
+id	v
+1	2
+SELECT * FROM i;
+id
+# The table is replaced during the transaction
+BEGIN;
+SELECT COUNT(*) FROM i;
+COUNT(*)
+0
+SELECT COUNT(*) FROM x;
+COUNT(*)
+0
+connection default;
+RENAME TABLE t TO t3, t2 TO t, t3 TO t2;
+connection other;
+INSERT INTO i VALUES (2);
+INSERT INTO t VALUES (2,2);
+COMMIT;
+ERROR HY000: Got error 168 'TransactionContext Error: Failed to commit: Attempting to modify table "t2" but another transaction has no changes this table' from DuckDB
+SELECT * FROM t;
+id	v
+SELECT * FROM i;
+id
+disconnect other;
+connection default;
+# Neither transaction is in the binary log
+FLUSH BINARY LOGS;
+NOT FOUND /INSERT INTO .db_conflict...i./ in commit_conflict.sql
+FOUND 1 /INSERT INTO .db_conflict...t./ in commit_conflict.sql
+DROP DATABASE db_conflict;

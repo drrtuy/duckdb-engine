@@ -57,6 +57,8 @@
 #include "sql_update.h"
 #include "duckdb_change_log.h"
 #include "duckdb_checkpoint.h"
+#include "duckdb_commit_order.h"
+#include "log.h"
 #include "duckdb_types.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
@@ -105,6 +107,13 @@ static my_bool copy_ddl_in_batch= TRUE;
 static my_bool dml_in_batch= TRUE;
 static my_bool update_modified_column_only= TRUE;
 static ulonglong autoinc_cache_size= 1000;
+
+enum enum_commit_error_action { COMMIT_ERROR_WARNING, COMMIT_ERROR_ABORT };
+static const char *commit_error_action_names[]= {"WARNING", "ABORT_SERVER",
+                                                 NullS};
+static TYPELIB commit_error_action_typelib=
+    CREATE_TYPELIB_FOR(commit_error_action_names);
+static ulong commit_error_action= COMMIT_ERROR_WARNING;
 
 static handler *duckdb_create_handler(handlerton *hton, TABLE_SHARE *table,
                                       MEM_ROOT *mem_root);
@@ -341,6 +350,8 @@ static int finish_own_transaction(THD *thd, int error)
 
 /* ----- Transaction callbacks ----- */
 
+static bool open_duckdb_after_recovery();
+
 /**
   Fail a prepare or a commit of a transaction that an earlier DuckDB error
   invalidated and that has changes in DuckDB: DuckDB would roll it back
@@ -388,6 +399,187 @@ static int undo_statement(THD *thd)
   return 1;
 }
 
+/**
+  Whether prepare() commits the transaction in DuckDB, see CommitOrder. DDL has
+  its own order of steps. The plugin stores its position in the source in
+  the transaction, and Galera and a binary log inside an engine have their own
+  recovery.
+*/
+static bool commits_in_prepare(THD *thd)
+{
+#if MYSQL_VERSION_ID >= 120300
+  if (opt_binlog_engine_hton)
+    return false;
+#endif
+  auto *ctx= get_duckdb_context(thd);
+  return !myduck::CdcStage::Active() && !WSREP(thd) &&
+         !(thd->variables.option_bits & OPTION_GTID_BEGIN) &&
+         ctx->ddl_statement().query_id != thd->query_id &&
+         !ctx->duckdb_trans_invalidated() &&
+         thd->transaction->implicit_xid.get_my_xid() &&
+         myduck::has_changes(ctx->get_connection());
+}
+
+/**
+  Write everything to the file of the binary log cache now, while an error only
+  rolls the transaction back.
+  @param[out] size  how much there is for the binary log
+*/
+static bool flush_log_cache(THD *thd, my_off_t &size)
+{
+  if (thd->binlog_flush_pending_rows_event(true, false) ||
+      thd->binlog_flush_pending_rows_event(true, true))
+    return true;
+#ifdef WITH_WSREP
+  size= 0;
+  for (bool transactional : {false, true})
+  {
+    IO_CACHE *cache= wsrep_get_cache(thd, transactional);
+    if (!cache)
+      continue;
+    if (cache->pos_in_file && flush_io_cache(cache))
+    {
+      my_error(ER_ERROR_ON_WRITE, MYF(0), "the binary log cache", my_errno);
+      return true;
+    }
+    size+= my_b_tell(cache);
+  }
+#else
+  size= 1;
+#endif
+  return false;
+}
+
+/** See TransactionKind and register_with_server() */
+static bool has_other_engines(const THD *thd, bool all)
+{
+  const Ha_trx_info *info= all ? thd->transaction->all.ha_list
+                               : thd->transaction->stmt.ha_list;
+  for (; info; info= info->next())
+    if (info->ht() != duckdb_hton && info->is_trx_read_write() &&
+        !(info->ht()->flags & HTON_NO_ROLLBACK))
+      return true;
+  return false;
+}
+
+static int commit_in_prepare(THD *thd, bool all)
+{
+  auto *ctx= get_duckdb_context(thd);
+  /* MariaDB writes such a transaction past the queue of the binary log */
+  static constexpr my_off_t LARGE= 1 << 20;
+  my_off_t size= 0;
+  if (mysql_bin_log.is_open() &&
+      (thd->variables.option_bits & OPTION_BIN_LOG) &&
+      flush_log_cache(thd, size))
+    return 1;
+  const myduck::TransactionKind kind{size > 0, has_other_engines(thd, all)};
+  /* An applier commits in the order of the source */
+  if (thd->wait_for_prior_commit())
+    return 1;
+  /* The binary log would refuse the transaction after the COMMIT in DuckDB */
+  if (size && opt_gtid_strict_mode && thd->variables.gtid_seq_no &&
+      mysql_bin_log.check_strict_gtid_sequence(
+          thd->variables.gtid_domain_id, thd->variables.server_id,
+          thd->variables.gtid_seq_no, false))
+    return 1;
+
+  auto &con= ctx->get_connection();
+  const auto ticket= myduck::commit_order.begin(*con.context);
+  std::string error;
+  bool failed;
+  try
+  {
+    myduck::mark_transaction(
+        con, ticket, thd->transaction->implicit_xid.get_my_xid(), kind);
+    failed= ctx->duckdb_trans_commit(error);
+  }
+  catch (const std::exception &e)
+  {
+    failed= true;
+    error= duckdb::ErrorData(e).Message();
+  }
+  myduck::commit_order.end(ticket, !failed);
+  if (failed)
+  {
+    report_duckdb_error(thd, error, HA_ERR_GENERIC);
+    return 1;
+  }
+  ctx->commit_ticket= ticket;
+  ctx->commit_to_log= kind.in_log;
+  ctx->commit_logged= false;
+  myduck::commit_order.wait_for_turn(ticket, size > LARGE);
+  return 0;
+}
+
+#if MYSQL_VERSION_ID >= 110800
+#define HTON_ARGUMENT
+#else
+#define HTON_ARGUMENT handlerton *,
+#endif
+
+static void duckdb_prepare_ordered(HTON_ARGUMENT THD *thd, bool)
+{
+  auto *ctx= get_duckdb_context(thd);
+  if (ctx->commit_ticket && ctx->commit_to_log)
+    myduck::commit_order.queued(ctx->commit_ticket);
+}
+
+static void duckdb_commit_ordered(HTON_ARGUMENT THD *thd, bool)
+{
+  auto *ctx= get_duckdb_context(thd);
+  if (!ctx->commit_ticket)
+    return;
+  /* An error can close the binary log for good */
+  if (ctx->commit_to_log && mysql_bin_log.is_open())
+  {
+    ctx->commit_logged= true;
+    myduck::commit_order.decided(ctx->commit_ticket);
+  }
+  else
+    /* Only now no later transaction can get to tc.log before this one */
+    myduck::commit_order.queued(ctx->commit_ticket);
+}
+
+/** The second phase after commit_in_prepare() */
+static void end_prepared_commit(THD *thd)
+{
+  auto *ctx= get_duckdb_context(thd);
+  if (!ctx->commit_logged)
+  {
+    myduck::commit_order.decided(ctx->commit_ticket);
+    myduck::commit_order.store_decided(ctx->commit_ticket);
+  }
+  ctx->commit_ticket= 0;
+}
+
+/** DuckDB has committed a transaction that the others cannot commit */
+static void fail_prepared_commit(THD *thd)
+{
+  static const char message[]=
+      "DuckDB has committed the changes of a transaction that is rolled "
+      "back in the binary log and in other engines";
+  if (commit_error_action == COMMIT_ERROR_ABORT)
+  {
+    sql_print_error("DuckDB: %s: %s. The server stops now and rolls the "
+                    "transaction back in DuckDB at the next start, see "
+                    "duckdb_commit_error_action.",
+                    message, thd->query());
+    fflush(stderr);
+    abort();
+  }
+  end_prepared_commit(thd);
+  const std::string text= std::string(message) + ". Load these tables again: " +
+                          get_duckdb_context(thd)->committed_tables();
+  sql_print_error("DuckDB: %s: %s", text.c_str(), thd->query());
+  push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
+               ER_WARNING_NOT_COMPLETE_ROLLBACK, text.c_str());
+}
+
+static void duckdb_commit_checkpoint_request(void *cookie)
+{
+  myduck::automatic_checkpoints.confirm_when_saved(cookie);
+}
+
 #if MYSQL_VERSION_ID >= 110800
 static int duckdb_prepare(THD *thd, bool all)
 #else
@@ -406,6 +598,8 @@ static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
       report_duckdb_error(thd, error_msg, HA_DUCKDB_APPEND_ERROR);
       return 1;
     }
+    if (commits_in_prepare(thd))
+      return commit_in_prepare(thd, all);
   }
   return 0;
 }
@@ -435,6 +629,12 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
 
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
+    if (ctx->commit_ticket)
+    {
+      end_prepared_commit(thd);
+      end_ddl_unless_undoable(thd);
+      return 0;
+    }
 
     /* The single-engine path has no prepare, see duckdb_transaction_invalid */
     if (duckdb_transaction_invalid(thd))
@@ -459,6 +659,16 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
 
     if (commit_ddl(thd, error_msg))
     {
+      if (has_other_engines(thd, commit_trx))
+      {
+        static const char message[]=
+            "the other engines and the binary log have committed the transaction "
+            "without DuckDB, because it uses a table of an engine without "
+            "two-phase commit, such as Aria";
+        sql_print_error("DuckDB: %s: %s", message, error_msg.c_str());
+        push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
+                     ER_WARNING_NOT_COMPLETE_ROLLBACK, message);
+      }
       report_duckdb_error(thd, error_msg, HA_ERR_GENERIC);
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
@@ -484,6 +694,8 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
 
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
+    if (ctx->commit_ticket)
+      fail_prepared_commit(thd);
     if (ctx->duckdb_trans_rollback(error_msg))
     {
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
@@ -500,40 +712,96 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
    do not define it. */
 static constexpr int DUCKDB_XAER_NOTA= -4;
 
-/*
-  XA recovery hooks.  prepare() only flushes buffered DML into the open
-  DuckDB transaction so that errors surface before the binlog is written;
-  nothing prepared survives a restart, and explicit XA is refused
-  (reject_xa_if_active()), so there is never an in-doubt DuckDB
-  transaction to report or resolve.
-
-  They are still required: with the binlog on, a DuckDB write commits
-  through 2PC with an XID, and the server counts the read-write
-  participants that have recover() when it writes the GTID event.  A
-  DuckDB-only transaction would count zero, which trips an assertion in
-  debug servers and wraps the engine count in the event in release ones.
-
-  Because prepare() is not durable, a crash between the binlog write and
-  the DuckDB commit loses the DuckDB part of a binlogged transaction, and
-  semisync-replica binlog truncation cannot protect it either; registering
-  these hooks does not change that.
+/**
+  The binary log knows nothing of some transactions, e.g. those of a target without
+  log_slave_updates. Other engines have prepared them before DuckDB committed. If
+  none of them says so any more, they have committed too.
 */
-#if MYSQL_VERSION_ID >= 110800
-static int duckdb_recover(XID *, uint)
-#else
-static int duckdb_recover(handlerton *, XID *, uint)
-#endif
+static void commit_as_other_engines(myduck::CommitRecovery &recovery)
 {
-  return 0;
+  static constexpr uint MOST= 65536;
+  std::set<uint64_t> prepared;
+  const auto undecided= recovery.undecided();
+  if (std::none_of(undecided.begin(), undecided.end(),
+                   [&](const auto &transaction) {
+                     return !transaction.kind.in_log;
+                   }))
+    return;
+  std::vector<XID> list(MOST);
+  for (uint i= 0; i < MAX_HA; i++)
+  {
+    const st_plugin_int *plugin= hton2plugin[i];
+    if (!plugin || plugin->state != PLUGIN_IS_READY ||
+        plugin->data == duckdb_hton)
+      continue;
+#if MYSQL_VERSION_ID >= 110800
+    auto *engine= static_cast<transaction_participant *>(plugin->data);
+    const auto recover= [&] { return engine->recover(list.data(), MOST); };
+#else
+    auto *engine= static_cast<handlerton *>(plugin->data);
+    const auto recover= [&] {
+      return engine->recover(engine, list.data(), MOST);
+    };
+#endif
+    if (!engine->recover)
+      continue;
+    for (int found= MOST; found == (int) MOST;)
+    {
+      found= recover();
+      for (int j= 0; j < found; j++)
+        prepared.insert(list[j].get_my_xid());
+    }
+  }
+  for (const auto &transaction : undecided)
+    if (!transaction.kind.in_log && transaction.kind.has_others &&
+        !prepared.count(transaction.xid))
+      recovery.decide(transaction.xid, true);
 }
 
-#if MYSQL_VERSION_ID >= 110800
-static int duckdb_commit_or_rollback_by_xid(XID *)
-#else
-static int duckdb_commit_or_rollback_by_xid(handlerton *, XID *)
-#endif
+/*
+  Recovery after a crash, see CommitRecovery: the server asks for transactions
+  that DuckDB has committed in prepare() and that may be missing in the binary
+  log, and decides about them. DuckDB does not open its database before that.
+  Explicit XA is refused (reject_xa_if_active()).
+*/
+static int duckdb_recover(HTON_ARGUMENT XID *list, uint length)
 {
-  return DUCKDB_XAER_NOTA;
+  auto *recovery= myduck::DuckdbManager::Recovery();
+  if (!recovery || myduck::DuckdbManager::IsInitialized())
+    return 0;
+  const auto xids= recovery->undecided();
+  if (xids.empty())
+  {
+    if (open_duckdb_after_recovery())
+      unireg_abort(1);
+    return 0;
+  }
+  /* The server may decide about each part of the list or about all at the end */
+  static uint64_t last= 0;
+  uint found= 0;
+  for (size_t i= 0; i < xids.size() && found < length; i++)
+    if (xids[i].ticket > last)
+    {
+      list[found++].set(xids[i].xid);
+      last= xids[i].ticket;
+    }
+  if (found < length)
+    last= 0;
+  return found;
+}
+
+static int duckdb_commit_by_xid(HTON_ARGUMENT XID *xid)
+{
+  auto *recovery= myduck::DuckdbManager::Recovery();
+  return recovery && recovery->decide(xid->get_my_xid(), true)
+             ? 0 : DUCKDB_XAER_NOTA;
+}
+
+static int duckdb_rollback_by_xid(HTON_ARGUMENT XID *xid)
+{
+  auto *recovery= myduck::DuckdbManager::Recovery();
+  return recovery && recovery->decide(xid->get_my_xid(), false)
+             ? 0 : DUCKDB_XAER_NOTA;
 }
 
 #if MYSQL_VERSION_ID >= 110800
@@ -587,12 +855,48 @@ static void duckdb_kill_query(handlerton *, THD *thd, enum thd_kill_levels)
     ctx->interrupt();
 }
 
+/* Ha_trx_info::m_next is private: an explicit instantiation of a template may
+   name it */
+template <class Tag, typename Tag::type Member>
+struct RevealMember
+{
+  friend typename Tag::type member(Tag) { return Member; }
+};
+struct NextEngine
+{
+  using type= Ha_trx_info *Ha_trx_info::*;
+  friend type member(NextEngine);
+};
+template struct RevealMember<NextEngine, &Ha_trx_info::m_next>;
+
+/**
+  Let DuckDB be the last engine that prepares and commits the transaction. New
+  engines come to the front of the list.
+*/
+static void move_to_end(THD_TRANS &trans)
+{
+  const auto next= member(NextEngine());
+  Ha_trx_info *info= trans.ha_list;
+  if (!info || info->ht() != duckdb_hton || !info->next())
+    return;
+  trans.ha_list= info->next();
+  Ha_trx_info *last= trans.ha_list;
+  while (last->next())
+    last= last->next();
+  last->*next= info;
+  info->*next= nullptr;
+}
+
 static void register_with_server(THD *thd)
 {
   trans_register_ha(thd, false, duckdb_hton, 0);
+  move_to_end(thd->transaction->stmt);
 
   if (thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
+  {
     trans_register_ha(thd, true, duckdb_hton, 0);
+    move_to_end(thd->transaction->all);
+  }
 }
 
 static int duckdb_register_trx(THD *thd)
@@ -915,6 +1219,20 @@ static void duckdb_drop_database(handlerton *, char *path)
 
 /* ----- Handlerton init ----- */
 
+static void duckdb_opened()
+{
+  quack_init(duckdb_hton);
+  sql_print_information("DuckDB storage engine initialized");
+}
+
+static bool open_duckdb_after_recovery()
+{
+  if (myduck::DuckdbManager::FinishRecovery())
+    return true;
+  duckdb_opened();
+  return false;
+}
+
 static int duckdb_init_func(void *p)
 {
   DBUG_ENTER("duckdb_init_func");
@@ -933,11 +1251,21 @@ static int duckdb_init_func(void *p)
   duckdb_hton->commit= duckdb_commit;
   duckdb_hton->rollback= duckdb_rollback;
   duckdb_hton->recover= duckdb_recover;
-  duckdb_hton->commit_by_xid= duckdb_commit_or_rollback_by_xid;
-  duckdb_hton->rollback_by_xid= duckdb_commit_or_rollback_by_xid;
+  duckdb_hton->commit_by_xid= duckdb_commit_by_xid;
+  duckdb_hton->rollback_by_xid= duckdb_rollback_by_xid;
+  duckdb_hton->prepare_ordered= duckdb_prepare_ordered;
+  duckdb_hton->commit_ordered= duckdb_commit_ordered;
+  duckdb_hton->commit_checkpoint_request= duckdb_commit_checkpoint_request;
   duckdb_hton->close_connection= duckdb_close_connection;
   duckdb_hton->kill_query= duckdb_kill_query;
   duckdb_hton->drop_database= duckdb_drop_database;
+#if MYSQL_VERSION_ID >= 110800
+  /* With --binlog-storage-engine recover() is called only once */
+  duckdb_hton->signal_tc_log_recovery_done= [] {
+    if (!myduck::DuckdbManager::IsInitialized() && open_duckdb_after_recovery())
+      unireg_abort(1);
+  };
+#endif
   duckdb_hton->signal_ddl_recovery_done= duckdb_ddl_recovery_done;
   duckdb_hton->check_version= duckdb_check_version;
 
@@ -950,9 +1278,11 @@ static int duckdb_init_func(void *p)
     DBUG_RETURN(1);
   }
 
-  quack_init(duckdb_hton);
-
-  sql_print_information("DuckDB storage engine initialized");
+  if (myduck::DuckdbManager::IsInitialized())
+    duckdb_opened();
+  else
+    /* Before the server rolls back in the other engines */
+    commit_as_other_engines(*myduck::DuckdbManager::Recovery());
   DBUG_RETURN(0);
 }
 
@@ -6007,6 +6337,14 @@ static MYSQL_SYSVAR_ULONGLONG(appender_allocator_flush_threshold,
                               NULL, myduck::update_appender_flush_threshold_cb,
                               67108864, 0, ULONGLONG_MAX, 1024);
 
+static MYSQL_SYSVAR_ENUM(
+    commit_error_action, commit_error_action, PLUGIN_VAR_RQCMDARG,
+    "What to do when DuckDB has committed a transaction and the binary log or "
+    "another engine cannot. WARNING keeps it in DuckDB only and names the tables, "
+    "which need to be loaded again. ABORT_SERVER stops the server, and the next "
+    "start rolls the transaction back in DuckDB",
+    NULL, NULL, COMMIT_ERROR_WARNING, &commit_error_action_typelib);
+
 static MYSQL_SYSVAR_SET(log_options, myduck::duckdb_log_options,
                         PLUGIN_VAR_RQCMDARG, "DuckDB operation types to log",
                         NULL, NULL, 0, &myduck::log_options_typelib);
@@ -6102,7 +6440,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(use_double_for_decimal),
     MYSQL_SYSVAR(require_primary_key), MYSQL_SYSVAR(ignore_pk),
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
-    MYSQL_SYSVAR(log_options),
+    MYSQL_SYSVAR(log_options), MYSQL_SYSVAR(commit_error_action),
     /* Session proxy */
     MYSQL_SYSVAR(lock_wait_timeout), MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),

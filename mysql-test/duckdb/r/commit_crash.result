@@ -1,0 +1,87 @@
+# The server is killed after DuckDB has committed and before the transaction
+# is in the binary log: the next start undoes it in DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO i VALUES (1);
+SET GLOBAL binlog_commit_wait_usec= 100000000, binlog_commit_wait_count= 2;
+connect  writer, localhost, root,,;
+BEGIN;
+INSERT INTO u VALUES (2, 0);
+INSERT INTO t VALUES (4, 4);
+INSERT INTO i VALUES (2 + 10);
+COMMIT;
+connection default;
+# Kill and restart
+disconnect writer;
+SELECT * FROM t ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+SELECT * FROM u;
+id	v
+SELECT * FROM i;
+id
+1
+SET GLOBAL binlog_commit_wait_usec= 100000000, binlog_commit_wait_count= 2;
+connect  writer, localhost, root,,;
+BEGIN;
+INSERT INTO u VALUES (1, 0);
+UPDATE t SET v = v + 10 WHERE id = 1;
+INSERT INTO i VALUES (1 + 10);
+COMMIT;
+connection default;
+# Kill and restart
+disconnect writer;
+SELECT * FROM t ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+SELECT * FROM u;
+id	v
+SELECT * FROM i;
+id
+1
+SET GLOBAL binlog_commit_wait_usec= 100000000, binlog_commit_wait_count= 2;
+connect  writer, localhost, root,,;
+BEGIN;
+INSERT INTO u VALUES (0, 0);
+DELETE FROM t WHERE id > 1;
+INSERT INTO i VALUES (0 + 10);
+COMMIT;
+connection default;
+# Kill and restart
+disconnect writer;
+SELECT * FROM t ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+SELECT * FROM u;
+id	v
+SELECT * FROM i;
+id
+1
+# A transaction that has returned stays, and new ones work
+UPDATE t SET v = v + 1;
+BEGIN;
+INSERT INTO u VALUES (1, 1);
+INSERT INTO i VALUES (2);
+COMMIT;
+# Kill and restart
+SELECT * FROM t ORDER BY id;
+id	v
+1	2
+2	3
+3	4
+SELECT * FROM u;
+id	v
+1	1
+SELECT * FROM i;
+id
+1
+2
+DROP TABLE t, u, i;

@@ -1,4 +1,5 @@
 #include <my_global.h>
+#include "duckdb_commit_order.h"
 #include "log.h"
 #include "dt_checkpointer.h"
 #include "dt_copy_size.h"
@@ -393,7 +394,8 @@ CheckpointResult Checkpointer::CheckpointOnce()
     auto connection = DuckdbManager::CreateConnection();
     if (!connection)
       throw std::runtime_error("DuckDB connection unavailable");
-    auto query = connection->Query("CHECKPOINT");
+    duckdb::unique_ptr<duckdb::QueryResult> query;
+    commit_order.run_checkpoint([&] { query = connection->Query("CHECKPOINT"); });
     if (holder) holder->Query("ROLLBACK");
     if (!holder_error.empty())
     {
@@ -754,7 +756,8 @@ void Checkpointer::RunVacuum()
       auto connection = DuckdbManager::CreateConnection();
       if (!connection)
         throw std::runtime_error("DuckDB connection unavailable");
-      auto query = connection->Query("CHECKPOINT");
+      duckdb::unique_ptr<duckdb::QueryResult> query;
+      commit_order.run_checkpoint([&] { query = connection->Query("CHECKPOINT"); });
       if (query->HasError())
       {
         result.failed = true;
