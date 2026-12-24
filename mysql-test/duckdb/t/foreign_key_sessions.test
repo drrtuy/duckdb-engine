@@ -1,0 +1,135 @@
+--source ../include/have_duckdb.inc
+
+--echo # No child stays without its parent when two sessions write at the same time
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+CREATE TABLE p (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB;
+connect (other, localhost, root,,);
+connection default;
+
+let $batch= 2;
+while ($batch)
+{
+  dec $batch;
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  let $i= 10;
+  while ($i)
+  {
+    if ($i == 10) { let $parent= DELETE FROM p WHERE id = 1; let $child= INSERT INTO c VALUES (5, 1); }
+    if ($i == 9) { let $parent= DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36; let $child= INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1); }
+    if ($i == 8) { let $parent= UPDATE p SET id = 9 WHERE id = 1; let $child= INSERT INTO c SELECT 5, id FROM p WHERE id = 1; }
+    if ($i == 7) { let $parent= UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36; let $child= UPDATE c SET pid = 1 WHERE id = 3; }
+    if ($i == 6) { let $parent= DELETE FROM p WHERE id = 1; let $child= UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36; }
+    if ($i == 5) { let $parent= DELETE FROM p WHERE id = 1; let $child= REPLACE INTO c VALUES (3, 1); }
+    if ($i == 4) { let $parent= DELETE FROM p WHERE id = 1; let $child= INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1; }
+    if ($i == 3) { let $parent= UPDATE p SET v = 5 WHERE id = 1; let $child= INSERT INTO c VALUES (5, 1); }
+    if ($i == 2) { let $parent= DELETE FROM p WHERE id = 1; let $child= INSERT INTO c VALUES (5, 2); }
+    if ($i == 1) { let $parent= DELETE FROM p WHERE id = 1; let $child= UPDATE c SET id = 8 WHERE id = 3; }
+    dec $i;
+    let $order= 4;
+    while ($order)
+    {
+      if ($order == 4) { let $first= $parent; let $second= $child; let $end= default; let $last= other; }
+      if ($order == 3) { let $first= $parent; let $second= $child; let $end= other; let $last= default; }
+      if ($order == 2) { let $first= $child; let $second= $parent; let $end= default; let $last= other; }
+      if ($order == 1) { let $first= $child; let $second= $parent; let $end= other; let $last= default; }
+      dec $order;
+      --echo # batch $batch: $first, then $second, $end commits first
+      --disable_query_log
+      DELETE FROM c;
+      DELETE FROM p;
+      INSERT INTO p VALUES (1, 1), (2, 2);
+      INSERT INTO c VALUES (3, 2);
+      BEGIN;
+      connection other;
+      BEGIN;
+      SELECT COUNT(*) INTO @n FROM c;
+      connection default;
+      eval $first;
+      connection other;
+      --disable_abort_on_error
+      eval $second;
+      if ($mysql_errno) { ROLLBACK; }
+      connection $end;
+      COMMIT;
+      connection $last;
+      COMMIT;
+      --enable_abort_on_error
+      connection default;
+      SELECT COUNT(*) AS children_without_parent FROM c LEFT JOIN p ON p.id = c.pid WHERE c.pid IS NOT NULL AND p.id IS NULL;
+      --enable_query_log
+    }
+  }
+}
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+
+--echo #
+--echo # A parent that was deleted after the transaction had started
+--echo #
+DELETE FROM c;
+DELETE FROM p;
+INSERT INTO p VALUES (1, 1), (2, 2);
+BEGIN;
+SELECT * FROM p ORDER BY id;
+connection other;
+DELETE FROM p WHERE id = 1;
+connection default;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (1, 1);
+ROLLBACK;
+
+--echo #
+--echo # A DELETE that is the whole transaction waits for the child
+--echo #
+BEGIN;
+INSERT INTO c VALUES (1, 2);
+connection other;
+--send DELETE FROM p WHERE id = 2
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'DELETE FROM p%' AND time_ms > 200;
+--source include/wait_condition.inc
+COMMIT;
+connection other;
+--error ER_ROW_IS_REFERENCED_2
+--reap
+connection default;
+DELETE FROM c;
+
+--echo #
+--echo # TRUNCATE, and ALTER of either table while a child is not committed
+--echo #
+BEGIN;
+INSERT INTO c VALUES (1, 2);
+connection other;
+--error ER_LOCK_DEADLOCK
+TRUNCATE p;
+ALTER TABLE p ADD COLUMN w INT;
+--error ER_LOCK_DEADLOCK
+TRUNCATE p;
+--send ALTER TABLE c MODIFY pid INT, ADD COLUMN w INT, ALGORITHM=COPY
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'ALTER TABLE c%' AND state LIKE 'Waiting%';
+--source include/wait_condition.inc
+COMMIT;
+connection other;
+--reap
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE id = 2;
+
+--echo #
+--echo # A transaction can write both itself, and rolls back
+--echo #
+connection default;
+BEGIN;
+INSERT INTO p VALUES (3, 3, 3);
+INSERT INTO c VALUES (3, 3, 3), (4, NULL, 4);
+COMMIT;
+BEGIN;
+INSERT INTO c VALUES (5, 3, 5);
+ROLLBACK;
+DELETE FROM c WHERE id = 3;
+DELETE FROM p WHERE id = 3;
+SELECT * FROM p ORDER BY id;
+SELECT * FROM c ORDER BY id;
+disconnect other;
+DROP TABLE c, p;

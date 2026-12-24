@@ -59,6 +59,7 @@
 #include "duckdb_autoinc.h"
 #include "duckdb_foreign_key_tables.h"
 #include "duckdb_table_changes.h"
+#include "duckdb_foreign_key_claims.h"
 #include "sql_update.h"
 #include "duckdb_change_log.h"
 #include "duckdb_checkpoint.h"
@@ -725,6 +726,7 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
 static bool duckdb_savepoint_can_release_mdl(HTON_ARGUMENT THD *)
 {
   return true;
+         !(ctx->has_transaction() && ctx->changes_data());
 }
 
 /* XAER_NOTA ("unknown XID") of the X/Open XA spec; the server headers
@@ -3273,6 +3275,7 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
       }
       columns.emplace_back(duckdb::COLUMN_IDENTIFIER_ROW_ID);
       types.push_back(duckdb::LogicalType::ROW_TYPE);
+      if (table->reginfo.lock_type >= TL_FIRST_WRITE)
       auto chunk= std::make_unique<duckdb::DataChunk>();
       chunk->Initialize(context, types);
       if (lookup_parts)
@@ -4082,6 +4085,33 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
 }
 
 /*
+  DuckDB has no row locks. The type of the lock does not tell: a SELECT under
+  LOCK TABLES ... WRITE, or one whose function writes, has the one of a write.
+*/
+static bool is_locking_select(THD *thd, const TABLE *table)
+{
+  switch (thd_sql_command(thd))
+  {
+  case SQLCOM_SELECT:
+    if (table->reginfo.lock_type == TL_READ_WITH_SHARED_LOCKS)
+      return true;
+    break;
+  case SQLCOM_SET_OPTION:
+  case SQLCOM_DO:
+  case SQLCOM_END:
+    break;
+  default:
+    return false;
+  }
+  auto locks= [](const st_select_lex *select) {
+    return select && (select->select_lock == st_select_lex::FOR_UPDATE ||
+                      select->select_lock == st_select_lex::IN_SHARE_MODE);
+  };
+  TABLE_LIST *used= table->pos_in_table_list;
+  return used && (locks(used->select_lex) || locks(used->top_table()->select_lex));
+}
+
+/*
   The server calls start_stmt(), not external_lock(), for each statement
   under LOCK TABLES and for sub-statements of stored functions and triggers.
   Without registering here DuckDB would not take part in the transaction:
@@ -4091,13 +4121,6 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
 int ha_duckdb::start_stmt(THD *thd, thr_lock_type lock_type)
 {
   DBUG_ENTER("ha_duckdb::start_stmt");
-  /* Same rejection as external_lock(): DuckDB has no row locks. */
-  if (thd_sql_command(thd) == SQLCOM_SELECT &&
-      (lock_type == TL_READ_WITH_SHARED_LOCKS || lock_type >= TL_FIRST_WRITE))
-  {
-    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "locking SELECT");
-    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
-  }
   /* DuckDB does not support XA transactions. Reject DML early. */
   if (myduck::reject_xa_if_active(thd))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
@@ -4109,15 +4132,6 @@ int ha_duckdb::external_lock(THD *thd, int lock_type)
   DBUG_ENTER("ha_duckdb::external_lock");
   if (lock_type != F_UNLCK)
   {
-    /* DuckDB has no row locks: reject SELECT ... FOR UPDATE / LOCK IN SHARE MODE. */
-    if (thd_sql_command(thd) == SQLCOM_SELECT &&
-        (table->reginfo.lock_type == TL_READ_WITH_SHARED_LOCKS ||
-         table->reginfo.lock_type >= TL_FIRST_WRITE))
-    {
-      my_error(ER_NOT_SUPPORTED_YET, MYF(0), "locking SELECT");
-      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
-    }
-
     /* DuckDB does not support XA transactions. Reject DML early. */
     if (myduck::reject_xa_if_active(thd))
       DBUG_RETURN(HA_ERR_WRONG_COMMAND);
@@ -5942,7 +5956,8 @@ int ha_duckdb::truncate()
 
   if (query_result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_TRUNCATE_TABLE_ERROR, query_result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(thd, query_result->GetError(),
+                        HA_DUCKDB_TRUNCATE_TABLE_ERROR);
     DBUG_RETURN(HA_DUCKDB_TRUNCATE_TABLE_ERROR);
   }
 

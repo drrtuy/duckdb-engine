@@ -989,6 +989,9 @@ under its name, or altered it, as
 compaction replaces tables too, but with the same rows, so it does not disturb a
 long read. After `TRUNCATE` a transaction still reads the rows of its snapshot.
 
+rows that it reads. `SELECT ... FOR UPDATE` and `LOCK IN SHARE MODE` are refused
+(inside another statement, such as `INSERT ... SELECT`, they lock nothing), and all isolation levels, also `SERIALIZABLE`, read one snapshot without locks.
+
 ---
 
 ## Batch DML (DeltaAppender)
@@ -1025,6 +1028,20 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
   their rows, in one DuckDB transaction. `lock_changed_tables()` waits before it
   for transactions that write to those tables or to their parents. The copy
   carries the keys in its comment, so that recovery can finish the statement.
+- **Two sessions.** DuckDB looks for a parent or a child in the index of the
+  other table. It does not notice that another transaction has deleted the
+  parent, nor a child that is not committed yet. `runtime/duckdb_foreign_key_claims.cc`
+  therefore wraps the functions that append rows. A transaction claims the
+  parent rows that its new rows refer to, until it ends, and then checks that
+  nobody has deleted them. A `DELETE` deletes first and looks for claims
+  afterwards, so of two transactions at the same time at least one sees the
+  other and gets error 1213. A claim ends after the commit, when the child is in
+  the index. A direct `UPDATE` or `DELETE` that is the whole transaction waits
+  instead, see [Write conflicts](#write-conflicts). Look up the state of a
+  connection before `claims_mutex` is locked: a new `ParentClaims` locks it while
+  DuckDB's registry of states is locked. DuckDB compiles `src/storage` as one
+  unit, so only calls from outside it can be wrapped: after a DuckDB bump check
+  the mangled names in `runtime/CMakeLists.txt` and who calls `LocalAppend()`.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is

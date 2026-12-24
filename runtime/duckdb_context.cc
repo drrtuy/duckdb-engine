@@ -492,11 +492,23 @@ bool DuckdbThdContext::undo_statement(std::string &error_msg)
 }
 
 /** Without changes only the snapshot is lost with the transaction */
+bool DuckdbThdContext::rollback_and_go_on(std::string &error_msg,
+                                          bool wakes_others)
+{
+  if (!m_con)
+    return true;
+  m_restarting= true;
+  const bool failed= duckdb_trans_rollback(error_msg, wakes_others);
+  m_restarting= false;
+  return failed;
+}
+
 bool DuckdbThdContext::start_again(std::string &error_msg)
 {
   const bool has_read= m_earlier_statements;
   THD *thd= current_thd;
-  if (duckdb_trans_rollback(error_msg))
+  key_locks.unlock(m_locked_keys);
+  if (rollback_and_go_on(error_msg))
     return true;
   if (has_read && thd->tx_isolation >= ISO_REPEATABLE_READ)
     push_warning(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
@@ -541,7 +553,7 @@ int DuckdbThdContext::lock_keys(THD *thd, const std::vector<uint64_t> &keys,
   m_repeats_duplicates|= waits;
   if (m_locked_keys.size() + keys.size() > KeyLocks::MOST)
     return 0;
-  waits= waits && m_locked_keys.empty() && !m_earlier_statements &&
+  waits= waits && m_con && m_locked_keys.empty() && !m_earlier_statements &&
          !m_statement_wrote && !has_buffered_rows() && has_transaction();
   /* Another session could wait for a row that this one has locked in InnoDB */
   for (const auto *list : {&thd->transaction->all, &thd->transaction->stmt})
@@ -567,9 +579,7 @@ int DuckdbThdContext::lock_keys(THD *thd, const std::vector<uint64_t> &keys,
 
   /* The row of another transaction can be newer than the snapshot */
   std::string error;
-  m_restarting= true;
-  const bool failed= duckdb_trans_rollback(error, false);
-  m_restarting= false;
+  const bool failed= rollback_and_go_on(error, false);
   m_repeats_duplicates= true;
   if (!failed && !duckdb_trans_begin(error))
     return 0;

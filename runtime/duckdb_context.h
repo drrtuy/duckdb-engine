@@ -553,6 +553,7 @@ public:
   */
   bool undo_statement(std::string &error_msg);
 
+  bool rollback_and_go_on(std::string &error_msg, bool wakes_others= true);
 private:
   bool start_again(std::string &error_msg);
   void pause_after_conflicts();

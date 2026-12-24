@@ -2,6 +2,8 @@
 
 #undef UNKNOWN
 
+#include "duckdb_foreign_key_claims.h"
+
 #include "duckdb.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -217,6 +219,10 @@ duckdb::idx_t checked_delete(duckdb::DataTable *table,
     claims= keep_parent_claims();
   const auto deleted= duckdb_delete(table, state, context, entry, ids, count);
   check_rows(*table, context, rows, true);
+  if (state.has_delete_constraints &&
+      claimed_by_others(own_claims.get(), *table, rows))
+    throw duckdb::TransactionException(
+        "Conflict on tuple deletion: another transaction refers to the row");
   return deleted;
 }
 

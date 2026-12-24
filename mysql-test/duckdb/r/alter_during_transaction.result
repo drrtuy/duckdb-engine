@@ -143,5 +143,18 @@ RENAME TABLE t TO n, t_old TO t;
 SELECT * FROM report;
 v
 new
+# A NULL of the old rows is not read as 0 when the column is NOT NULL now
+INSERT INTO t VALUES (2, NULL);
+BEGIN;
+SELECT * FROM other_table;
+id
+2
+connection other;
+DELETE FROM t WHERE v IS NULL;
+ALTER TABLE t MODIFY v VARCHAR(9) NOT NULL;
+connection default;
+SELECT id, v, v IS NULL FROM t;
+ERROR 40001: TransactionContext Error: Conflict on table "test.t": another transaction has changed it; try restarting transaction
+ROLLBACK;
 disconnect other;
 DROP TABLE t, n, report, other_table;
