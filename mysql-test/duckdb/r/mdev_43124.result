@@ -83,8 +83,10 @@ SET autocommit= 0;
 LOCK TABLES t1 WRITE, t2 WRITE;
 INSERT INTO t1 VALUES (6, 6);
 INSERT INTO t2 VALUES (6);
-UPDATE t1 SET b = CAST('not_an_int' AS INT) WHERE a = 1;
-ERROR HY000: Got error 168 'Conversion Error' from DuckDB
+connection default;
+SELECT run_in_duckdb(CONCAT('UPDATE "', DATABASE(), '".t1 SET b = b WHERE a = 1'));
+connection con2;
+UPDATE t1 SET b = 3 WHERE a = 1;
 ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
 COMMIT;
 UNLOCK TABLES;

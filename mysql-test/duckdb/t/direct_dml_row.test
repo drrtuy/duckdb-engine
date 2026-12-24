@@ -1,0 +1,2 @@
+--echo # The statements of direct_dml, written row by row
+--source direct_dml.test

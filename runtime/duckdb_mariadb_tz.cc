@@ -18,6 +18,7 @@
 */
 
 #include <my_global.h>
+#include <mysql_version.h>
 #include "my_time.h" /* TIMESTAMP_MAX_VALUE */
 #include "m_string.h"
 #include "m_ctype.h"

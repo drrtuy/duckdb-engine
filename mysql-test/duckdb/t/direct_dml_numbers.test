@@ -1,0 +1,84 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # UPDATE and DELETE that calculate with exact numbers run in DuckDB as one statement
+--echo #
+
+let $engine= InnoDB;
+while ($engine)
+{
+  --echo # $engine
+  eval CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(10,2), b DECIMAL(10,2), q INT, k TINYINT, n BIGINT, u INT UNSIGNED, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=$engine;
+  INSERT INTO t VALUES (1,1.05,-2,7,1,9000000000000000000,5,'2024-03-01','2024-03-01 10:20:30','a'),
+    (2,-2.45,3,-7,0,-9,0,'2023-12-31','2023-12-31 23:59:59','b'), (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+    (4,0.10,0,0,0,0,1,'2020-02-29','2020-02-29 00:00:00',''), (5,99999999.99,0.01,2147483647,127,1,4294967295,'2024-02-29','2024-02-29 00:00:00','z');
+  let $before= query_get_value(SHOW GLOBAL STATUS LIKE 'duckdb_rows_update_in_batch', Value, 1);
+  --enable_info
+  UPDATE t SET a = ROUND(a * 1.05, 2) WHERE id < 5;
+  UPDATE t SET a = ROUND(a / 1.19, 2), b = b / 3 WHERE s = 'a';
+  UPDATE t SET a = q / 7 + a * (1 + 19 / 100) WHERE id < 5;
+  UPDATE t SET a = IF(s = 'a' AND q > 1, ROUND(a * 1.1, 1), a - 0.005) WHERE id < 5;
+  UPDATE t SET b = CASE WHEN s = 'a' THEN b + 1 WHEN b > 0 THEN b - 1 ELSE 0 END;
+  UPDATE t SET q = GREATEST(q - 5, 0), a = LEAST(a, b, 1.005) WHERE id < 5;
+  UPDATE t SET q = IFNULL(q, 0) + 1 WHERE id < 5;
+  UPDATE t SET b = CEIL(b) - 0.01, k = 1 - k WHERE id < 5;
+  UPDATE t SET q = YEAR(d) * 100 + MONTH(d), u = MOD(id, 3);
+  UPDATE t SET a = q, q = -a WHERE id < 5;
+  UPDATE t SET s = 'c' WHERE a * b > 5;
+  UPDATE t SET s = 'q' WHERE q % 2 = 1 OR YEAR(d) = 2020;
+  UPDATE t SET s = 'k' WHERE k;
+  UPDATE t SET s = 'h' WHERE HOUR(dt) = 23 AND a / 3 > 0.5;
+  DELETE FROM t WHERE q > a AND id < 3;
+  --disable_info
+  let $after= query_get_value(SHOW GLOBAL STATUS LIKE 'duckdb_rows_update_in_batch', Value, 1);
+  if ($after != $before)
+  {
+    --echo # $before before and $after after: MariaDB ran an UPDATE row by row
+  }
+  SELECT * FROM t ORDER BY id;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET a = ROUND(a * 1.05, 2) + 99999999;
+  --error ER_DATA_OUT_OF_RANGE
+  UPDATE t SET n = n * 9000000000000000000 + n;
+  SELECT COUNT(*) FROM t;
+
+  DROP TABLE t;
+
+  --echo # After a SELECT, digits that are not shown, and NULL for a NOT NULL column
+  eval CREATE TABLE t (id INT PRIMARY KEY, k INT, f DECIMAL(8,3), n INT NOT NULL, s VARCHAR(9)) ENGINE=$engine;
+  INSERT INTO t VALUES (1,0,0.5,1,'a'), (2,0,0,1,'b'), (3,1,1,1,'c'), (4,1,8.9,1,'d'), (5,NULL,NULL,1,'e');
+  SELECT * FROM t ORDER BY id;
+  --enable_info
+  UPDATE t SET s = 'x' WHERE ROUND(f / 7, 1) = 0.1;
+  UPDATE t SET s = 'y' WHERE ROUND(f / 7) = k;
+  UPDATE t SET s = 'z' WHERE f / 7 = 0.0714286;
+  UPDATE t SET k = f / 7;
+  --error ER_BAD_NULL_ERROR
+  UPDATE t SET n = k + 1;
+  SET sql_mode= '';
+  UPDATE t SET n = k + 1;
+  SET sql_mode= DEFAULT;
+  --disable_info
+  SELECT * FROM t ORDER BY id;
+
+  --echo # A part of the condition that is always true
+  UPDATE t SET s = CONCAT(s, '1') WHERE k > 1000 OR 1 = 1;
+  UPDATE t SET s = CONCAT(s, '2') WHERE f * 2 > 100 OR 2 > 1;
+  UPDATE t SET s = CONCAT(s, '3') WHERE f > n OR 2 > 1;
+  UPDATE t SET s = CONCAT(s, '4') WHERE id = 1 OR (k > 1000 AND 1 = 1);
+  DELETE FROM t WHERE k > 1000 OR 2 > 1 ORDER BY id LIMIT 1;
+  SELECT * FROM t ORDER BY id;
+  DROP TABLE t;
+  if ($engine == DuckDB)
+  {
+    let $engine= ;
+  }
+  if ($engine == InnoDB)
+  {
+    let $engine= DuckDB;
+  }
+}
+
+--source ../include/restore_test_db.inc

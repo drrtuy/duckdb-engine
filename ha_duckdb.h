@@ -95,6 +95,10 @@ public:
   std::atomic<uint64_t> loaded_files{0};
   void note_given_id(ulonglong id);
   void forget_ids();
+  /** DuckDB is known to enforce the primary key */
+  std::atomic<bool> has_enforced_key{false};
+  /** Its DECIMALs with more than 38 digits are no DOUBLE or text in DuckDB */
+  std::atomic<bool> has_exact_decimals{false};
   mysql_mutex_t autoinc_refill_mutex;
   Duckdb_share();
   ~Duckdb_share()
@@ -218,6 +222,8 @@ public:
   int start_stmt(THD *thd, thr_lock_type lock_type) override;
   int delete_all_rows(void) override;
   const COND *cond_push(const COND *cond) override;
+  void cond_pop() override;
+  int info_push(uint info_type, void *info) override;
   int direct_delete_rows_init() override;
   int direct_delete_rows(ha_rows *delete_rows) override;
   int direct_update_rows_init(List<Item> *update_fields) override;
@@ -264,16 +270,24 @@ private:
   std::unique_ptr<SavedRows> m_saved_rows;
   ulonglong save_current_row();
   ulonglong m_last_lookup_place= ULONGLONG_MAX;
-  duckdb::unique_ptr<duckdb::SQLStatement> m_direct_statement;
-  bool can_run_in_duckdb();
-  duckdb::unique_ptr<duckdb::SQLStatement>
-  take_direct_statement(const std::string &query);
+  Item *m_pushed_condition= nullptr;
+  List<Item> *m_update_values= nullptr;
+  std::string m_direct_statement;
   std::string m_direct_conflict;
   struct
   {
     std::string set, changed, misfits, where;
   } m_direct_update;
   int find_updated_rows(std::string *conflict);
+  ha_rows m_direct_found_rows= 0;
+  bool prepare_direct_dml(std::string &where);
+  /** DuckDB row id of the row in record[0], -1 if not known */
+  longlong m_row_id= -1;
+  bool m_looked_for_key= false;
+  longlong ambiguous_row_id();
+  void find_matching_rows(NativeScan &scan);
+  bool fetch_chunk();
+  bool fetch_matching_rows(NativeScan &scan);
   struct DuplicateRow;
   std::unique_ptr<DuplicateRow> m_duplicate;
   bool m_reports_duplicates= false;
@@ -291,7 +305,6 @@ private:
   std::unique_ptr<NativeScan> scan_state;
   duckdb::weak_ptr<duckdb::RowGroupSegmentTree> m_loaded_row_groups;
   void note_given_id();
-  void note_highest_id();
   void move_sequence();
   ulonglong next_id();
   void return_ids(duckdb::Connection &con);

@@ -57,13 +57,13 @@ private:
 class DeltaAppender
 {
 public:
-  int append_row_insert(TABLE *table, ulonglong trx_no,
+  int append_row_insert(TABLE *table, longlong row_id,
                         const MY_BITMAP *blob_type_map,
                         bool replaces_old= false);
 
-  int append_row_update(TABLE *table, ulonglong trx_no, const uchar *old_row);
+  int append_row_update(TABLE *table, longlong row_id, const uchar *old_row);
 
-  int append_row_delete(TABLE *table, ulonglong trx_no,
+  int append_row_delete(TABLE *table, longlong row_id,
                         const uchar *old_row= nullptr);
 
   static std::string buf_table_name(std::string db, std::string tb)
@@ -143,6 +143,8 @@ private:
   bool m_changes_keys{false};
   /** UPDATE ... ORDER BY: the rows change in this order */
   bool m_has_order{false};
+  /** Old rows are found by their DuckDB row id, not by the primary key */
+  bool m_by_row_id{false};
 
   std::shared_ptr<duckdb::Connection> m_con;
 

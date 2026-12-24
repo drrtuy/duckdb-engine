@@ -64,6 +64,9 @@ namespace myduck
 /* (number, digits): the same number as a DECIMAL with that many digits */
 #define MARIADB_WITH_SCALE "mariadb_with_scale"
 
+/** After how many digits MariaDB cuts the quotient of two DECIMALs */
+int digits_of_quotient(int scale, int divisor_scale, int increment);
+
 /**
   The digits that MariaDB shows of a DECIMAL, Item::decimals. A quotient has
   more, and so has what is calculated from it.

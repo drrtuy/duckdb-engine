@@ -2,6 +2,7 @@ INCLUDE(${PROJECT_SOURCE_DIR}/cmake/duckdb_target_setup.cmake)
 
 SET(DUCKDB_RUNTIME_SOURCES
   duckdb_config.cc
+  duckdb_direct_dml.cc
   duckdb_manager.cc
   duckdb_autoinc.cc
   duckdb_change_log.cc

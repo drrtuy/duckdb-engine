@@ -456,7 +456,7 @@ static void divide_decimals(duckdb::DataChunk &args, duckdb::Vector &result,
 /* decimal_div() of MariaDB keeps groups of 9 digits */
 static int digits_of_groups(int digits) { return (digits + 8) / 9 * 9; }
 
-static int cut_of_quotient(int scale, int divisor_scale, int increment)
+int digits_of_quotient(int scale, int divisor_scale, int increment)
 {
   const int groups= digits_of_groups(scale) + digits_of_groups(divisor_scale);
   return digits_of_groups(
@@ -490,7 +490,7 @@ static bool is_exact_number(const duckdb::Expression &expression,
     return false;
   increment= last->Cast<duckdb::BoundConstantExpression>().GetValue();
   scale= (uint8_t) std::min(
-      cut_of_quotient(scales[0], scales[1], increment.GetValue<int32_t>()),
+      digits_of_quotient(scales[0], scales[1], increment.GetValue<int32_t>()),
       255);
   return true;
 }
@@ -643,7 +643,7 @@ static void resolve_quotient(duckdb::ResolveScalarFunctionTypesInput &input)
     return;
   const int increment= input.GetNonNullConstant(2).GetValue<int32_t>();
   QuotientDigits data;
-  data.cut= cut_of_quotient(scale[0], scale[1], increment);
+  data.cut= digits_of_quotient(scale[0], scale[1], increment);
   data.digits= std::min(
       std::min<int>(shown_digits(input.GetArgument(0)), scale[0]) + increment,
       38);

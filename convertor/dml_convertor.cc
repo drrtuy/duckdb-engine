@@ -287,7 +287,7 @@ std::string DMLConvertor::translate()
 
 void DMLConvertor::fill_index_fields_for_where(std::vector<Field *> &fields)
 {
-  if (m_table->s->primary_key != MAX_KEY)
+  if (m_table->s->primary_key != MAX_KEY && m_row_id != ALL_COLUMNS)
   {
     KEY *key_info= m_table->key_info + m_table->s->primary_key;
     KEY_PART_INFO *key_part= key_info->key_part;
@@ -362,9 +362,17 @@ bool is_changing_column(THD *thd, const Field *field)
 
 void DMLConvertor::generate_where_clause(String &query)
 {
+  if (m_row_id >= 0)
+  {
+    query.append(STRING_WITH_LEN(" WHERE rowid = "));
+    query.append_longlong(m_row_id);
+    return;
+  }
+
   std::vector<Field *> fields;
   fill_index_fields_for_where(fields);
-  const bool may_be_null= m_table->s->primary_key == MAX_KEY;
+  const bool may_be_null=
+      m_table->s->primary_key == MAX_KEY || m_row_id == ALL_COLUMNS;
   assert(fields.size());
 
   if (!fields.size())

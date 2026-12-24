@@ -35,7 +35,17 @@ bool is_changing_column(THD *thd, const Field *field);
 class DMLConvertor : public BaseConvertor
 {
 public:
-  DMLConvertor(TABLE *table) : m_table(table) {}
+  /** Stands for a row id: find the row by the values of all columns */
+  static constexpr longlong ALL_COLUMNS= -2;
+
+  /**
+    @param row_id  the DuckDB row id of the old row, -1 to find it by its
+                   primary key, or ALL_COLUMNS
+  */
+  DMLConvertor(TABLE *table, longlong row_id= -1)
+      : m_table(table), m_row_id(row_id)
+  {
+  }
 
   bool check() override { return false; }
 
@@ -59,6 +69,7 @@ protected:
   }
 
   TABLE *m_table;
+  longlong m_row_id;
 
 private:
   void fill_index_fields_for_where(std::vector<Field *> &fields);
@@ -120,8 +131,8 @@ private:
 class UpdateConvertor : public DMLConvertor
 {
 public:
-  UpdateConvertor(TABLE *table, const uchar *old_row)
-      : DMLConvertor(table), m_old_row(old_row)
+  UpdateConvertor(TABLE *table, const uchar *old_row, longlong row_id= -1)
+      : DMLConvertor(table, row_id), m_old_row(old_row)
   {
   }
 
@@ -142,8 +153,8 @@ private:
 class DeleteConvertor : public DMLConvertor
 {
 public:
-  DeleteConvertor(TABLE *table, const uchar *old_row= nullptr)
-      : DMLConvertor(table), m_old_row(old_row)
+  DeleteConvertor(TABLE *table, const uchar *old_row, longlong row_id= -1)
+      : DMLConvertor(table, row_id), m_old_row(old_row)
   {
   }
 
@@ -152,7 +163,7 @@ protected:
 
   void append_where_value(String &query, Field *field) override
   {
-    append_row_value(query, field, m_old_row ? m_old_row : m_table->record[0]);
+    append_row_value(query, field, m_old_row);
   }
 
 private:

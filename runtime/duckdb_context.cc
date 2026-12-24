@@ -36,6 +36,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/main/valid_checker.hpp"
@@ -460,6 +461,17 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
   }
 }
 
+void DuckdbThdContext::keep_row_ids()
+{
+  auto &context= *m_con->context;
+  context.RunFunctionInTransaction([&]() {
+    auto &catalog= duckdb::Catalog::GetCatalog(
+        context, duckdb::DatabaseManager::GetDefaultDatabase(context));
+    duckdb::DuckTransaction::Get(context, catalog)
+        .SetModifications(duckdb::DatabaseModificationType::DELETE_DATA);
+  });
+}
+
 bool DuckdbThdContext::undo_statement(std::string &error_msg)
 {
   m_inserted_keys.undo_statement();
@@ -647,17 +659,18 @@ int DuckdbThdContext::append_row_insert(TABLE *table,
                : HA_DUCKDB_APPEND_ERROR;
 }
 
-int DuckdbThdContext::append_row_update(TABLE *table, const uchar *old_row)
+int DuckdbThdContext::append_row_update(TABLE *table, longlong row_id,
+                                        const uchar *old_row)
 {
   DeltaAppender *delta= get_appender(table);
-  return delta ? delta->append_row_update(table, 0, old_row)
+  return delta ? delta->append_row_update(table, row_id, old_row)
                : HA_DUCKDB_APPEND_ERROR;
 }
 
-int DuckdbThdContext::append_row_delete(TABLE *table)
+int DuckdbThdContext::append_row_delete(TABLE *table, longlong row_id)
 {
   DeltaAppender *delta= get_appender(table);
-  return delta ? delta->append_row_delete(table, 0) : HA_DUCKDB_APPEND_ERROR;
+  return delta ? delta->append_row_delete(table, row_id) : HA_DUCKDB_APPEND_ERROR;
 }
 
 bool thd_is_replication_applier(THD *thd)

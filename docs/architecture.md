@@ -612,17 +612,22 @@ ha_duckdb::write_row() / update_row() / delete_row()
 
 `UpdateConvertor` / `DeleteConvertor` identify the row by the primary key
 (`DMLConvertor::fill_index_fields_for_where()` in `convertor/dml_convertor.cc`).
-**Tables without a primary key are not reliably supported on this path**
-(reached e.g. when the table has triggers, or when a replica applies row
-events): the WHERE clause then lists every column, and
+If DuckDB does not enforce a primary key (the table has none, or it was created
+with `duckdb_ignore_pk=ON`), the row that MariaDB read is found by its DuckDB row
+id instead (`ha_duckdb::ambiguous_row_id()`), so one of two equal rows can be
+changed. A column named `rowid` hides the row id: such a table without an enforced
+key refuses a row-by-row UPDATE, and DELETE finds its rows by the values of all
+columns, so LIMIT can delete more than one of equal rows. The scan holds the vacuum lock of DuckDB until the transaction ends, or a
+checkpoint could give the rows other ids. It waits while a full checkpoint runs,
+as INSERT and DELETE in DuckDB do. Row events of a table without a declared key read
+their row and change it by its row id, too. With a declared key that DuckDB does not
+enforce they find rows by that key, and change duplicates together. Keep
+`duckdb_require_primary_key=ON` (the default) for tables written by row events.
 
-- a NULL value is emitted as `col = NULL`, which never matches, so the row is
-  not updated or deleted although MariaDB counts it as changed;
-- the NULL flag is read from the new row while the value comes from the old
-  row, so `value → NULL` updates are not applied either;
-- exact duplicate rows are all deleted or updated at once.
-
-Keep `duckdb_require_primary_key=ON` (the default) for such workloads.
+An UPDATE or DELETE reads only rows that can satisfy its condition:
+`ha_duckdb::find_matching_rows()` lets DuckDB check the parts of the condition
+that `build_duckdb_condition()` can translate, and MariaDB checks the whole
+condition on the rows that are left.
 
 INSERT IGNORE, REPLACE, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA` with
 IGNORE or REPLACE and UPDATE IGNORE must hear about a taken key before DuckDB does,
@@ -716,14 +721,45 @@ Requirements and limitations:
 
 ### Path 4: Direct UPDATE/DELETE (Statement Pushdown)
 
-For single-table statements with simple WHERE (`HA_CAN_DIRECT_UPDATE_AND_DELETE`):
 ```
-ha_duckdb::direct_delete_rows() / direct_update_rows()
-  → flush_appenders()          // ensure DuckDB sees consistent data
-  → take original SQL from thd_query_string()
-  → send entire statement to DuckDB
-  → read affected-row count from result
+ha_duckdb::cond_push(), info_push()              // remember condition and values
+ha_duckdb::direct_update_rows_init() / direct_delete_rows_init()
+  → build_duckdb_condition(), build_duckdb_assignments()
+                                                 (runtime/duckdb_direct_dml.cc)
+  → UPDATE: count the matching rows
+ha_duckdb::direct_update_rows() / direct_delete_rows()
+  → run one statement in DuckDB, return its row count
 ```
+
+The server offers this path for a single-table statement that is not logged row
+by row. The statement is built from MariaDB's items, never from the text of the
+query, and only from parts that give the same result in both:
+
+- **Condition:** a column compared with a constant (`=`, `<=>`, `<>`, `<`, `>`,
+  `IN`, `BETWEEN`, `LIKE`, `IS NULL`), or two of the calculations below
+  (`price * qty > 100`, `YEAR(day) = 2020`), with AND and OR. Text is compared by MariaDB's
+  own collation code, through the functions `__mariadb_text_compare()` and
+  `__mariadb_text_like()`. A DATE or DATETIME is compared with the full time of
+  the constant.
+- **Values:** constants that MariaDB has converted to the type of the column
+  without a warning, and calculations with integers and decimals (`NumberBuilder`):
+  `+ - *`, division by a constant, `ROUND()`, `FLOOR()`, `CEIL()`, `MOD()` by a
+  constant, `IF()`, `CASE WHEN`, `IFNULL()`, `COALESCE()`, `GREATEST()`, `LEAST()` and
+  the parts of a DATE or DATETIME (`price * 1.05`, not `price * 1.05e0`). No step may
+  need more than 38 digits, and each is rounded where MariaDB rounds. If one row would
+  be out of range, the statement runs row by row and gives MariaDB's error. MariaDB's
+  note 1265 about cut digits is not given.
+- `ON UPDATE CURRENT_TIMESTAMP` is added. Only rows that change are updated and
+  counted.
+
+Everything else goes row by row (path 3): other expressions, primary key and
+AUTO_INCREMENT columns, a CHECK on a changed column, views with CHECK OPTION,
+conditions on TIMESTAMP and `FLOAT(M,D)` columns, conditions with a subquery or a
+function of text or dates (`LENGTH(name) > 3`, `DATE(moment) = '2020-01-01'`), text
+compared with another column, `IN` lists with more than 100,000 numbers or 1000 other
+values, ORDER BY, LIMIT and IGNORE. A
+row that already violates a CHECK (written with `check_constraint_checks=0`) is
+not refused when the statement changes other columns only.
 
 ### Path 5: Table Scan Fallback (rnd_*)
 

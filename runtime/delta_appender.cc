@@ -47,6 +47,7 @@
 #include "duckdb_timezone.h"
 #include "duckdb_handler_errors.h"
 #include "my_decimal.h"
+#include "mariadb_compat.h"
 
 #include "duckdb/common/hugeint.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -206,7 +207,7 @@ bool DeltaAppenders::undo_statement()
   return false;
 }
 
-int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
+int DeltaAppender::append_row_insert(TABLE *table, longlong row_id,
                                      const MY_BITMAP *blob_type_map,
                                      bool replaces_old)
 {
@@ -231,7 +232,7 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
       else
         m_appender->Append<int64_t>(0);
       m_appender->Append<int64_t>(m_stage ? myduck::CdcStage::NextRow() : m_row_count);
-      m_appender->Append<int64_t>(trx_no);
+      m_appender->Append<int64_t>(row_id);
     }
 
     m_appender->EndRow();
@@ -247,10 +248,20 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
   return 0;
 }
 
-int DeltaAppender::append_row_update(TABLE *table, ulonglong trx_no,
+/** A batch finds old rows by row id or by primary key only */
+static bool can_find_row(const TABLE *table, longlong row_id)
+{
+  return row_id >= 0 ||
+         (row_id == -1 && table->s->primary_key != MAX_KEY);
+}
+
+int DeltaAppender::append_row_update(TABLE *table, longlong row_id,
                                      const uchar *old_row)
 {
+  if (!can_find_row(table, row_id))
+    return HA_DUCKDB_APPEND_ERROR;
   m_has_update= true;
+  m_by_row_id|= row_id >= 0;
   bool key_changed= !old_row || !m_use_tmp_table;
   for (uint i= 0; !key_changed && i < table->s->fields; i++)
   {
@@ -260,17 +271,17 @@ int DeltaAppender::append_row_update(TABLE *table, ulonglong trx_no,
          field->cmp_binary(field->ptr, old_row + field->offset(table->record[0]))))
       key_changed= true;
   }
-  if (key_changed && append_row_delete(table, trx_no, old_row))
+  if (key_changed && append_row_delete(table, row_id, old_row))
     return HA_DUCKDB_APPEND_ERROR;
   m_changes_keys|= key_changed;
   if (key_changed)
     m_has_order|= current_thd->lex->first_select_lex()->order_list.elements;
-  return append_row_insert(table, trx_no, nullptr, !key_changed)
+  return append_row_insert(table, row_id, nullptr, !key_changed)
              ? HA_DUCKDB_APPEND_ERROR
              : 0;
 }
 
-int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
+int DeltaAppender::append_row_delete(TABLE *table, longlong row_id,
                                      const uchar *old_row)
 {
   if (!m_use_tmp_table)
@@ -279,9 +290,12 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
              "Delete requires a mixed batch", "DuckDB Appender");
     return HA_DUCKDB_APPEND_ERROR;
   }
+  if (!can_find_row(table, row_id))
+    return HA_DUCKDB_APPEND_ERROR;
 
   ++m_row_count;
   m_has_delete= true;
+  m_by_row_id|= row_id >= 0;
 
   try
   {
@@ -319,7 +333,7 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
     {
       m_appender->Append<int64_t>(1);
       m_appender->Append<int64_t>(m_stage ? myduck::CdcStage::NextRow() : m_row_count);
-      m_appender->Append<int64_t>(trx_no);
+      m_appender->Append<int64_t>(row_id);
     }
 
     m_appender->EndRow();
@@ -381,7 +395,8 @@ bool DeltaAppender::Initialize(TABLE *table)
     ss << "CREATE TEMPORARY TABLE IF NOT EXISTS main."
        << quote_duckdb_identifier(m_tmp_table_name)
        << " AS SELECT *, NULL::BOOL AS \"#mdb_delete_flag\","
-          " NULL::INT AS \"#mdb_row_no\", NULL::INT AS \"#mdb_trx_no\" FROM "
+          " NULL::BIGINT AS \"#mdb_row_no\","
+          " NULL::BIGINT AS \"#mdb_row_id\" FROM "
        << quote_duckdb_identifier(m_schema_name) << "."
        << quote_duckdb_identifier(m_table_name) << " LIMIT 0;";
 
@@ -403,13 +418,16 @@ bool DeltaAppender::Initialize(TABLE *table)
     }
     }
 
-    if (table->s->primary_key == MAX_KEY)
+    const bool has_key= table->s->primary_key != MAX_KEY;
+    if (!has_key && m_in_order)
       return true;
-    KEY *key_info= table->key_info + table->s->primary_key;
     if (my_bitmap_init(&m_pk_bitmap, nullptr, table->s->fields))
       return true;
-    KEY_PART_INFO *key_part= key_info->key_part;
-    for (uint i= 0; i < key_info->user_defined_key_parts; i++, key_part++)
+    const KEY *key_info=
+        has_key ? table->key_info + table->s->primary_key : nullptr;
+    const KEY_PART_INFO *key_part= has_key ? key_info->key_part : nullptr;
+    for (uint i= 0; has_key && i < key_info->user_defined_key_parts;
+         i++, key_part++)
     {
       if (i)
         m_pk_list+= ", ";
@@ -646,8 +664,17 @@ void DeltaAppender::generateQuery(std::stringstream &ss, bool delete_flag)
   }
   else
   {
-    ss << "DELETE FROM " << quote_duckdb_identifier(m_schema_name) << "."
-       << quote_duckdb_identifier(m_table_name) << " WHERE (" << m_pk_list
+    const std::string table= quote_duckdb_identifier(m_schema_name) + "." +
+                             quote_duckdb_identifier(m_table_name);
+    if (m_by_row_id)
+    {
+      ss << "DELETE FROM " << table
+         << " WHERE rowid IN (SELECT \"#mdb_row_id\" FROM main."
+         << quote_duckdb_identifier(m_tmp_table_name)
+         << " WHERE \"#mdb_delete_flag\" IS DISTINCT FROM FALSE);";
+      return;
+    }
+    ss << "DELETE FROM " << table << " WHERE (" << m_pk_list
        << ") IN (SELECT " << m_pk_list << " FROM main."
        << quote_duckdb_identifier(m_tmp_table_name)
        << (m_in_order ? ""

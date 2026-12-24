@@ -464,6 +464,12 @@ public:
     }
   }
 
+  /**
+    Row ids stay valid until the transaction ends: no checkpoint moves rows.
+    May throw.
+  */
+  void keep_row_ids();
+
   bool has_buffered_rows() const
   {
     return m_appenders && !m_appenders->is_empty();
@@ -565,9 +571,9 @@ public:
 
   int append_row_insert(TABLE *table, const MY_BITMAP *blob_map);
 
-  int append_row_update(TABLE *table, const uchar *old_row);
+  int append_row_update(TABLE *table, longlong row_id, const uchar *old_row);
 
-  int append_row_delete(TABLE *table);
+  int append_row_delete(TABLE *table, longlong row_id);
 
   void set_in_copy_ddl(bool in) { in_copy_ddl= in; }
   bool is_in_copy_ddl() const { return in_copy_ddl; }

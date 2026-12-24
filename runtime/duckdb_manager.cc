@@ -36,6 +36,7 @@
 #include "duckdb_null_order.h"
 #include "duckdb_time_cast.h"
 #include "duckdb_mariadb_tz.h"
+#include "duckdb_direct_dml.h"
 #include "mariadb_dialect.h"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -103,6 +104,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   auto &instance= *empty->instance;
   register_mariadb_compat_functions(instance);
   register_mariadb_time_zone_functions(instance);
+  register_text_comparison(instance);
   register_null_order_optimizer(instance);
   register_mariadb_casts(instance);
   watch_commits(instance);

@@ -167,7 +167,10 @@ while ($j)
   SELECT duckdb_checkpoint() LIKE 'size_before=%' AS done;
   dec $j;
 }
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
 UPDATE r SET n = n + 1, p = 'changed' WHERE id % 3 = 0;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
 connection default;
 --disable_result_log
 SELECT RELEASE_LOCK('go0');
@@ -196,6 +199,35 @@ SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
 ROLLBACK;
 --sorted_result
 SELECT v FROM plain WHERE SLEEP(v * 0) = 0;
+
+--echo #
+--echo # A checkpoint does not move the rows that an UPDATE has read
+--echo #
+connection default;
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE moved (id INT NOT NULL, n INT) ENGINE=DuckDB;
+--disable_result_log
+SELECT run_in_duckdb("INSERT INTO test.moved SELECT range, 1 FROM range(400000)");
+SELECT duckdb_checkpoint(1);
+--enable_result_log
+DELETE FROM moved WHERE id < 100000 OR id BETWEEN 150000 AND 199999 OR id BETWEEN 250000 AND 299999;
+connection writer;
+BEGIN;
+UPDATE moved SET n = n + 1 WHERE id % 1000 = 7 AND CONCAT(id) <> '';
+connection ckpt;
+--disable_result_log
+SELECT duckdb_checkpoint();
+--enable_result_log
+connection writer;
+COMMIT;
+connection default;
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(n) FROM moved;
+DROP TABLE moved;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
 
 --echo #
 --echo # A checkpoint called by the scan itself
