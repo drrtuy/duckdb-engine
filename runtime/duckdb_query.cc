@@ -413,6 +413,9 @@ static bool loses_text(duckdb::ClientContext &context,
     return true;
   if (!child.IsFoldable())
     return false;
+    return type.IsTemporal() &&
+           (source.id() == duckdb::LogicalTypeId::VARCHAR ||
+            source.id() == duckdb::LogicalTypeId::ENUM);
   const bool boolean= type.id() == duckdb::LogicalTypeId::BOOLEAN;
   if (source.id() != duckdb::LogicalTypeId::VARCHAR ||
       (!type.IsNumeric() && !type.IsTemporal() && !boolean))
@@ -522,11 +525,35 @@ static bool compares_rows(duckdb::ClientContext &context,
   return rows && !same;
 }
 
+/*
+  a || b is OR in MariaDB, unless sql_mode has PIPES_AS_CONCAT.
+  DATE_FORMAT() is only there for constant formats.
+*/
+static bool is_not_the_same(const duckdb::Expression &expression)
+{
+  if (expression.GetExpressionClass() !=
+      duckdb::ExpressionClass::BOUND_FUNCTION)
+    return false;
+  const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
+  const auto &name= function.Function().GetName();
+  return name == duckdb::Identifier("||") ||
+         (name == duckdb::Identifier("mariadb_date_format") &&
+          !function.BindInfo());
+  /* A time of day in DuckDB: 23:59 + INTERVAL 2 MINUTE is 00:01 */
+  for (const char *sum :
+       {"+", "-", "duckdb_native_add", "duckdb_native_subtract"})
+    if (name == duckdb::Identifier(sum) &&
+        function.GetReturnType().id() == duckdb::LogicalTypeId::TIME)
+      return true;
+}
+
 static bool loses_text_below(duckdb::ClientContext &context,
                              const duckdb::Expression &expression, TextUse use,
                              bool filter)
 {
-  bool found= loses_text(context, expression, use) || compares_rows(context, expression, filter);
+  bool found= loses_text(context, expression, use) ||
+              compares_rows(context, expression, filter) ||
+              is_not_the_same(expression);
   const TextUse arguments= use_of_arguments(expression);
   filter= filter && expression.GetExpressionType() ==
                         duckdb::ExpressionType::CONJUNCTION_AND;
@@ -612,7 +639,7 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
     context.RunFunctionInTransaction([&]() {
       auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
       if (loses_text(context, *bound.plan))
-        error= "a string is used as another type";
+        error= "a string or operator has another meaning in DuckDB";
       else if (thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
                thd->is_strict_mode() && !thd->lex->ignore &&
                converts_text(*bound.plan))

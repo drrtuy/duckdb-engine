@@ -1,4 +1,5 @@
 #include <my_global.h>
+#include "m_string.h"
 
 #undef UNKNOWN
 
@@ -141,6 +142,20 @@ static bool boolean_to_text(duckdb::Vector &source, duckdb::Vector &result,
   return true;
 }
 
+template <class T, my_gcvt_arg_type TYPE>
+static bool number_to_text(duckdb::Vector &source, duckdb::Vector &result,
+                           duckdb::idx_t count, duckdb::CastParameters &)
+{
+  duckdb::UnaryExecutor::Execute<T, duckdb::string_t>(
+      source, result, count, [&](T value) {
+        char text[FLOATING_POINT_BUFFER];
+        const size_t length=
+            my_gcvt(value, TYPE, sizeof(text) - 1, text, nullptr);
+        return duckdb::StringVector::AddString(result, text, length);
+      });
+  return true;
+}
+
 void register_mariadb_casts(duckdb::DatabaseInstance &db)
 {
   using duckdb::LogicalType;
@@ -153,6 +168,13 @@ void register_mariadb_casts(duckdb::DatabaseInstance &db)
   /* true is 1 in MariaDB */
   casts.RegisterCastFunction(LogicalType::BOOLEAN, LogicalType::VARCHAR,
                              duckdb::BoundCastInfo(&boolean_to_text));
+  /* 1 and 1e20, not 1.0 and 100000000000000000000.0 */
+  casts.RegisterCastFunction(
+      LogicalType::DOUBLE, LogicalType::VARCHAR,
+      duckdb::BoundCastInfo(&number_to_text<double, MY_GCVT_ARG_DOUBLE>));
+  casts.RegisterCastFunction(
+      LogicalType::FLOAT, LogicalType::VARCHAR,
+      duckdb::BoundCastInfo(&number_to_text<float, MY_GCVT_ARG_FLOAT>));
 }
 
 } // namespace myduck

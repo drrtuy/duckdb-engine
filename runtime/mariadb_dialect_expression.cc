@@ -8,6 +8,8 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/common/enums/date_part_specifier.hpp"
+#include "duckdb/optimizer/rule/date_trunc_simplification.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
@@ -272,6 +274,73 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_xor(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
 
+/* | binds less than &, and & less than << and >>. In DuckDB they are equal. */
+int bit_operator_level(const std::string &op)
+{
+  return op == "|" ? 1 : op == "&" ? 2 : 3;
+}
+
+void initialize_bitwise(duckdb::PEGTransformer &transformer,
+                        duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  auto &optional= list.Child<duckdb::OptionalParseResult>(1);
+  duckdb::vector<duckdb::reference<duckdb::ParseResult>> tails;
+  if (optional.HasResult())
+    for (auto &tail :
+         optional.GetResult().Cast<duckdb::RepeatParseResult>().GetChildren())
+      tails.push_back(tail);
+  process.ReserveChildSlots(1 + tails.size());
+  for (duckdb::idx_t i= tails.size(); i > 0; i--)
+    process.PushChild({transformer.GetRule("BitwiseExpressionTail"),
+                       tails[i - 1].get()}, i);
+  process.PushChild({transformer.GetRule("TildeExpression"), list.GetChild(0)},
+                    0);
+}
+
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_bitwise(
+    duckdb::PEGTransformer &transformer, duckdb::GeneratedTransformProcess &process)
+{
+  duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> values;
+  std::vector<std::string> operators;
+  auto apply_last= [&]() {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    auto right= std::move(values.back());
+    values.pop_back();
+    children.push_back(std::move(values.back()));
+    children.push_back(std::move(right));
+    auto result= duckdb::make_uniq<duckdb::FunctionExpression>(
+        duckdb::Identifier(operators.back()), std::move(children));
+    result->IsOperatorMutable()= true;
+    values.back()= std::move(result);
+    operators.pop_back();
+  };
+  values.push_back(
+      process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0));
+  for (duckdb::idx_t i= 1; i < process.child_results.size(); i++)
+  {
+    auto tail= process.TakeResult<duckdb::BinaryExpressionTail>(i);
+    while (!operators.empty() && bit_operator_level(operators.back()) >=
+                                     bit_operator_level(tail.op))
+      apply_last();
+    operators.push_back(tail.op);
+    values.push_back(std::move(tail.expression));
+  }
+  while (!operators.empty())
+    apply_last();
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      std::move(values[0]));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_bitwise(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      "BitwiseExpression", initialize_bitwise, finalize_bitwise, nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
+
 void initialize_convert(duckdb::PEGTransformer &,
                         duckdb::GeneratedTransformProcess &process)
 {
@@ -322,6 +391,61 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_convert(
 {
   static const duckdb::TransformFrameOps operations{
       "MariadbConvertExpression", initialize_convert, finalize_convert, nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
+
+/* INTERVAL n DAY with any expression; DuckDB wants parentheses around it */
+void initialize_interval(duckdb::PEGTransformer &,
+                         duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  process.ReserveChildSlots(2);
+  process.PushChild(list.GetChild(1), 0);
+  process.PushChild(list.GetChild(2), 1);
+}
+
+/* What DuckDB makes of INTERVAL (n) DAY */
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_interval(
+    duckdb::PEGTransformer &transformer,
+    duckdb::GeneratedTransformProcess &process)
+{
+  using duckdb::LogicalType;
+  auto amount=
+      process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0);
+  const auto unit= process.TakeResult<duckdb::DatePartSpecifier>(1);
+  const std::string name=
+      duckdb::DateTruncSimplificationRule::DatePartToFunc(unit);
+  if (name.empty())
+    throw duckdb::ParserException("this INTERVAL is left to MariaDB");
+  auto call= [](const std::string &function,
+                duckdb::unique_ptr<duckdb::ParsedExpression> argument) {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    children.push_back(std::move(argument));
+    return duckdb::make_uniq<duckdb::FunctionExpression>(
+        duckdb::Identifier(function), std::move(children));
+  };
+  duckdb::unique_ptr<duckdb::ParsedExpression> result=
+      duckdb::make_uniq<duckdb::CastExpression>(LogicalType::DOUBLE,
+                                                std::move(amount));
+  if (unit != duckdb::DatePartSpecifier::SECOND)
+    result= duckdb::make_uniq<duckdb::CastExpression>(
+        unit == duckdb::DatePartSpecifier::HOUR ||
+                unit == duckdb::DatePartSpecifier::MINUTE ||
+                unit == duckdb::DatePartSpecifier::MICROSECONDS
+            ? LogicalType::BIGINT
+            : LogicalType::INTEGER,
+        call("trunc", std::move(result)));
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      call(name, std::move(result)));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_interval(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      "MariadbIntervalExpression", initialize_interval, finalize_interval,
+      nullptr};
   return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
@@ -459,6 +583,10 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   const auto &exponent= *grammar.GetRule("ExponentiationExpression");
   grammar.SetTransformProcess("ExponentiationExpression", start_xor,
                               exponent.collapsible, exponent.suppress_suggestions);
+  const auto &bitwise= *grammar.GetRule("BitwiseExpression");
+  grammar.SetTransformProcess("BitwiseExpression", start_bitwise,
+                              bitwise.collapsible,
+                              bitwise.suppress_suggestions);
   grammar.AddRule("MariadbUserVariable <- '@'", start_user_variable);
   grammar.AddTerminalRuleOverride(
       "MariadbUserVariable", [](const duckdb::PEGKeywordHelper &) {
@@ -481,6 +609,11 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   grammar.SetExpressionDepth("MariadbCastExpression",
                              duckdb::ExpressionDepthKind::NESTING);
   grammar.PrependChoice("SingleExpression", "MariadbCastExpression");
+  grammar.AddRule("MariadbIntervalExpression <- 'INTERVAL' Expression Interval",
+                  start_interval);
+  grammar.SetExpressionDepth("MariadbIntervalExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression", "MariadbIntervalExpression");
   grammar.AddChoice("RegexMatchToken", "'REGEXP'");
   grammar.AddChoice("RegexMatchToken", "'RLIKE'");
   grammar.AddRule("MariadbInvalidRegexExpression <- 'REGEXP' / 'RLIKE'",

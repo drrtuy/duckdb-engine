@@ -1,1 +1,1 @@
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string is used as another type)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)

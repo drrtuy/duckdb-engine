@@ -97,5 +97,12 @@ let $now = `SELECT UNIX_TIMESTAMP()`;
 eval SELECT ABS(UNIX_TIMESTAMP() - $now) < 5 AS now_ok FROM t WHERE id = 1;
 --enable_query_log
 
+--echo # The time moves on while the server runs
+let $first = `SELECT UNIX_TIMESTAMP() FROM t WHERE id = 1`;
+--sleep 2
+--disable_query_log
+eval SELECT UNIX_TIMESTAMP() - $first BETWEEN 1 AND 60 AS moves_on FROM t WHERE id = 1;
+--enable_query_log
+
 SET time_zone = DEFAULT;
 DROP DATABASE test_duckdb;

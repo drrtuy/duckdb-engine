@@ -461,6 +461,97 @@ static bool query_takes_enum_as_number(THD *thd)
   return false;
 }
 
+static bool is_exact_quotient(Item *item)
+{
+  item= item->real_item();
+  if (item->result_type() != DECIMAL_RESULT)
+    return false;
+  if (item->type() == Item::FUNC_ITEM)
+    return !strcmp(static_cast<Item_func *>(item)->func_name(), "/");
+  if (item->type() != Item::SUM_FUNC_ITEM)
+  if (item->type() == Item::WINDOW_FUNC_ITEM)
+    return has_known_digits(
+        static_cast<Item_window_func *>(item)->window_func());
+    return false;
+  const auto kind= static_cast<Item_sum *>(item)->sum_func();
+  return kind == Item_sum::AVG_FUNC || kind == Item_sum::AVG_DISTINCT_FUNC;
+  if (!strcmp(name, "round") || !strcmp(name, "truncate"))
+  return amount->result_type() == STRING_RESULT &&
+         (!amount->const_item() || has_fraction(amount));
+    else if (!strcmp(name, "timestampdiff"))
+      found= !std::all_of(arguments, arguments + 2, [](Item *time) {
+        const auto type= time->field_type();
+        return type == MYSQL_TYPE_DATE || type == MYSQL_TYPE_NEWDATE ||
+               type == MYSQL_TYPE_DATETIME || type == MYSQL_TYPE_TIMESTAMP ||
+               is_plain_datetime_constant(time);
+      });
+}
+
+/* CONCAT(1/2) is 0.5000 in MariaDB; DuckDB does not know the digits */
+static bool prints_quotient(Item *item)
+{
+  if (!item)
+    return false;
+  item= item->real_item();
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      if (prints_quotient(argument))
+        return true;
+    return false;
+  }
+  Item **arguments= nullptr;
+  uint count= 0;
+  if (item->type() == Item::FUNC_ITEM)
+  {
+    arguments= static_cast<Item_func *>(item)->arguments();
+    count= static_cast<Item_func *>(item)->argument_count();
+  }
+  else if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    arguments= static_cast<Item_sum *>(item)->arguments();
+    count= static_cast<Item_sum *>(item)->argument_count();
+  }
+  const bool text= item->result_type() == STRING_RESULT &&
+                   item->cmp_type() == STRING_RESULT;
+  for (uint i= 0; i < count; i++)
+    if ((text && is_exact_quotient(arguments[i])) ||
+        prints_quotient(arguments[i]))
+      return true;
+  return false;
+}
+
+static bool query_prints_quotient(THD *thd)
+{
+  for (SELECT_LEX *sl : resolved_selects(thd))
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      if (prints_quotient(item))
+        return true;
+    if (prints_quotient(sl->where) || prints_quotient(sl->having))
+      return true;
+  }
+  return false;
+}
+
+/* DuckDB has the English names of days and months */
+static bool query_names_days(THD *thd)
+{
+  if (thd->variables.lc_time_names == &my_locale_en_US)
+    return false;
+  std::string query(thd->query(), thd->query_length());
+  std::transform(query.begin(), query.end(), query.begin(),
+                 [](unsigned char c) { return (char) std::tolower(c); });
+  for (const char *name :
+       {"date_format", "from_unixtime", "dayname", "monthname"})
+    if (query.find(name) != std::string::npos)
+      return true;
+  return false;
+}
+
 static bool query_has_explicit_system_time(THD *thd)
 {
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
@@ -1451,6 +1542,11 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (query_computes_with_inet_fields(thd))
       return reject_select_pushdown(
           thd, "INET4 and INET6 columns are text in DuckDB");
+    if (query_prints_quotient(thd))
+      return reject_select_pushdown(
+          thd, "the digits of a quotient or average are part of a text");
+    if (query_names_days(thd))
+      return reject_select_pushdown(thd, "names of lc_time_names");
     if (query_takes_enum_as_number(thd))
       return reject_select_pushdown(
           thd, "the query compares an ENUM or SET with a number");
@@ -1534,6 +1630,11 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     if (query_computes_with_inet_fields(thd))
       return reject_select_pushdown(
           thd, "INET4 and INET6 columns are text in DuckDB");
+    if (query_prints_quotient(thd))
+      return reject_select_pushdown(
+          thd, "the digits of a quotient or average are part of a text");
+    if (query_names_days(thd))
+      return reject_select_pushdown(thd, "names of lc_time_names");
     if (query_takes_enum_as_number(thd))
       return reject_select_pushdown(
           thd, "the query compares an ENUM or SET with a number");

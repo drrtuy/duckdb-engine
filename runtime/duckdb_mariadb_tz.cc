@@ -342,6 +342,22 @@ static void unix_timestamp_local_func(duckdb::DataChunk &args,
       });
 }
 
+static void from_unixtime_func(duckdb::DataChunk &args,
+                               duckdb::ExpressionState &state,
+                               duckdb::Vector &result)
+{
+  /* MariaDB 11.4 has a time for 0 */
+  constexpr int64_t FIRST= MYSQL_VERSION_ID < 110500 ? 0 : 1;
+  const auto &zone= *bind_data(state).zone;
+  duckdb::UnaryExecutor::Execute<int64_t, duckdb::timestamp_t>(
+      args.data[0], result, args.size(),
+      [&](int64_t seconds) -> duckdb::optional<duckdb::timestamp_t> {
+        if (seconds < FIRST || seconds > (int64_t) TIMESTAMP_MAX_VALUE)
+          return {};
+        return epoch_to_local(zone, seconds * 1000000);
+      });
+}
+
 static const char *const TO_TIMESTAMPTZ= "mariadb_to_timestamptz";
 static const char *const TRY_TO_TIMESTAMPTZ= "mariadb_try_to_timestamptz";
 
@@ -550,6 +566,17 @@ static void convert_tz_local_func(duckdb::DataChunk &args,
       });
 }
 
+static void local_time_func(duckdb::DataChunk &args,
+                            duckdb::ExpressionState &state,
+                            duckdb::Vector &result)
+{
+  auto &info= bind_data(state);
+  duckdb::UnaryExecutor::Execute<duckdb::timestamp_tz_t, duckdb::timestamp_t>(
+      args.data[0], result, args.size(), [&](duckdb::timestamp_tz_t ts) {
+        return epoch_to_local(*info.zone, ts.value);
+      });
+}
+
 static void convert_tz_instant_func(duckdb::DataChunk &args,
                                     duckdb::ExpressionState &state,
                                     duckdb::Vector &result)
@@ -721,6 +748,7 @@ public:
     rewrite_cast(*expression);
     rewrite_condition(*expression);
     rewrite_text_cast(*expression);
+    rewrite_regexp(*expression);
     remove_cast_marker(*expression);
   }
 
@@ -755,13 +783,31 @@ private:
                                      std::move(children));
   }
 
+  /* A number that DuckDB rounds to compare it with a FLOAT column */
+  static bool is_cut_to_float(const duckdb::Expression &expr)
+  {
+    if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION ||
+        !duckdb::BoundCastExpression::IsCast(expr))
+      return false;
+    auto &cast= expr.Cast<duckdb::BoundFunctionExpression>();
+    return duckdb::BoundCastExpression::TargetType(cast).id() ==
+               duckdb::LogicalTypeId::FLOAT &&
+           duckdb::BoundCastExpression::SourceType(cast).IsNumeric();
+  }
+
+  ExprPtr without_float(ExprPtr expression)
+  {
+    return std::move(duckdb::BoundCastExpression::ChildMutable(
+        expression->Cast<duckdb::BoundFunctionExpression>()));
+  }
+
   /* MariaDB compares text with a number as DOUBLE: '5abc' = 5 */
   bool compare_as_double(const std::vector<ExprPtr *> &operands)
   {
     bool found= false;
     double number;
     for (auto *op : operands)
-      found|= is_text_as_number(**op) ||
+      found|= is_text_as_number(**op) || is_cut_to_float(**op) ||
               (text_as_number_ &&
                is_compared_as_double(context_, **op, &number));
     if (!found)
@@ -769,6 +815,9 @@ private:
     for (auto *op : operands)
       if (is_text_as_number(**op))
         *op= column_to_double(std::move(*op));
+      else if (is_cut_to_float(**op))
+        *op= duckdb::BoundCastExpression::AddCastToType(
+            context_, without_float(std::move(*op)), LogicalType::DOUBLE);
       else if (is_compared_as_double(context_, **op, &number))
         *op= duckdb::make_uniq<duckdb::BoundConstantExpression>(
             duckdb::Value::DOUBLE(number));
@@ -814,6 +863,37 @@ private:
                                                    type, true));
     whole->GetChildrenMutable().push_back(std::move(number));
     expression= std::move(whole);
+  }
+
+  /* REGEXP follows the collation */
+  void rewrite_regexp(ExprPtr &expression)
+  {
+    if (expression->GetExpressionClass() !=
+        duckdb::ExpressionClass::BOUND_FUNCTION)
+      return;
+    auto &function= expression->Cast<duckdb::BoundFunctionExpression>();
+    if (function.Function().GetName() != duckdb::Identifier("regexp_matches") ||
+        function.GetChildren().size() != 2)
+      return;
+    bool any_case= false;
+    for (const auto &child : function.GetChildren())
+      any_case|= child->GetReturnType().id() ==
+                     duckdb::LogicalTypeId::VARCHAR &&
+                 duckdb::StringUtil::Contains(
+                     duckdb::StringUtil::Lower(duckdb::StringType::GetCollation(
+                         child->GetReturnType())),
+                     "nocase");
+    if (!any_case)
+      return;
+    duckdb::vector<ExprPtr> children;
+    for (auto &child : function.GetChildrenMutable())
+      children.push_back(std::move(child));
+    children.push_back(duckdb::make_uniq<duckdb::BoundConstantExpression>(
+        duckdb::Value("i")));
+    duckdb::FunctionBinder binder(context_);
+    expression= binder.BindScalarFunction(
+        duckdb::Identifier(DEFAULT_SCHEMA),
+        duckdb::Identifier("regexp_matches"), std::move(children));
   }
 
   static void remove_cast_marker(ExprPtr &expression)
@@ -1441,6 +1521,28 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
     integer.AddFunction(duckdb::ScalarFunction(
         {LogicalType::VARCHAR}, LogicalType::BIGINT, text_to_bigint_func));
     register_function(db, std::move(integer));
+  }
+
+  {
+    duckdb::ScalarFunctionSet set(MARIADB_LOCAL_TIME);
+    set.AddFunction(duckdb::ScalarFunction({LogicalType::TIMESTAMP_TZ},
+                                           LogicalType::TIMESTAMP,
+                                           local_time_func, session_zone_bind));
+    for (const auto &type : {LogicalType::TIMESTAMP, LogicalType::DATE,
+                             LogicalType::TIME, LogicalType::VARCHAR})
+      set.AddFunction(duckdb::ScalarFunction(
+          {type}, type,
+          [](duckdb::DataChunk &args, duckdb::ExpressionState &,
+             duckdb::Vector &result) { result.Reference(args.data[0]); }));
+    register_function(db, std::move(set));
+  }
+
+  {
+    duckdb::ScalarFunctionSet set("mariadb_from_unixtime");
+    set.AddFunction(duckdb::ScalarFunction(
+        {LogicalType::BIGINT}, LogicalType::TIMESTAMP, from_unixtime_func,
+        session_zone_bind));
+    register_function(db, std::move(set));
   }
 
   register_function(db, to_timestamptz_functions(false));

@@ -1,0 +1,42 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Text as a date, TIME with an INTERVAL and all digits of large numbers
+--echo #
+
+--disable_warnings
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), e ENUM('2024-01-05', 'x'), t TIME, i INT, b BIGINT,
+                       d DECIMAL(12, 4), f FLOAT) engine=$e;
+  INSERT INTO t VALUES (1, '2024-01-05', 1, '23:59:59', 123456789, 9007199254740993, 12345.6789, NULL),
+                       (2, '24-01-05', 2, '10:00:00', NULL, -1234567890123456789, NULL, 1.5),
+                       (3, '20240105', 1, '-01:00:00', 0, 0, 0, 0.1), (4, 'abc', 2, NULL, 1, 1, 1, 1),
+                       (5, '', 1, '00:00:00', -5, 9223372036854775807, -1.5, -2.5), (6, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+  --echo # Text that is no date
+  SELECT id, CAST(s AS DATE), DATE(s), DATEDIFF(s, '2024-01-01'), CAST(e AS DATE), CAST(e AS DATETIME) FROM t ORDER BY id;
+  BEGIN;
+  UPDATE t SET i = 7 WHERE id = 4;
+  SELECT COUNT(DATE(s)) FROM t;
+  COMMIT;
+  SELECT i FROM t WHERE id = 4;
+  --echo # A TIME can have more than 24 hours
+  SELECT id, t + INTERVAL 90 MINUTE, t - INTERVAL 11 HOUR, t + INTERVAL 1 DAY FROM t ORDER BY id;
+  SELECT id FROM t WHERE t + INTERVAL 1 HOUR > '23:00:00' ORDER BY id;
+  SELECT id, MID(s, 1, IF(id = 1, NULL, 2)), MID(s, 3) FROM t ORDER BY id;
+  --echo # All digits of a number
+  SELECT id, FLOOR(b), CEILING(b), CEIL(i), FLOOR(d), CEIL(d), FLOOR(f) FROM t ORDER BY id;
+  SELECT FLOOR(b), COUNT(*) FROM t GROUP BY FLOOR(b) ORDER BY 1;
+  SELECT FLOOR(SUM(i)), FLOOR('1.5'), CEIL(NULL), FLOOR(1.5) FROM t;
+  SELECT id, COALESCE(i, f), IFNULL(d, f), IF(id = 1, i, f), CASE WHEN id = 1 THEN d ELSE f END, GREATEST(i, f), LEAST(d, f) FROM t ORDER BY id;
+  SELECT i AS n FROM t WHERE id = 1 UNION ALL SELECT f FROM t WHERE id = 2 ORDER BY n;
+  SELECT id FROM t WHERE f = 0.1 OR f = 1.5 OR f = 1 ORDER BY id;
+  DROP TABLE t;
+  dec $n;
+}
+--enable_warnings
+--source ../include/restore_test_db.inc

@@ -293,8 +293,8 @@ bool DuckdbManager::Initialize()
                "+ date_part('second', t))::BIGINT");
     create_macro(*con, "insert", "(str, pos, len, newstr) AS "
                "CASE WHEN pos < 1 OR pos > length(str) THEN str "
-               "ELSE substr(str, 1, pos - 1) || newstr || "
-               "substr(str, pos + len) END");
+               "ELSE concat(substr(str, 1, pos - 1), newstr, "
+               "substr(str, pos + len)) END");
     /* to_base64 / from_base64 — DuckDB uses base64()/from_base64() */
     create_macro(*con, "to_base64", "(x) AS "
                "base64(encode(x))");
@@ -321,7 +321,8 @@ bool DuckdbManager::Initialize()
     create_macro(*con, "name_const", "(name, value) AS value");
     create_macro(*con, "adddate", "(d, i) AS duckdb_native_add(d, i)");
     create_macro(*con, "subdate", "(d, i) AS duckdb_native_subtract(d, i)");
-    /* unix_timestamp([ts]) — epoch seconds; no arg = now().
+    /* unix_timestamp([ts]) — epoch seconds; no arg = now(). Not a
+       default argument: its value would be fixed when the server starts.
        mariadb_datetime() (duckdb_mysql_compat.cc) turns numbers,
        strings, TIME and DATE into a naive TIMESTAMP the way MariaDB
        does; TIMESTAMP columns and now() stay TIMESTAMPTZ.
@@ -331,9 +332,17 @@ bool DuckdbManager::Initialize()
        DuckdbThdContext::config_duckdb_timezone()) with MariaDB's DST
        rules, and returns NULL outside the TIMESTAMP range.
        Created after both are registered: macros bind here. */
-    init_query("CREATE OR REPLACE MACRO unix_timestamp(ts := now()) AS "
     create_macro(*con, "unix_timestamp", "() AS "
+               "mariadb_unix_timestamp(mariadb_datetime(now(), current_date)), "
+               "(ts) AS "
                "mariadb_unix_timestamp(mariadb_datetime(ts, current_date))");
+    create_macro(*con, "date_format", "(d, format) AS "
+               "mariadb_date_format("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, format)");
+    create_macro(*con, "from_unixtime", "(ts) AS mariadb_from_unixtime(ts), "
+               "(ts, format) AS "
+               "mariadb_date_format(mariadb_from_unixtime(ts), format)");
+    create_macro(*con, "date_sub", "(d, i) AS d - i");
     /* convert_tz(ts, from_tz, to_tz) — MariaDB zone names and DST rules,
        see mariadb_convert_tz() in duckdb_mariadb_tz.cc */
     create_macro(*con, "convert_tz", "(ts, from_tz, to_tz) AS "

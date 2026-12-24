@@ -1,0 +1,428 @@
+#
+# Dates, their formats, and numbers as text
+#
+set names utf8mb4;
+set sql_mode='';
+create table n(id int primary key, dt date, ts datetime(6), tz timestamp null, f double, fl float, i int, b bigint, s varchar(20), p decimal(10,2), u int) engine=innodb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values(1,'2026-12-23','2026-12-23 04:05:06.789','2026-12-23 04:05:06',0.1,1.1,1,10,'abc',2.01,1766462706),(2,'2024-02-29','2024-02-29 00:00:00','2024-02-29 13:00:00',1e10,2.2,2,20,'ABC',5,0),(3,'2026-01-31','2026-01-31 12:59:59','2026-07-01 12:00:00',-2.5,3.3,-3,9007199254740993,'10',-1,-1),(4,null,null,null,null,null,null,null,null,null,null),(5,'2000-01-01','2000-01-11 23:00:00','2000-01-22 10:00:00',1e20,16777216,8,5,'x',100,4294967296),(6,'1999-12-31','1999-12-03 01:02:03','1999-12-13 00:00:00',1e-7,0.1,4,0,'',0.05,2147483648);
+select id,date_format(ts,'%Y-%m-%d %H:%i:%s'),date_format(dt,'%d.%m.%y'),date_format(tz,'%M %b %W %a %e %c %D') from n order by id;
+id	date_format(ts,'%Y-%m-%d %H:%i:%s')	date_format(dt,'%d.%m.%y')	date_format(tz,'%M %b %W %a %e %c %D')
+1	2026-12-23 04:05:06	23.12.26	December Dec Wednesday Wed 23 12 23rd
+2	2024-02-29 00:00:00	29.02.24	February Feb Thursday Thu 29 2 29th
+3	2026-01-31 12:59:59	31.01.26	July Jul Wednesday Wed 1 7 1st
+4	NULL	NULL	NULL
+5	2000-01-11 23:00:00	01.01.00	January Jan Saturday Sat 22 1 22nd
+6	1999-12-03 01:02:03	31.12.99	December Dec Monday Mon 13 12 13th
+select id,date_format(ts,'%h %I %l %k %p %r %T %f %j %w %% %q %'),date_format(ts,'') from n order by id;
+id	date_format(ts,'%h %I %l %k %p %r %T %f %j %w %% %q %')	date_format(ts,'')
+1	04 04 4 4 AM 04:05:06 AM 04:05:06 789000 357 3 % q %	NULL
+2	12 12 12 0 AM 12:00:00 AM 00:00:00 000000 060 4 % q %	NULL
+3	12 12 12 12 PM 12:59:59 PM 12:59:59 000000 031 6 % q %	NULL
+4	NULL	NULL
+5	11 11 11 23 PM 11:00:00 PM 23:00:00 000000 011 2 % q %	NULL
+6	01 01 1 1 AM 01:02:03 AM 01:02:03 000000 337 5 % q %	NULL
+select date_format(ts,'%Y-%m') m,count(*) from n group by m order by m;
+m	count(*)
+NULL	1
+1999-12	1
+2000-01	1
+2024-02	1
+2026-01	1
+2026-12	1
+select date_format(ts,'%u') w,date_format(ts,'%X%V') from n order by id;
+w	date_format(ts,'%X%V')
+52	202651
+09	202408
+05	202604
+NULL	NULL
+02	200002
+48	199948
+select id from n where date_format(ts,'%Y')=2026 order by id;
+id
+1
+3
+select id from n where date_format(ts,'%Y')='2026' order by id;
+id
+1
+3
+select date_format('2026-05-06 07:08:09','%H:%i'),date_format('2026-05-06','%e'),date_format('abc','%Y'),date_format(20260506,'%d') from n where id=1;
+date_format('2026-05-06 07:08:09','%H:%i')	date_format('2026-05-06','%e')	date_format('abc','%Y')	date_format(20260506,'%d')
+07:08	6	NULL	06
+select date_format(now(),'%Y')>=2025 from n where id=1;
+date_format(now(),'%Y')>=2025
+1
+select id,from_unixtime(u),from_unixtime(u,'%Y-%m-%d %H'),from_unixtime(u+1) from n where u>0 and u<2147483647 order by id;
+id	from_unixtime(u)	from_unixtime(u,'%Y-%m-%d %H')	from_unixtime(u+1)
+1	2025-12-23 04:05:06	2025-12-23 04	2025-12-23 04:05:07
+select id,from_unixtime(p) from n order by id;
+id	from_unixtime(p)
+1	1970-01-01 00:00:02.01
+2	1970-01-01 00:00:05.00
+3	NULL
+4	NULL
+5	1970-01-01 00:01:40.00
+6	1970-01-01 00:00:00.05
+select id from n where from_unixtime(u)>'2026-01-01' order by id;
+id
+5
+6
+select id,date_sub(ts,interval 1 day),date_sub(dt,interval 1 month),date_sub(tz,interval 2 hour),date_add(dt,interval 1 week) from n order by id;
+id	date_sub(ts,interval 1 day)	date_sub(dt,interval 1 month)	date_sub(tz,interval 2 hour)	date_add(dt,interval 1 week)
+1	2026-12-22 04:05:06.789000	2026-11-23	2026-12-23 02:05:06	2026-12-30
+2	2024-02-28 00:00:00.000000	2024-01-29	2024-02-29 11:00:00	2024-03-07
+3	2026-01-30 12:59:59.000000	2025-12-31	2026-07-01 10:00:00	2026-02-07
+4	NULL	NULL	NULL	NULL
+5	2000-01-10 23:00:00.000000	1999-12-01	2000-01-22 08:00:00	2000-01-08
+6	1999-12-02 01:02:03.000000	1999-11-30	1999-12-12 22:00:00	2000-01-07
+select id,dt+interval 1 day,dt-interval 1 day,interval 1 day+dt,dt+interval 1 hour,dt+interval '1' day,dt+interval 1 quarter,dt+interval 1 year from n order by id;
+id	dt+interval 1 day	dt-interval 1 day	interval 1 day+dt	dt+interval 1 hour	dt+interval '1' day	dt+interval 1 quarter	dt+interval 1 year
+1	2026-12-24	2026-12-22	2026-12-24	2026-12-23 01:00:00	2026-12-24	2027-03-23	2027-12-23
+2	2024-03-01	2024-02-28	2024-03-01	2024-02-29 01:00:00	2024-03-01	2024-05-29	2025-02-28
+3	2026-02-01	2026-01-30	2026-02-01	2026-01-31 01:00:00	2026-02-01	2026-04-30	2027-01-31
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+5	2000-01-02	1999-12-31	2000-01-02	2000-01-01 01:00:00	2000-01-02	2000-04-01	2001-01-01
+6	2000-01-01	1999-12-30	2000-01-01	1999-12-31 01:00:00	2000-01-01	2000-03-31	2000-12-31
+select id,concat(date_add(dt,interval 1 day),'!'),concat(dt+interval 1 hour,'!') from n order by id;
+id	concat(date_add(dt,interval 1 day),'!')	concat(dt+interval 1 hour,'!')
+1	2026-12-24!	2026-12-23 01:00:00!
+2	2024-03-01!	2024-02-29 01:00:00!
+3	2026-02-01!	2026-01-31 01:00:00!
+4	NULL	NULL
+5	2000-01-02!	2000-01-01 01:00:00!
+6	2000-01-01!	1999-12-31 01:00:00!
+select id from n where dt+interval 1 day='2026-12-24' order by id;
+id
+1
+select id from n where dt>date_sub('2026-12-24',interval 2 day) order by id;
+id
+1
+select id from n where ts>date_sub(now(),interval 100 year) order by id;
+id
+1
+2
+3
+5
+6
+select id,concat(f),concat(fl),concat(f*2),cast(f as char),concat(f,'|',fl) from n order by id;
+id	concat(f)	concat(fl)	concat(f*2)	cast(f as char)	concat(f,'|',fl)
+1	0.1	1.1	0.2	0.1	0.1|1.1
+2	10000000000	2.2	20000000000	10000000000	10000000000|2.2
+3	-2.5	3.3	-5	-2.5	-2.5|3.3
+4	NULL	NULL	NULL	NULL	NULL
+5	1e20	16777200	2e20	1e20	1e20|16777200
+6	0.0000001	0.1	0.0000002	0.0000001	0.0000001|0.1
+select concat(p/2),concat(avg(p)),concat(sum(p)/3) from n group by id,p order by id;
+concat(p/2)	concat(avg(p))	concat(sum(p)/3)
+1.005000	2.010000	0.670000
+2.500000	5.000000	1.666667
+-0.500000	-1.000000	-0.333333
+NULL	NULL	NULL
+50.000000	100.000000	33.333333
+0.025000	0.050000	0.016667
+select concat(avg(p),'x'),concat(round(avg(p),1),'x') from n;
+concat(avg(p),'x')	concat(round(avg(p),1),'x')
+21.212000x	21.2x
+select id,concat(round(p/2,2),' EUR'),if(i>1,p/2,'-') from n order by id;
+id	concat(round(p/2,2),' EUR')	if(i>1,p/2,'-')
+1	1.01 EUR	-
+2	2.50 EUR	2.500000
+3	-0.50 EUR	-
+4	NULL	-
+5	50.00 EUR	50.000000
+6	0.03 EUR	0.025000
+select id,1|2&4,i-1&2,i|1&6,8|1<<2,1<<2|1,i&3|4,6&3<<1,i|1|2,16>>1+1,~i&7 from n order by id;
+id	1|2&4	i-1&2	i|1&6	8|1<<2	1<<2|1	i&3|4	6&3<<1	i|1|2	16>>1+1	~i&7
+1	1	0	1	12	5	5	6	3	4	6
+2	1	0	2	12	5	6	6	3	4	5
+3	1	0	18446744073709551613	12	5	5	6	18446744073709551615	4	2
+4	1	NULL	NULL	12	5	NULL	6	NULL	4	NULL
+5	1	2	8	12	5	4	6	11	4	7
+6	1	2	4	12	5	4	6	7	4	3
+select id from n where fl=2.2 order by id;
+id
+select id from n where fl=1.1 or fl=3 or fl>16777215 order by id;
+id
+5
+select id from n where fl between 2.2 and 3.3 order by id;
+id
+2
+3
+select id from n where fl in (0.1,2.2) order by id;
+id
+select id from n where s regexp '^a' order by id;
+id
+1
+2
+select id from n where s rlike 'B' and s not regexp '^x' order by id;
+id
+1
+2
+select id from n where binary s regexp '^a' order by id;
+id
+1
+select id,s||'x',s||0,i||0 from n order by id;
+id	s||'x'	s||0	i||0
+1	0	0	1
+2	0	0	1
+3	1	1	1
+4	NULL	NULL	NULL
+5	0	0	1
+6	0	0	1
+select id from n where i=1||i=2 order by id;
+id
+1
+2
+select insert(s,1,1,'Q'),insert('abc',2,1,s) from n order by id;
+insert(s,1,1,'Q')	insert('abc',2,1,s)
+Qbc	aabcc
+QBC	aABCc
+Q0	a10c
+NULL	NULL
+Q	axc
+	ac
+select id,dayname(ts),monthname(ts) from n order by id;
+id	dayname(ts)	monthname(ts)
+1	Wednesday	December
+2	Thursday	February
+3	Saturday	January
+4	NULL	NULL
+5	Tuesday	January
+6	Friday	December
+select greatest(dt,dt+interval 1 day),ifnull(dt+interval 1 day,'none') from n order by id;
+greatest(dt,dt+interval 1 day)	ifnull(dt+interval 1 day,'none')
+2026-12-24	2026-12-24
+2024-03-01	2024-03-01
+2026-02-01	2026-02-01
+NULL	none
+2000-01-02	2000-01-02
+2000-01-01	2000-01-01
+select min(dt+interval 1 day),max(date_format(ts,'%m')) from n;
+min(dt+interval 1 day)	max(date_format(ts,'%m'))
+2000-01-01	12
+select f,fl from n order by id;
+f	fl
+0.1	1.1
+10000000000	2.2
+-2.5	3.3
+NULL	NULL
+1e20	16777200
+0.0000001	0.1
+set lc_time_names='de_DE';
+select date_format(ts,'%M'), monthname(ts) from n where id=1;
+date_format(ts,'%M')	monthname(ts)
+Dezember	Dezember
+set lc_time_names=default;
+drop table n;
+set sql_mode=default;
+set sql_mode='';
+create table n(id int primary key, dt date, ts datetime(6), tz timestamp null, f double, fl float, i int, b bigint, s varchar(20), p decimal(10,2), u int) engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values(1,'2026-12-23','2026-12-23 04:05:06.789','2026-12-23 04:05:06',0.1,1.1,1,10,'abc',2.01,1766462706),(2,'2024-02-29','2024-02-29 00:00:00','2024-02-29 13:00:00',1e10,2.2,2,20,'ABC',5,0),(3,'2026-01-31','2026-01-31 12:59:59','2026-07-01 12:00:00',-2.5,3.3,-3,9007199254740993,'10',-1,-1),(4,null,null,null,null,null,null,null,null,null,null),(5,'2000-01-01','2000-01-11 23:00:00','2000-01-22 10:00:00',1e20,16777216,8,5,'x',100,4294967296),(6,'1999-12-31','1999-12-03 01:02:03','1999-12-13 00:00:00',1e-7,0.1,4,0,'',0.05,2147483648);
+select id,date_format(ts,'%Y-%m-%d %H:%i:%s'),date_format(dt,'%d.%m.%y'),date_format(tz,'%M %b %W %a %e %c %D') from n order by id;
+id	date_format(ts,'%Y-%m-%d %H:%i:%s')	date_format(dt,'%d.%m.%y')	date_format(tz,'%M %b %W %a %e %c %D')
+1	2026-12-23 04:05:06	23.12.26	December Dec Wednesday Wed 23 12 23rd
+2	2024-02-29 00:00:00	29.02.24	February Feb Thursday Thu 29 2 29th
+3	2026-01-31 12:59:59	31.01.26	July Jul Wednesday Wed 1 7 1st
+4	NULL	NULL	NULL
+5	2000-01-11 23:00:00	01.01.00	January Jan Saturday Sat 22 1 22nd
+6	1999-12-03 01:02:03	31.12.99	December Dec Monday Mon 13 12 13th
+select id,date_format(ts,'%h %I %l %k %p %r %T %f %j %w %% %q %'),date_format(ts,'') from n order by id;
+id	date_format(ts,'%h %I %l %k %p %r %T %f %j %w %% %q %')	date_format(ts,'')
+1	04 04 4 4 AM 04:05:06 AM 04:05:06 789000 357 3 % q %	NULL
+2	12 12 12 0 AM 12:00:00 AM 00:00:00 000000 060 4 % q %	NULL
+3	12 12 12 12 PM 12:59:59 PM 12:59:59 000000 031 6 % q %	NULL
+4	NULL	NULL
+5	11 11 11 23 PM 11:00:00 PM 23:00:00 000000 011 2 % q %	NULL
+6	01 01 1 1 AM 01:02:03 AM 01:02:03 000000 337 5 % q %	NULL
+select date_format(ts,'%Y-%m') m,count(*) from n group by m order by m;
+m	count(*)
+NULL	1
+1999-12	1
+2000-01	1
+2024-02	1
+2026-01	1
+2026-12	1
+select date_format(ts,'%u') w,date_format(ts,'%X%V') from n order by id;
+w	date_format(ts,'%X%V')
+52	202651
+09	202408
+05	202604
+NULL	NULL
+02	200002
+48	199948
+select id from n where date_format(ts,'%Y')=2026 order by id;
+id
+1
+3
+select id from n where date_format(ts,'%Y')='2026' order by id;
+id
+1
+3
+select date_format('2026-05-06 07:08:09','%H:%i'),date_format('2026-05-06','%e'),date_format('abc','%Y'),date_format(20260506,'%d') from n where id=1;
+date_format('2026-05-06 07:08:09','%H:%i')	date_format('2026-05-06','%e')	date_format('abc','%Y')	date_format(20260506,'%d')
+07:08	6	NULL	06
+select date_format(now(),'%Y')>=2025 from n where id=1;
+date_format(now(),'%Y')>=2025
+1
+select id,from_unixtime(u),from_unixtime(u,'%Y-%m-%d %H'),from_unixtime(u+1) from n where u>0 and u<2147483647 order by id;
+id	from_unixtime(u)	from_unixtime(u,'%Y-%m-%d %H')	from_unixtime(u+1)
+1	2025-12-23 04:05:06	2025-12-23 04	2025-12-23 04:05:07
+select id,from_unixtime(p) from n order by id;
+id	from_unixtime(p)
+1	1970-01-01 00:00:02.01
+2	1970-01-01 00:00:05.00
+3	NULL
+4	NULL
+5	1970-01-01 00:01:40.00
+6	1970-01-01 00:00:00.05
+select id from n where from_unixtime(u)>'2026-01-01' order by id;
+id
+5
+6
+select id,date_sub(ts,interval 1 day),date_sub(dt,interval 1 month),date_sub(tz,interval 2 hour),date_add(dt,interval 1 week) from n order by id;
+id	date_sub(ts,interval 1 day)	date_sub(dt,interval 1 month)	date_sub(tz,interval 2 hour)	date_add(dt,interval 1 week)
+1	2026-12-22 04:05:06.789000	2026-11-23	2026-12-23 02:05:06	2026-12-30
+2	2024-02-28 00:00:00.000000	2024-01-29	2024-02-29 11:00:00	2024-03-07
+3	2026-01-30 12:59:59.000000	2025-12-31	2026-07-01 10:00:00	2026-02-07
+4	NULL	NULL	NULL	NULL
+5	2000-01-10 23:00:00.000000	1999-12-01	2000-01-22 08:00:00	2000-01-08
+6	1999-12-02 01:02:03.000000	1999-11-30	1999-12-12 22:00:00	2000-01-07
+select id,dt+interval 1 day,dt-interval 1 day,interval 1 day+dt,dt+interval 1 hour,dt+interval '1' day,dt+interval 1 quarter,dt+interval 1 year from n order by id;
+id	dt+interval 1 day	dt-interval 1 day	interval 1 day+dt	dt+interval 1 hour	dt+interval '1' day	dt+interval 1 quarter	dt+interval 1 year
+1	2026-12-24	2026-12-22	2026-12-24	2026-12-23 01:00:00	2026-12-24	2027-03-23	2027-12-23
+2	2024-03-01	2024-02-28	2024-03-01	2024-02-29 01:00:00	2024-03-01	2024-05-29	2025-02-28
+3	2026-02-01	2026-01-30	2026-02-01	2026-01-31 01:00:00	2026-02-01	2026-04-30	2027-01-31
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+5	2000-01-02	1999-12-31	2000-01-02	2000-01-01 01:00:00	2000-01-02	2000-04-01	2001-01-01
+6	2000-01-01	1999-12-30	2000-01-01	1999-12-31 01:00:00	2000-01-01	2000-03-31	2000-12-31
+select id,concat(date_add(dt,interval 1 day),'!'),concat(dt+interval 1 hour,'!') from n order by id;
+id	concat(date_add(dt,interval 1 day),'!')	concat(dt+interval 1 hour,'!')
+1	2026-12-24!	2026-12-23 01:00:00!
+2	2024-03-01!	2024-02-29 01:00:00!
+3	2026-02-01!	2026-01-31 01:00:00!
+4	NULL	NULL
+5	2000-01-02!	2000-01-01 01:00:00!
+6	2000-01-01!	1999-12-31 01:00:00!
+select id from n where dt+interval 1 day='2026-12-24' order by id;
+id
+1
+select id from n where dt>date_sub('2026-12-24',interval 2 day) order by id;
+id
+1
+select id from n where ts>date_sub(now(),interval 100 year) order by id;
+id
+1
+2
+3
+5
+6
+select id,concat(f),concat(fl),concat(f*2),cast(f as char),concat(f,'|',fl) from n order by id;
+id	concat(f)	concat(fl)	concat(f*2)	cast(f as char)	concat(f,'|',fl)
+1	0.1	1.1	0.2	0.1	0.1|1.1
+2	10000000000	2.2	20000000000	10000000000	10000000000|2.2
+3	-2.5	3.3	-5	-2.5	-2.5|3.3
+4	NULL	NULL	NULL	NULL	NULL
+5	1e20	16777200	2e20	1e20	1e20|16777200
+6	0.0000001	0.1	0.0000002	0.0000001	0.0000001|0.1
+select concat(p/2),concat(avg(p)),concat(sum(p)/3) from n group by id,p order by id;
+concat(p/2)	concat(avg(p))	concat(sum(p)/3)
+1.005000	2.010000	0.670000
+2.500000	5.000000	1.666667
+-0.500000	-1.000000	-0.333333
+NULL	NULL	NULL
+50.000000	100.000000	33.333333
+0.025000	0.050000	0.016667
+select concat(avg(p),'x'),concat(round(avg(p),1),'x') from n;
+concat(avg(p),'x')	concat(round(avg(p),1),'x')
+21.212000x	21.2x
+select id,concat(round(p/2,2),' EUR'),if(i>1,p/2,'-') from n order by id;
+id	concat(round(p/2,2),' EUR')	if(i>1,p/2,'-')
+1	1.01 EUR	-
+2	2.50 EUR	2.500000
+3	-0.50 EUR	-
+4	NULL	-
+5	50.00 EUR	50.000000
+6	0.03 EUR	0.025000
+select id,1|2&4,i-1&2,i|1&6,8|1<<2,1<<2|1,i&3|4,6&3<<1,i|1|2,16>>1+1,~i&7 from n order by id;
+id	1|2&4	i-1&2	i|1&6	8|1<<2	1<<2|1	i&3|4	6&3<<1	i|1|2	16>>1+1	~i&7
+1	1	0	1	12	5	5	6	3	4	6
+2	1	0	2	12	5	6	6	3	4	5
+3	1	0	18446744073709551613	12	5	5	6	18446744073709551615	4	2
+4	1	NULL	NULL	12	5	NULL	6	NULL	4	NULL
+5	1	2	8	12	5	4	6	11	4	7
+6	1	2	4	12	5	4	6	7	4	3
+select id from n where fl=2.2 order by id;
+id
+select id from n where fl=1.1 or fl=3 or fl>16777215 order by id;
+id
+5
+select id from n where fl between 2.2 and 3.3 order by id;
+id
+2
+3
+select id from n where fl in (0.1,2.2) order by id;
+id
+select id from n where s regexp '^a' order by id;
+id
+1
+2
+select id from n where s rlike 'B' and s not regexp '^x' order by id;
+id
+1
+2
+select id from n where binary s regexp '^a' order by id;
+id
+1
+select id,s||'x',s||0,i||0 from n order by id;
+id	s||'x'	s||0	i||0
+1	0	0	1
+2	0	0	1
+3	1	1	1
+4	NULL	NULL	NULL
+5	0	0	1
+6	0	0	1
+select id from n where i=1||i=2 order by id;
+id
+1
+2
+select insert(s,1,1,'Q'),insert('abc',2,1,s) from n order by id;
+insert(s,1,1,'Q')	insert('abc',2,1,s)
+Qbc	aabcc
+QBC	aABCc
+Q0	a10c
+NULL	NULL
+Q	axc
+	ac
+select id,dayname(ts),monthname(ts) from n order by id;
+id	dayname(ts)	monthname(ts)
+1	Wednesday	December
+2	Thursday	February
+3	Saturday	January
+4	NULL	NULL
+5	Tuesday	January
+6	Friday	December
+select greatest(dt,dt+interval 1 day),ifnull(dt+interval 1 day,'none') from n order by id;
+greatest(dt,dt+interval 1 day)	ifnull(dt+interval 1 day,'none')
+2026-12-24	2026-12-24
+2024-03-01	2024-03-01
+2026-02-01	2026-02-01
+NULL	none
+2000-01-02	2000-01-02
+2000-01-01	2000-01-01
+select min(dt+interval 1 day),max(date_format(ts,'%m')) from n;
+min(dt+interval 1 day)	max(date_format(ts,'%m'))
+2000-01-01	12
+select f,fl from n order by id;
+f	fl
+0.1	1.1
+10000000000	2.2
+-2.5	3.3
+NULL	NULL
+1e20	16777200
+0.0000001	0.1
+set lc_time_names='de_DE';
+select date_format(ts,'%M'), monthname(ts) from n where id=1;
+date_format(ts,'%M')	monthname(ts)
+Dezember	Dezember
+set lc_time_names=default;
+drop table n;
+set sql_mode=default;

@@ -207,6 +207,8 @@ Limits:
 - A table whose size cannot be read is logged once and skipped, not guessed. This
   covers a WAL file whose size cannot be read (a missing file is an empty WAL).
 - A table above the row limit is never compacted, however many of its rows are dead.
+- A user table that has the name of such a copy keeps its table from being compacted.
+- Only one online checkpointer can run at a time; the start of another one fails.
 - Online compaction skips a table with a column named `rowid`, with one warning: the
   copy reads by the row id of DuckDB, which such a column hides.
 - Offline mode runs on the apply thread: data transfer stops while the tables are
@@ -785,9 +787,9 @@ builds at DuckDB pin `8d78114e90a5` (v2.0.1):
 
 An earlier four-worker full run failed the `< 5 seconds` `now_ok` comparison
 in `unix_timestamp_time_zone`; isolated reruns and the full repeated run passed
-without changing its expectation. This does not establish the cause of that
-failure or resolve the documented transaction-start versus statement-start
-`UNIX_TIMESTAMP()` difference.
+without changing its expectation. The cause was a real defect, fixed since:
+`UNIX_TIMESTAMP()` returned the time the server started. The documented
+transaction-start versus statement-start difference remains.
 
 The cross-engine variable-predicate probe described above was run separately
 while updating documentation and exposed an untested wrong-result case. The

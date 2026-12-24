@@ -229,7 +229,6 @@ DuckDB handles the join, aggregation, and sorting; InnoDB rows are produced on d
 ## Current Limitations
 
 - **DECIMAL precision > 38** — DuckDB holds up to 38 digits. By default a wider column is stored as DOUBLE, which keeps about 15 digits, and `CREATE TABLE` says so in a note. With `duckdb_use_double_for_decimal=OFF` it is stored as `DECIMAL(38,scale)`: exact, and a value that does not fit is an error.
-- **Some MariaDB functions are not known to DuckDB** — `DATE_FORMAT()`, `FIELD()`, `FROM_UNIXTIME()`, `LAST_INSERT_ID()` and others. MariaDB runs a `SELECT` with them itself, reading the DuckDB tables row by row, and a warning gives the reason. This is slower on large tables. See [`docs/mariadb-duckdb-incompatibilities.md`](docs/mariadb-duckdb-incompatibilities.md#left-to-mariadb).
 - **Some MariaDB functions are not known to DuckDB** — `FIELD()`, `FIND_IN_SET()`, `LAST_INSERT_ID()` and others. MariaDB runs a `SELECT` with them itself, reading the DuckDB tables row by row, and a warning gives the reason. This is slower on large tables. See [`docs/mariadb-duckdb-incompatibilities.md`](docs/mariadb-duckdb-incompatibilities.md#left-to-mariadb).
 - **Strict GROUP BY** — DuckDB rejects `SELECT` columns not in `GROUP BY` and not aggregated. If MariaDB's `sql_mode` allows them, MariaDB runs the query itself, with a warning.
 - **XA transactions** — `XA PREPARE` is not supported by the engine.

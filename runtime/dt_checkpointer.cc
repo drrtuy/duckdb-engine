@@ -544,6 +544,8 @@ bool Checkpointer::CopyFits(const std::string &table, uint64_t live, uint64_t fr
   return needed <= free_bytes;
 }
 
+static const char copy_marker[] = "duckdb_cdc online compaction copy";
+
 bool Checkpointer::PickTable(std::string &name, std::string &body, uint64_t &oid, std::string &sql_text,
                              std::string &error)
 {
@@ -849,7 +851,6 @@ CompactResult CompactAlone(const std::string &schema, const std::string &table, 
 static constexpr std::chrono::seconds copy_yield_budget{30};
 static constexpr uint64_t final_keys = 50000;
 static constexpr uint64_t max_rounds = 8;
-static const char copy_marker[] = "duckdb_cdc online compaction copy";
 static const char lost_keys[] = "the table was changed or its changed keys were lost during the copy";
 
 static uint64_t Elapsed(std::chrono::steady_clock::time_point started)

@@ -1,0 +1,3 @@
+set timestamp=1798027200.5;
+set timestamp=default;
+--source ../include/restore_test_db.inc

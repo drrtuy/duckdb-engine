@@ -42,6 +42,11 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `json_value(doc, path)` | Returns JSON, so a string has quotes | SQL macro that returns the text, and 1 or 0 for `true` and `false`. A number is printed anew: 1.50 becomes 1.5 |
 | Condition as text, e.g. `CONCAT(a > 1)` | `true` or `false` | 1 or 0: the cast from BOOLEAN to VARCHAR is replaced |
 | `now()`, `current_date` and the like | The start of the transaction | The start of the statement; `SET timestamp` counts |
+| `date_format()`, `from_unixtime()`, `date_sub()` | Not in DuckDB | `duckdb_mariadb_date.cc` and SQL macros. A format that is not constant and other `lc_time_names` are left to MariaDB |
+| DATE plus an interval of days, months or years | TIMESTAMP | DATE |
+| DOUBLE as text | `1.0` | `1`. Also for Quack clients |
+| `REGEXP` | Case counts | Follows the collation |
+| `\|`, `&`, `<<` without parentheses | From left to right | `<<` before `&` before `\|` |
 | Text compared with a number, `WHERE text` | Converts the text to the type of the number, an error for `5abc` | Compared as DOUBLE, with the number that the text starts with (`duckdb_mariadb_tz.cc`) |
 | `CAST(x AS SIGNED)` | 32 bits, an error for `5abc` | 64 bits; text gives the number that it starts with. `UNSIGNED` of an integer works, too |
 | `ORDER BY` an ENUM or SET, also in window functions and `GROUP_CONCAT()` | By its text | By its number (`duckdb_mariadb_enum.cc`) |
@@ -82,9 +87,10 @@ MariaDB runs a SELECT itself, reading the DuckDB tables row by row, and a warnin
 says why, if
 
 - DuckDB cannot parse or bind it: functions it does not have (`FIELD()`,
-  `FIND_IN_SET()`, `FROM_UNIXTIME()`, `DATE_SUB()`, `DATE_FORMAT()`,
+  `FIND_IN_SET()`,
   `TIMESTAMPDIFF()`, `LAST_INSERT_ID()`), `GROUP_CONCAT(... SEPARATOR ...)`, types
   it refuses to mix. `duckdb_can_bind()` (`runtime/duckdb_query.cc`) finds out
+  `TIMESTAMPDIFF()` in months or years, `LAST_INSERT_ID()`), `GROUP_CONCAT()` with a LIMIT, types it
   before the query starts;
 - a string constant is used as a number, DATE or TIME that it is not, except in a
   comparison with a number, or loses its form, as in `IFNULL(number, '07')`;
@@ -92,6 +98,9 @@ says why, if
   way that DuckDB's plan does not show, for example one of another engine's table;
 - it compares rows, as in `(a, b) = (1, 2)`, or a DATE with a number;
 - it is an `INSERT ... SELECT` that converts text to numbers and `sql_mode` is strict;
+  `AVG(date)`, an INTERVAL with a fraction, text from a column or two units such as `YEAR_MONTH`,
+- a quotient or average becomes text without `ROUND()`, or `a || b` is used without
+  `PIPES_AS_CONCAT`, which is `OR` in MariaDB;
 - it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
 
 This is slower on large tables. An error while DuckDB runs the query, for example a

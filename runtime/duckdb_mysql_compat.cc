@@ -33,6 +33,7 @@
 #undef UNKNOWN
 
 #include "duckdb_mysql_compat.h"
+#include "duckdb_mariadb_date.h"
 #include "duckdb_mariadb_enum.h"
 #include "duckdb_time_cast.h"
 #include "mariadb_dialect.h"
@@ -2648,6 +2649,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_date_number_arith_functions(catalog, transaction);
   register_mariadb_dialect_functions(db);
   register_mariadb_enum_functions(db);
+  register_mariadb_date_functions(db);
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "
