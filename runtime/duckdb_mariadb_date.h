@@ -27,6 +27,9 @@ class DatabaseInstance;
 namespace myduck
 {
 
+/* A function: the date or time, or NULL if MariaDB does not have the year */
+#define MARIADB_DATE_IN_RANGE "mariadb_date_in_range"
+
 /**
   DATE_FORMAT(), and the type of DATE plus an interval: a DATE again if the
   interval has days, months or years, as in MariaDB.

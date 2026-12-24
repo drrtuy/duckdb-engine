@@ -1,0 +1,165 @@
+#
+# Queries that DuckDB cannot answer as MariaDB does: sql_mode ORACLE and
+# EMPTY_STRING_IS_NULL, and casts that DuckDB does not have
+#
+# innodb
+create table t(id int primary key, name varchar(30), d datetime, day date, tm time, ts timestamp null, b varbinary(9)) engine=innodb;
+insert into t values(1,'Ann','2024-01-01','2024-01-01','10:00:00','2024-01-01','x'),(2,'',null,null,null,null,null),(3,null,null,null,'-01:00:00',null,'1');
+set sql_mode='EMPTY_STRING_IS_NULL';
+select id from t where name='';
+id
+select id from t where name<>'' order by id;
+id
+select ifnull(name,'') is null from t where id=3;
+ifnull(name,'') is null
+1
+set sql_mode='ORACLE';
+select id,trim(name) from t order by id;
+id	trim(name)
+1	Ann
+2	NULL
+3	NULL
+select substr(name,0,2) from t where id=1;
+substr(name,0,2)
+An
+select replace(name,'n',null) from t where id=1;
+replace(name,'n',null)
+A
+select id from t where id=2 union select id from t where id=1 intersect select id from t where id=1;
+id
+1
+set sql_mode=default;
+select id from t where d;
+id
+1
+select id from t where day;
+id
+1
+select id from t where tm order by id;
+id
+1
+3
+select id from t where not ts;
+id
+select id from t where b;
+id
+3
+Warnings:
+Warning	1292	Truncated incorrect DECIMAL value: 'x'
+select if(d,1,2) from t order by id;
+if(d,1,2)
+1
+2
+2
+select cast(tm as datetime) is not null,cast(tm as date) is not null from t order by id;
+cast(tm as datetime) is not null	cast(tm as date) is not null
+1	1
+0	0
+1	1
+select cast(day as time),cast(ts as time) from t order by id;
+cast(day as time)	cast(ts as time)
+00:00:00	00:00:00
+NULL	NULL
+NULL	NULL
+select d=tm,day=tm from t order by id;
+d=tm	day=tm
+0	0
+NULL	NULL
+NULL	NULL
+drop table t;
+# duckdb
+create table t(id int primary key, name varchar(30), d datetime, day date, tm time, ts timestamp null, b varbinary(9)) engine=duckdb;
+insert into t values(1,'Ann','2024-01-01','2024-01-01','10:00:00','2024-01-01','x'),(2,'',null,null,null,null,null),(3,null,null,null,'-01:00:00',null,'1');
+set sql_mode='EMPTY_STRING_IS_NULL';
+select id from t where name='';
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+select id from t where name<>'' order by id;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+select ifnull(name,'') is null from t where id=3;
+ifnull(name,'') is null
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+set sql_mode='ORACLE';
+select id,trim(name) from t order by id;
+id	trim(name)
+1	Ann
+2	NULL
+3	NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+select substr(name,0,2) from t where id=1;
+substr(name,0,2)
+An
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+select replace(name,'n',null) from t where id=1;
+replace(name,'n',null)
+A
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+select id from t where id=2 union select id from t where id=1 intersect select id from t where id=1;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+set sql_mode=default;
+select id from t where d;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select id from t where day;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select id from t where tm order by id;
+id
+1
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select id from t where not ts;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select id from t where b;
+id
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+Warning	1292	Truncated incorrect DECIMAL value: 'x'
+select if(d,1,2) from t order by id;
+if(d,1,2)
+1
+2
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select cast(tm as datetime) is not null,cast(tm as date) is not null from t order by id;
+cast(tm as datetime) is not null	cast(tm as date) is not null
+1	1
+0	0
+1	1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select cast(day as time),cast(ts as time) from t order by id;
+cast(day as time)	cast(ts as time)
+00:00:00	00:00:00
+NULL	NULL
+NULL	NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select d=tm,day=tm from t order by id;
+d=tm	day=tm
+0	0
+NULL	NULL
+NULL	NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+drop table t;

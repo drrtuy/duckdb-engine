@@ -7,16 +7,15 @@ SET SESSION sql_mode = '';
 CREATE TABLE xor_dml (c INT, v VARCHAR(20), `a^b` INT PRIMARY KEY) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 /* ordinary */ uPdAtE xor_dml SET c=c^3;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 UPDATE xor_dml SET c=99 WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 DELETE FROM xor_dml WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
 
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET v='^' WHERE c=2;
 UPDATE xor_dml SET v='it''s^' WHERE c=3;
 UPDATE xor_dml SET `a^b`=c /* ^ */ -- ^
@@ -30,58 +29,56 @@ INSERT INTO xor_dml_dest SELECT c^64 FROM xor_dml;
 SELECT c FROM xor_dml_dest ORDER BY c;
 
 SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
---error ER_GET_ERRMSG
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET c=c^3;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 UPDATE xor_dml SET c=99 WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 DELETE FROM xor_dml WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
 UPDATE xor_dml SET v='it''s^', `a^b`=c WHERE c=3;
 SELECT c, v, `a^b` FROM xor_dml ORDER BY c;
 
 SET SESSION sql_mode = 'ANSI_QUOTES';
---error ER_GET_ERRMSG
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET c=c^3;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 UPDATE xor_dml SET c=99 WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 DELETE FROM xor_dml WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
 UPDATE xor_dml SET "a^b"=c WHERE c=2;
 SELECT c, "a^b" FROM xor_dml ORDER BY c;
 
 SET SESSION sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';
---error ER_GET_ERRMSG
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET c=c^3;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 UPDATE xor_dml SET c=99 WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
---error ER_GET_ERRMSG
 DELETE FROM xor_dml WHERE c^1;
 SELECT c FROM xor_dml ORDER BY c;
 UPDATE xor_dml SET "a^b"=c WHERE c=3;
 SELECT c, "a^b" FROM xor_dml ORDER BY c;
 SELECT c^64 FROM xor_dml ORDER BY c;
 
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 PREPARE xor_update FROM 'UPDATE xor_dml SET c=c^3';
---error ER_GET_ERRMSG
 EXECUTE xor_update;
 DEALLOCATE PREPARE xor_update;
 PREPARE xor_delete FROM 'DELETE FROM xor_dml WHERE c^1';
---error ER_GET_ERRMSG
 EXECUTE xor_delete;
 DEALLOCATE PREPARE xor_delete;
 SELECT c FROM xor_dml ORDER BY c;
 
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 START TRANSACTION;
 INSERT INTO xor_dml VALUES (4, 'pending', 4);
---error ER_GET_ERRMSG
 UPDATE xor_dml SET c=c^3;
 ROLLBACK;
 SELECT c FROM xor_dml ORDER BY c;

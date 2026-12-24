@@ -1,0 +1,49 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # A stored function is called, also if DuckDB has a function with its name
+--echo #
+
+create function levenshtein(a varchar(50), b varchar(50)) returns int deterministic return 777;
+create function split_part(a varchar(50), b varchar(5), c int) returns varchar(50) deterministic return 'mine';
+create function url_encode(a varchar(50)) returns varchar(50) deterministic return 'mine';
+create function even(a int) returns int deterministic return a+1;
+--delimiter |
+create aggregate function product(x int) returns int
+begin
+  declare p int default 0;
+  declare continue handler for not found return p;
+  loop
+    fetch group next row;
+    set p= p + 100;
+  end loop;
+end|
+--delimiter ;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, name varchar(30)) engine=$e;
+  insert into t values(1,'Ann X'),(2,'Bob');
+  select levenshtein(name,'Ann') from t;
+  select id from t where levenshtein(name,'Ann')>100 order by id;
+  select split_part(name,'n',1) from t;
+  select url_encode(name) from t;
+  select id from t order by even(id);
+  select sum(even(id)) from t group by even(id)>0;
+  select row_number() over(order by even(-id)) r,id from t order by id;
+  select a.id from t a join t b on b.id=even(a.id);
+  select (select max(even(id)) from t) m from t;
+  select product(id) from t;
+  drop table t;
+  dec $n;
+}
+drop function levenshtein;
+drop function split_part;
+drop function url_encode;
+drop function even;
+drop function product;
+--source ../include/restore_test_db.inc

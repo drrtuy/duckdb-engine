@@ -45,6 +45,17 @@
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/common/string_util.hpp"
 
 namespace myduck
 {
@@ -337,6 +348,99 @@ duckdb_query(THD *thd, const std::string &query, bool need_config)
   }
 }
 
+static void use_mariadb_weeks(duckdb::unique_ptr<duckdb::ParsedExpression> &expression)
+{
+  duckdb::ParsedExpressionIterator::EnumerateChildren(*expression,
+                                                      use_mariadb_weeks);
+  if (expression->GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY)
+    duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+        *expression->Cast<duckdb::SubqueryExpression>().SubqueryMutable()->node,
+        use_mariadb_weeks);
+  if (expression->GetExpressionClass() != duckdb::ExpressionClass::FUNCTION)
+    return;
+  auto &function= expression->Cast<duckdb::FunctionExpression>();
+  auto &arguments= function.GetArgumentsMutable();
+  if (function.FunctionName() != duckdb::Identifier("date_part") ||
+      arguments.size() != 2 ||
+      !duckdb::StringUtil::CIEquals(arguments[0].GetExpression().ToString(),
+                                    "'week'"))
+    return;
+  duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> date;
+  date.push_back(std::move(arguments[1].GetExpressionMutable()));
+  expression=
+      duckdb::make_uniq<duckdb::FunctionExpression>("week", std::move(date));
+}
+
+static void trim_char_columns(duckdb::UpdateSetInfo &set,
+                              const std::vector<std::string> &char_columns)
+{
+  for (duckdb::idx_t i= 0; i < set.columns.size(); i++)
+  {
+    auto &value= set.expressions[i];
+    if (value->GetExpressionType() == duckdb::ExpressionType::VALUE_DEFAULT)
+      continue;
+    for (const auto &column : char_columns)
+      if (set.columns[i] == duckdb::Identifier(column))
+      {
+        duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> args;
+        args.push_back(duckdb::make_uniq<duckdb::CastExpression>(
+            duckdb::LogicalType::VARCHAR, std::move(value)));
+        args.push_back(
+            duckdb::ConstantExpression::FromValue(duckdb::Value(" ")));
+        value= duckdb::make_uniq<duckdb::FunctionExpression>("rtrim",
+                                                             std::move(args));
+        break;
+      }
+  }
+}
+
+duckdb::unique_ptr<duckdb::QueryResult>
+duckdb_direct_dml_query(THD *thd, const std::string &query,
+                        const std::vector<std::string> &char_columns)
+{
+  if (char_columns.empty() &&
+      !duckdb::StringUtil::Contains(duckdb::StringUtil::Lower(query),
+                                    "extract"))
+    return duckdb_query(thd, query, true);
+  try
+  {
+    if (mariadb_query_has_lexical_mismatch(thd, query.data(), query.size()))
+      return duckdb::make_uniq<duckdb::QueryResult>(
+          duckdb::ErrorData(lexical_mismatch_error));
+
+    auto &connection= prepare_thd_connection(thd, true);
+    const std::string q= backticks_to_double_quotes(query);
+    log_query(q);
+    auto statements= connection.ExtractStatements(q);
+    if (statements.size() != 1)
+      throw duckdb::InvalidInputException("expected one statement");
+    if (statements[0]->type == duckdb::StatementType::UPDATE_STATEMENT)
+    {
+      auto &node= *statements[0]->Cast<duckdb::UpdateStatement>().node;
+      duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+          node, use_mariadb_weeks);
+      trim_char_columns(*node.set_info, char_columns);
+    }
+    else if (statements[0]->type == duckdb::StatementType::DELETE_STATEMENT)
+      duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+          *statements[0]->Cast<duckdb::DeleteStatement>().node,
+          use_mariadb_weeks);
+    auto res= connection.Query(std::move(statements[0]));
+    if (res->HasError())
+      log_error(res->GetError());
+    return res;
+  }
+  catch (std::exception &e)
+  {
+    return duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(e));
+  }
+  catch (...)
+  {
+    return duckdb::make_uniq<duckdb::QueryResult>(
+        duckdb::ErrorData("unknown exception"));
+  }
+}
+
 /*
   A string constant that DuckDB cannot convert, or only by changing its value:
   MariaDB compares qty with '' or '1.5' as DOUBLE.
@@ -410,6 +514,9 @@ static bool loses_text(duckdb::ClientContext &context,
   const auto &source= duckdb::BoundCastExpression::SourceType(cast);
   if ((type.IsNumeric() && source.IsTemporal()) ||
       (type.IsTemporal() && source.IsNumeric()))
+    return true;
+  if (duckdb::BoundCastExpression::GetBoundCast(cast).IsNullCast() &&
+      source.id() != duckdb::LogicalTypeId::SQLNULL)
     return true;
   if (!child.IsFoldable())
     return false;
@@ -545,6 +652,17 @@ static bool is_not_the_same(const duckdb::Expression &expression)
     if (name == duckdb::Identifier(sum) &&
         function.GetReturnType().id() == duckdb::LogicalTypeId::TIME)
       return true;
+  /* Bytes that DuckDB prints as '\\x00' */
+  if ((name == duckdb::Identifier("concat") ||
+       name == duckdb::Identifier("concat_ws") ||
+       (duckdb::BoundCastExpression::IsCast(expression) &&
+        function.GetReturnType().id() == duckdb::LogicalTypeId::VARCHAR)) &&
+      std::any_of(function.GetChildren().begin(), function.GetChildren().end(),
+                  [](const auto &child) {
+                    return child->GetReturnType().id() ==
+                           duckdb::LogicalTypeId::BLOB;
+                  }))
+    return true;
 }
 
 static bool loses_text_below(duckdb::ClientContext &context,

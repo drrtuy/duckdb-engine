@@ -5,23 +5,21 @@ c
 2
 3
 /* ordinary */ uPdAtE xor_dml SET c=c^3;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+0
+1
 UPDATE xor_dml SET c=99 WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
+99
 DELETE FROM xor_dml WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET v='^' WHERE c=2;
 UPDATE xor_dml SET v='it''s^' WHERE c=3;
 UPDATE xor_dml SET `a^b`=c /* ^ */ -- ^
@@ -43,97 +41,87 @@ c
 66
 67
 SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET c=c^3;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+0
+1
 UPDATE xor_dml SET c=99 WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
+99
 DELETE FROM xor_dml WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
 UPDATE xor_dml SET v='it''s^', `a^b`=c WHERE c=3;
 SELECT c, v, `a^b` FROM xor_dml ORDER BY c;
 c	v	a^b
-2	^	2
-3	it's^	3
+1	safe	2
 SET SESSION sql_mode = 'ANSI_QUOTES';
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET c=c^3;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+0
+1
 UPDATE xor_dml SET c=99 WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
+99
 DELETE FROM xor_dml WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
 UPDATE xor_dml SET "a^b"=c WHERE c=2;
 SELECT c, "a^b" FROM xor_dml ORDER BY c;
 c	a^b
-2	2
-3	3
+1	2
 SET SESSION sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 UPDATE xor_dml SET c=c^3;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+0
+1
 UPDATE xor_dml SET c=99 WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
+99
 DELETE FROM xor_dml WHERE c^1;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
 UPDATE xor_dml SET "a^b"=c WHERE c=3;
 SELECT c, "a^b" FROM xor_dml ORDER BY c;
 c	a^b
-2	2
-3	3
+1	2
 SELECT c^64 FROM xor_dml ORDER BY c;
 c^64
-66
-67
+65
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 PREPARE xor_update FROM 'UPDATE xor_dml SET c=c^3';
 EXECUTE xor_update;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 DEALLOCATE PREPARE xor_update;
 PREPARE xor_delete FROM 'DELETE FROM xor_dml WHERE c^1';
 EXECUTE xor_delete;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 DEALLOCATE PREPARE xor_delete;
 SELECT c FROM xor_dml ORDER BY c;
 c
-2
-3
+1
+DELETE FROM xor_dml;
+INSERT INTO xor_dml VALUES (2, 'safe', 2), (3, 'safe', 3);
 START TRANSACTION;
 INSERT INTO xor_dml VALUES (4, 'pending', 4);
 UPDATE xor_dml SET c=c^3;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 ROLLBACK;
 SELECT c FROM xor_dml ORDER BY c;
 c

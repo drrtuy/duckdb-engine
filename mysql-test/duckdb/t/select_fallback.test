@@ -41,6 +41,12 @@ while ($n)
          json_value(j,'\$.g') from t order by id;
   select id, concat(qty>1), concat(qty=2,'x'), ifnull(qty>1,'q') from t order by id;
 
+  --echo # GROUP_CONCAT
+  select group_concat(v order by id separator '; ') from t;
+  select group_concat(id,':',v order by id desc separator ' ') from t;
+  select group_concat(v,': ' order by 1 desc) from t;
+  select group_concat(distinct qty>1 order by qty>1) from t;
+
   --echo # ENUM sorts by its number
   select id, st from t order by st;
   select id, st from t order by 2 desc limit 2;

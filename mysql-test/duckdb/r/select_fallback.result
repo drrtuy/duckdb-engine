@@ -45,6 +45,19 @@ id	concat(qty>1)	concat(qty=2,'x')	ifnull(qty>1,'q')
 2	1	1x	1
 3	0	0x	0
 4	NULL	NULL	q
+# GROUP_CONCAT
+select group_concat(v order by id separator '; ') from t;
+group_concat(v order by id separator '; ')
+b; a; Привет Мир
+select group_concat(id,':',v order by id desc separator ' ') from t;
+group_concat(id,':',v order by id desc separator ' ')
+3:Привет Мир 2:a 1:b
+select group_concat(v,': ' order by 1 desc) from t;
+group_concat(v,': ' order by 1 desc)
+Привет Мир: ,b: ,a: 
+select group_concat(distinct qty>1 order by qty>1) from t;
+group_concat(distinct qty>1 order by qty>1)
+0,1
 # ENUM sorts by its number
 select id, st from t order by st;
 id	st
@@ -241,6 +254,19 @@ id	concat(qty>1)	concat(qty=2,'x')	ifnull(qty>1,'q')
 2	1	1x	1
 3	0	0x	0
 4	NULL	NULL	q
+# GROUP_CONCAT
+select group_concat(v order by id separator '; ') from t;
+group_concat(v order by id separator '; ')
+b; a; Привет Мир
+select group_concat(id,':',v order by id desc separator ' ') from t;
+group_concat(id,':',v order by id desc separator ' ')
+3:Привет Мир 2:a 1:b
+select group_concat(v,': ' order by 1 desc) from t;
+group_concat(v,': ' order by 1 desc)
+Привет Мир: ,b: ,a: 
+select group_concat(distinct qty>1 order by qty>1) from t;
+group_concat(distinct qty>1 order by qty>1)
+0,1
 # ENUM sorts by its number
 select id, st from t order by st;
 id	st

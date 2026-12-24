@@ -321,6 +321,11 @@ static bool set_duckdb_variable(duckdb::Connection &con, const char *name,
 void DuckdbThdContext::config_duckdb_timezone(THD *thd)
 {
   /* Variables read by the functions in runtime/duckdb_mariadb_*.cc */
+  const ulong week_format= thd->variables.default_week_format;
+  if (week_format != m_default_week_format &&
+      set_duckdb_variable(get_connection(), "mariadb_default_week_format",
+                          std::to_string(week_format)))
+    m_default_week_format= week_format;
   if (!m_tz_rules_set &&
       set_duckdb_variable(get_connection(), MARIADB_TZ_RULES_VAR, "true"))
     m_tz_rules_set= true;

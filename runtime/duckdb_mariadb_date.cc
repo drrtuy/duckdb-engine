@@ -327,6 +327,28 @@ static duckdb::ScalarFunctionSet add_interval(const char *name)
   return set;
 }
 
+/* NULL for a date before the year 0 or after 9999 */
+template <class T>
+static void date_in_range_func(duckdb::DataChunk &args,
+                               duckdb::ExpressionState &,
+                               duckdb::Vector &result)
+{
+  static const int32_t first= duckdb::Date::FromDate(0, 1, 1).days,
+                       last= duckdb::Date::FromDate(9999, 12, 31).days;
+  duckdb::UnaryExecutor::Execute<T, T>(
+      args.data[0], result, args.size(), [&](T value) -> duckdb::optional<T> {
+        int64_t days;
+        if constexpr (std::is_same_v<T, date_t>)
+          days= value.days;
+        else
+          days= value.value / duckdb::Interval::MICROS_PER_DAY -
+                (value.value % duckdb::Interval::MICROS_PER_DAY < 0);
+        if (days < first || days > last)
+          return duckdb::nullopt;
+        return value;
+      });
+}
+
 /* ----------------------------------------------------------------
    Registration
    ---------------------------------------------------------------- */
@@ -340,6 +362,17 @@ void register_mariadb_date_functions(duckdb::DatabaseInstance &db)
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   };
+  duckdb::ScalarFunctionSet in_range(MARIADB_DATE_IN_RANGE);
+  in_range.AddFunction(duckdb::ScalarFunction(
+      {LogicalType::DATE}, LogicalType::DATE, date_in_range_func<date_t>));
+  in_range.AddFunction(duckdb::ScalarFunction({LogicalType::TIMESTAMP},
+                                              LogicalType::TIMESTAMP,
+                                              date_in_range_func<timestamp_t>));
+  in_range.AddFunction(
+      duckdb::ScalarFunction({LogicalType::TIMESTAMP_TZ},
+                             LogicalType::TIMESTAMP_TZ,
+                             date_in_range_func<duckdb::timestamp_tz_t>));
+  add(std::move(in_range));
   duckdb::ScalarFunctionSet format("mariadb_date_format");
   format.AddFunction(duckdb::ScalarFunction(
       {LogicalType::TIMESTAMP, LogicalType::VARCHAR}, LogicalType::VARCHAR,

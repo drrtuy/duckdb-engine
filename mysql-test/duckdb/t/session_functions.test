@@ -1,0 +1,41 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # USER(), CURRENT_USER, CURRENT_ROLE and VERSION() are those of MariaDB
+--echo #
+
+create user ann@localhost;
+create role boss;
+grant all on test.* to ann@localhost;
+grant boss to ann@localhost;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, owner varchar(80)) engine=$e;
+  insert into t values(1,'root@localhost'),(2,'ann@localhost'),(3,'boss');
+  connect (ann,localhost,ann,,test);
+  select user(),current_user(),session_user(),current_user,current_role() from t where id=1;
+  select id from t where owner=current_user;
+  select id from t where owner=user() or owner is null;
+  select id from t where owner in (select session_user());
+  select version()=@@version,version() like '1%' from t where id=1;
+  select current_user() c,count(*) from t group by c;
+  select count(*) from t group by user() order by user();
+  select x.u,concat(x.u,'!') from (select id,user() u from t) x order by x.id limit 1;
+  select a.id from t a join t b on a.owner=current_user() and b.id=a.id;
+  set role boss;
+  select current_role,current_role() from t where id=1;
+  select id from t where owner=current_role;
+  select `current_user` from (select id `current_user` from t) x order by 1;
+  disconnect ann;
+  connection default;
+  drop table t;
+  dec $n;
+}
+drop user ann@localhost;
+drop role boss;
+--source ../include/restore_test_db.inc

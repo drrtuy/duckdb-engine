@@ -47,6 +47,14 @@ SELECT * FROM duckdb_table, tmp;
 id	col1	n
 1	1	1
 1	1	2
+WITH e AS (WITH u AS (SELECT 1 UNION SELECT a FROM t) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+1
+WITH e AS (WITH u AS (SELECT 'x' UNION SELECT a / 3 FROM t) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (digits that DuckDB does not know are part of a text)
 DROP TABLE duckdb_table;
 DROP TABLE innodb_table;
 DROP DATABASE duckdb_cte;

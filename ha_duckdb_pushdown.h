@@ -68,11 +68,17 @@ protected:
 
 private:
   void end_interruptible();
+  duckdb::unique_ptr<myduck::DuckdbChunkStream>
+  open_stream(std::string &error,
+              duckdb::unique_ptr<duckdb::SQLStatement> statement);
+  bool count_found_rows();
 
   /** Set while the query may be interrupted by KILL / max_statement_time */
   myduck::DuckdbThdContext *interruptible_ctx= nullptr;
   std::unique_ptr<myduck::DuckdbChunkStream> query_stream;
   duckdb::unique_ptr<duckdb::SQLStatement> user_variable_statement;
+  /* For FOUND_ROWS(), if the statement has an OFFSET */
+  duckdb::unique_ptr<duckdb::SQLStatement> count_statement;
   myduck::EnumColumns enums;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index;
@@ -101,5 +107,6 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
 */
 select_handler *create_duckdb_unit_handler(THD *thd,
                                            SELECT_LEX_UNIT *sel_unit);
+
 
 #endif /* HA_DUCKDB_PUSHDOWN_H */

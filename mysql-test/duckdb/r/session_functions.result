@@ -1,0 +1,105 @@
+#
+# USER(), CURRENT_USER, CURRENT_ROLE and VERSION() are those of MariaDB
+#
+create user ann@localhost;
+create role boss;
+grant all on test.* to ann@localhost;
+grant boss to ann@localhost;
+# innodb
+create table t(id int primary key, owner varchar(80)) engine=innodb;
+insert into t values(1,'root@localhost'),(2,'ann@localhost'),(3,'boss');
+connect  ann,localhost,ann,,test;
+select user(),current_user(),session_user(),current_user,current_role() from t where id=1;
+user()	current_user()	session_user()	current_user	current_role()
+ann@localhost	ann@localhost	ann@localhost	ann@localhost	NULL
+select id from t where owner=current_user;
+id
+2
+select id from t where owner=user() or owner is null;
+id
+2
+select id from t where owner in (select session_user());
+id
+2
+select version()=@@version,version() like '1%' from t where id=1;
+version()=@@version	version() like '1%'
+1	1
+select current_user() c,count(*) from t group by c;
+c	count(*)
+ann@localhost	3
+select count(*) from t group by user() order by user();
+count(*)
+3
+select x.u,concat(x.u,'!') from (select id,user() u from t) x order by x.id limit 1;
+u	concat(x.u,'!')
+ann@localhost	ann@localhost!
+select a.id from t a join t b on a.owner=current_user() and b.id=a.id;
+id
+2
+set role boss;
+select current_role,current_role() from t where id=1;
+current_role	current_role()
+boss	boss
+select id from t where owner=current_role;
+id
+3
+select `current_user` from (select id `current_user` from t) x order by 1;
+current_user
+1
+2
+3
+disconnect ann;
+connection default;
+drop table t;
+# duckdb
+create table t(id int primary key, owner varchar(80)) engine=duckdb;
+insert into t values(1,'root@localhost'),(2,'ann@localhost'),(3,'boss');
+connect  ann,localhost,ann,,test;
+select user(),current_user(),session_user(),current_user,current_role() from t where id=1;
+user()	current_user()	session_user()	current_user	current_role()
+ann@localhost	ann@localhost	ann@localhost	ann@localhost	NULL
+select id from t where owner=current_user;
+id
+2
+select id from t where owner=user() or owner is null;
+id
+2
+select id from t where owner in (select session_user());
+id
+2
+select version()=@@version,version() like '1%' from t where id=1;
+version()=@@version	version() like '1%'
+1	1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+select current_user() c,count(*) from t group by c;
+c	count(*)
+ann@localhost	3
+select count(*) from t group by user() order by user();
+count(*)
+3
+select x.u,concat(x.u,'!') from (select id,user() u from t) x order by x.id limit 1;
+u	concat(x.u,'!')
+ann@localhost	ann@localhost!
+select a.id from t a join t b on a.owner=current_user() and b.id=a.id;
+id
+2
+set role boss;
+select current_role,current_role() from t where id=1;
+current_role	current_role()
+boss	boss
+select id from t where owner=current_role;
+id
+3
+select `current_user` from (select id `current_user` from t) x order by 1;
+current_user
+1
+2
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+disconnect ann;
+connection default;
+drop table t;
+drop user ann@localhost;
+drop role boss;

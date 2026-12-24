@@ -1,0 +1,1 @@
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types '-(VARCHAR, INTERVAL)'. You might need to add explicit type casts.)

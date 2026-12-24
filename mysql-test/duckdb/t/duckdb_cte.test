@@ -39,6 +39,8 @@ WITH RECURSIVE tmp AS (
 )
 SELECT * FROM duckdb_table, tmp;
 
+eval WITH e AS (WITH u AS (SELECT 1 UNION SELECT a FROM t) SELECT id FROM duckdb_table) $q;
+eval WITH e AS (WITH u AS (SELECT 'x' UNION SELECT a / 3 FROM t) SELECT id FROM duckdb_table) $q;
 DROP TABLE duckdb_table;
 DROP TABLE innodb_table;
 DROP DATABASE duckdb_cte;

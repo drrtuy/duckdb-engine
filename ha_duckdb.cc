@@ -2566,7 +2566,8 @@ int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
   DBUG_RETURN(statement_uses_inet_fields(table) ||
-                      needs_single_rows(ha_thd(), table)
+                      needs_single_rows(ha_thd(), table) ||
+                      !duckdb_can_read_statement(ha_thd())
                   ? HA_ERR_WRONG_COMMAND
                   : 0);
 }
@@ -2603,7 +2604,7 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   /* Execute the original DELETE statement in DuckDB */
   LEX_STRING *qs= thd_query_string(thd);
   std::string query(qs->str, qs->length);
-  auto result= myduck::duckdb_query(thd, query, true);
+  auto result= myduck::duckdb_direct_dml_query(thd, query, {});
   if (result->HasError())
   {
     my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, result->GetError().c_str(), "DuckDB");
@@ -2645,7 +2646,8 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
   DBUG_RETURN(statement_uses_inet_fields(table) ||
-                      needs_single_rows(ha_thd(), table)
+                      needs_single_rows(ha_thd(), table) ||
+                      !duckdb_can_read_statement(ha_thd())
                   ? HA_ERR_WRONG_COMMAND
                   : 0);
 }
@@ -2682,7 +2684,13 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   /* Execute the original UPDATE statement in DuckDB */
   LEX_STRING *qs= thd_query_string(thd);
   std::string query(qs->str, qs->length);
-  auto result= myduck::duckdb_query(thd, query, true);
+  std::vector<std::string> char_columns;
+  for (Field **field= table->field; *field; field++)
+    if ((*field)->real_type() == MYSQL_TYPE_STRING && (*field)->has_charset() &&
+        bitmap_is_set(table->write_set, (*field)->field_index))
+      char_columns.emplace_back((*field)->field_name.str,
+                                (*field)->field_name.length);
+  auto result= myduck::duckdb_direct_dml_query(thd, query, char_columns);
   if (result->HasError())
   {
     my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, result->GetError().c_str(), "DuckDB");

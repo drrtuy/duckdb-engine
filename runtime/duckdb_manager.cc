@@ -32,6 +32,7 @@
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
 #include "duckdb_macro.h"
+#include "duckdb_null_order.h"
 #include "duckdb_time_cast.h"
 #include "duckdb_mariadb_tz.h"
 #include "mariadb_dialect.h"
@@ -101,6 +102,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   auto &instance= *empty->instance;
   register_mariadb_compat_functions(instance);
   register_mariadb_time_zone_functions(instance);
+  register_null_order_optimizer(instance);
   register_mariadb_casts(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);
@@ -268,6 +270,8 @@ bool DuckdbManager::Initialize()
     init_query("SET allow_community_extensions=false");
     /* MariaDB returns NULL (with a warning) for x DIV 0 and x MOD 0. */
     init_query("SET GLOBAL error_on_division_by_zero=false");
+    init_query("SET GLOBAL ieee_floating_point_ops=false");
+    init_query("SET GLOBAL default_null_order='nulls_first_on_asc_last_on_desc'");
 
     /*
       Register MariaDB-compatible SQL macros for functions that DuckDB
@@ -312,9 +316,8 @@ bool DuckdbManager::Initialize()
     /* strcmp(s1, s2) — returns 0, -1 or 1 */
     create_macro(*con, "strcmp", "(a, b) AS "
                "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 ELSE 1 END");
-    create_macro(*con, "mid", "(s, p, n := NULL) AS "
-               "CASE WHEN n IS NULL THEN substr(s, p) "
-               "ELSE substr(s, p, n) END");
+    create_macro(*con, "mid", "(s, p) AS substr(s, p), "
+               "(s, p, n) AS substr(s, p, n)");
     /* oct, bin, hex, locate are now registered as native C++ scalar functions
        in register_mariadb_compat_functions() -- no SQL macros needed. */
     /* A procedure variable in the text of a statement */
@@ -336,6 +339,21 @@ bool DuckdbManager::Initialize()
                "mariadb_unix_timestamp(mariadb_datetime(now(), current_date)), "
                "(ts) AS "
                "mariadb_unix_timestamp(mariadb_datetime(ts, current_date))");
+    create_macro(*con, "dayofweek", "(d) AS system.main.dayofweek("
+                 "mariadb_datetime(d, current_date)::TIMESTAMP)");
+    create_macro(*con, "weekday", "(d) AS system.main.weekday("
+                 "mariadb_datetime(d, current_date)::TIMESTAMP)");
+    create_macro(*con, "week", "(d) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "mariadb_week_format()), "
+               "(d, m) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
+    create_macro(*con, "yearweek", "(d) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, 0), "
+               "(d, m) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
     create_macro(*con, "date_format", "(d, format) AS "
                "mariadb_date_format("
                "mariadb_datetime(d, current_date)::TIMESTAMP, format)");

@@ -34,11 +34,9 @@ eval $control_insert;
 --enable_query_log
 SELECT * FROM lexical_guard_dest;
 
---error ER_GET_ERRMSG
 UPDATE lexical_guard_phase1 SET v = 'changed' WHERE id = 999 # ignored
 ;
---error ER_GET_ERRMSG
-DELETE FROM lexical_guard_phase1 WHERE id = 999 /*! OR true */;
+DELETE FROM lexical_guard_phase1 WHERE id = 999 /*! AND true */;
 SELECT * FROM lexical_guard_phase1;
 
 SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';

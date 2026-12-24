@@ -69,10 +69,14 @@ duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &q
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(THD *thd, const std::string &query, bool need_config= true);
 
+duckdb::unique_ptr<duckdb::QueryResult>
+duckdb_direct_dml_query(THD *thd, const std::string &query,
+                        const std::vector<std::string> &char_columns);
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      const EnumColumns &enums, size_t enum_sort_keys,
                      std::string &error);
+
 
 /*
   Also opens the THD's interruptible window (DuckdbThdContext::

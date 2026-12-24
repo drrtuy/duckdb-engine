@@ -1,0 +1,40 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Queries that DuckDB cannot answer as MariaDB does: sql_mode ORACLE and
+--echo # EMPTY_STRING_IS_NULL, and casts that DuckDB does not have
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, name varchar(30), d datetime, day date, tm time, ts timestamp null, b varbinary(9)) engine=$e;
+  insert into t values(1,'Ann','2024-01-01','2024-01-01','10:00:00','2024-01-01','x'),(2,'',null,null,null,null,null),(3,null,null,null,'-01:00:00',null,'1');
+  set sql_mode='EMPTY_STRING_IS_NULL';
+  select id from t where name='';
+  select id from t where name<>'' order by id;
+  select ifnull(name,'') is null from t where id=3;
+  set sql_mode='ORACLE';
+  select id,trim(name) from t order by id;
+  select substr(name,0,2) from t where id=1;
+  select replace(name,'n',null) from t where id=1;
+  select id from t where id=2 union select id from t where id=1 intersect select id from t where id=1;
+  set sql_mode=default;
+  select id from t where d;
+  select id from t where day;
+  select id from t where tm order by id;
+  select id from t where not ts;
+  --replace_result BOOLEAN DECIMAL
+  select id from t where b;
+  select if(d,1,2) from t order by id;
+  select cast(tm as datetime) is not null,cast(tm as date) is not null from t order by id;
+  select cast(day as time),cast(ts as time) from t order by id;
+  select d=tm,day=tm from t order by id;
+  drop table t;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

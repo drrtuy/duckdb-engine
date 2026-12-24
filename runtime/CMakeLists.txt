@@ -7,6 +7,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_change_log.cc
   duckdb_checkpoint.cc
   duckdb_macro.cc
+  duckdb_null_order.cc
   duckdb_time_cast.cc
   duckdb_query.cc
   mariadb_dialect.cc

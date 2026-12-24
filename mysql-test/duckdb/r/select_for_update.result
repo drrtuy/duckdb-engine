@@ -5,3 +5,4 @@ ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
 SELECT v FROM t WHERE id=1 LOCK IN SHARE MODE;
 ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
 DROP TABLE t;
+DROP TABLE t, r;

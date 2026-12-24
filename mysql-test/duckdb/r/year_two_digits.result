@@ -1,0 +1,119 @@
+#
+# YEAR(2): MariaDB compares and sorts 70 to 99 as 1970 to 1999
+#
+SET old_mode= '2_DIGIT_YEAR';
+Warnings:
+Warning	1287	'2_DIGIT_YEAR' is deprecated and will be removed in a future release
+# InnoDB
+CREATE TABLE t (id INT PRIMARY KEY, yy YEAR(2), y4 YEAR) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,70,1970), (2,99,1999), (3,0,2000), (4,1,2001), (5,69,2069);
+SELECT id FROM t WHERE yy = 1999;
+id
+2
+SELECT id FROM t WHERE yy = '1999';
+id
+2
+SELECT id FROM t WHERE yy IN (1999, 2000) ORDER BY id;
+id
+2
+3
+SELECT id FROM t WHERE yy > 1998 ORDER BY id;
+id
+2
+SELECT id FROM t WHERE yy = y4 ORDER BY id;
+id
+1
+2
+3
+4
+5
+SELECT a.id FROM t a JOIN t b ON a.yy = b.y4 ORDER BY a.id;
+id
+1
+2
+3
+4
+5
+SELECT id, yy FROM t ORDER BY yy, id;
+id	yy
+1	70
+2	99
+3	00
+4	01
+5	69
+SELECT MIN(yy), MAX(yy) FROM t;
+MIN(yy)	MAX(yy)
+70	69
+SELECT yy, COUNT(*) FROM t GROUP BY yy ORDER BY yy;
+yy	COUNT(*)
+70	1
+99	1
+00	1
+01	1
+69	1
+UPDATE t SET y4 = 2024 WHERE yy > 1998;
+DELETE FROM t WHERE yy = 1999;
+SELECT * FROM t ORDER BY id;
+id	yy	y4
+1	70	1970
+3	00	2000
+4	01	2001
+5	69	2069
+DROP TABLE t;
+# DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, yy YEAR(2), y4 YEAR) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,70,1970), (2,99,1999), (3,0,2000), (4,1,2001), (5,69,2069);
+SELECT id FROM t WHERE yy = 1999;
+id
+2
+SELECT id FROM t WHERE yy = '1999';
+id
+2
+SELECT id FROM t WHERE yy IN (1999, 2000) ORDER BY id;
+id
+2
+3
+SELECT id FROM t WHERE yy > 1998 ORDER BY id;
+id
+2
+SELECT id FROM t WHERE yy = y4 ORDER BY id;
+id
+1
+2
+3
+4
+5
+SELECT a.id FROM t a JOIN t b ON a.yy = b.y4 ORDER BY a.id;
+id
+1
+2
+3
+4
+5
+SELECT id, yy FROM t ORDER BY yy, id;
+id	yy
+1	70
+2	99
+3	00
+4	01
+5	69
+SELECT MIN(yy), MAX(yy) FROM t;
+MIN(yy)	MAX(yy)
+70	69
+SELECT yy, COUNT(*) FROM t GROUP BY yy ORDER BY yy;
+yy	COUNT(*)
+70	1
+99	1
+00	1
+01	1
+69	1
+UPDATE t SET y4 = 2024 WHERE yy > 1998;
+DELETE FROM t WHERE yy = 1999;
+SELECT * FROM t ORDER BY id;
+id	yy	y4
+1	70	1970
+3	00	2000
+4	01	2001
+5	69	2069
+DROP TABLE t;
+SET old_mode= DEFAULT;

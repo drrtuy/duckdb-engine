@@ -14,7 +14,7 @@ MariaDB uses backticks by default for quoting identifiers. DuckDB follows the SQ
 
 **Generated SQL and direct DML:** `backticks_to_double_quotes()` in `runtime/duckdb_query.cc` remains in generic text wrappers. It respects quoted/comment regions and doubles embedded double quotes in converted identifiers; it is not an unconditional character replacement. DDL/DML builders in `convertor/ddl_convertor.cc`, `convertor/dml_convertor.cc`, `ha_duckdb.cc`, and `runtime/delta_appender.cc` also construct quoted identifiers directly.
 
-Without `ANSI_QUOTES`, a double-quoted code token is a MariaDB string, not a DuckDB identifier. SELECT/source factories therefore decline pushdown for such text; direct UPDATE/DELETE report a lexical-mismatch error. The guard ignores inert double-quote characters inside validated single-quoted strings or backtick identifiers.
+Without `ANSI_QUOTES`, a double-quoted code token is a MariaDB string, not a DuckDB identifier. SELECT/source factories therefore decline pushdown for such text. The same goes for a string with a backslash escape (unless `NO_BACKSLASH_ESCAPES` is set), because DuckDB reads the backslash as a plain character. UPDATE and DELETE are not affected: the engine takes their constants from MariaDB and not from the text. The guard ignores inert double-quote characters inside validated single-quoted strings or backtick identifiers.
 
 ---
 
@@ -27,6 +27,9 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | Function | Issue | Fix |
 |---|---|---|
 | `concat(...)` | DuckDB skips NULL arguments | Wraps the native function: any NULL argument yields NULL; type resolution and non-NULL behavior stay native. The override is global and independent of `sql_mode`: it applies to SELECT pushdown, direct UPDATE/DELETE and `run_in_duckdb()`, including list arguments (`concat([1,2], NULL)` is NULL; `list_concat` is unchanged). Under `sql_mode=ORACLE` MariaDB's `CONCAT` skips NULLs, so a pushed-down `CONCAT` returns NULL where MariaDB returns a value — a known wrong result. Binary/charset compatibility is not addressed. `concat_ws` and `||` are unchanged. |
+| `greatest(...)`, `least(...)` | DuckDB skips NULL arguments | Same wrapper as `concat`: any NULL argument yields NULL |
+| `std`, `stddev`, `variance` | DuckDB computes the sample value, MariaDB the population value | Replaced by `stddev_pop` and `var_pop`; the `_pop` and `_samp` functions are unchanged |
+| `ln`, `log`, `log2`, `log10`, `sqrt` | DuckDB fails outside the domain; `log(x)` is base 10 | NULL outside the domain; `log(x)` is the natural logarithm |
 | `octet_length(VARCHAR)` | DuckDB builtin only has BLOB overload | Added VARCHAR→BIGINT overload (byte count) |
 | `length(VARCHAR)` | DuckDB returns character count; MariaDB returns byte count | Overridden to return byte count |
 | `length(BLOB)` | DuckDB builtin `length()` only works on VARCHAR | Added BLOB→BIGINT overload |
@@ -62,24 +65,42 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `regexp_substr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |
 | `json_unquote(VARCHAR)` | Not in DuckDB | Custom implementation (strip quotes + unescape, including `\u`) |
 | `json_contains(VARCHAR, VARCHAR, VARCHAR)` | DuckDB only has 2-arg form | 3-arg placeholder (returns false — needs proper implementation) |
+| `week(x)`, `yearweek(x)`, `EXTRACT(WEEK FROM x)` | DuckDB returns ISO weeks | Mode from `default_week_format` for `week` and `EXTRACT`, mode 0 for `yearweek`. `run_in_duckdb()` does not see `default_week_format` and uses mode 0 |
 | `week(DATE/TIMESTAMP, INTEGER)` | DuckDB `week()` has no MariaDB mode argument | Added 2-arg overloads honoring the MariaDB week `mode` |
 | `yearweek(DATE/TIMESTAMP, INTEGER)` | DuckDB `yearweek()` has no MariaDB mode argument | Added 2-arg overloads returning `year*100 + week` per MariaDB mode |
 | `to_days(DATE/VARCHAR)` | DuckDB `to_days(BIGINT)` builds an INTERVAL; no date/string overload | Added DATE/VARCHAR→BIGINT overloads returning MariaDB day number (epoch_days + 719528) |
-| `dayofweek(DATE/TIMESTAMP)` | DuckDB is 0=Sunday..6=Saturday | Overloads returning MariaDB 1=Sunday..7=Saturday |
-| `weekday(DATE/TIMESTAMP)` | Not in DuckDB with MariaDB semantics | Overloads returning MariaDB 0=Monday..6=Sunday |
+| `dayofweek(x)` | DuckDB is 0=Sunday..6=Saturday | MariaDB 1=Sunday..7=Saturday, for TIMESTAMP columns in the session time zone |
+| `weekday(x)` | Not in DuckDB with MariaDB semantics | MariaDB 0=Monday..6=Sunday, for TIMESTAMP columns in the session time zone |
 | `convert_tz(x, from, to)` | DuckDB `timezone()` knows no MariaDB offsets like `'+05:30'` or `SYSTEM` and resolves DST changes differently | SQL macro over `mariadb_convert_tz()` (`duckdb_mariadb_tz.cc`): MariaDB zone names, NULL for an unknown zone, values outside the TIMESTAMP range returned unchanged |
 | `unix_timestamp([x])` | DuckDB `epoch()` reads a naive TIMESTAMP as UTC and binds no numbers or MariaDB date strings | SQL macro (`duckdb_manager.cc`): `mariadb_datetime()` converts numbers, strings, DATE and TIME the way MariaDB does; `mariadb_unix_timestamp()` (`duckdb_mariadb_tz.cc`) reads the result in the session time zone with MariaDB's DST rules (start of a skipped hour; earlier instant of a repeated hour, later under `time_zone=SYSTEM`) and returns NULL outside the TIMESTAMP range. Fractional seconds are truncated; MariaDB returns a DECIMAL. With no argument it is the start of the statement, as in MariaDB |
+
+### Settings and statements
+
+| What | DuckDB default | In the engine |
+|---|---|---|
+| NULL in `ORDER BY`, window and aggregate order | Last | First with ASC, last with DESC (`default_null_order`). This also applies to `run_in_duckdb()`, `SUMMARIZE` and `list_sort`. The first N rows of each group (`row_number() ... <= N`) of a nullable column with ASC take up to three times longer than with NULLs last; NOT NULL columns keep the faster order (`duckdb_null_order.cc`) |
+| Division by zero | Infinity for `/`, an error or NULL for integers | NULL (`ieee_floating_point_ops` and `error_on_division_by_zero` are off). A strict `sql_mode` makes MariaDB fail an UPDATE that divides by zero; DuckDB stores NULL |
+| `a / b` and `AVG()` | Calculated in DOUBLE | A quotient or average of integers and DECIMALs in the select list, also inside `ROUND()`, `FLOOR()` or `CEIL()`, and in a derived table that MariaDB stores (with GROUP BY, DISTINCT, LIMIT or UNION) is a DECIMAL with exactly the digits of MariaDB. Inside another calculation it is a DOUBLE that is cut after 9, 18, ... digits as in MariaDB, and right in the first 15 digits. `adapt_mariadb_statement()` (`runtime/mariadb_statement.cc`) and `duckdb_mariadb_round.cc` do this |
+| `GROUP BY ... WITH ROLLUP` without ORDER BY | Any order | Sorted, with the totals after their groups |
+| `CAST()` of a number that does not fit | An error | The largest or smallest number that fits; an UNSIGNED number becomes a SIGNED one of the same bits. There is no warning |
+| UNSIGNED numbers | A difference can be negative | Error 1690, unless `sql_mode` has `NO_UNSIGNED_SUBTRACTION` |
+| Dates outside the years 0 to 9999 | Calculated | NULL |
+| Generated columns | Not known | MariaDB computes STORED and VIRTUAL columns, and DuckDB stores the values of both, so queries can use them. An ALTER that adds a VIRTUAL column fails in a strict `sql_mode` if a value of an existing row does not fit it; InnoDB gives a warning when the row is read. A VIRTUAL column that depends on the time or the session, such as one with `NOW()`, is computed when it is read; queries that name it run in MariaDB. Adding or changing one copies the table |
+| `UPDATE` of a CHAR column | Keeps trailing spaces | The assignments of a direct UPDATE (`runtime/duckdb_direct_dml.cc`) remove them, as MariaDB does |
+
+These settings apply to the whole DuckDB instance, so also to `run_in_duckdb()` and
+Quack sessions.
 
 ### Compatible aliases (already work in DuckDB)
 
 | User writes | MariaDB canonical | DuckDB status |
 |---|---|---|
-| `LOWER()` | `lcase()` | Alias exists |
-| `UPPER()` | `ucase()` | Alias exists |
+| `LOWER()` | `lcase()` | `mariadb_lower()`, by the collation: `İ` and `ẞ` as in MariaDB |
+| `UPPER()` | `ucase()` | `mariadb_upper()` |
 | `IFNULL()` / `NVL()` | `ifnull()` | Rewritten to `COALESCE` |
 | `CEIL()` | `ceiling()` | Supported natively |
-| `POWER()` | `pow()` | Supported natively |
-| `SUBSTRING()` | `substr()` | Supported natively |
+| `POWER()` | `pow()` | Supported natively; a result that is no number is error 1690, as for `EXP()` |
+| `SUBSTRING()` | `substr()` | Supported natively; a negative position or length counts as in MariaDB |
 
 ### Left to MariaDB
 
@@ -88,15 +109,21 @@ says why, if
 
 - DuckDB cannot parse or bind it: functions it does not have (`FIELD()`,
   `FIND_IN_SET()`,
-  `TIMESTAMPDIFF()`, `LAST_INSERT_ID()`), `GROUP_CONCAT(... SEPARATOR ...)`, types
-  it refuses to mix. `duckdb_can_bind()` (`runtime/duckdb_query.cc`) finds out
   `TIMESTAMPDIFF()` in months or years, `LAST_INSERT_ID()`), `GROUP_CONCAT()` with a LIMIT, types it
+  refuses to mix. `duckdb_can_bind()` (`runtime/duckdb_query.cc`) finds out
   before the query starts;
 - a string constant is used as a number, DATE or TIME that it is not, except in a
   comparison with a number, or loses its form, as in `IFNULL(number, '07')`;
 - it uses the number of an ENUM or SET other than to sort by it, or sorts by one in a
   way that DuckDB's plan does not show, for example one of another engine's table;
 - it compares rows, as in `(a, b) = (1, 2)`, or a DATE with a number;
+- it compares rows that are more than columns and constants, or constants of several
+  types for one column, or `x IN (SELECT y ...)`, `x > ANY (SELECT y ...)` have columns
+  of different collations;
+- it calculates with `~a` (`~a & 1` runs in DuckDB), shows a ZEROFILL column or makes
+  text of it, reads a YEAR(2), uses `%` of a FLOAT,
+  compares a YEAR with a number below 100, has `SELECT DISTINCT` with ORDER BY of a column that is not
+  selected, or NOT while `sql_mode` has `HIGH_NOT_PRECEDENCE`;
 - it is an `INSERT ... SELECT` that converts text to numbers and `sql_mode` is strict;
   `AVG(date)`, an INTERVAL with a fraction, text from a column or two units such as `YEAR_MONTH`,
 - a quotient or average becomes text without `ROUND()`, or `a || b` is used without
@@ -107,6 +134,7 @@ says why, if
 
 This is slower on large tables. An error while DuckDB runs the query, for example a
 VARCHAR column with other text compared with a DATE, still fails the query.
+This is slower on large tables.
 
 ### Potentially incompatible (not yet triggered)
 

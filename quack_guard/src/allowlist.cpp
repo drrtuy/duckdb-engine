@@ -63,6 +63,7 @@ static const std::unordered_set<std::string> &functions()
       "year", "month", "day", "hour", "minute", "second", "millisecond",
       "microsecond", "dayofweek", "dayofmonth", "dayofyear", "weekday",
       "week", "weekofyear", "yearweek", "quarter", "epoch", "epoch_ms",
+      "mariadb_datetime", "mariadb_week_format",
       "make_date", "make_time", "make_timestamp", "strftime", "strptime",
       "to_timestamp", "last_day", "monthname", "dayname", "age",
       "to_days", "to_years", "to_months", "to_hours", "to_minutes",

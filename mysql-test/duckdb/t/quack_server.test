@@ -108,6 +108,10 @@ eval SELECT $q_head, "SELECT name FROM qs.t WHERE id = 1", "', token => 'colin:p
 eval SELECT $e_head, "SELECT secret FROM qs.t", "', token => 'colin:pw", $e_tail LIKE '%Access denied%' AS r;
 eval SELECT $e_head, "SELECT * FROM qs.hidden", "', token => 'alice:pw", $e_tail LIKE '%Access denied%' AS r;
 
+--echo # Functions that follow MariaDB
+eval SELECT $q_head, "SELECT concat_ws(chr(44), week(d), yearweek(d), week(d, 3), dayofweek(d), weekday(d)) FROM (SELECT DATE ''2024-12-31'' d FROM qs.t LIMIT 1)", "', token => 'alice:pw", $q_tail AS r;
+eval SELECT $q_head, "SELECT concat_ws(chr(44), greatest(id, 5), least(id, 0), sqrt(id * 16), log(2, 8), ln(1), log2(8), log10(100)) FROM qs.t WHERE id = 1", "', token => 'alice:pw", $q_tail AS r;
+
 --echo # Default role applies; an explicit role must be granted
 eval SELECT $q_head, "SELECT name FROM qs.t WHERE id = 1", "', token => 'rolly:pw", $q_tail AS r;
 eval SELECT $e_head, "SELECT 1", "', token => 'alice/reader:pw", $e_tail LIKE '%Authentication failed%' AS r;

@@ -31,6 +31,7 @@
 #include "duckdb_select.h"
 #include "duckdb_query.h"
 #include "duckdb_context.h"
+#include "mariadb_statement.h"
 #include "cross_engine_scan.h"
 #include "ddl_convertor.h"
 #include "duckdb_config.h"
@@ -116,6 +117,16 @@ static bool any_window_key(SELECT_LEX *sl, VISITOR visit)
   return false;
 }
 
+  auto is_unresolved= [](SELECT_LEX *sl) {
+    return !sl->join && has_unresolved_item(sl);
+  };
+  {
+    /* Nothing is wrong with the literals of SELECT 1 UNION SELECT a alone */
+    SELECT_LEX *part= sl->master_unit()->first_select();
+    while (part && !is_unresolved(part))
+      part= part->next_select();
+    if (!part)
+  }
 static bool query_references_invisible_fields(THD *thd)
 {
   Invisible_field_enumerator enumerator(thd);
@@ -478,6 +489,703 @@ static bool is_exact_quotient(Item *item)
   if (!strcmp(name, "round") || !strcmp(name, "truncate"))
   return amount->result_type() == STRING_RESULT &&
          (!amount->const_item() || has_fraction(amount));
+static bool query_mentions(THD *thd, std::initializer_list<const char *> names)
+{
+  std::string query(thd->query(), thd->query_length());
+  std::transform(query.begin(), query.end(), query.begin(),
+                 [](unsigned char c) { return (char) std::tolower(c); });
+  return std::any_of(names.begin(), names.end(), [&](const char *name) {
+    return query.find(name) != std::string::npos;
+  });
+}
+
+static bool hides_unsigned(Item *item)
+{
+  item= item->real_item();
+  if (!item->unsigned_flag || item->result_type() != INT_RESULT)
+    return false;
+  if (item->type() == Item::FIELD_ITEM)
+  {
+    const Field *field= static_cast<Item_field *>(item)->field;
+    return !field || !field->table->pos_in_table_list ||
+           field->table->pos_in_table_list->is_view_or_derived();
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return !item->basic_const_item();
+  auto *function= static_cast<Item_func *>(item);
+  bool passes= false;
+  for (const char *passing : {"+", "-", "*"})
+    passes|= !strcmp(function->func_name(), passing);
+  for (uint i= 0; passes && i < function->argument_count(); i++)
+    passes= !hides_unsigned(function->arguments()[i]);
+  return !passes;
+}
+
+/* y = 99 is y = 1999 for a YEAR */
+static bool is_year_comparison(Item_func *function)
+{
+  switch (function->functype())
+  {
+  case Item_func::EQ_FUNC:
+  case Item_func::EQUAL_FUNC:
+  case Item_func::NE_FUNC:
+  case Item_func::LT_FUNC:
+  case Item_func::LE_FUNC:
+  case Item_func::GE_FUNC:
+  case Item_func::GT_FUNC:
+  case Item_func::BETWEEN:
+  case Item_func::IN_FUNC:
+    break;
+  default:
+    return false;
+  }
+  bool year= false, small= false;
+  for (uint i= 0; i < function->argument_count(); i++)
+  {
+    Item *argument= function->arguments()[i];
+    year|= argument->cols() == 1 &&
+           argument->type_handler()->field_type() == MYSQL_TYPE_YEAR;
+  }
+  for (uint i= 0; year && i < function->argument_count(); i++)
+  {
+    Item *argument= function->arguments()[i];
+    /* MariaDB has made 1999 of the 99 in year_column = 99 already */
+    small|= argument->const_item() && !argument->with_subquery() &&
+            argument->real_item()->val_int() < 100;
+  }
+  return year && small;
+}
+
+/* SELECT DISTINCT a ... ORDER BY b: any b of the rows with this a */
+static bool sorts_distinct_rows_by_others(THD *thd)
+{
+  for (SELECT_LEX *sl : resolved_selects(thd))
+    if (sl->options & SELECT_DISTINCT)
+      for (const ORDER *order= sl->order_list.first; order; order= order->next)
+        if (!order->in_field_list && !(*order->item)->const_item())
+          return true;
+  return false;
+}
+
+/* A YEAR(2) has another value in MariaDB, too: 99 is 1999 */
+static bool is_two_digit_year(const Field *field)
+{
+  return field->type() == MYSQL_TYPE_YEAR && field->field_length != 4;
+}
+
+static bool reads_zerofill(const TABLE *table, bool &two_digit_year)
+{
+  bool found= false;
+  for (Field **field= table->field; *field; field++)
+    /* A YEAR has the flag, too, but always four digits, unless it is a YEAR(2) */
+    if (((*field)->flags & ZEROFILL_FLAG) &&
+        ((*field)->type() != MYSQL_TYPE_YEAR || is_two_digit_year(*field)) &&
+        bitmap_is_set(table->read_set, (*field)->field_index))
+    {
+      found= true;
+      two_digit_year|= is_two_digit_year(*field);
+    }
+  return found;
+}
+
+static bool is_zerofill_column(Item *item)
+{
+  item= item->real_item();
+  if (item->type() != Item::FIELD_ITEM)
+    return false;
+  const Field *field= static_cast<Item_field *>(item)->field;
+  return field && (field->flags & ZEROFILL_FLAG) &&
+         (field->type() != MYSQL_TYPE_YEAR || is_two_digit_year(field));
+}
+
+/*
+  A ZEROFILL column has its leading zeros only where its value is shown or
+  made a text. Comparisons, calculations and sums give plain numbers, as DuckDB
+  does for the same column without ZEROFILL.
+*/
+static bool shows_zerofill(THD *thd)
+{
+  bool reads= false, shown= false;
+  for (const TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+    reads|= tbl->table && !tbl->is_view_or_derived() &&
+            reads_zerofill(tbl->table, shown);
+  if (!reads || shown)
+    return shown;
+  for (SELECT_LEX *sl : resolved_selects(thd))
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      shown|= is_zerofill_column(item);
+  }
+  auto is_number_function= [](Item_func *function) {
+    switch (function->functype())
+    {
+    case Item_func::EQ_FUNC:
+    case Item_func::EQUAL_FUNC:
+    case Item_func::NE_FUNC:
+    case Item_func::LT_FUNC:
+    case Item_func::LE_FUNC:
+    case Item_func::GE_FUNC:
+    case Item_func::GT_FUNC:
+    case Item_func::ISNULL_FUNC:
+    case Item_func::ISNOTNULL_FUNC:
+    case Item_func::BETWEEN:
+    case Item_func::IN_FUNC:
+      return true;
+    default:
+      break;
+    }
+    const char *name= function->func_name();
+    for (const char *known : {"+", "-", "*", "/", "%", "div", "mod", "&", "|",
+                              "^", "<<", ">>"})
+      if (!strcmp(name, known))
+        return function->functype() != Item_func::NEG_FUNC;
+    return false;
+  };
+  auto visitor= [&](Item *item) {
+    if (shown)
+      return;
+    Item **arguments= nullptr;
+    uint count= 0;
+    if (item->type() == Item::FUNC_ITEM)
+    {
+      auto *function= static_cast<Item_func *>(item);
+      if (is_number_function(function))
+        return;
+      arguments= function->arguments();
+      count= function->argument_count();
+    }
+    else if (item->type() == Item::SUM_FUNC_ITEM)
+    {
+      auto *sum= static_cast<Item_sum *>(item);
+      switch (sum->sum_func())
+      {
+      case Item_sum::COUNT_FUNC:
+      case Item_sum::COUNT_DISTINCT_FUNC:
+      case Item_sum::SUM_FUNC:
+      case Item_sum::SUM_DISTINCT_FUNC:
+      case Item_sum::AVG_FUNC:
+      case Item_sum::AVG_DISTINCT_FUNC:
+      case Item_sum::STD_FUNC:
+      case Item_sum::VARIANCE_FUNC:
+        return;
+      default:
+        break;
+      }
+      arguments= sum->arguments();
+      count= sum->get_arg_count();
+    }
+    for (uint i= 0; i < count; i++)
+      shown|= is_zerofill_column(arguments[i]);
+  };
+  visit_all_items(thd, visitor);
+  return shown;
+}
+
+/*
+  a IN (SELECT b ...) with two collations: MariaDB refuses that or takes one
+  collation for IN and the other for NOT IN
+*/
+static bool compares_two_collations(Item_func *function)
+{
+  if (function->argument_count() != 2)
+    return false;
+  Item *left= function->arguments()[0]->real_item();
+  Item *right= function->arguments()[1]->real_item();
+  if (right->type() != Item::SUBSELECT_ITEM)
+    std::swap(left, right);
+  Item_subselect *in= dynamic_cast<Item_in_subselect *>(right);
+  /* a > ANY (SELECT b ...) */
+  if (!in)
+    in= dynamic_cast<Item_maxmin_subselect *>(right);
+  if (!in)
+    return false;
+  bool has_sets= false;
+  for (SELECT_LEX *sl= in->unit->first_select(); sl; sl= sl->next_select())
+    has_sets|= sl->get_linkage() == INTERSECT_TYPE ||
+               sl->get_linkage() == EXCEPT_TYPE;
+  List_iterator_fast<Item> columns(in->unit->first_select()->item_list);
+  for (uint i= 0; Item *column= columns++; i++)
+  {
+    Item *value= left->cols() > 1 ? left->element_index(i) : left;
+    if (i >= left->cols())
+      break;
+    if (value->result_type() == STRING_RESULT &&
+        value->cmp_type() == STRING_RESULT &&
+        column->result_type() == STRING_RESULT &&
+        column->cmp_type() == STRING_RESULT &&
+        (has_sets || (value->collation.derivation < DERIVATION_COERCIBLE &&
+                      column->collation.derivation < DERIVATION_COERCIBLE)) &&
+        value->collation.collation != column->collation.collation)
+      return true;
+  }
+  return false;
+}
+
+static bool compares_values(const Item_func *function)
+{
+  switch (function->functype())
+  {
+  case Item_func::EQ_FUNC:
+  case Item_func::EQUAL_FUNC:
+  case Item_func::NE_FUNC:
+  case Item_func::LT_FUNC:
+  case Item_func::LE_FUNC:
+  case Item_func::GT_FUNC:
+  case Item_func::GE_FUNC:
+  case Item_func::BETWEEN:
+  case Item_func::IN_FUNC:
+  case Item_func::ISNULL_FUNC:
+  case Item_func::ISNOTNULL_FUNC:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* 'A ' = 'a' */
+static bool compares_constants_by_collation(const Item_func *function)
+{
+  if (!compares_values(function) && strcmp(function->func_name(), "nullif"))
+    return false;
+  auto read= [](Item *item, std::string &value) {
+    item= item->real_item();
+    if (!item->basic_const_item() || item->result_type() != STRING_RESULT)
+      return false;
+    StringBuffer<64> buffer;
+    const String *text= item->val_str(&buffer);
+    if (text)
+      value.assign(text->ptr(), text->length());
+    return text != nullptr;
+  };
+  auto sign= [](int order) { return (order > 0) - (order < 0); };
+  std::string first, other;
+  if (function->argument_count() < 2 || !read(function->arguments()[0], first))
+    return false;
+  CHARSET_INFO *collation= function->arguments()[0]->collation.collation;
+  for (uint i= 1; i < function->argument_count(); i++)
+    if (read(function->arguments()[i], other) &&
+        sign(first.compare(other)) !=
+            sign(collation->strnncollsp(first.data(), first.size(),
+                                        other.data(), other.size())))
+      return true;
+  return false;
+}
+
+/*
+  nullif('A ', 'a') and if('A ' = 'a', b, c): DuckDB calculates the comparison by
+  bytes before the rewriter of the plan sees it
+*/
+static bool needs_constants_compared(const Item_func *function)
+{
+  return (!strcmp(function->func_name(), "nullif") &&
+          compares_constants_by_collation(function)) ||
+         std::any_of(function->arguments(),
+                     function->arguments() + function->argument_count(),
+                     [](Item *item) {
+                       item= item->real_item();
+                       return item->type() == Item::FUNC_ITEM &&
+                              compares_constants_by_collation(
+                                  static_cast<Item_func *>(item));
+                     });
+}
+
+/* ~a + 3 is ~(a + 3) in DuckDB, and 3 + ~a & 1 is 3 + (~a & 1) */
+static bool negates_bits_first(const Item_func *function)
+{
+  const char *name= function->func_name();
+  if (function->argument_count() != 2 ||
+      !std::any_of(function->arguments(), function->arguments() + 2,
+                   [](Item *item) {
+                     item= item->real_item();
+                     return item->type() == Item::FUNC_ITEM &&
+                            !strcmp(static_cast<Item_func *>(item)->func_name(),
+                                    "~");
+                   }))
+    return false;
+  for (const char *other : {"+", "-", "*", "/", "%", "mod", "div", "^"})
+    if (!strcasecmp(name, other))
+      return true;
+  return false;
+}
+
+static bool is_arithmetic(const Item_func *function)
+{
+  for (const char *name : {"+", "-", "*", "/", "%", "mod", "div", "&", "|", "^",
+                           "~", "<<", ">>"})
+    if (!strcasecmp(function->func_name(), name))
+      return true;
+  return false;
+}
+
+/*
+  a || b * 2 is (a || b) * 2 in MariaDB, and a = b <=> c is (a = b) <=> c. DuckDB
+  groups them in another way.
+*/
+static bool groups_in_another_way(THD *thd, const Item_func *function)
+{
+  auto joins= [&](const Item_func *a, const Item_func *b) {
+    return ((thd->variables.sql_mode & MODE_PIPES_AS_CONCAT) &&
+            !strncmp(a->func_name(), "concat", 6) && is_arithmetic(b)) ||
+           (a->functype() == Item_func::EQUAL_FUNC &&
+            (compares_values(b) || b->functype() == Item_func::LIKE_FUNC));
+  };
+  for (uint i= 0; i < function->argument_count(); i++)
+  {
+    Item *item= function->arguments()[i]->real_item();
+    if (item->type() != Item::FUNC_ITEM)
+      continue;
+    const auto *argument= static_cast<Item_func *>(item);
+    if (joins(function, argument) || joins(argument, function))
+      return true;
+  }
+  return false;
+}
+
+/* tinyint_column = b'1': a number in MariaDB, text in DuckDB */
+static bool compares_with_bits(const Item_func *function)
+{
+  Item **begin= function->arguments(), **end= begin + function->argument_count();
+  return compares_values(function) &&
+         std::any_of(begin, end,
+                     [](Item *item) {
+                       return dynamic_cast<Item_hex_hybrid *>(item->real_item());
+                     }) &&
+         std::any_of(begin, end, [](Item *item) {
+           return item->cmp_type() != STRING_RESULT;
+         });
+}
+
+/* An average has the digits of its argument, and these say too few of them */
+static bool averages_long_numbers(const Item_sum *sum)
+{
+  if (sum->sum_func() != Item_sum::AVG_FUNC &&
+      sum->sum_func() != Item_sum::AVG_DISTINCT_FUNC)
+    return false;
+  bool found= false;
+  auto visitor= [&](Item *item) {
+    if (item->type() != Item::FUNC_ITEM)
+      return;
+    auto *function= static_cast<Item_func *>(item);
+    for (const char *name : {"yearweek", "bit_count", "ord"})
+      found|= !strcmp(function->func_name(), name);
+    /* 838:00:00 */
+    if (!strcmp(function->func_name(), "hour"))
+    {
+      const auto type= function->arguments()[0]->field_type();
+      found|= type != MYSQL_TYPE_DATE && type != MYSQL_TYPE_NEWDATE &&
+              type != MYSQL_TYPE_DATETIME && type != MYSQL_TYPE_TIMESTAMP;
+    }
+  };
+  visit_item(const_cast<Item_sum *>(sum)->get_arg(0), visitor);
+  return found;
+}
+
+/* A column of UUIDs has no such value, but DuckDB fails to convert it */
+static bool compares_with_no_uuid(const Item_func *function)
+{
+  if (!compares_values(function))
+    return false;
+  Item **begin= function->arguments(), **end= begin + function->argument_count();
+  return std::any_of(begin, end,
+                     [](Item *item) {
+                       const Name name= item->type_handler()->name();
+                       return name.length() == 4 &&
+                              !strncasecmp(name.ptr(), "uuid", 4);
+                     }) &&
+         std::any_of(begin, end, [](Item *item) {
+           if (item->result_type() != STRING_RESULT || !item->const_item())
+             return false;
+           StringBuffer<64> buffer;
+           const String *text= item->val_str(&buffer);
+           if (!text)
+             return false;
+           const std::string value(text->ptr(), text->length());
+           return std::count_if(value.begin(), value.end(), [](unsigned char c) {
+                    return std::isxdigit(c);
+                  }) != 32 ||
+                  value.find_first_not_of("0123456789abcdefABCDEF-") !=
+                      std::string::npos;
+         });
+}
+
+/** Whether a column has a value that is not suitable, or that is not known */
+static bool may_have(THD *thd, const Field *field, const std::string &condition)
+{
+  const TABLE *table= field->table;
+  auto *ctx= myduck::get_thd_context(thd);
+  if (!table || !table->file || table->file->ht != duckdb_hton ||
+      ctx->has_buffered_rows())
+    return true;
+  auto found= myduck::duckdb_query(
+      ctx->get_connection(),
+      "SELECT 1 FROM " + quote_duckdb_identifier(table->s->db.str) + "." +
+          quote_duckdb_identifier(table->s->table_name.str) + " WHERE " +
+          quote_duckdb_identifier(field->field_name.str) + condition +
+          " LIMIT 1");
+  if (found->HasError())
+    return true;
+  auto rows= found->Fetch();
+  return rows && rows->size();
+}
+
+/*
+  MONTH('0000-00-00') is 0 and WEEK() NULL. The date is the first day of the year
+  0 in DuckDB, which its functions take as any other.
+*/
+static bool may_have_zero_date(THD *thd, const Field *field)
+{
+  const TABLE *table= field->table;
+  const auto type= field->type();
+  if ((type != MYSQL_TYPE_DATE && type != MYSQL_TYPE_DATETIME &&
+       type != MYSQL_TYPE_TIMESTAMP) ||
+      !table || !table->file || table->file->ht != duckdb_hton)
+    return false;
+  auto *ctx= myduck::get_thd_context(thd);
+  if (ctx->has_buffered_rows())
+    return true;
+  auto &context= *ctx->get_connection().context;
+  bool found= true;
+  try
+  {
+    context.RunFunctionInTransaction([&]() {
+      auto &entry= duckdb::Catalog::GetEntry<duckdb::TableCatalogEntry>(
+          context, duckdb::QualifiedName(
+                       duckdb::Identifier::InvalidCatalog(),
+                       duckdb::Identifier(table->s->db.str),
+                       duckdb::Identifier(table->s->table_name.str)));
+      duckdb::Identifier column(field->field_name.str);
+      const auto statistics=
+          entry.GetStatistics(context, entry.GetColumnIndex(column).index);
+      if (!statistics || !duckdb::NumericStats::HasMinMax(*statistics))
+      {
+        found= !statistics || statistics->CanHaveNoNull();
+        return;
+      }
+      const auto first= duckdb::NumericStats::Min(*statistics);
+      found= type == MYSQL_TYPE_TIMESTAMP
+                 ? first.GetValueUnsafe<int64_t>() < 0
+                 : first.DefaultCastAs(duckdb::LogicalType::DATE)
+                           .GetValueUnsafe<duckdb::date_t>() <
+                       duckdb::Date::FromDate(1, 1, 1);
+    });
+  }
+  catch (const std::exception &)
+  {
+  }
+  return found;
+}
+
+/* In the columns that the statement reads, also those of derived tables */
+static bool reads_zero_date(THD *thd)
+{
+  for (const TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+    if (tbl->table && !tbl->is_view_or_derived())
+      for (Field **field= tbl->table->field; *field; field++)
+        if (bitmap_is_set(tbl->table->read_set, (*field)->field_index) &&
+            may_have_zero_date(thd, *field))
+          return true;
+  return false;
+}
+
+/* All but comparisons and what passes the date on */
+static bool calculates_with_date(const Item_func *function)
+{
+  if (compares_values(function))
+    return false;
+  for (const char *name : {"year", "ifnull", "coalesce", "if", "case", "nullif",
+                           "greatest", "least", "cast_as_date"})
+    if (!strcmp(function->func_name(), name))
+      return false;
+  return std::any_of(
+      function->arguments(), function->arguments() + function->argument_count(),
+      [](Item *item) {
+        const auto type= item->field_type();
+        return !item->const_item() &&
+               (type == MYSQL_TYPE_DATE || type == MYSQL_TYPE_NEWDATE ||
+                type == MYSQL_TYPE_DATETIME || type == MYSQL_TYPE_TIMESTAMP);
+      });
+}
+
+/* The text of the YEAR 0 is 0000 */
+static bool prints_year(THD *thd, Item **begin, Item **end)
+{
+  return std::any_of(begin, end, [&](Item *item) {
+    item= item->real_item();
+    if (item->field_type() != MYSQL_TYPE_YEAR)
+      return false;
+    const Field *field= item->type() == Item::FIELD_ITEM
+                            ? static_cast<Item_field *>(item)->field
+                            : nullptr;
+    return !field || may_have(thd, field, " = 0");
+  });
+}
+
+/*
+  MariaDB takes one collation for all parts of (a INTERSECT b) UNION c, and
+  compares x with each part in x IN (a EXCEPT b), which is another result only for
+  parts of several collations or with ALL
+*/
+static bool mixes_sets_of_text(SELECT_LEX *first)
+{
+  SELECT_LEX_UNIT *unit= first->master_unit();
+  if (unit->first_select() != first)
+    return false;
+  uint parts= 0;
+  bool has_sets= false, has_text= false, has_others= false, has_all= false;
+  std::vector<CHARSET_INFO *> collations(first->item_list.elements);
+  for (SELECT_LEX *sl= first; sl; sl= sl->next_select(), parts++)
+  {
+    has_sets|= parts && (sl->get_linkage() == INTERSECT_TYPE ||
+                         sl->get_linkage() == EXCEPT_TYPE);
+    has_all|= parts && !sl->distinct;
+    List_iterator_fast<Item> items(sl->item_list);
+    for (size_t i= 0; Item *item= items++; i++)
+    {
+      if (i >= collations.size() || item->result_type() != STRING_RESULT ||
+          item->cmp_type() != STRING_RESULT)
+        continue;
+      has_text= true;
+      CHARSET_INFO *&known= collations[i];
+      has_others|= known && known != item->collation.collation;
+      known= item->collation.collation;
+    }
+  }
+  if (!has_sets || !has_text)
+    return false;
+  const bool is_compared=
+      unit->item && unit->item->substype() != Item_subselect::EXISTS_SUBS &&
+      unit->item->substype() != Item_subselect::SINGLEROW_SUBS;
+  return (is_compared && (has_others || has_all)) || (parts > 2 && has_others);
+}
+
+/* DuckDB fills in what the format does not say, MariaDB has a 0 there */
+static bool names_whole_date(Item *format)
+{
+  StringBuffer<64> buffer;
+  const String *text= format->const_item() ? format->val_str(&buffer) : nullptr;
+  if (!text)
+    return format->const_item();
+  bool year= false, month= false, day= false, only_time= true;
+  for (size_t i= 0; i + 1 < text->length(); i++)
+    if (text->ptr()[i] == '%')
+    {
+      const char part= text->ptr()[++i];
+      year|= part == 'Y' || part == 'y';
+      month|= strchr("mcbM", part) != nullptr;
+      day|= strchr("deD", part) != nullptr;
+      only_time&= strchr("HhIiklprSsTf%", part) != nullptr;
+    }
+  return only_time || (year && month && day);
+}
+
+/* Functions of values for which DuckDB fails or has another result */
+static bool takes_unsuitable_value(THD *thd, const Item_func *function)
+{
+  const char *name= function->func_name();
+  auto is= [&](std::initializer_list<const char *> names) {
+    return std::any_of(names.begin(), names.end(), [&](const char *other) {
+      return !strcmp(name, other);
+    });
+  };
+  Item **begin= function->arguments(), **end= begin + function->argument_count();
+  if (function->result_type() == STRING_RESULT && prints_year(thd, begin, end))
+    return true;
+  auto is_text= [](const Item *item) {
+    return item->result_type() == STRING_RESULT &&
+           item->cmp_type() == STRING_RESULT;
+  };
+  if (is({"unhex", "from_base64", "acos", "asin"}))
+    return !begin[0]->const_item();
+  if (is({"format_bytes"}))
+    return true;
+  /* MariaDB says that the number of a character of four bytes is an INT */
+  if (is({"ord"}))
+    return begin[0]->collation.collation->mbmaxlen > 3;
+  if (is({"to_days", "yearweek"}))
+    return is_text(begin[0]) && !begin[0]->const_item();
+  if (is({"format"}))
+    return is_text(begin[0]);
+  if (is({"strcmp", "json_quote", "json_normalize", "json_compact",
+          "json_loose", "json_detailed"}))
+    return !std::all_of(begin, end, is_text);
+  if (is({"conv"}))
+    return begin[0]->result_type() != INT_RESULT &&
+           (begin[0]->result_type() != DECIMAL_RESULT || begin[0]->decimals);
+  if (is({"date_format"}))
+  {
+    if (begin[0]->field_type() == MYSQL_TYPE_TIME)
+      return true;
+    StringBuffer<64> buffer;
+    const String *format=
+        begin[1]->const_item() ? begin[1]->val_str(&buffer) : nullptr;
+    const std::string_view text=
+        format ? std::string_view(format->ptr(), format->length()) : "";
+    return text.find("%Z") != std::string_view::npos ||
+           text.find("%z") != std::string_view::npos;
+  }
+  /* 100:00:00 has another hour here than in HOUR() */
+  if (is({"extract"}) && begin[0]->field_type() == MYSQL_TYPE_TIME)
+  {
+    Item *time= begin[0]->real_item();
+    if (time->basic_const_item())
+      return time->val_int() < 0 || time->val_int() >= 240000;
+    return time->type() != Item::FIELD_ITEM ||
+           may_have(thd, static_cast<Item_field *>(time)->field,
+                    " NOT BETWEEN TIME '00:00:00' AND TIME '23:59:59.999999'");
+  }
+  if (is({"str_to_date"}))
+    return !names_whole_date(begin[1]);
+  /* 130 is no TINYINT */
+  if (is({"round"}))
+    return begin[0]->result_type() == INT_RESULT &&
+           (!begin[1]->const_item() || begin[1]->val_int() < 0);
+  if (is({"%", "mod"}))
+    return begin[0]->field_type() == MYSQL_TYPE_FLOAT ||
+           begin[1]->field_type() == MYSQL_TYPE_FLOAT;
+  /* DuckDB has only whole seconds here */
+  return is({"unix_timestamp", "time_to_sec"}) && function->decimals;
+}
+
+  /* NOT a = b is (NOT a) = b then */
+  bool found= sorts_distinct_rows_by_others(thd) ||
+              ((thd->variables.sql_mode & MODE_HIGH_NOT_PRECEDENCE) &&
+               query_mentions(thd, {"not"}));
+  found|= query_mentions(thd, {"`current_user`", "\"current_user\"",
+                               "`current_role`", "\"current_role\""});
+  for (SELECT_LEX *sl : resolved_selects(thd))
+    found|= mixes_sets_of_text(sl);
+  found|= shows_zerofill(thd);
+  bool calculates= false;
+    if (item->type() == Item::SUM_FUNC_ITEM)
+    {
+      auto *sum= static_cast<Item_sum *>(item);
+      found|= averages_long_numbers(sum) ||
+              (sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC &&
+               prints_year(thd, sum->arguments(),
+                           sum->arguments() + sum->get_arg_count()));
+    }
+    if (item->type() == Item::SUM_FUNC_ITEM)
+      switch (static_cast<Item_sum *>(item)->sum_func())
+      {
+      case Item_sum::UDF_SUM_FUNC:
+      case Item_sum::SP_AGGREGATE_FUNC:
+        found= true;
+        break;
+      default:
+        break;
+      }
+    if (function->functype() == Item_func::FUNC_SP ||
+        function->functype() == Item_func::UDF_FUNC)
+    {
+      found= true;
+      return;
+    }
+    if (uses_short_round(function) || negates_bits_first(function) ||
+        groups_in_another_way(thd, function) ||
+        needs_constants_compared(function) ||
+        compares_with_bits(function) || compares_with_no_uuid(function) ||
+        takes_unsuitable_value(thd, function))
     else if (!strcmp(name, "timestampdiff"))
       found= !std::all_of(arguments, arguments + 2, [](Item *time) {
         const auto type= time->field_type();
@@ -485,6 +1193,18 @@ static bool is_exact_quotient(Item *item)
                type == MYSQL_TYPE_DATETIME || type == MYSQL_TYPE_TIMESTAMP ||
                is_plain_datetime_constant(time);
       });
+    else if (is_year_comparison(function) || compares_two_collations(function))
+      found= true;
+    /* Another character set has other bytes */
+    else if (!strcmp(name, "cast_as_char") &&
+             function->collation.collation == &my_charset_bin)
+      found= arguments[0]->result_type() == STRING_RESULT &&
+             arguments[0]->cmp_type() == STRING_RESULT &&
+             arguments[0]->collation.collation->mbmaxlen < 3 &&
+             arguments[0]->collation.collation != &my_charset_bin;
+    /* The rewriter of the plan looks for UNSIGNED columns */
+    else if (!strcmp(name, "-") && function->argument_count() == 2)
+      found= hides_unsigned(arguments[0]) || hides_unsigned(arguments[1]);
 }
 
 /* CONCAT(1/2) is 0.5000 in MariaDB; DuckDB does not know the digits */
@@ -537,19 +1257,59 @@ static bool query_prints_quotient(THD *thd)
   return false;
 }
 
+static bool is_char_column(Item *item, bool only_nopad= false)
+{
+  item= item->real_item();
+  if (item->type() != Item::FIELD_ITEM)
+    return false;
+  const Field *field= static_cast<Item_field *>(item)->field;
+  return field && field->real_type() == MYSQL_TYPE_STRING &&
+         field->charset() != &my_charset_bin &&
+         (!only_nopad || field->charset()->state & MY_CS_NOPAD);
+}
+
+/* PAD_CHAR_TO_FULL_LENGTH: DuckDB stores a CHAR without its spaces */
+static bool query_shows_padding(THD *thd)
+{
+  if (!(thd->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH))
+    return false;
+  bool found= false;
+  for (SELECT_LEX *sl : resolved_selects(thd))
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      found|= is_char_column(item);
+  }
+  auto visitor= [&](Item *item) {
+    Item **arguments= nullptr;
+    uint count= 0;
+    bool compares= false;
+    if (item->type() == Item::FUNC_ITEM)
+    {
+      auto *function= static_cast<Item_func *>(item);
+      arguments= function->arguments();
+      count= function->argument_count();
+      compares= compares_values(function);
+    }
+    else if (item->type() == Item::SUM_FUNC_ITEM)
+    {
+      arguments= static_cast<Item_sum *>(item)->arguments();
+      count= static_cast<Item_sum *>(item)->argument_count();
+    }
+    for (uint i= 0; i < count; i++)
+      found|= is_char_column(arguments[i], compares);
+  };
+  visit_all_items(thd, visitor);
+  return found;
+}
+
 /* DuckDB has the English names of days and months */
 static bool query_names_days(THD *thd)
 {
   if (thd->variables.lc_time_names == &my_locale_en_US)
     return false;
-  std::string query(thd->query(), thd->query_length());
-  std::transform(query.begin(), query.end(), query.begin(),
-                 [](unsigned char c) { return (char) std::tolower(c); });
-  for (const char *name :
-       {"date_format", "from_unixtime", "dayname", "monthname"})
-    if (query.find(name) != std::string::npos)
-      return true;
-  return false;
+  return query_mentions(
+      thd, {"date_format", "from_unixtime", "dayname", "monthname"});
 }
 
 static bool query_has_explicit_system_time(THD *thd)
@@ -570,6 +1330,8 @@ static bool query_has_explicit_system_time(THD *thd)
   const SELECT_LEX *last= thd->lex->unit.global_parameters();
   return thd->lex->first_select_lex()->limit_params.explicit_limit ||
          (last && last->limit_params.explicit_limit);
+  collations.checks_unsigned=
+      !(thd->variables.sql_mode & MODE_NO_UNSIGNED_SUBTRACTION);
 static bool query_has_views(THD *thd)
 {
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
@@ -676,10 +1438,110 @@ static bool is_query_token(const std::string &sql, size_t start, size_t length)
   return true;
 }
 
+static char unescape(char c)
+{
+  switch (c)
+  {
+  case 'n':
+    return '\n';
+  case 't':
+    return '\t';
+  case 'r':
+    return '\r';
+  case 'b':
+    return '\b';
+  case '0':
+    return 0;
+  case 'Z':
+    return '\032';
+  default:
+    return c;
+  }
+}
+
+/* 'it\'s' and "it's" as DuckDB reads them: 'it''s' */
+static void append_standard_string(std::string_view text, bool escapes,
+                                   std::string &sql)
+{
+  const char quote= text[0];
+  sql+= '\'';
+  for (size_t i= 1; i + 1 < text.size(); i++)
+  {
+    char c= text[i];
+    if (escapes && c == '\\' && i + 2 < text.size())
+    {
+      c= text[++i];
+      /* LIKE needs them */
+      if (c == '%' || c == '_')
+        sql+= '\\';
+      c= unescape(c);
+    }
+    else if (c == quote)
+      i++;
+    if (c == '\'')
+      sql+= c;
+    sql+= c;
+  }
+  sql+= '\'';
+}
+
+/**
+  The statement with its strings as in the SQL standard.
+  @return false if DuckDB could read it in another way than MariaDB
+*/
+static bool standard_statement(THD *thd, std::string &sql)
+{
+  const std::string query(thd->query(), thd->query_length());
+  const bool ansi_quotes= thd->variables.sql_mode & MODE_ANSI_QUOTES,
+             escapes= thd->backslash_escapes();
+  if ((escapes && query.find('\\') != std::string::npos) ||
+      (!ansi_quotes && query.find('"') != std::string::npos))
+  {
+    size_t i= 0;
+    while (i < query.size())
+    {
+      const bool is_string=
+          query[i] == '\'' || (query[i] == '"' && !ansi_quotes);
+      size_t end;
+      switch (myduck::scan_sql_region(query, i, is_string && escapes, end))
+      {
+      case myduck::SqlRegionType::UNTERMINATED:
+        return false;
+      case myduck::SqlRegionType::QUOTED:
+        if (is_string)
+        {
+          /* 'a'"b" are two strings, and x"41" is a column with an alias */
+          const unsigned char last= sql.empty() ? ' ' : sql.back();
+          if (last == '\'' ||
+              (query[i] == '"' &&
+               (isalnum(last) || last == '_' || last == '$' || last >= 0x80)))
+            sql+= ' ';
+          append_standard_string(
+              std::string_view(query).substr(i, end - i), escapes, sql);
+          i= end;
+          break;
+        }
+        [[fallthrough]];
+      case myduck::SqlRegionType::COMMENT:
+        sql.append(query, i, end - i);
+        i= end;
+        break;
+      default:
+        sql+= query[i++];
+      }
+    }
+  }
+  else
+    sql= query;
+  return sql.find('\0') == std::string::npos &&
+         !myduck::mariadb_query_has_lexical_mismatch(thd, sql.data(), sql.size(),
+                                                     true);
+}
+
 static bool extract_source_query(THD *thd, std::string &source)
 {
-  if (myduck::mariadb_query_has_lexical_mismatch(
-          thd, thd->query(), thd->query_length()))
+  std::string sql;
+  if (!standard_statement(thd, sql))
     return false;
   const std::string sql(thd->query(), thd->query_length());
   const bool strip_prefix= thd->lex->sql_command == SQLCOM_INSERT_SELECT;
@@ -1495,6 +2357,26 @@ static bool has_text_extremes(THD *thd)
   return found && !others;
 }
 
+  auto account= [](const char *user, const char *host) {
+    return user ? std::make_unique<std::string>(std::string(user) + "@" + host)
+                : nullptr;
+  };
+  const Security_context &login= thd->main_security_ctx;
+  const Security_context &current= *thd->security_ctx;
+  auto &values= names.session_values;
+  values["user"]= account(login.user, login.host_or_ip);
+  values["current_user"]= account(current.priv_user, current.priv_host);
+#ifdef OLD_MODE_SESSION_USER_IS_USER
+  if (!(thd->variables.old_behavior & OLD_MODE_SESSION_USER_IS_USER))
+    values["session_user"]= account(login.priv_user, login.priv_host);
+  else
+#endif
+    values["session_user"]= account(login.user, login.host_or_ip);
+  values["current_role"]=
+      current.priv_role[0] ? std::make_unique<std::string>(current.priv_role)
+                           : nullptr;
+  values["version"]= std::make_unique<std::string>(server_version);
+  names.has_text_extremes= has_text_extremes(thd);
 static bool reads_rows(THD *thd)
 {
   return (!thd->lex->describe || thd->lex->analyze_stmt) &&
@@ -1548,6 +2430,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
           thd, "INSERT ... SELECT clauses are not supported for pushdown");
     if (query_has_explicit_system_time(thd))
       return reject_select_pushdown(thd, "explicit system-time clause");
+    if (thd->variables.sql_mode & (MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL))
+      return reject_select_pushdown(thd, "sql_mode");
     if (query_has_views(thd))
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
@@ -1560,6 +2444,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
           thd, "the digits of a quotient or average are part of a text");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
+    if (query_shows_padding(thd))
+      return reject_select_pushdown(
+          thd, "PAD_CHAR_TO_FULL_LENGTH and a CHAR column");
     if (query_takes_enum_as_number(thd))
       return reject_select_pushdown(
           thd, "the query compares an ENUM or SET with a number");
@@ -1636,6 +2523,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
           thd, "INSERT ... SELECT clauses are not supported for pushdown");
     if (query_has_explicit_system_time(thd))
       return reject_select_pushdown(thd, "explicit system-time clause");
+    if (thd->variables.sql_mode & (MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL))
+      return reject_select_pushdown(thd, "sql_mode");
     if (query_has_views(thd))
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
@@ -1648,6 +2537,9 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
           thd, "the digits of a quotient or average are part of a text");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
+    if (query_shows_padding(thd))
+      return reject_select_pushdown(
+          thd, "PAD_CHAR_TO_FULL_LENGTH and a CHAR column");
     if (query_takes_enum_as_number(thd))
       return reject_select_pushdown(
           thd, "the query compares an ENUM or SET with a number");
@@ -1779,6 +2671,57 @@ size_t ha_duckdb_select_handler::external_table_count() const
   return external_table_names.size();
 }
 
+duckdb::unique_ptr<myduck::DuckdbChunkStream>
+ha_duckdb_select_handler::open_stream(
+    std::string &error, duckdb::unique_ptr<duckdb::SQLStatement> statement)
+{
+  const std::string sql(query_string.ptr(), query_string.length());
+  const myduck::SortedEnums sorted(enums);
+  const myduck::TextCollations collations= read_collations(thd);
+  const myduck::UsedCollations used(collations);
+  if (has_cross_engine && myduck::read_external_tables(thd, error))
+    return nullptr;
+  return myduck::duckdb_stream_mariadb_query(thd, sql, error, true,
+                                             std::move(statement));
+}
+
+/*
+  FOUND_ROWS(): LIMIT 5 OFFSET 100 of 7 rows finds 7. With SQL_CALC_FOUND_ROWS
+  the rows after the limit count, too.
+*/
+bool ha_duckdb_select_handler::count_found_rows()
+{
+  const auto &limit= thd->lex->unit.global_parameters()->limit_params;
+  const ha_rows offset= limit.offset_limit ? limit.offset_limit->val_uint() : 0;
+  const ha_rows most=
+      limit.select_limit ? limit.select_limit->val_uint() : HA_POS_ERROR;
+  const bool is_known= counts_all_rows(thd)
+                           ? returned_rows && returned_rows < most
+                           : returned_rows || !offset || !most;
+  thd->limit_found_rows= returned_rows ? offset + returned_rows : 0;
+  if (is_known || !count_statement || thd->is_error() || thd->killed)
+    return false;
+  std::string error;
+  auto stream= open_stream(error, std::move(count_statement));
+  try
+  {
+    const auto chunk= stream ? stream->Fetch() : nullptr;
+    if (chunk && chunk->size())
+    {
+      thd->limit_found_rows= chunk->GetValue(0, 0).GetValue<uint64_t>();
+      return false;
+    }
+    if (stream)
+      error= stream->GetError();
+  }
+  catch (const std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  report_duckdb_error(thd, error);
+  return true;
+}
+
 int ha_duckdb_select_handler::init_scan()
 {
   DBUG_ENTER("ha_duckdb_select_handler::init_scan");
@@ -1793,15 +2736,14 @@ int ha_duckdb_select_handler::init_scan()
   if (has_cross_engine)
     register_external_tables(thd);
 
-  const std::string sql(query_string.ptr(), query_string.length());
-
   interruptible_ctx= myduck::get_thd_context(thd);
 
   std::string error;
-  const myduck::SortedEnums sorted(enums);
-  if (!has_cross_engine || !myduck::read_external_tables(thd, error))
-    query_stream= myduck::duckdb_stream_mariadb_query(
-        thd, sql, error, true, std::move(user_variable_statement));
+  if (user_variable_statement &&
+      (counts_all_rows(thd) ||
+       thd->lex->unit.global_parameters()->limit_params.offset_limit))
+    count_statement= myduck::count_without_limit(*user_variable_statement);
+  query_stream= open_stream(error, std::move(user_variable_statement));
 
   if (!query_stream)
   {
@@ -1913,16 +2855,11 @@ int ha_duckdb_select_handler::end_scan()
 {
   DBUG_ENTER("ha_duckdb_select_handler::end_scan");
 
-  if (has_cross_engine)
-    myduck::clear_external_tables();
-  thd->limit_found_rows= returned_rows;
-  /* The rows that OFFSET skipped count, too */
-  Item *offset= thd->lex->unit.global_parameters()->limit_params.offset_limit;
-  if (returned_rows && offset)
-    thd->limit_found_rows+= offset->val_uint();
-
   current_chunk.reset();
   query_stream.reset();
+  const bool failed= count_found_rows();
+  if (has_cross_engine)
+    myduck::clear_external_tables();
   current_row_index= 0;
   end_interruptible();
 
