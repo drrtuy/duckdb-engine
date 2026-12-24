@@ -26,6 +26,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_mariadb_date.cc
   mariadb_statement.cc
   duckdb_mariadb_enum.cc
+  duckdb_mariadb_integer.cc
   duckdb_mariadb_round.cc
   duckdb_mariadb_tz.cc
   duckdb_plan_bounds.cc

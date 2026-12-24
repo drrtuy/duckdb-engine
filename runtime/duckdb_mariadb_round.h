@@ -43,7 +43,7 @@ namespace myduck
   cuts them after 9, 18, ... digits, and shows a few more than a has.
 */
 #define MARIADB_QUOTIENT "mariadb_quotient"             /* a part of a calculation */
-#define MARIADB_FULL_QUOTIENT "mariadb_full_quotient"   /* cut, as DECIMAL */
+#define MARIADB_FULL_QUOTIENT "mariadb_full_quotient"   /* a part of a result */
 #define MARIADB_EXACT_QUOTIENT "mariadb_exact_quotient" /* what it shows */
 
 /*

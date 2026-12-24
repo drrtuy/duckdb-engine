@@ -29,22 +29,30 @@ namespace myduck
 {
 
 /**
-  A product of two DECIMALs gets as many digits as it can need, which often is
-  a number of 128 bits instead of 64. That is slower, and no table with prices
-  needs it.
-  @return true if all such products of the plan have up to 18 digits, by the
-  smallest and largest numbers in the tables
+  What the smallest and largest numbers in the tables say about the DECIMALs of
+  a plan.
 */
-bool products_are_short(duckdb::ClientContext &context,
-                        duckdb::LogicalOperator &plan);
+struct DecimalPlan
+{
+  /**
+    All products of two numbers of up to 18 digits have up to 18, too. They need
+    not be numbers of 128 bits then, which is faster.
+  */
+  bool short_products= false;
+  /** Some number would need more than 38 digits if quotients were exact */
+  bool double_quotients= false;
+};
 
-/* Binds these products with 18 digits. A larger one is an error then. */
-class ShortProducts
+DecimalPlan plan_decimals(duckdb::ClientContext &context,
+                          duckdb::LogicalOperator &plan);
+
+/* For the types that a statement gets while it is bound */
+class UseDecimalPlan
 {
 public:
-  explicit ShortProducts(bool are_short);
-  ~ShortProducts();
-  static bool are_kept();
+  explicit UseDecimalPlan(DecimalPlan plan);
+  ~UseDecimalPlan();
+  static DecimalPlan current();
 };
 
 } // namespace myduck

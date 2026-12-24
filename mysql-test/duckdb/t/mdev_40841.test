@@ -54,6 +54,10 @@ INSERT INTO d_bit VALUES (1, b'111111111111111111111111111111');
 INSERT INTO i_bit VALUES (2, b'111111111111111111111111111111');
 --sorted_result
 SELECT id, HEX(x) FROM d_bit UNION ALL SELECT id, HEX(x) FROM i_bit;
+SELECT d.id, i.id FROM d_bit d JOIN i_bit i ON d.x=i.x;
+SET SESSION duckdb_cross_engine_ryow = 1;
+SELECT d.id, i.id FROM d_bit d JOIN i_bit i ON d.x=i.x;
+SET SESSION duckdb_cross_engine_ryow = DEFAULT;
 SET sql_mode=DEFAULT;
 
 --echo

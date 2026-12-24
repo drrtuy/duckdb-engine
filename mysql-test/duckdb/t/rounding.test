@@ -61,6 +61,13 @@ while ($n)
   select id, price from t order by id;
   select * from u order by id;
   drop table t,u;
+
+  --echo # More digits than a DOUBLE has, and constants that become longer
+  eval create table t (id int primary key, b bigint, p decimal(20,4)) engine=$engine;
+  insert into t values (1,9007199254740993,9007199254740993.5),(2,-9007199254740993,-9007199254740993.5);
+  select id, floor(p), ceil(p), coalesce(b,ceil(p)), coalesce(null,ceil(p)) from t order by id;
+  select id, if(id>0,round(1000,1),0.5), coalesce(truncate(1000,2),p) from t order by id;
+  drop table t;
   dec $n;
 }
 

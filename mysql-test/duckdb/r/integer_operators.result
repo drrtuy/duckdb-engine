@@ -1,1 +1,557 @@
+#
+# Integer and bit operators give the same answers in both engines
+#
+create table n(id int primary key, i int, t tinyint, b bigint, u bigint unsigned, ui int unsigned, s smallint, ut tinyint unsigned) engine=innodb;
+insert into n values(1,2147483647,127,3,5,4294967295,32767,255),(2,-2147483648,-128,-3,6,0,-32768,0);
+select id,i+1 from n where id=1;
+id	i+1
+1	2147483648
+select id,i*i from n order by id;
+id	i*i
+1	4611686014132420609
+2	4611686018427387904
+select id,-i from n order by id;
+id	-i
+1	-2147483647
+2	2147483648
+select id,i-1 from n where id=2;
+id	i-1
+2	-2147483649
+select id,t+t,t*t,s*s from n order by id;
+id	t+t	t*t	s*s
+1	254	16129	1073676289
+2	-256	16384	1073741824
+select id,ui+ui,ui*2 from n order by id;
+id	ui+ui	ui*2
+1	8589934590	8589934590
+2	0	0
+select id,ut-1 from n where id=1;
+id	ut-1
+1	254
+select sum(i*2),sum(t*s) from n;
+sum(i*2)	sum(t*s)
+-2	8355713
+select id,abs(i) from n order by id;
+id	abs(i)
+1	2147483647
+2	2147483648
+select id,i+t,i+b,i*b from n order by id;
+id	i+t	i+b	i*b
+1	2147483774	2147483650	6442450941
+2	-2147483776	-2147483651	6442450944
+select id,b*i*2 from n order by id;
+id	b*i*2
+1	12884901882
+2	12884901888
+select 2147483647+1 from n where id=1;
+2147483647+1
+2147483648
+select id,i%7,i div 2 from n order by id;
+id	i%7	i div 2
+1	1	1073741823
+2	-2	-1073741824
+select id from n where i+1>5 order by id;
+id
+1
+select id from n where i+1=2147483648;
+id
+1
+select id from n where t+1=128;
+id
+1
+select id from n where i*2=4294967294;
+id
+1
+select id from n where i-1=-2147483649;
+id
+2
+select max(i)+1 from n;
+max(i)+1
+2147483648
+select count(*)*2147483647 from n;
+count(*)*2147483647
+4294967294
+select id,t+200,t+1000 from n order by id;
+id	t+200	t+1000
+1	327	1127
+2	72	872
+select year('2026-01-01')*10000000 from n where id=1;
+year('2026-01-01')*10000000
+20260000000
+select id,(i+1)*2 from n where id=1;
+id	(i+1)*2
+1	4294967296
+select sum(i+1),sum(i+t) from n;
+sum(i+1)	sum(i+t)
+1	-2
+select id,-b,-u from n where id=2;
+id	-b	-u
+2	3	-6
+drop table n;
+create table n(id int primary key, i int, s smallint) engine=innodb;
+insert into n select seq, seq*3, seq%50 from seq_1_to_2000;
+select sum(s) over (order by i range between 6 preceding and 3 following) x from n order by x limit 5;
+x
+3
+6
+6
+6
+6
+select sum(i+1),sum(i*2),sum(s+s),avg(i+s),max(i-1) from n;
+sum(i+1)	sum(i*2)	sum(s+s)	avg(i+s)	max(i-1)
+6005000	12006000	98000	3026.0000	5999
+select s+1 k,count(*) from n group by s+1 order by k limit 3;
+k	count(*)
+1	40
+2	40
+3	40
+select id from n where i+1=10;
+id
+3
+select id from n where i*2=18;
+id
+3
+select id from n where 10-i=1;
+id
+3
+select count(*) from n where i-1<30;
+count(*)
+10
+select substr('abcdef',s+1,2) from n where id=2;
+substr('abcdef',s+1,2)
+cd
+select repeat('a',s+1) from n where id=2;
+repeat('a',s+1)
+aaa
+select left('abcdef',s-1) from n where id=3;
+left('abcdef',s-1)
+ab
+select round(1.2345,s-1) from n where id=3;
+round(1.2345,s-1)
+1.2300
+with recursive c as (select 1 x union all select x+1 from c where x<5) select sum(x),n.id from c,n where n.id=1 group by n.id;
+sum(x)	id
+15	1
+select adddate('2026-01-01',s+1) from n where id=1;
+adddate('2026-01-01',s+1)
+2026-01-03
+select id,date('2026-01-01')+s from n where id=1;
+id	date('2026-01-01')+s
+1	20260102
+select a.id from n a join n b on a.id=b.id+1 where b.id=5;
+id
+6
+select count(*) from n a join n b on a.i=b.i+3;
+count(*)
+1999
+select case when s>1 then i+1 else s end from n where id<4 order by id;
+case when s>1 then i+1 else s end
+1
+7
+10
+select id+0 from n union select i from n where id<3 order by 1 limit 3;
+id+0
+1
+2
+3
+select bit_or(i),bit_and(i),bit_xor(i) from n where id>5000;
+bit_or(i)	bit_and(i)	bit_xor(i)
+0	18446744073709551615	0
+select s&1,bit_or(i) from n group by s&1 order by 1;
+s&1	bit_or(i)
+0	8190
+1	8191
+select -id, -(-id), +id from n where id=1;
+-id	-(-id)	id
+-1	1	1
+select id from n order by -id limit 2;
+id
+2000
+1999
+select i%7,i mod 7 from n where id=3;
+i%7	i mod 7
+2	2
+select sum(i)+1, count(*)*2 from n;
+sum(i)+1	count(*)*2
+6003001	4000
+select count(*) from n where i&1;
+count(*)
+1000
+select i|s from n where id=3;
+i|s
+11
+drop table n;
+create table n(id int primary key, i int, t tinyint, b bigint, u bigint unsigned) engine=innodb;
+insert into n values(1,7,7,7,7),(2,-7,-7,-7,18446744073709551615),(4,0,0,0,0),(5,2147483647,127,9223372036854775807,9223372036854775807);
+select id,i|1,t|1,b|1,u|1 from n order by id;
+id	i|1	t|1	b|1	u|1
+1	7	7	7	7
+2	18446744073709551609	18446744073709551609	18446744073709551609	18446744073709551615
+4	1	1	1	1
+5	2147483647	127	9223372036854775807	9223372036854775807
+select id,i&3,t&3,b&3,u&3 from n order by id;
+id	i&3	t&3	b&3	u&3
+1	3	3	3	3
+2	1	1	1	3
+4	0	0	0	0
+5	3	3	3	3
+select id,~i,~t,~b,~u from n order by id;
+id	~i	~t	~b	~u
+1	18446744073709551608	18446744073709551608	18446744073709551608	18446744073709551608
+2	6	6	6	0
+4	18446744073709551615	18446744073709551615	18446744073709551615	18446744073709551615
+5	18446744071562067968	18446744073709551488	9223372036854775808	9223372036854775808
+select id from n where i&1=1 order by id;
+id
+1
+2
+5
+select id from n where i|1<0 order by id;
+id
+select id from n where ~i>5 order by id;
+id
+1
+2
+4
+5
+select id,i<<2,b<<2,u<<2 from n where id in (1,4) order by id;
+id	i<<2	b<<2	u<<2
+1	28	28	28
+4	0	0	0
+select id,i<<2 from n where id=5;
+id	i<<2
+5	8589934588
+select id,u<<2 from n where id=5;
+id	u<<2
+5	18446744073709551612
+select id,t<<8 from n where id=1;
+id	t<<8
+1	1792
+select id,i>>1,b>>1,u>>1 from n where i>=0 order by id;
+id	i>>1	b>>1	u>>1
+1	3	3	3
+4	0	0	0
+5	1073741823	4611686018427387903	4611686018427387903
+select id,i>>1 from n where id=2;
+id	i>>1
+2	9223372036854775804
+select id,1<<i from n where id=1;
+id	1<<i
+1	128
+select 1<<40 from n where id=1;
+1<<40
+1099511627776
+select id,i<<64,i>>64 from n where id=1;
+id	i<<64	i>>64
+1	0	0
+select bit_count(i),bit_count(b) from n order by id;
+bit_count(i)	bit_count(b)
+3	3
+62	62
+0	0
+31	63
+select bit_or(i),bit_and(i),bit_xor(i) from n;
+bit_or(i)	bit_and(i)	bit_xor(i)
+18446744073709551615	0	18446744071562067969
+select sum(i&1),count(*) from n group by i&1 order by i&1;
+sum(i&1)	count(*)
+0	1
+3	3
+select id from n where i&t order by id;
+id
+1
+2
+5
+select id from n where (i&4)>0 and (i&4)=4 order by id;
+id
+1
+5
+select id,concat(i|1),(i|1)+1 from n order by id;
+id	concat(i|1)	(i|1)+1
+1	7	8
+2	18446744073709551609	18446744073709551610
+4	1	2
+5	2147483647	2147483648
+drop table n;
+create table n(id int primary key, i int, t tinyint, b bigint, u bigint unsigned, ui int unsigned, s smallint, ut tinyint unsigned) engine=duckdb;
+insert into n values(1,2147483647,127,3,5,4294967295,32767,255),(2,-2147483648,-128,-3,6,0,-32768,0);
+select id,i+1 from n where id=1;
+id	i+1
+1	2147483648
+select id,i*i from n order by id;
+id	i*i
+1	4611686014132420609
+2	4611686018427387904
+select id,-i from n order by id;
+id	-i
+1	-2147483647
+2	2147483648
+select id,i-1 from n where id=2;
+id	i-1
+2	-2147483649
+select id,t+t,t*t,s*s from n order by id;
+id	t+t	t*t	s*s
+1	254	16129	1073676289
+2	-256	16384	1073741824
+select id,ui+ui,ui*2 from n order by id;
+id	ui+ui	ui*2
+1	8589934590	8589934590
+2	0	0
+select id,ut-1 from n where id=1;
+id	ut-1
+1	254
+select sum(i*2),sum(t*s) from n;
+sum(i*2)	sum(t*s)
+-2	8355713
+select id,abs(i) from n order by id;
+id	abs(i)
+1	2147483647
+2	2147483648
+select id,i+t,i+b,i*b from n order by id;
+id	i+t	i+b	i*b
+1	2147483774	2147483650	6442450941
+2	-2147483776	-2147483651	6442450944
+select id,b*i*2 from n order by id;
+id	b*i*2
+1	12884901882
+2	12884901888
+select 2147483647+1 from n where id=1;
+2147483647+1
+2147483648
+select id,i%7,i div 2 from n order by id;
+id	i%7	i div 2
+1	1	1073741823
+2	-2	-1073741824
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Parser Error: syntax error at or near "2")
+select id from n where i+1>5 order by id;
+id
+1
+select id from n where i+1=2147483648;
+id
+1
+select id from n where t+1=128;
+id
+1
+select id from n where i*2=4294967294;
+id
+1
+select id from n where i-1=-2147483649;
+id
+2
+select max(i)+1 from n;
+max(i)+1
+2147483648
+select count(*)*2147483647 from n;
+count(*)*2147483647
+4294967294
+select id,t+200,t+1000 from n order by id;
+id	t+200	t+1000
+1	327	1127
+2	72	872
+select year('2026-01-01')*10000000 from n where id=1;
+year('2026-01-01')*10000000
+20260000000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: Could not choose a best candidate function for the function call "year(STRING_LITERAL)". In order to select one, please add explicit type casts.)
+select id,(i+1)*2 from n where id=1;
+id	(i+1)*2
+1	4294967296
+select sum(i+1),sum(i+t) from n;
+sum(i+1)	sum(i+t)
+1	-2
+select id,-b,-u from n where id=2;
+id	-b	-u
+2	3	-6
+drop table n;
+create table n(id int primary key, i int, s smallint) engine=duckdb;
+insert into n select seq, seq*3, seq%50 from seq_1_to_2000;
+select sum(s) over (order by i range between 6 preceding and 3 following) x from n order by x limit 5;
+x
+3
+6
+6
+6
+6
+select sum(i+1),sum(i*2),sum(s+s),avg(i+s),max(i-1) from n;
+sum(i+1)	sum(i*2)	sum(s+s)	avg(i+s)	max(i-1)
+6005000	12006000	98000	3026.0000	5999
+select s+1 k,count(*) from n group by s+1 order by k limit 3;
+k	count(*)
+1	40
+2	40
+3	40
+select id from n where i+1=10;
+id
+3
+select id from n where i*2=18;
+id
+3
+select id from n where 10-i=1;
+id
+3
+select count(*) from n where i-1<30;
+count(*)
+10
+select substr('abcdef',s+1,2) from n where id=2;
+substr('abcdef',s+1,2)
+cd
+select repeat('a',s+1) from n where id=2;
+repeat('a',s+1)
+aaa
+select left('abcdef',s-1) from n where id=3;
+left('abcdef',s-1)
+ab
+select round(1.2345,s-1) from n where id=3;
+round(1.2345,s-1)
+1.2300
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types 'round(DECIMAL(5,4), BIGINT)'. You might need to add explicit type casts.)
+with recursive c as (select 1 x union all select x+1 from c where x<5) select sum(x),n.id from c,n where n.id=1 group by n.id;
+sum(x)	id
+15	1
+select adddate('2026-01-01',s+1) from n where id=1;
+adddate('2026-01-01',s+1)
+2026-01-03
+Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select id,date('2026-01-01')+s from n where id=1;
+id	date('2026-01-01')+s
+1	20260102
+select a.id from n a join n b on a.id=b.id+1 where b.id=5;
+id
+6
+select count(*) from n a join n b on a.i=b.i+3;
+count(*)
+1999
+select case when s>1 then i+1 else s end from n where id<4 order by id;
+case when s>1 then i+1 else s end
+1
+7
+10
+select id+0 from n union select i from n where id<3 order by 1 limit 3;
+id+0
+1
+2
+3
+select bit_or(i),bit_and(i),bit_xor(i) from n where id>5000;
+bit_or(i)	bit_and(i)	bit_xor(i)
+0	18446744073709551615	0
+select s&1,bit_or(i) from n group by s&1 order by 1;
+s&1	bit_or(i)
+0	8190
+1	8191
+select -id, -(-id), +id from n where id=1;
+-id	-(-id)	id
+-1	1	1
+select id from n order by -id limit 2;
+id
+2000
+1999
+select i%7,i mod 7 from n where id=3;
+i%7	i mod 7
+2	2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Parser Error: syntax error at or near "7")
+select sum(i)+1, count(*)*2 from n;
+sum(i)+1	count(*)*2
+6003001	4000
+select count(*) from n where i&1;
+count(*)
+1000
+select i|s from n where id=3;
+i|s
+11
+drop table n;
+create table n(id int primary key, i int, t tinyint, b bigint, u bigint unsigned) engine=duckdb;
+insert into n values(1,7,7,7,7),(2,-7,-7,-7,18446744073709551615),(4,0,0,0,0),(5,2147483647,127,9223372036854775807,9223372036854775807);
+select id,i|1,t|1,b|1,u|1 from n order by id;
+id	i|1	t|1	b|1	u|1
+1	7	7	7	7
+2	18446744073709551609	18446744073709551609	18446744073709551609	18446744073709551615
+4	1	1	1	1
+5	2147483647	127	9223372036854775807	9223372036854775807
+select id,i&3,t&3,b&3,u&3 from n order by id;
+id	i&3	t&3	b&3	u&3
+1	3	3	3	3
+2	1	1	1	3
+4	0	0	0	0
+5	3	3	3	3
+select id,~i,~t,~b,~u from n order by id;
+id	~i	~t	~b	~u
+1	18446744073709551608	18446744073709551608	18446744073709551608	18446744073709551608
+2	6	6	6	0
+4	18446744073709551615	18446744073709551615	18446744073709551615	18446744073709551615
+5	18446744071562067968	18446744073709551488	9223372036854775808	9223372036854775808
+select id from n where i&1=1 order by id;
+id
+1
+2
+5
+select id from n where i|1<0 order by id;
+id
+select id from n where ~i>5 order by id;
+id
+1
+2
+4
+5
+select id,i<<2,b<<2,u<<2 from n where id in (1,4) order by id;
+id	i<<2	b<<2	u<<2
+1	28	28	28
+4	0	0	0
+select id,i<<2 from n where id=5;
+id	i<<2
+5	8589934588
+select id,u<<2 from n where id=5;
+id	u<<2
+5	18446744073709551612
+select id,t<<8 from n where id=1;
+id	t<<8
+1	1792
+select id,i>>1,b>>1,u>>1 from n where i>=0 order by id;
+id	i>>1	b>>1	u>>1
+1	3	3	3
+4	0	0	0
+5	1073741823	4611686018427387903	4611686018427387903
+select id,i>>1 from n where id=2;
+id	i>>1
+2	9223372036854775804
+select id,1<<i from n where id=1;
+id	1<<i
+1	128
+select 1<<40 from n where id=1;
+1<<40
+1099511627776
+select id,i<<64,i>>64 from n where id=1;
+id	i<<64	i>>64
+1	0	0
+select bit_count(i),bit_count(b) from n order by id;
+bit_count(i)	bit_count(b)
+3	3
+62	62
+0	0
+31	63
+select bit_or(i),bit_and(i),bit_xor(i) from n;
+bit_or(i)	bit_and(i)	bit_xor(i)
+18446744073709551615	0	18446744071562067969
+select sum(i&1),count(*) from n group by i&1 order by i&1;
+sum(i&1)	count(*)
+0	1
+3	3
+select id from n where i&t order by id;
+id
+1
+2
+5
+select id from n where (i&4)>0 and (i&4)=4 order by id;
+id
+1
+5
+select id,concat(i|1),(i|1)+1 from n order by id;
+id	concat(i|1)	(i|1)+1
+1	7	8
+2	18446744073709551609	18446744073709551610
+4	1	2
+5	2147483647	2147483648
+drop table n;

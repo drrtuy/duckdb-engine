@@ -1,0 +1,74 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Products of DECIMALs, functions of them and JSON as an operand
+--echo #
+
+--disable_abort_on_error
+--disable_warnings
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  set names utf8mb4;
+  eval create table t(id int primary key,a decimal(10,2),b decimal(10,2),c decimal(10,2),q int,w decimal(30,2)) engine=$e;
+  insert into t values(1,99999.99,99999.99,99999.99,100000,12345678901234567.25),(2,1.25,3.10,2.00,3,1),(3,-99999.99,5,null,7,null),(4,0.17,0.35,1.1,2,100);
+  eval create table j(id int primary key,j json) engine=$e;
+  insert into j values(1,'{"k":"x"}'),(2,'{"active":true}'),(3,'{"active":"1"}'),(4,'{"active":false,"b":"x"}'),(5,'{"k":9007199254740993,"b":"\\"x\\""}'),(6,'{"a":"1","k":18446744073709551614}'),(7,'{"a":true}');
+  eval create table n(k varchar(20) collate utf8mb4_uca1400_nopad_ai_cs primary key,v int) engine=$e;
+  insert into n values('aa',1),('aA',2),('ab',3),('b',4),('a ',5),('a',6),('Straße',7),('чай',8);
+  select id,-(a*b)*c from t order by id;
+  select id,abs(a*b)*c,ifnull(a*b,0)*c,coalesce(a*b,0)*c,nullif(a*b,1)*c,if(id>0,a*b,1)*c,case when id>1 then a*b else c end*c from t order by id;
+  select id,greatest(a*b,c)*c,round(a*b,2)*c,floor(a*b)*c*c,least(a*b,1)*c from t order by id;
+  select max(a*b)*max(c),min(a*b)*min(c),sum(a*b)*max(c) from t;
+  select id,max(a*b) over()*c,sum(a*b) over(order by id)*c from t order by id;
+  select id,(select max(a*b) from t)*c from t order by id;
+  select p*c from (select c,a*b p from t) x order by 1;
+  select p*c from (select distinct c,a*b p from t) x order by 1;
+  select p*c from (select c,a*b p from t union all select c,a from t) x order by 1;
+  with x as (select c,a*b p from t) select p*c from x order by 1;
+  select p*max(c) from (select c,a*b p from t) x group by p order by 1;
+  select sum(a*b*c*q),sum(a*b*q),sum(a*q),avg(a*b*c) from t;
+  select id,(a+b)*c*q,(a-b)*(c+q)*(a+1) from t order by id;
+  select id,a*b*c*a from t order by id;
+  select id,stddev(a) over() s from t union all select 9,1.25 order by 1;
+  select id,variance(a) over(order by id) s from t union all select 9,1.25 order by 1;
+  select id,avg(a) over(order by id) s from t union all select 9,1.25 order by 1;
+  select id,coalesce(w,a/3/7/11),ifnull(a/3/7/11,w),case when id=1 then w else a/3/7/11 end from t order by id;
+  select ifnull(sum(w),1.1234567890123456789012345678) from t;
+  select id,median(a) over() from t order by id;
+  select id,nullif(json_extract(j,'$.k'),'x') from j order by id;
+  select id from j where json_extract(j,'$.k')=any(select 'x') order by id;
+  select id from j where 'x' in (select json_extract(x.j,'$.k') from j x where x.id=j.id) order by id;
+  select id,case json_extract(j,'$.b') when 'x' then 'yes' when '"x"' then 'q' else 'no' end from j order by id;
+  select id from j where json_extract(j,'$.active') order by id;
+  select id from j where not json_extract(j,'$.active') order by id;
+  select id,if(json_extract(j,'$.active'),1,2) from j order by id;
+  select id from j where json_extract(j,'$.active') and id<9 order by id;
+  select id,nullif(json_extract(j,'$.active'),1) from j order by id;
+  select x from (select json_extract(j,'$.a') x from j) y where x=1;
+  select id from j where json_extract(j,'$.k')=9007199254740992 order by id;
+  select id from j where json_extract(j,'$.k')=18446744073709551614 order by id;
+  select id from j where json_extract(j,'$.active')=true order by id;
+  select id from j where json_extract(j,'$.active')=1 order by id;
+  select id from j where json_extract(j,'$.active')>'0' order by id;
+  select id from j where json_extract(j,'$.active') is not null order by id;
+  select json_extract(j,'$.active') x,count(*) from j group by x order by x;
+  select 'aa'='aä',v from n where k='aä';
+  select v from n where k='AA';
+  select v from n order by k;
+  insert into n values('ää',9);
+  insert into n values('a  ',9);
+  select count(*) from n;
+  select n1.v,n2.v from n n1 join n n2 on n1.k=n2.k order by 1;
+  select count(*) from (select k from n union all select concat(k,'') from n union all select 'aä') x group by k order by 1;
+  select 1234567890123456789012345678901234567890 x,id from t order by id;
+  select 41622557365366414153053553449446836.00001 x,id from t order by id;
+  select id from t where w<10000000000000000000000000000000000000000000 order by id;
+  drop table n;
+  drop table j;
+  drop table t;
+  dec $n;
+}

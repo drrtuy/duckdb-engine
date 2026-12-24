@@ -156,12 +156,23 @@ static bool query_references_invisible_fields(THD *thd)
   return false;
 }
 
-class Inet_field_enumerator : public Field_enumerator
+/* INET4 and INET6 are text in DuckDB and BIT is a BLOB: only good to show */
+static bool is_opaque_type(const Type_handler *handler)
+{
+  return is_inet_type(handler) || handler == &type_handler_bit;
+}
+
+static bool is_opaque_field(const Field *field)
+{
+  return is_inet_field(field) || field->real_type() == MYSQL_TYPE_BIT;
+}
+
+class Opaque_field_enumerator : public Field_enumerator
 {
 public:
   void visit_field(Item_field *item) override
   {
-    if (item->field && is_inet_field(item->field))
+    if (item->field && is_opaque_field(item->field))
       m_found= true;
   }
 
@@ -171,19 +182,19 @@ private:
   bool m_found= false;
 };
 
-static bool is_inet_column(Item *item)
+static bool is_opaque_column(Item *item)
 {
   Item *real= item->real_item();
   return real->type() == Item::FIELD_ITEM &&
-         is_inet_type(real->type_handler());
+         is_opaque_type(real->type_handler());
 }
 
-static bool computes_with_inet(Item *item)
+static bool computes_with_opaque(Item *item)
 {
   if (!item)
     return false;
   item= item->real_item();
-  if (is_inet_type(item->type_handler()))
+  if (is_opaque_type(item->type_handler()))
     return true;
 
   switch (item->type())
@@ -192,7 +203,7 @@ static bool computes_with_inet(Item *item)
     List_iterator_fast<Item> arguments(
         *static_cast<Item_cond *>(item)->argument_list());
     while (Item *argument= arguments++)
-      if (computes_with_inet(argument))
+      if (computes_with_opaque(argument))
         return true;
     return false;
   }
@@ -202,14 +213,15 @@ static bool computes_with_inet(Item *item)
     const uint count= function->argument_count();
     const auto type= function->functype();
     if ((type == Item_func::ISNULL_FUNC || type == Item_func::ISNOTNULL_FUNC) &&
-        count == 1 && is_inet_column(arguments[0]))
+        count == 1 && is_opaque_column(arguments[0]))
       return false;
     if (type == Item_func::EQ_FUNC && count == 2 &&
-        is_inet_column(arguments[0]) && is_inet_column(arguments[1]) &&
-        arguments[0]->type_handler() == arguments[1]->type_handler())
+        is_opaque_column(arguments[0]) && is_opaque_column(arguments[1]) &&
+        arguments[0]->type_handler() == arguments[1]->type_handler() &&
+        arguments[0]->max_length == arguments[1]->max_length)
       return false;
     for (uint i= 0; i < own_argument_count(function); i++)
-      if (computes_with_inet(arguments[i]))
+      if (computes_with_opaque(arguments[i]))
         return true;
     return false;
   }
@@ -219,8 +231,8 @@ static bool computes_with_inet(Item *item)
                        (sum->sum_func() == Item_sum::COUNT_FUNC ||
                         sum->sum_func() == Item_sum::COUNT_DISTINCT_FUNC);
     for (uint i= 0; i < sum->get_arg_count(); i++)
-      if (!(counts && is_inet_column(sum->get_arg(i))) &&
-          computes_with_inet(sum->get_arg(i)))
+      if (!(counts && is_opaque_column(sum->get_arg(i))) &&
+          computes_with_opaque(sum->get_arg(i)))
         return true;
     return false;
   }
@@ -228,12 +240,12 @@ static bool computes_with_inet(Item *item)
     break;
   }
 
-  Inet_field_enumerator enumerator;
+  Opaque_field_enumerator enumerator;
   walk_field_refs(item, &enumerator);
   return enumerator.found();
 }
 
-static bool selects_only_show_inet(SELECT_LEX *sl)
+static bool selects_only_show_opaque(SELECT_LEX *sl)
 {
   SELECT_LEX_UNIT *unit= sl->master_unit();
   if (unit->first_select()->next_select())
@@ -242,25 +254,25 @@ static bool selects_only_show_inet(SELECT_LEX *sl)
          unit->item->substype() == Item_subselect::EXISTS_SUBS;
 }
 
-static bool query_computes_with_inet_fields(THD *thd)
+static bool query_computes_with_opaque_fields(THD *thd)
 {
   for (SELECT_LEX *sl : resolved_selects(thd))
   {
-    const bool shown= selects_only_show_inet(sl);
+    const bool shown= selects_only_show_opaque(sl);
     List_iterator_fast<Item> items(sl->item_list);
     while (Item *item= items++)
-      if (!(shown && is_inet_column(item)) && computes_with_inet(item))
+      if (!(shown && is_opaque_column(item)) && computes_with_opaque(item))
         return true;
-    if (computes_with_inet(sl->where) || computes_with_inet(sl->having))
+    if (computes_with_opaque(sl->where) || computes_with_opaque(sl->having))
       return true;
     for (ORDER *order= sl->group_list.first; order; order= order->next)
-      if (!is_inet_column(*order->item) && computes_with_inet(*order->item))
+      if (!is_opaque_column(*order->item) && computes_with_opaque(*order->item))
         return true;
     for (ORDER *order= sl->order_list.first; order; order= order->next)
-      if (computes_with_inet(*order->item))
+      if (computes_with_opaque(*order->item))
         return true;
-    if (any_window_key(sl, computes_with_inet) ||
-        any_join_condition(sl, computes_with_inet))
+    if (any_window_key(sl, computes_with_opaque) ||
+        any_join_condition(sl, computes_with_opaque))
       return true;
   }
   return false;
@@ -782,6 +794,26 @@ static bool is_long_quotient(THD *thd, Item *dividend)
          38;
 }
 
+/* MariaDB says that ROUND(1000, 1) has four digits, too few for 1000.0 */
+static bool uses_short_round(const Item_func *function)
+{
+  if (function->result_type() != DECIMAL_RESULT)
+    return false;
+  return std::any_of(
+      function->arguments(), function->arguments() + function->argument_count(),
+      [](Item *item) {
+        item= item->real_item();
+        if (item->type() != Item::FUNC_ITEM || !item->const_item())
+          return false;
+        auto *round= static_cast<Item_func *>(item);
+        return (!strcmp(round->func_name(), "round") ||
+                !strcmp(round->func_name(), "truncate")) &&
+               round->arguments()[0]->result_type() == INT_RESULT &&
+               round->arguments()[1]->val_int() >
+                   (longlong) round->arguments()[0]->decimals;
+      });
+}
+
 static bool compares_values(const Item_func *function)
 {
   switch (function->functype())
@@ -1222,6 +1254,11 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
          static_cast<Item_sum *>(item)->sum_func() ==
              Item_sum::AVG_DISTINCT_FUNC))
       found= is_long_quotient(thd, item);
+    /* DuckDB has a DOUBLE for it */
+    if (item->type() == Item::CONST_ITEM &&
+        item->result_type() == DECIMAL_RESULT &&
+        item->decimal_int_part() + item->decimals > 38)
+      found= true;
     if (item->type() == Item::SUM_FUNC_ITEM)
     {
       auto *sum= static_cast<Item_sum *>(item);
@@ -1251,6 +1288,8 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
         needs_constants_compared(function) ||
         compares_with_bits(function) || compares_with_no_uuid(function) ||
         takes_unsuitable_value(thd, function))
+      found= true;
+    else if (const auto *add= dynamic_cast<Item_date_add_interval *>(function))
     else if (!strcmp(name, "/"))
       found= is_long_quotient(thd, arguments[0]);
     else if (!strcmp(name, "timestampdiff"))
@@ -2650,9 +2689,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
-    if (query_computes_with_inet_fields(thd))
+    if (query_computes_with_opaque_fields(thd))
       return reject_select_pushdown(
-          thd, "INET4 and INET6 columns are text in DuckDB");
+          thd, "DuckDB has INET4, INET6 and BIT columns in another form");
     if (query_prints_quotient(thd))
       return reject_select_pushdown(
           thd, "the digits of a quotient or average are part of a text");
@@ -2745,9 +2784,9 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
-    if (query_computes_with_inet_fields(thd))
+    if (query_computes_with_opaque_fields(thd))
       return reject_select_pushdown(
-          thd, "INET4 and INET6 columns are text in DuckDB");
+          thd, "DuckDB has INET4, INET6 and BIT columns in another form");
     if (query_prints_quotient(thd))
       return reject_select_pushdown(
           thd, "the digits of a quotient or average are part of a text");

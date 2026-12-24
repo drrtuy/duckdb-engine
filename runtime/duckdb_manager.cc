@@ -320,6 +320,14 @@ bool DuckdbManager::Initialize()
                "(s, p, n) AS substr(s, p, n)");
     /* oct, bin, hex, locate are now registered as native C++ scalar functions
        in register_mariadb_compat_functions() -- no SQL macros needed. */
+    /* 64 bits without a sign; without rows not NULL but these */
+    create_macro(*con, "bit_and", "(x) AS "
+               "coalesce(system.main.bit_and(mariadb_bits(x)), "
+               "18446744073709551615::UBIGINT)");
+    create_macro(*con, "bit_or", "(x) AS "
+               "coalesce(system.main.bit_or(mariadb_bits(x)), 0::UBIGINT)");
+    create_macro(*con, "bit_xor", "(x) AS "
+               "coalesce(system.main.bit_xor(mariadb_bits(x)), 0::UBIGINT)");
     /* A procedure variable in the text of a statement */
     create_macro(*con, "name_const", "(name, value) AS value");
     create_macro(*con, "adddate", "(d, i) AS duckdb_native_add(d, i)");

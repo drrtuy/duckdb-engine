@@ -43,6 +43,14 @@ static void store_field_temporal_value(Field *field, MYSQL_TIME *ltime)
   field->store_time(ltime);
 }
 
+/** GetValue() of a DECIMAL goes through DOUBLE and would lose digits */
+static duckdb::Value whole_number(const duckdb::Value &value)
+{
+  return value.type().id() == duckdb::LogicalTypeId::DECIMAL
+             ? value.DefaultCastAs(duckdb::LogicalType::HUGEINT)
+             : value;
+}
+
 /**
   Convert a DuckDB value to a string for MariaDB string-like fields.
 */
@@ -177,7 +185,7 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
     case MYSQL_TYPE_SHORT:
     case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG: {
-      int64_t v= value.GetValue<int64_t>();
+      int64_t v= whole_number(value).GetValue<int64_t>();
       if (v < 0 && field->is_unsigned())
         throw duckdb::OutOfRangeException(
             "BIGINT UNSIGNED value is out of range");
@@ -188,11 +196,11 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       int64_t v;
       if (field->is_unsigned())
       {
-        v= value.GetValue<uint64_t>();
+        v= whole_number(value).GetValue<uint64_t>();
       }
       else
       {
-        v= value.GetValue<int64_t>();
+        v= whole_number(value).GetValue<int64_t>();
       }
       field->store(v, field->is_unsigned());
       break;

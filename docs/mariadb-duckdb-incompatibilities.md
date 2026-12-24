@@ -39,6 +39,8 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `oct()` | Not in DuckDB | Full implementation with all numeric + string overloads |
 | `round()`, `floor()`, `ceil()` of a quotient or average, cast of DOUBLE to DECIMAL | DuckDB divides and averages integers and DECIMAL in DOUBLE, so `ROUND(2.01/2, 2)` is 1.00 | `duckdb_mariadb_round.cc` takes a DOUBLE for the short decimal number it is a few units in the last place away from, unless MariaDB rounds a FLOAT or DOUBLE there, whose halves go to the even number. Quotients still have 15 to 17 digits |
 | `sum()`, `avg()` of DOUBLE | Loses digits with many rows | The implementation of `fsum()` and `favg()` |
+| `+`, `-`, `*`, `abs()` of integers | In the type of the operands, so 100 + 100 of a TINYINT is an error | In BIGINT (`duckdb_mariadb_integer.cc`) |
+| `&`, `\|`, `~`, `<<`, `>>`, `bit_count()`, `bit_and()`, `bit_or()`, `bit_xor()` | In the type of the operands | In BIGINT UNSIGNED (`duckdb_mariadb_integer.cc`) |
 | `name_const(name, value)` | Not in DuckDB; MariaDB writes procedure variables this way | SQL macro that returns the value |
 | `bin()` | Not in DuckDB | Full implementation with all numeric + string overloads |
 | `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations that ignore case if the collation does, and count characters; `instr()` and `position()` use them too |
@@ -132,6 +134,7 @@ says why, if
   `PIPES_AS_CONCAT`, which is `OR` in MariaDB;
 - it reads a DECIMAL column with more than 38 digits and a scale above 18, or puts a VARBINARY or BLOB column
   into `CONCAT()`;
+- it calculates with INET4, INET6 or BIT columns, which DuckDB has as text or BLOB;
 - it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
 
 This is slower on large tables. An error while DuckDB runs the query, for example a

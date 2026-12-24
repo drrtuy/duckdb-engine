@@ -1,0 +1,551 @@
+#
+# Products of DECIMALs, functions of them and JSON as an operand
+#
+set names utf8mb4;
+create table t(id int primary key,a decimal(10,2),b decimal(10,2),c decimal(10,2),q int,w decimal(30,2)) engine=innodb;
+insert into t values(1,99999.99,99999.99,99999.99,100000,12345678901234567.25),(2,1.25,3.10,2.00,3,1),(3,-99999.99,5,null,7,null),(4,0.17,0.35,1.1,2,100);
+create table j(id int primary key,j json) engine=innodb;
+insert into j values(1,'{"k":"x"}'),(2,'{"active":true}'),(3,'{"active":"1"}'),(4,'{"active":false,"b":"x"}'),(5,'{"k":9007199254740993,"b":"\\"x\\""}'),(6,'{"a":"1","k":18446744073709551614}'),(7,'{"a":true}');
+create table n(k varchar(20) collate utf8mb4_uca1400_nopad_ai_cs primary key,v int) engine=innodb;
+insert into n values('aa',1),('aA',2),('ab',3),('b',4),('a ',5),('a',6),('Straße',7),('чай',8);
+select id,-(a*b)*c from t order by id;
+id	-(a*b)*c
+1	-999999700000029.999999
+2	-7.750000
+3	NULL
+4	-0.065450
+select id,abs(a*b)*c,ifnull(a*b,0)*c,coalesce(a*b,0)*c,nullif(a*b,1)*c,if(id>0,a*b,1)*c,case when id>1 then a*b else c end*c from t order by id;
+id	abs(a*b)*c	ifnull(a*b,0)*c	coalesce(a*b,0)*c	nullif(a*b,1)*c	if(id>0,a*b,1)*c	case when id>1 then a*b else c end*c
+1	999999700000029.999999	999999700000029.999999	999999700000029.999999	999999700000029.999999	999999700000029.999999	9999998000.000100
+2	7.750000	7.750000	7.750000	7.750000	7.750000	7.750000
+3	NULL	NULL	NULL	NULL	NULL	NULL
+4	0.065450	0.065450	0.065450	0.065450	0.065450	0.065450
+select id,greatest(a*b,c)*c,round(a*b,2)*c,floor(a*b)*c*c,least(a*b,1)*c from t order by id;
+id	greatest(a*b,c)*c	round(a*b,2)*c	floor(a*b)*c*c	least(a*b,1)*c
+1	999999700000029.999999	999999700000020.0000	99999960000004999999.8000	99999.990000
+2	7.750000	7.7600	12.0000	2.000000
+3	NULL	NULL	NULL	NULL
+4	1.210000	0.0660	0.0000	0.065450
+select max(a*b)*max(c),min(a*b)*min(c),sum(a*b)*max(c) from t;
+max(a*b)*max(c)	min(a*b)*min(c)	sum(a*b)*max(c)
+999999700000029.999999	-549999.945000	999949700403479.960154
+select id,max(a*b) over()*c,sum(a*b) over(order by id)*c from t order by id;
+id	max(a*b) over()*c	sum(a*b) over(order by id)*c
+1	999999700000029.999999	999999700000029.999999
+2	19999996000.000200	19999996007.750200
+3	NULL	NULL
+4	10999997800.000110	10999447804.383060
+select id,(select max(a*b) from t)*c from t order by id;
+id	(select max(a*b) from t)*c
+1	999999700000029.999999
+2	19999996000.000200
+3	NULL
+4	10999997800.000110
+select p*c from (select c,a*b p from t) x order by 1;
+p*c
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select p*c from (select distinct c,a*b p from t) x order by 1;
+p*c
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select p*c from (select c,a*b p from t union all select c,a from t) x order by 1;
+p*c
+NULL
+NULL
+0.065450
+0.187000
+2.500000
+7.750000
+9999998000.000100
+999999700000029.999999
+with x as (select c,a*b p from t) select p*c from x order by 1;
+p*c
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select p*max(c) from (select c,a*b p from t) x group by p order by 1;
+p*max(c)
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select sum(a*b*c*q),sum(a*b*q),sum(a*q),avg(a*b*c) from t;
+sum(a*b*c*q)	sum(a*b*q)	sum(a*q)	avg(a*b*c)
+99999970000003000023.280900	999999796500022.0940	9999299004.16	333333233333345.9384830000
+select id,(a+b)*c*q,(a-b)*(c+q)*(a+1) from t order by id;
+id	(a+b)*c*q	(a-b)*(c+q)*(a+1)
+1	1999999600000020.0000	0.000000
+2	26.1000	-20.812500
+3	NULL	NULL
+4	1.1440	-0.652860
+select id,a*b*c*a from t order by id;
+id	a*b*c*a
+1	99999960000005999999.60000001
+2	9.68750000
+3	NULL
+4	0.01112650
+select id,stddev(a) over() s from t union all select 9,1.25 order by 1;
+id	s
+1	70710.671050
+2	70710.671050
+3	70710.671050
+4	70710.671050
+9	1.250000
+select id,variance(a) over(order by id) s from t union all select 9,1.25 order by 1;
+id	s
+1	0.000000
+2	2499937000.396900
+3	6666665333.680623
+4	4999999000.271876
+9	1.250000
+select id,avg(a) over(order by id) s from t union all select 9,1.25 order by 1;
+id	s
+1	99999.990000
+2	50000.620000
+3	0.416667
+4	0.355000
+9	1.250000
+select id,coalesce(w,a/3/7/11),ifnull(a/3/7/11,w),case when id=1 then w else a/3/7/11 end from t order by id;
+id	coalesce(w,a/3/7/11)	ifnull(a/3/7/11,w)	case when id=1 then w else a/3/7/11 end
+1	12345678901234567.25000000000000	432.90038961038961	12345678901234567.25000000000000
+2	1.00000000000000	0.00541125540260	0.00541125540260
+3	-432.90038961038961	-432.90038961038961	-432.90038961038961
+4	100.00000000000000	0.00073593072727	0.00073593072727
+select ifnull(sum(w),1.1234567890123456789012345678) from t;
+ifnull(sum(w),1.1234567890123456789012345678)
+12345678901234668.2500000000000000000000000000
+select id,median(a) over() from t order by id;
+id	median(a) over()
+1	0.7100000000
+2	0.7100000000
+3	0.7100000000
+4	0.7100000000
+select id,nullif(json_extract(j,'$.k'),'x') from j order by id;
+id	nullif(json_extract(j,'$.k'),'x')
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	9007199254740993
+6	18446744073709551614
+7	NULL
+select id from j where json_extract(j,'$.k')=any(select 'x') order by id;
+id
+1
+select id from j where 'x' in (select json_extract(x.j,'$.k') from j x where x.id=j.id) order by id;
+id
+1
+select id,case json_extract(j,'$.b') when 'x' then 'yes' when '"x"' then 'q' else 'no' end from j order by id;
+id	case json_extract(j,'$.b') when 'x' then 'yes' when '"x"' then 'q' else 'no' end
+1	no
+2	no
+3	no
+4	q
+5	no
+6	no
+7	no
+select id from j where json_extract(j,'$.active') order by id;
+id
+2
+3
+select id from j where not json_extract(j,'$.active') order by id;
+id
+4
+select id,if(json_extract(j,'$.active'),1,2) from j order by id;
+id	if(json_extract(j,'$.active'),1,2)
+1	2
+2	1
+3	1
+4	2
+5	2
+6	2
+7	2
+select id from j where json_extract(j,'$.active') and id<9 order by id;
+id
+2
+3
+select id,nullif(json_extract(j,'$.active'),1) from j order by id;
+id	nullif(json_extract(j,'$.active'),1)
+1	NULL
+2	NULL
+3	NULL
+4	false
+5	NULL
+6	NULL
+7	NULL
+select x from (select json_extract(j,'$.a') x from j) y where x=1;
+x
+"1"
+true
+select id from j where json_extract(j,'$.k')=9007199254740992 order by id;
+id
+select id from j where json_extract(j,'$.k')=18446744073709551614 order by id;
+id
+6
+select id from j where json_extract(j,'$.active')=true order by id;
+id
+2
+3
+select id from j where json_extract(j,'$.active')=1 order by id;
+id
+2
+3
+select id from j where json_extract(j,'$.active')>'0' order by id;
+id
+2
+3
+4
+select id from j where json_extract(j,'$.active') is not null order by id;
+id
+2
+3
+4
+select json_extract(j,'$.active') x,count(*) from j group by x order by x;
+x	count(*)
+NULL	4
+"1"	1
+false	1
+true	1
+select 'aa'='aä',v from n where k='aä';
+'aa'='aä'	v
+1	1
+select v from n where k='AA';
+v
+select v from n order by k;
+v
+6
+5
+1
+2
+3
+4
+7
+8
+insert into n values('ää',9);
+ERROR 23000: Duplicate entry 'ää' for key 'PRIMARY'
+insert into n values('a  ',9);
+select count(*) from n;
+count(*)
+9
+select n1.v,n2.v from n n1 join n n2 on n1.k=n2.k order by 1;
+v	v
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+7	7
+8	8
+9	9
+select count(*) from (select k from n union all select concat(k,'') from n union all select 'aä') x group by k order by 1;
+count(*)
+2
+2
+2
+2
+2
+2
+2
+2
+3
+select 1234567890123456789012345678901234567890 x,id from t order by id;
+x	id
+1234567890123456789012345678901234567890	1
+1234567890123456789012345678901234567890	2
+1234567890123456789012345678901234567890	3
+1234567890123456789012345678901234567890	4
+select 41622557365366414153053553449446836.00001 x,id from t order by id;
+x	id
+41622557365366414153053553449446836.00001	1
+41622557365366414153053553449446836.00001	2
+41622557365366414153053553449446836.00001	3
+41622557365366414153053553449446836.00001	4
+select id from t where w<10000000000000000000000000000000000000000000 order by id;
+id
+1
+2
+4
+drop table n;
+drop table j;
+drop table t;
+set names utf8mb4;
+create table t(id int primary key,a decimal(10,2),b decimal(10,2),c decimal(10,2),q int,w decimal(30,2)) engine=duckdb;
+insert into t values(1,99999.99,99999.99,99999.99,100000,12345678901234567.25),(2,1.25,3.10,2.00,3,1),(3,-99999.99,5,null,7,null),(4,0.17,0.35,1.1,2,100);
+create table j(id int primary key,j json) engine=duckdb;
+insert into j values(1,'{"k":"x"}'),(2,'{"active":true}'),(3,'{"active":"1"}'),(4,'{"active":false,"b":"x"}'),(5,'{"k":9007199254740993,"b":"\\"x\\""}'),(6,'{"a":"1","k":18446744073709551614}'),(7,'{"a":true}');
+create table n(k varchar(20) collate utf8mb4_uca1400_nopad_ai_cs primary key,v int) engine=duckdb;
+insert into n values('aa',1),('aA',2),('ab',3),('b',4),('a ',5),('a',6),('Straße',7),('чай',8);
+select id,-(a*b)*c from t order by id;
+id	-(a*b)*c
+1	-999999700000029.999999
+2	-7.750000
+3	NULL
+4	-0.065450
+select id,abs(a*b)*c,ifnull(a*b,0)*c,coalesce(a*b,0)*c,nullif(a*b,1)*c,if(id>0,a*b,1)*c,case when id>1 then a*b else c end*c from t order by id;
+id	abs(a*b)*c	ifnull(a*b,0)*c	coalesce(a*b,0)*c	nullif(a*b,1)*c	if(id>0,a*b,1)*c	case when id>1 then a*b else c end*c
+1	999999700000029.999999	999999700000029.999999	999999700000029.999999	999999700000029.999999	999999700000029.999999	9999998000.000100
+2	7.750000	7.750000	7.750000	7.750000	7.750000	7.750000
+3	NULL	NULL	NULL	NULL	NULL	NULL
+4	0.065450	0.065450	0.065450	0.065450	0.065450	0.065450
+select id,greatest(a*b,c)*c,round(a*b,2)*c,floor(a*b)*c*c,least(a*b,1)*c from t order by id;
+id	greatest(a*b,c)*c	round(a*b,2)*c	floor(a*b)*c*c	least(a*b,1)*c
+1	999999700000029.999999	999999700000020.0000	99999960000004999999.8000	99999.990000
+2	7.750000	7.7600	12.0000	2.000000
+3	NULL	NULL	NULL	NULL
+4	1.210000	0.0660	0.0000	0.065450
+select max(a*b)*max(c),min(a*b)*min(c),sum(a*b)*max(c) from t;
+max(a*b)*max(c)	min(a*b)*min(c)	sum(a*b)*max(c)
+999999700000029.999999	-549999.945000	999949700403479.960154
+select id,max(a*b) over()*c,sum(a*b) over(order by id)*c from t order by id;
+id	max(a*b) over()*c	sum(a*b) over(order by id)*c
+1	999999700000029.999999	999999700000029.999999
+2	19999996000.000200	19999996007.750200
+3	NULL	NULL
+4	10999997800.000110	10999447804.383060
+select id,(select max(a*b) from t)*c from t order by id;
+id	(select max(a*b) from t)*c
+1	999999700000029.999999
+2	19999996000.000200
+3	NULL
+4	10999997800.000110
+select p*c from (select c,a*b p from t) x order by 1;
+p*c
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select p*c from (select distinct c,a*b p from t) x order by 1;
+p*c
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select p*c from (select c,a*b p from t union all select c,a from t) x order by 1;
+p*c
+NULL
+NULL
+0.065450
+0.187000
+2.500000
+7.750000
+9999998000.000100
+999999700000029.999999
+with x as (select c,a*b p from t) select p*c from x order by 1;
+p*c
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select p*max(c) from (select c,a*b p from t) x group by p order by 1;
+p*max(c)
+NULL
+0.065450
+7.750000
+999999700000029.999999
+select sum(a*b*c*q),sum(a*b*q),sum(a*q),avg(a*b*c) from t;
+sum(a*b*c*q)	sum(a*b*q)	sum(a*q)	avg(a*b*c)
+99999970000003000023.280900	999999796500022.0940	9999299004.16	333333233333345.9384830000
+select id,(a+b)*c*q,(a-b)*(c+q)*(a+1) from t order by id;
+id	(a+b)*c*q	(a-b)*(c+q)*(a+1)
+1	1999999600000020.0000	0.000000
+2	26.1000	-20.812500
+3	NULL	NULL
+4	1.1440	-0.652860
+select id,a*b*c*a from t order by id;
+id	a*b*c*a
+1	99999960000005999999.60000001
+2	9.68750000
+3	NULL
+4	0.01112650
+select id,stddev(a) over() s from t union all select 9,1.25 order by 1;
+id	s
+1	70710.671050
+2	70710.671050
+3	70710.671050
+4	70710.671050
+9	1.250000
+select id,variance(a) over(order by id) s from t union all select 9,1.25 order by 1;
+id	s
+1	0.000000
+2	2499937000.396900
+3	6666665333.680623
+4	4999999000.271876
+9	1.250000
+select id,avg(a) over(order by id) s from t union all select 9,1.25 order by 1;
+id	s
+1	99999.990000
+2	50000.620000
+3	0.416667
+4	0.355000
+9	1.250000
+select id,coalesce(w,a/3/7/11),ifnull(a/3/7/11,w),case when id=1 then w else a/3/7/11 end from t order by id;
+id	coalesce(w,a/3/7/11)	ifnull(a/3/7/11,w)	case when id=1 then w else a/3/7/11 end
+1	12345678901234567.25000000000000	432.90038961038961	12345678901234567.25000000000000
+2	1.00000000000000	0.00541125540260	0.00541125540260
+3	-432.90038961038961	-432.90038961038961	-432.90038961038961
+4	100.00000000000000	0.00073593072727	0.00073593072727
+select ifnull(sum(w),1.1234567890123456789012345678) from t;
+ifnull(sum(w),1.1234567890123456789012345678)
+12345678901234668.2500000000000000000000000000
+select id,median(a) over() from t order by id;
+id	median(a) over()
+1	0.7100000000
+2	0.7100000000
+3	0.7100000000
+4	0.7100000000
+select id,nullif(json_extract(j,'$.k'),'x') from j order by id;
+id	nullif(json_extract(j,'$.k'),'x')
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	9007199254740993
+6	18446744073709551614
+7	NULL
+select id from j where json_extract(j,'$.k')=any(select 'x') order by id;
+id
+1
+select id from j where 'x' in (select json_extract(x.j,'$.k') from j x where x.id=j.id) order by id;
+id
+1
+select id,case json_extract(j,'$.b') when 'x' then 'yes' when '"x"' then 'q' else 'no' end from j order by id;
+id	case json_extract(j,'$.b') when 'x' then 'yes' when '"x"' then 'q' else 'no' end
+1	no
+2	no
+3	no
+4	q
+5	no
+6	no
+7	no
+select id from j where json_extract(j,'$.active') order by id;
+id
+2
+3
+select id from j where not json_extract(j,'$.active') order by id;
+id
+4
+select id,if(json_extract(j,'$.active'),1,2) from j order by id;
+id	if(json_extract(j,'$.active'),1,2)
+1	2
+2	1
+3	1
+4	2
+5	2
+6	2
+7	2
+select id from j where json_extract(j,'$.active') and id<9 order by id;
+id
+2
+3
+select id,nullif(json_extract(j,'$.active'),1) from j order by id;
+id	nullif(json_extract(j,'$.active'),1)
+1	NULL
+2	NULL
+3	NULL
+4	false
+5	NULL
+6	NULL
+7	NULL
+select x from (select json_extract(j,'$.a') x from j) y where x=1;
+x
+"1"
+true
+select id from j where json_extract(j,'$.k')=9007199254740992 order by id;
+id
+select id from j where json_extract(j,'$.k')=18446744073709551614 order by id;
+id
+6
+select id from j where json_extract(j,'$.active')=true order by id;
+id
+2
+3
+select id from j where json_extract(j,'$.active')=1 order by id;
+id
+2
+3
+select id from j where json_extract(j,'$.active')>'0' order by id;
+id
+2
+3
+4
+select id from j where json_extract(j,'$.active') is not null order by id;
+id
+2
+3
+4
+select json_extract(j,'$.active') x,count(*) from j group by x order by x;
+x	count(*)
+NULL	4
+"1"	1
+false	1
+true	1
+select 'aa'='aä',v from n where k='aä';
+'aa'='aä'	v
+1	1
+select v from n where k='AA';
+v
+select v from n order by k;
+v
+6
+5
+1
+2
+3
+4
+7
+8
+insert into n values('ää',9);
+ERROR 23000: Duplicate entry 'ää' for key 'PRIMARY'
+insert into n values('a  ',9);
+select count(*) from n;
+count(*)
+9
+select n1.v,n2.v from n n1 join n n2 on n1.k=n2.k order by 1;
+v	v
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+7	7
+8	8
+9	9
+select count(*) from (select k from n union all select concat(k,'') from n union all select 'aä') x group by k order by 1;
+count(*)
+2
+2
+2
+2
+2
+2
+2
+2
+3
+select 1234567890123456789012345678901234567890 x,id from t order by id;
+x	id
+1234567890123456789012345678901234567890	1
+1234567890123456789012345678901234567890	2
+1234567890123456789012345678901234567890	3
+1234567890123456789012345678901234567890	4
+select 41622557365366414153053553449446836.00001 x,id from t order by id;
+x	id
+41622557365366414153053553449446836.00001	1
+41622557365366414153053553449446836.00001	2
+41622557365366414153053553449446836.00001	3
+41622557365366414153053553449446836.00001	4
+select id from t where w<10000000000000000000000000000000000000000000 order by id;
+id
+1
+2
+4
+drop table n;
+drop table j;
+drop table t;

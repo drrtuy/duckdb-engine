@@ -258,8 +258,12 @@ duckdb_query(duckdb::Connection &connection, const std::string &query)
   }
 }
 
-/* The statement of the last duckdb_can_bind(), if products_are_short() */
-static thread_local const duckdb::SQLStatement *short_products_of= nullptr;
+/* What duckdb_can_bind() has found out for the statement that comes next */
+static thread_local struct
+{
+  const duckdb::SQLStatement *statement= nullptr;
+  DecimalPlan decimals;
+} last_bound;
 
 static duckdb::unique_ptr<DuckdbChunkStream>
 stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
@@ -278,8 +282,10 @@ stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
     */
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
-    const ShortProducts products(statement.get() == short_products_of);
-    short_products_of= nullptr;
+    const UseDecimalPlan decimals(statement.get() == last_bound.statement
+                                      ? last_bound.decimals
+                                      : DecimalPlan());
+    last_bound.statement= nullptr;
     auto res= connection.Submit(std::move(statement));
     if (res->HasError())
       error= res->GetError();
@@ -590,6 +596,15 @@ static bool loses_text(duckdb::ClientContext &context,
   if (duckdb::BoundCastExpression::GetBoundCast(cast).IsNullCast() &&
       source.id() != duckdb::LogicalTypeId::SQLNULL)
     return true;
+  /* price = 1e30: no price is that large, but the cast is an error */
+  if (type.id() == duckdb::LogicalTypeId::DECIMAL && source.IsNumeric() &&
+      child.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONSTANT)
+  {
+    duckdb::Value value;
+    return use != TextUse::CAST &&
+           !duckdb::ExpressionExecutor::TryEvaluateScalar(context, expression,
+                                                          value);
+  }
   if (!child.IsFoldable())
     return false;
     return type.IsTemporal() &&
@@ -823,7 +838,7 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
                      const EnumColumns &enums, size_t enum_sort_keys,
                      std::string &error)
 {
-  short_products_of= nullptr;
+  last_bound.statement= nullptr;
   try
   {
     auto &connection=
@@ -842,8 +857,12 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
     auto &context= *connection.context;
     context.RunFunctionInTransaction([&]() {
       auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
-      short_products_of=
-          products_are_short(context, *bound.plan) ? statement.get() : nullptr;
+      last_bound= {statement.get(), plan_decimals(context, *bound.plan)};
+      /* The statistics do not have the rows of this transaction yet */
+      auto *ctx= get_thd_context(thd);
+      if (ctx->has_buffered_rows() ||
+          (ctx->has_transaction() && ctx->changes_data()))
+        last_bound.decimals.short_products= false;
       if (loses_text(context, *bound.plan))
         error= "a string or operator has another meaning in DuckDB";
       else if (thd->lex->sql_command == SQLCOM_INSERT_SELECT &&

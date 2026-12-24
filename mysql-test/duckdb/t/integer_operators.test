@@ -1,0 +1,95 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Integer and bit operators give the same answers in both engines
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval create table n(id int primary key, i int, t tinyint, b bigint, u bigint unsigned, ui int unsigned, s smallint, ut tinyint unsigned) engine=$e;
+  insert into n values(1,2147483647,127,3,5,4294967295,32767,255),(2,-2147483648,-128,-3,6,0,-32768,0);
+  select id,i+1 from n where id=1;
+  select id,i*i from n order by id;
+  select id,-i from n order by id;
+  select id,i-1 from n where id=2;
+  select id,t+t,t*t,s*s from n order by id;
+  select id,ui+ui,ui*2 from n order by id;
+  select id,ut-1 from n where id=1;
+  select sum(i*2),sum(t*s) from n;
+  select id,abs(i) from n order by id;
+  select id,i+t,i+b,i*b from n order by id;
+  select id,b*i*2 from n order by id;
+  select 2147483647+1 from n where id=1;
+  select id,i%7,i div 2 from n order by id;
+  select id from n where i+1>5 order by id;
+  select id from n where i+1=2147483648;
+  select id from n where t+1=128;
+  select id from n where i*2=4294967294;
+  select id from n where i-1=-2147483649;
+  select max(i)+1 from n;
+  select count(*)*2147483647 from n;
+  select id,t+200,t+1000 from n order by id;
+  select year('2026-01-01')*10000000 from n where id=1;
+  select id,(i+1)*2 from n where id=1;
+  select sum(i+1),sum(i+t) from n;
+  select id,-b,-u from n where id=2;
+  drop table n;
+  eval create table n(id int primary key, i int, s smallint) engine=$e;
+  insert into n select seq, seq*3, seq%50 from seq_1_to_2000;
+  select sum(s) over (order by i range between 6 preceding and 3 following) x from n order by x limit 5;
+  select sum(i+1),sum(i*2),sum(s+s),avg(i+s),max(i-1) from n;
+  select s+1 k,count(*) from n group by s+1 order by k limit 3;
+  select id from n where i+1=10;
+  select id from n where i*2=18;
+  select id from n where 10-i=1;
+  select count(*) from n where i-1<30;
+  select substr('abcdef',s+1,2) from n where id=2;
+  select repeat('a',s+1) from n where id=2;
+  select left('abcdef',s-1) from n where id=3;
+  select round(1.2345,s-1) from n where id=3;
+  with recursive c as (select 1 x union all select x+1 from c where x<5) select sum(x),n.id from c,n where n.id=1 group by n.id;
+  select adddate('2026-01-01',s+1) from n where id=1;
+  select id,date('2026-01-01')+s from n where id=1;
+  select a.id from n a join n b on a.id=b.id+1 where b.id=5;
+  select count(*) from n a join n b on a.i=b.i+3;
+  select case when s>1 then i+1 else s end from n where id<4 order by id;
+  select id+0 from n union select i from n where id<3 order by 1 limit 3;
+  select bit_or(i),bit_and(i),bit_xor(i) from n where id>5000;
+  select s&1,bit_or(i) from n group by s&1 order by 1;
+  select -id, -(-id), +id from n where id=1;
+  select id from n order by -id limit 2;
+  select i%7,i mod 7 from n where id=3;
+  select sum(i)+1, count(*)*2 from n;
+  select count(*) from n where i&1;
+  select i|s from n where id=3;
+  drop table n;
+  eval create table n(id int primary key, i int, t tinyint, b bigint, u bigint unsigned) engine=$e;
+  insert into n values(1,7,7,7,7),(2,-7,-7,-7,18446744073709551615),(4,0,0,0,0),(5,2147483647,127,9223372036854775807,9223372036854775807);
+  select id,i|1,t|1,b|1,u|1 from n order by id;
+  select id,i&3,t&3,b&3,u&3 from n order by id;
+  select id,~i,~t,~b,~u from n order by id;
+  select id from n where i&1=1 order by id;
+  select id from n where i|1<0 order by id;
+  select id from n where ~i>5 order by id;
+  select id,i<<2,b<<2,u<<2 from n where id in (1,4) order by id;
+  select id,i<<2 from n where id=5;
+  select id,u<<2 from n where id=5;
+  select id,t<<8 from n where id=1;
+  select id,i>>1,b>>1,u>>1 from n where i>=0 order by id;
+  select id,i>>1 from n where id=2;
+  select id,1<<i from n where id=1;
+  select 1<<40 from n where id=1;
+  select id,i<<64,i>>64 from n where id=1;
+  select bit_count(i),bit_count(b) from n order by id;
+  select bit_or(i),bit_and(i),bit_xor(i) from n;
+  select sum(i&1),count(*) from n group by i&1 order by i&1;
+  select id from n where i&t order by id;
+  select id from n where (i&4)>0 and (i&4)=4 order by id;
+  select id,concat(i|1),(i|1)+1 from n order by id;
+  drop table n;
+  dec $n;
+}

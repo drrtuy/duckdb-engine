@@ -17,6 +17,7 @@
   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335 USA
 */
 #include "duckdb_plan_bounds.h"
+#include "duckdb_mariadb_round.h"
 #include "duckdb_plan_columns.h"
 
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -24,6 +25,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
@@ -39,9 +41,14 @@ namespace myduck
 namespace
 {
 
+static constexpr int SHORT_WIDTH= 18;
+
 struct Bound
 {
+  /* The largest number without its sign */
   double most= std::numeric_limits<double>::infinity();
+  /* The digits of the type if products of up to 18 digits have 18 */
+  int width= 38;
 };
 
 /* How large the numbers of an expression can be, by the statistics of tables */
@@ -53,44 +60,61 @@ public:
   {
   }
 
-  double most(const duckdb::Expression &expression,
-              const duckdb::LogicalOperator &op) const
+  Bound of(const duckdb::Expression &expression,
+           const duckdb::LogicalOperator &op) const
   {
-    return find(expression, op).most;
+    return find(expression, op);
   }
 
 private:
-  static double most_of_type(const duckdb::LogicalType &type)
+  /* No table has more rows: a sum is not larger than that many numbers */
+  static constexpr double MOST_ROWS= 1e10;
+
+  static Bound of_type(const duckdb::LogicalType &type)
   {
     uint8_t width, scale;
-    return type.GetDecimalProperties(width, scale)
-               ? std::pow(10.0, width - scale)
-               : std::numeric_limits<double>::infinity();
+    if (!type.GetDecimalProperties(width, scale))
+      return {};
+    return {std::pow(10.0, width - scale), width};
   }
 
   Bound find(const duckdb::Expression &expression,
              const duckdb::LogicalOperator &op) const override
   {
     using duckdb::ExpressionClass;
-    const double type_most= most_of_type(expression.GetReturnType());
-    double most= type_most;
+    const Bound type= of_type(expression.GetReturnType());
+    Bound found= type;
     double largest= 0, sum= 0, product= 1;
+    int width= 0, all_widths= 0;
+    bool shrinks= false;
     auto add= [&](const duckdb::Expression &child) {
-      const double value= find(child, op).most;
-      largest= std::max(largest, value);
-      sum+= value;
-      product*= value;
+      const Bound bound= find(child, op);
+      largest= std::max(largest, bound.most);
+      sum+= bound.most;
+      product*= bound.most;
+      width= std::max(width, bound.width);
+      all_widths+= bound.width;
+      shrinks|= bound.width < of_type(child.GetReturnType()).width;
+    };
+    /* It is not known how the width of the others follows */
+    auto finish= [&](double most) {
+      found.most= most;
+      if (shrinks)
+        found.width= std::min(type.width, SHORT_WIDTH);
+    };
+    auto first_of= [&](const duckdb::vector<
+                       duckdb::unique_ptr<duckdb::Expression>> &children) {
+      return children.empty() ? type : find(*children[0], op);
     };
     switch (expression.GetExpressionClass())
     {
     case ExpressionClass::BOUND_COLUMN_REF:
-      most= of_column(expression.Cast<duckdb::BoundColumnRefExpression>(), op)
-                .most;
+      found= of_column(expression.Cast<duckdb::BoundColumnRefExpression>(), op);
       break;
     case ExpressionClass::BOUND_CONSTANT: {
       const auto &value=
           expression.Cast<duckdb::BoundConstantExpression>().GetValue();
-      most= value.IsNull() ? 0 : magnitude(value);
+      found.most= value.IsNull() ? 0 : magnitude(value);
       break;
     }
     case ExpressionClass::BOUND_CASE: {
@@ -98,68 +122,136 @@ private:
       for (const auto &check : choice.CaseChecks())
         add(*check.then_expr);
       add(choice.Else());
-      most= largest;
+      finish(largest);
       break;
     }
     case ExpressionClass::BOUND_AGGREGATE: {
       const auto &aggregate= expression.Cast<duckdb::BoundAggregateExpression>();
-      for (const char *name : {"min", "max", "first"})
-        if (aggregate.Function().GetName() == duckdb::Identifier(name) &&
-            aggregate.GetChildren().size() == 1)
-          most= find(*aggregate.GetChildren()[0], op).most;
+      const auto &name= aggregate.Function().GetName();
+      for (const char *passing : {"min", "max", "first"})
+        if (name == duckdb::Identifier(passing))
+          found= first_of(aggregate.GetChildren());
+      if (name == duckdb::Identifier("sum"))
+        found.most= first_of(aggregate.GetChildren()).most * MOST_ROWS;
+      break;
+    }
+    case ExpressionClass::BOUND_WINDOW: {
+      const auto &window= expression.Cast<duckdb::BoundWindowExpression>();
+      const auto &aggregate= window.AggregateFunction();
+      if (!aggregate)
+      {
+        found= first_of(window.GetChildren());
+        found.width= std::min(found.width, SHORT_WIDTH);
+      }
+      else if (aggregate->GetName() == duckdb::Identifier("sum"))
+        found.most= first_of(window.GetChildren()).most * MOST_ROWS;
+      else if (aggregate->GetName() == duckdb::Identifier("min") ||
+               aggregate->GetName() == duckdb::Identifier("max"))
+        found= first_of(window.GetChildren());
       break;
     }
     case ExpressionClass::BOUND_FUNCTION: {
       const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
-      const auto &name= function.Function().GetName();
+      const auto &children= function.GetChildren();
       if (duckdb::BoundCastExpression::IsCast(expression))
       {
-        if (function.GetChildren()[0]->GetReturnType().IsNumeric())
-          most= find(*function.GetChildren()[0], op).most;
+        if (children[0]->GetReturnType().IsNumeric())
+          found= find(*children[0], op);
         break;
       }
-      const bool multiplies= name == duckdb::Identifier("*");
-      if (!multiplies && name != duckdb::Identifier("+") &&
-          name != duckdb::Identifier("-"))
-        break;
-      for (const auto &child : function.GetChildren())
+      for (const auto &child : children)
         add(*child);
-      most= multiplies ? product : sum;
+      const auto &name= function.Function().GetName();
+      auto is_any= [&](std::initializer_list<const char *> names) {
+        return std::any_of(names.begin(), names.end(), [&](const char *other) {
+          return name == duckdb::Identifier(other);
+        });
+      };
+      uint8_t own= 0, scale= 0;
+      expression.GetReturnType().GetDecimalProperties(own, scale);
+      if (is_any({"*"}))
+      {
+        found.most= product;
+        if (width <= SHORT_WIDTH && scale < SHORT_WIDTH)
+          found.width= std::min(all_widths, SHORT_WIDTH);
+      }
+      else if (is_any({"+", "-"}))
+      {
+        found.most= sum;
+        found.width= children.size() == 1 ? width : width + 1;
+      }
+      else if (is_any({MARIADB_QUOTIENT, MARIADB_FULL_QUOTIENT,
+                       MARIADB_EXACT_QUOTIENT}))
+        finish(find(*children[0], op).most * most_of_reciprocal(*children[1]));
+      else if (is_any({"round", "floor", "ceil", "ceiling", "abs",
+                       MARIADB_WITH_SCALE, MARIADB_SHOWN}))
+        finish(find(*children[0], op).most + 1);
+      else
+        finish(is_any({"greatest", "least"}) ? largest : type.most);
       break;
     }
+    case ExpressionClass::BOUND_OPERATOR:
+      duckdb::ExpressionIterator::EnumerateChildren(expression, add);
+      finish(expression.GetExpressionType() ==
+                     duckdb::ExpressionType::OPERATOR_COALESCE
+                 ? largest
+                 : type.most);
+      break;
     default:
+      finish(type.most);
       break;
     }
-    return {std::min(std::isnan(most) ? type_most : most, type_most)};
+    /* 0 * infinity */
+    if (std::isnan(found.most))
+      found.most= type.most;
+    return {std::min(found.most, type.most), std::min(found.width, type.width)};
+  }
+
+  /* 1/b, for the smallest b that is not 0 */
+  static double most_of_reciprocal(const duckdb::Expression &divisor)
+  {
+    const auto &number=
+        duckdb::BoundCastExpression::IsCast(divisor)
+            ? duckdb::BoundCastExpression::Child(
+                  divisor.Cast<duckdb::BoundFunctionExpression>())
+            : divisor;
+    if (number.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONSTANT)
+      return 1 / magnitude(number.Cast<duckdb::BoundConstantExpression>()
+                               .GetValue());
+    uint8_t width, scale;
+    return number.GetReturnType().GetDecimalProperties(width, scale)
+               ? std::pow(10.0, scale)
+               : std::numeric_limits<double>::infinity();
   }
 
   Bound of_table(const duckdb::LogicalGet &get, size_t column) const override
   {
     if (column >= get.returned_types.size())
       return {};
-    const double most= most_of_type(get.returned_types[column]);
-    if (!get.function.statistics_extended || !std::isfinite(most))
-      return {most};
+    const Bound type= of_type(get.returned_types[column]);
+    if (!get.function.statistics_extended || !std::isfinite(type.most))
+      return type;
     duckdb::TableFunctionGetStatisticsInput input(get.bind_data.get(),
                                                   duckdb::ColumnIndex(column));
     const auto statistics= get.function.statistics_extended(m_context, input);
     if (!statistics || !duckdb::NumericStats::HasMinMax(*statistics))
-      return {most};
-    return {std::min(
-        most,
+      return type;
+    const double most=
         std::max(magnitude(duckdb::NumericStats::Min(*statistics)),
-                 magnitude(duckdb::NumericStats::Max(*statistics))))};
+                 magnitude(duckdb::NumericStats::Max(*statistics)));
+    return {std::min(type.most, most), type.width};
   }
 
   Bound merge(Bound a, Bound b) const override
   {
-    return {std::max(a.most, b.most)};
+    return {std::max(a.most, b.most), std::min(a.width, b.width)};
   }
 
   static double magnitude(const duckdb::Value &value)
   {
     duckdb::Value number= value;
-    return number.DefaultTryCastAs(duckdb::LogicalType::DOUBLE)
+    return !number.IsNull() &&
+                   number.DefaultTryCastAs(duckdb::LogicalType::DOUBLE)
                ? std::fabs(number.GetValue<double>())
                : std::numeric_limits<double>::infinity();
   }
@@ -167,44 +259,19 @@ private:
   duckdb::ClientContext &m_context;
 };
 
-static constexpr int SHORT_WIDTH= 18;
-
-/* The width of a DECIMAL if products of up to 18 digits have 18 */
-static int short_width(const duckdb::Expression &expression)
-{
-  uint8_t width, scale;
-  if (!expression.GetReturnType().GetDecimalProperties(width, scale))
-    return 38;
-  if (width <= SHORT_WIDTH ||
-      expression.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION)
-    return width;
-  const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
-  const auto &children= function.GetChildren();
-  const auto &name= function.Function().GetName();
-  if (duckdb::BoundCastExpression::IsCast(expression))
-    return std::min<int>(width, short_width(*children[0]));
-  if (children.size() != 2)
-    return width;
-  const int a= short_width(*children[0]), b= short_width(*children[1]);
-  if (name == duckdb::Identifier("*"))
-    return a <= SHORT_WIDTH && b <= SHORT_WIDTH && scale < SHORT_WIDTH
-               ? std::min(a + b, SHORT_WIDTH)
-               : width;
-  if (name == duckdb::Identifier("+") || name == duckdb::Identifier("-"))
-    return std::min<int>(std::max(a, b) + 1, width);
-  return width;
-}
-
-class ProductVisitor : public duckdb::LogicalOperatorVisitor
+class DecimalVisitor : public duckdb::LogicalOperatorVisitor
 {
 public:
-  ProductVisitor(duckdb::ClientContext &context, duckdb::LogicalOperator &plan)
+  DecimalVisitor(duckdb::ClientContext &context, duckdb::LogicalOperator &plan)
       : m_bounds(context, plan)
   {
   }
 
   void VisitOperator(duckdb::LogicalOperator &op) override
   {
+    /* Its numbers can grow with each round */
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_RECURSIVE_CTE)
+      m_is_recursive= true;
     VisitOperatorChildren(op);
     m_op= &op;
     VisitOperatorExpressions(op);
@@ -216,7 +283,10 @@ public:
     visit(**expression);
   }
 
-  bool are_short() const { return m_short; }
+  DecimalPlan result() const
+  {
+    return m_is_recursive ? DecimalPlan{false, true} : m_result;
+  }
 
 private:
   void visit(const duckdb::Expression &expression)
@@ -226,36 +296,47 @@ private:
             duckdb::ExpressionClass::BOUND_FUNCTION &&
         expression.GetReturnType().id() == duckdb::LogicalTypeId::DECIMAL &&
         expression.GetReturnType().GetDecimalProperties(width, scale) &&
-        width > SHORT_WIDTH && short_width(expression) <= SHORT_WIDTH &&
-        expression.Cast<duckdb::BoundFunctionExpression>()
-                .Function()
-                .GetName() == duckdb::Identifier("*"))
-      m_short= m_short && m_bounds.most(expression, *m_op) *
-                                  std::pow(10.0, scale) <
-                              0.99e18;
+        width > SHORT_WIDTH)
+    {
+      const auto &name= expression.Cast<duckdb::BoundFunctionExpression>()
+                            .Function()
+                            .GetName();
+      const bool is_product= name == duckdb::Identifier("*");
+      if (is_product || name == duckdb::Identifier("+") ||
+          name == duckdb::Identifier("-"))
+      {
+        const Bound bound= m_bounds.of(expression, *m_op);
+        const double digits= bound.most * std::pow(10.0, scale);
+        if (is_product && bound.width <= SHORT_WIDTH && !(digits < 0.99e18))
+          m_result.short_products= false;
+        if (width == 38 && !(digits < 0.99e38))
+          m_result.double_quotients= true;
+      }
+    }
     duckdb::ExpressionIterator::EnumerateChildren(
         expression, [&](const duckdb::Expression &child) { visit(child); });
   }
 
   PlanBounds m_bounds;
   const duckdb::LogicalOperator *m_op= nullptr;
-  bool m_short= true;
+  DecimalPlan m_result{true, false};
+  bool m_is_recursive= false;
 };
 
 } // namespace
 
-bool products_are_short(duckdb::ClientContext &context,
-                        duckdb::LogicalOperator &plan)
+DecimalPlan plan_decimals(duckdb::ClientContext &context,
+                          duckdb::LogicalOperator &plan)
 {
-  ProductVisitor visitor(context, plan);
+  DecimalVisitor visitor(context, plan);
   visitor.VisitOperator(plan);
-  return visitor.are_short();
+  return visitor.result();
 }
 
-static thread_local bool keeps_short= false;
+static thread_local DecimalPlan bound_with;
 
-ShortProducts::ShortProducts(bool are_short) { keeps_short= are_short; }
-ShortProducts::~ShortProducts() { keeps_short= false; }
-bool ShortProducts::are_kept() { return keeps_short; }
+UseDecimalPlan::UseDecimalPlan(DecimalPlan plan) { bound_with= plan; }
+UseDecimalPlan::~UseDecimalPlan() { bound_with= {}; }
+DecimalPlan UseDecimalPlan::current() { return bound_with; }
 
 } // namespace myduck

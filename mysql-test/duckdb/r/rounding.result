@@ -189,6 +189,18 @@ id	a
 14	0.050000
 15	NULL
 drop table t,u;
+# More digits than a DOUBLE has, and constants that become longer
+create table t (id int primary key, b bigint, p decimal(20,4)) engine=innodb;
+insert into t values (1,9007199254740993,9007199254740993.5),(2,-9007199254740993,-9007199254740993.5);
+select id, floor(p), ceil(p), coalesce(b,ceil(p)), coalesce(null,ceil(p)) from t order by id;
+id	floor(p)	ceil(p)	coalesce(b,ceil(p))	coalesce(null,ceil(p))
+1	9007199254740993	9007199254740994	9007199254740993	9007199254740994
+2	-9007199254740994	-9007199254740993	-9007199254740993	-9007199254740993
+select id, if(id>0,round(1000,1),0.5), coalesce(truncate(1000,2),p) from t order by id;
+id	if(id>0,round(1000,1),0.5)	coalesce(truncate(1000,2),p)
+1	1000.0	1000.0000
+2	1000.0	1000.0000
+drop table t;
 # duckdb
 create table t (id int primary key, price decimal(10,2), qty int,
 b bigint, ub bigint unsigned, w decimal(30,10),
@@ -365,3 +377,17 @@ id	a
 14	0.050000
 15	NULL
 drop table t,u;
+# More digits than a DOUBLE has, and constants that become longer
+create table t (id int primary key, b bigint, p decimal(20,4)) engine=duckdb;
+insert into t values (1,9007199254740993,9007199254740993.5),(2,-9007199254740993,-9007199254740993.5);
+select id, floor(p), ceil(p), coalesce(b,ceil(p)), coalesce(null,ceil(p)) from t order by id;
+id	floor(p)	ceil(p)	coalesce(b,ceil(p))	coalesce(null,ceil(p))
+1	9007199254740993	9007199254740994	9007199254740993	9007199254740994
+2	-9007199254740994	-9007199254740993	-9007199254740993	-9007199254740993
+select id, if(id>0,round(1000,1),0.5), coalesce(truncate(1000,2),p) from t order by id;
+id	if(id>0,round(1000,1),0.5)	coalesce(truncate(1000,2),p)
+1	1000.0	1000.0000
+2	1000.0	1000.0000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+drop table t;

@@ -26,6 +26,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
@@ -160,6 +161,13 @@ static void add_function(duckdb::Catalog &catalog,
   catalog.CreateFunction(transaction, info);
 }
 
+/* FLOOR(id): a DOUBLE does not have all digits of a BIGINT */
+static void same_number_func(duckdb::DataChunk &args,
+                             duckdb::ExpressionState &, duckdb::Vector &result)
+{
+  result.Reference(args.data[0]);
+}
+
 static double plain_floor(double value) { return std::floor(value); }
 static double plain_ceil(double value) { return std::ceil(value); }
 
@@ -192,6 +200,11 @@ static void register_rounding_functions(duckdb::Catalog &catalog,
     add_function(catalog, transaction, name,
                  duckdb::ScalarFunction({DOUBLE}, DOUBLE,
                                         unary_func<exact_ceil>));
+  for (auto name : {"floor", "ceil", "ceiling"})
+    for (const auto &type :
+         {LogicalType::BIGINT, LogicalType::UBIGINT, LogicalType::HUGEINT})
+      add_function(catalog, transaction, name,
+                   duckdb::ScalarFunction({type}, type, same_number_func));
   add_function(catalog, transaction, MARIADB_ROUND_REAL,
                duckdb::ScalarFunction({DOUBLE}, DOUBLE, unary_func<nearest>));
   add_function(catalog, transaction, MARIADB_ROUND_REAL,
@@ -483,9 +496,16 @@ int shown_digits(const duckdb::Expression &number,
         return first_of(aggregate.GetChildren());
     return own;
   }
-  case ExpressionClass::BOUND_WINDOW:
-    return first_of(
-        expression.Cast<duckdb::BoundWindowExpression>().GetChildren());
+  case ExpressionClass::BOUND_WINDOW: {
+    const auto &window= expression.Cast<duckdb::BoundWindowExpression>();
+    const auto &aggregate= window.AggregateFunction();
+    if (!aggregate)
+      return first_of(window.GetChildren());
+    for (const char *name : {"sum", "min", "max", "first"})
+      if (aggregate->GetName() == duckdb::Identifier(name))
+        return first_of(window.GetChildren());
+    return own;
+  }
   case ExpressionClass::BOUND_CASE: {
     const auto &choice= expression.Cast<duckdb::BoundCaseExpression>();
     for (const auto &check : choice.CaseChecks())
@@ -540,7 +560,6 @@ int shown_digits(const duckdb::Expression &number,
 enum class QuotientType
 {
   PART,
-  FULL,
   SHOWN
 };
 
@@ -567,14 +586,12 @@ static void resolve_quotient(duckdb::ResolveScalarFunctionTypesInput &input)
   const int increment= input.GetNonNullConstant(2).GetValue<int32_t>();
   QuotientDigits data;
   data.cut= cut_of_quotient(scale[0], scale[1], increment);
-  data.digits= TYPE == QuotientType::PART
-                   ? std::min(data.cut, std::max<int>(DIGITS_OF_PART, scale[0]))
-               : TYPE == QuotientType::FULL
-                   ? data.cut
-                   : std::min(std::min<int>(shown_digits(input.GetArgument(0)),
-                                            scale[0]) +
-                                  increment,
-                              38);
+  data.digits= std::min(
+      std::min<int>(shown_digits(input.GetArgument(0)), scale[0]) + increment,
+      38);
+  if (TYPE == QuotientType::PART)
+    data.digits= std::min(data.cut, std::max({DIGITS_OF_PART, data.digits,
+                                              (int) scale[0]}));
   data.shift= data.digits + scale[1] - scale[0];
   /* A sum has 38 digits in DuckDB, but hardly in fact */
   const int integer_digits=
@@ -651,6 +668,10 @@ static void add_quotient(duckdb::Catalog &catalog,
   add_function(catalog, transaction, name, std::move(function));
 }
 
+/* ----------------------------------------------------------------
+   Products and types of DECIMAL
+   ---------------------------------------------------------------- */
+
 static bool has_quotient(const duckdb::Expression &expression)
 {
   bool found= is_quotient(expression);
@@ -696,7 +717,10 @@ static bool calculate_as_double(duckdb::ResolveScalarFunctionTypesInput &input,
   const int integer_digits=
       is_product ? width[0] - scale[0] + width[1] - scale[1]
                  : std::max(width[0] - scale[0], width[1] - scale[1]) + 1;
-  if (digits + std::min(integer_digits, ENOUGH_INTEGER_DIGITS) <= 38)
+  const int needed= UseDecimalPlan::current().double_quotients
+                        ? integer_digits
+                        : std::min(integer_digits, ENOUGH_INTEGER_DIGITS);
+  if (digits + needed <= 38)
     return false;
   auto &function= input.GetBoundFunction();
   for (auto &argument : function.GetArguments())
@@ -706,9 +730,45 @@ static bool calculate_as_double(duckdb::ResolveScalarFunctionTypesInput &input,
   function.SetFunctionCallback(double_func<OPERATION>);
   return true;
 }
+
+/*
+  DuckDB gives a product of two numbers of up to 18 digits 18 digits, too, and
+  an error if it has more: 99999.99 * 100 * 17.50 * 1234.5678.
+*/
+static void resolve_product(duckdb::ResolveScalarFunctionTypesInput &input)
+{
   if (calculate_as_double<std::multiplies<double>>(input, true))
     return;
-  if (ShortProducts::are_kept() || type.InternalType() != duckdb::PhysicalType::INT64)
+  resolve_decimal_product(input);
+  auto &function= input.GetBoundFunction();
+  const LogicalType type= function.GetReturnType();
+  if (UseDecimalPlan::current().short_products || type.InternalType() != duckdb::PhysicalType::INT64)
+    return;
+  int needed= 0;
+  for (const auto &argument : input.GetArgumentTypes())
+  {
+    uint8_t width= 0, scale= 0;
+    argument.GetDecimalProperties(width, scale);
+    needed+= width;
+  }
+  if (needed <= duckdb::DecimalType::GetWidth(type))
+    return;
+  function.SetReturnType(LogicalType::DECIMAL(
+      std::min(needed, 38), duckdb::DecimalType::GetScale(type)));
+  function.SetStatisticsCallback(nullptr);
+  function.SetFunctionCallback([](duckdb::DataChunk &args,
+                                  duckdb::ExpressionState &,
+                                  duckdb::Vector &result) {
+    duckdb::BinaryExecutor::Execute<int64_t, int64_t, duckdb::hugeint_t>(
+        args.data[0], args.data[1], result, args.size(),
+        [](int64_t a, int64_t b) {
+          const __int128 product= (__int128) a * b;
+          return duckdb::hugeint_t((int64_t) (product >> 64),
+                                   (uint64_t) product);
+        });
+  });
+}
+
 static void resolve_sum(duckdb::ResolveScalarFunctionTypesInput &input)
 {
   if (!calculate_as_double<std::plus<double>>(input, false))
@@ -727,13 +787,32 @@ static void replace_operator(duckdb::Catalog &catalog,
                              const char *name,
                              duckdb::resolve_scalar_types_t resolve,
                              duckdb::resolve_scalar_types_t &old)
+{
+  auto &schema=
+      catalog.GetSchema(transaction, duckdb::Identifier(DEFAULT_SCHEMA));
+  auto entry=
+      schema.GetEntry(transaction, duckdb::CatalogType::SCALAR_FUNCTION_ENTRY,
                       duckdb::Identifier(name));
+  if (!entry)
     throw duckdb::InternalException("function %s is missing", name);
   duckdb::ScalarFunctionSet set{duckdb::Identifier(name)};
+  for (const auto &known :
+       entry->Cast<duckdb::ScalarFunctionCatalogEntry>().functions.functions)
+  {
+    duckdb::ScalarFunction function(*known);
     if (function.GetReturnType().id() == duckdb::LogicalTypeId::DECIMAL &&
         function.GetSignature().GetParameterCount() == 2)
+    {
       old= function.GetResolveTypesCallback();
       function.SetResolveTypesCallback(resolve);
+    }
+    set.AddFunction(std::move(function));
+  }
+  duckdb::CreateScalarFunctionInfo info(std::move(set));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
 /* Takes digits off the end of a DECIMAL */
 static void round_long(duckdb::Vector &numbers, duckdb::Vector &result,
                        duckdb::idx_t count, int digits)
@@ -847,6 +926,31 @@ static void resolve_round_long(duckdb::ResolveScalarFunctionTypesInput &input)
   });
 }
 
+/*
+  The type of CASE, UNION and others for two DECIMALs. DuckDB takes digits after
+  the point off if both do not fit into 38: CASE of ROUND(sum, 2) and 2.675 had
+  2.68. Of numbers with many digits on both sides 18 stay after the point, and a
+  number that has no room is an error.
+*/
+static const duckdb::CombineTypesRule COMMON_DECIMAL= {
+    [](const LogicalType &left, const LogicalType &right) {
+      return left.id() == duckdb::LogicalTypeId::DECIMAL &&
+             right.id() == left.id() && left.GetAlias().empty() &&
+             right.GetAlias().empty();
+    },
+    [](duckdb::LogicalTypeResolver &, const LogicalType &left,
+       const LogicalType &right, LogicalType &result) {
+      using duckdb::DecimalType;
+      const int integer_digits=
+          std::max(DecimalType::GetWidth(left) - DecimalType::GetScale(left),
+                   DecimalType::GetWidth(right) - DecimalType::GetScale(right));
+      const int scale= std::min<int>(
+          std::max(DecimalType::GetScale(left), DecimalType::GetScale(right)),
+          std::max(38 - integer_digits, DIGITS_OF_PART));
+      result= LogicalType::DECIMAL(std::min(integer_digits + scale, 38), scale);
+      return true;
+    }};
+
 /* ----------------------------------------------------------------
    Casts
    ---------------------------------------------------------------- */
@@ -945,7 +1049,7 @@ void register_mariadb_rounding(duckdb::DatabaseInstance &db)
   auto transaction= duckdb::CatalogTransaction::GetSystemTransaction(db);
   register_rounding_functions(catalog, transaction);
   add_quotient<QuotientType::PART>(catalog, transaction, MARIADB_QUOTIENT);
-  add_quotient<QuotientType::FULL>(catalog, transaction, MARIADB_FULL_QUOTIENT);
+  add_quotient<QuotientType::PART>(catalog, transaction, MARIADB_FULL_QUOTIENT);
   add_quotient<QuotientType::SHOWN>(catalog, transaction,
                                     MARIADB_EXACT_QUOTIENT);
   duckdb::ScalarFunction with_scale({LogicalType::ANY, LogicalType::INTEGER},
@@ -973,6 +1077,7 @@ void register_mariadb_rounding(duckdb::DatabaseInstance &db)
   truncate.SetResolveTypesCallback(resolve_truncate);
   add_function(catalog, transaction, MARIADB_TRUNCATE, std::move(truncate));
   duckdb::CastFunctionSet::Get(db).RegisterCastFunction(
+  casts.RegisterCombineTypesRule(COMMON_DECIMAL);
       LogicalType::DOUBLE, LogicalType(duckdb::LogicalTypeId::DECIMAL),
       bind_cast_to_decimal);
   duckdb::CastFunctionSet::Get(db).RegisterCastFunction(

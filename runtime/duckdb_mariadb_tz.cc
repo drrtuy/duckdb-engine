@@ -1886,7 +1886,7 @@ private:
       {
         auto &value= child->expressions[i];
         const LogicalType type= value->GetReturnType();
-        if (!hides_digits(type, digits))
+        if (!hides_digits(type, digits) || reals_->is_real(*value, *child))
           continue;
         const auto alias= value->GetAlias();
         value= duckdb::BoundCastExpression::AddCastToType(
@@ -2187,6 +2187,27 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
 
   register_function(db, to_timestamptz_functions(false));
   register_function(db, to_timestamptz_functions(true));
+
+  /* COALESCE(int, float): a FLOAT has 7 digits, so MariaDB takes DOUBLE */
+  duckdb::CombineTypesRule number_and_float;
+  number_and_float.matches= [](const LogicalType &left,
+                               const LogicalType &right) {
+    const auto FLOAT= duckdb::LogicalTypeId::FLOAT;
+    auto is_exact= [](const LogicalType &type) {
+      return type.IsIntegral() ||
+             type.id() == duckdb::LogicalTypeId::DECIMAL ||
+             type.id() == duckdb::LogicalTypeId::INTEGER_LITERAL;
+    };
+    return (left.id() == FLOAT && is_exact(right)) ||
+           (right.id() == FLOAT && is_exact(left));
+  };
+  number_and_float.function= [](duckdb::LogicalTypeResolver &,
+                                const LogicalType &, const LogicalType &,
+                                LogicalType &result) {
+    result= LogicalType::DOUBLE;
+    return true;
+  };
+  duckdb::CastFunctionSet::Get(db).RegisterCombineTypesRule(number_and_float);
 
   duckdb::OptimizerExtension extension;
   extension.pre_optimize_function= rewrite_casts;

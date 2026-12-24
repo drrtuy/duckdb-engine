@@ -1,0 +1,181 @@
+#
+# Short JSON documents, products in subqueries and with rows of the transaction
+#
+create table j1(id int primary key,j json) engine=innodb;
+insert into j1 values(1,'{"a":1}'),(2,'{"a":"x"}'),(3,'["a","b"]'),(4,'{"a":3,"long":"text"}');
+create table it(id int primary key,price decimal(12,4),qty decimal(12,4),rate decimal(12,4)) engine=innodb;
+insert into it values(1,19.99,2,1.19);
+create table t(id int primary key,price decimal(10,2),qty decimal(10,2),rate decimal(10,2),v decimal(18,4)) engine=innodb;
+insert into t values(1,1000.00,1000.00,1000000.00,1.5),(2,99999.99,5000.00,2500.50,2);
+select id from j1 where json_extract(j,'$.a')=1;
+id
+1
+select id from j1 where json_extract(j,'$.a')='x';
+id
+2
+select sum(json_extract(j,'$.a')=1) from j1;
+sum(json_extract(j,'$.a')=1)
+1
+select id from j1 where json_extract(j,'$[0]')='a';
+id
+3
+select id,json_extract(j,'$[0]') from j1 where id=3;
+id	json_extract(j,'$[0]')
+3	"a"
+select id,json_extract(j,'$') from j1 order by id;
+id	json_extract(j,'$')
+1	{"a": 1}
+2	{"a": "x"}
+3	["a", "b"]
+4	{"a": 3, "long": "text"}
+begin;
+insert into it values(2,149999.99,300,1.19);
+select sum(price*qty*rate) from it;
+sum(price*qty*rate)
+53550044.006200000000
+commit;
+select id from it;
+id
+1
+2
+select x*rate from (select id,price*qty x,rate from t) y order by id;
+x*rate
+1000000000000.000000
+1250249874975.000000
+select ifnull(price*qty,0)*rate from t order by id;
+ifnull(price*qty,0)*rate
+1000000000000.000000
+1250249874975.000000
+select sum(case when id>0 then price*qty else 0 end*rate) from t;
+sum(case when id>0 then price*qty else 0 end*rate)
+2250249874975.000000
+select max(price*qty)*max(rate) from t;
+max(price*qty)*max(rate)
+499999950000000.000000
+select round(price*qty,2)*rate from t order by id;
+round(price*qty,2)*rate
+1000000000000.0000
+1250249874975.0000
+with x as (select id,price*qty v from t) select x.v*rate from x join t on t.id=x.id order by 1;
+x.v*rate
+1000000000000.000000
+1250249874975.000000
+with recursive c as (select 1 n,v from t where id=1 union all select n+1,cast(v*50.0000 as decimal(18,4)) from c where n<8) select n,v from c;
+n	v
+1	1.5000
+2	75.0000
+3	3750.0000
+4	187500.0000
+5	9375000.0000
+6	468750000.0000
+7	23437500000.0000
+8	1171875000000.0000
+with recursive c as (select 1 n,v from t where id=1 union all select n+1,cast(v*c.n*10.0000 as decimal(18,4)) from c where n<9) select * from c;
+n	v
+1	1.5000
+2	15.0000
+3	300.0000
+4	9000.0000
+5	360000.0000
+6	18000000.0000
+7	1080000000.0000
+8	75600000000.0000
+9	6048000000000.0000
+select json_value(j,'$.a'),json_exists(j,'$.a'),json_unquote(json_extract(j,'$.a')) from j1 order by id;
+json_value(j,'$.a')	json_exists(j,'$.a')	json_unquote(json_extract(j,'$.a'))
+1	1	1
+x	1	x
+NULL	0	NULL
+3	1	3
+drop table t;
+drop table it;
+drop table j1;
+create table j1(id int primary key,j json) engine=duckdb;
+insert into j1 values(1,'{"a":1}'),(2,'{"a":"x"}'),(3,'["a","b"]'),(4,'{"a":3,"long":"text"}');
+create table it(id int primary key,price decimal(12,4),qty decimal(12,4),rate decimal(12,4)) engine=duckdb;
+insert into it values(1,19.99,2,1.19);
+create table t(id int primary key,price decimal(10,2),qty decimal(10,2),rate decimal(10,2),v decimal(18,4)) engine=duckdb;
+insert into t values(1,1000.00,1000.00,1000000.00,1.5),(2,99999.99,5000.00,2500.50,2);
+select id from j1 where json_extract(j,'$.a')=1;
+id
+1
+select id from j1 where json_extract(j,'$.a')='x';
+id
+2
+select sum(json_extract(j,'$.a')=1) from j1;
+sum(json_extract(j,'$.a')=1)
+1
+select id from j1 where json_extract(j,'$[0]')='a';
+id
+3
+select id,json_extract(j,'$[0]') from j1 where id=3;
+id	json_extract(j,'$[0]')
+3	"a"
+select id,json_extract(j,'$') from j1 order by id;
+id	json_extract(j,'$')
+1	{"a": 1}
+2	{"a": "x"}
+3	["a", "b"]
+4	{"a": 3, "long": "text"}
+begin;
+insert into it values(2,149999.99,300,1.19);
+select sum(price*qty*rate) from it;
+sum(price*qty*rate)
+53550044.006200000000
+commit;
+select id from it;
+id
+1
+2
+select x*rate from (select id,price*qty x,rate from t) y order by id;
+x*rate
+1000000000000.000000
+1250249874975.000000
+select ifnull(price*qty,0)*rate from t order by id;
+ifnull(price*qty,0)*rate
+1000000000000.000000
+1250249874975.000000
+select sum(case when id>0 then price*qty else 0 end*rate) from t;
+sum(case when id>0 then price*qty else 0 end*rate)
+2250249874975.000000
+select max(price*qty)*max(rate) from t;
+max(price*qty)*max(rate)
+499999950000000.000000
+select round(price*qty,2)*rate from t order by id;
+round(price*qty,2)*rate
+1000000000000.0000
+1250249874975.0000
+with x as (select id,price*qty v from t) select x.v*rate from x join t on t.id=x.id order by 1;
+x.v*rate
+1000000000000.000000
+1250249874975.000000
+with recursive c as (select 1 n,v from t where id=1 union all select n+1,cast(v*50.0000 as decimal(18,4)) from c where n<8) select n,v from c;
+n	v
+1	1.5000
+2	75.0000
+3	3750.0000
+4	187500.0000
+5	9375000.0000
+6	468750000.0000
+7	23437500000.0000
+8	1171875000000.0000
+with recursive c as (select 1 n,v from t where id=1 union all select n+1,cast(v*c.n*10.0000 as decimal(18,4)) from c where n<9) select * from c;
+n	v
+1	1.5000
+2	15.0000
+3	300.0000
+4	9000.0000
+5	360000.0000
+6	18000000.0000
+7	1080000000.0000
+8	75600000000.0000
+9	6048000000000.0000
+select json_value(j,'$.a'),json_exists(j,'$.a'),json_unquote(json_extract(j,'$.a')) from j1 order by id;
+json_value(j,'$.a')	json_exists(j,'$.a')	json_unquote(json_extract(j,'$.a'))
+1	1	1
+x	1	x
+NULL	0	NULL
+3	1	3
+drop table t;
+drop table it;
+drop table j1;

@@ -65,7 +65,7 @@ c_now	2023-11-15 07:13:20
 c_day	2023-11-15
 c_expr	3
 HEX(c_bin)	00FF41
-HEX(c_bit)	05
+HEX(c_bit)	5
 c_null	NULL
 c_zero	0000-00-00 00:00:00
 c_zerots	0000-00-00 00:00:00
@@ -85,7 +85,7 @@ c_now	2023-11-15 07:13:20
 c_day	2023-11-15
 c_expr	3
 HEX(c_bin)	00FF41
-HEX(c_bit)	05
+HEX(c_bit)	5
 c_null	NULL
 c_zero	0000-00-00 00:00:00
 c_zerots	0000-00-00 00:00:00
@@ -105,13 +105,17 @@ c_now	2023-11-15 07:13:20
 c_day	2023-11-15
 c_expr	3
 HEX(c_bin)	00FF41
-HEX(c_bit)	05
+HEX(c_bit)	5
 c_null	NULL
 c_zero	0000-00-00 00:00:00
 c_zerots	0000-00-00 00:00:00
 c_neg	-100:00:01
 c_seq > 0	1
 LENGTH(c_uuid)	36
+Warnings:
+Level	Warning
+Code	1105
+Message	DuckDB: falling back to MariaDB row-by-row execution (DuckDB has INET4, INET6 and BIT columns in another form)
 SELECT COUNT(DISTINCT c_seq), COUNT(DISTINCT c_uuid) FROM t;
 COUNT(DISTINCT c_seq)	COUNT(DISTINCT c_uuid)
 3	3

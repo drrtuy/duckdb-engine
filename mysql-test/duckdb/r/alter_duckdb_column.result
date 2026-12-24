@@ -613,10 +613,12 @@ BIGINT
 
 SELECT id, hex(B0), hex(B1), hex(B2) FROM t;
 id	hex(B0)	hex(B1)	hex(B2)
-1	00	0000000F	000000000000001F
-2	00	0000000F	000000000000001F
-3	00	00000D05	000000000000001F
-4	00	00000D05	000000000000001F
+1	0	F	1F
+2	0	F	1F
+3	0	D05	1F
+4	0	D05	1F
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB has INET4, INET6 and BIT columns in another form)
 SELECT run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_nullable, data_type, COLUMN_COMMENT FROM information_schema.columns WHERE table_name = 't'");
 run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_nullable, data_type, COLUMN_COMMENT FROM information_schema.columns WHERE table_name = 't'")
 table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_COMMENT	
@@ -1500,10 +1502,12 @@ BIGINT
 
 SELECT id, hex(B0), hex(B1), hex(B2) FROM t;
 id	hex(B0)	hex(B1)	hex(B2)
-1	00	0000000F	000000000000001F
-2	00	0000000F	000000000000001F
-3	00	00000D05	000000000000001F
-4	00	00000D05	000000000000001F
+1	0	F	1F
+2	0	F	1F
+3	0	D05	1F
+4	0	D05	1F
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB has INET4, INET6 and BIT columns in another form)
 SELECT run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_nullable, data_type, COLUMN_COMMENT FROM information_schema.columns WHERE table_name = 't'");
 run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_nullable, data_type, COLUMN_COMMENT FROM information_schema.columns WHERE table_name = 't'")
 table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_COMMENT	
