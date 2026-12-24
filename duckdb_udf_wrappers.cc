@@ -44,6 +44,7 @@
 
 #undef UNKNOWN
 
+#include "table_cache.h"
 #include "sql_acl.h"
 #include "privilege.h"
 #include "mysqld.h"
@@ -201,6 +202,25 @@ bool check_writable(THD *thd)
 }
 
 /*
+  A load writes to DuckDB without MariaDB, which alone knows how to check or
+  calculate these columns.
+*/
+bool check_loadable(THD *thd, TABLE_LIST *tl)
+{
+  TABLE_SHARE *share= tdc_acquire_share(thd, tl, GTS_TABLE);
+  if (!share)
+    return true;
+  bool refused= share->field_check_constraints || share->table_check_constraints ||
+                share->virtual_fields;
+  for (Field **field= share->field; *field; field++)
+    refused|= (*field)->real_type() == MYSQL_TYPE_ENUM ||
+              (*field)->real_type() == MYSQL_TYPE_SET || (*field)->vcol_info;
+  tdc_release_share(share);
+  return refused && fail("a table with CHECK, ENUM, SET or generated columns "
+                         "cannot be loaded this way, use LOAD DATA");
+}
+
+/*
   Prepare db.tbl for a wrapper that reads it (export, analyze) or writes it
   (load): check the table privileges, take the metadata locks a normal
   statement would take, then check that it is an ENGINE=DuckDB table.
@@ -246,7 +266,7 @@ bool prepare_table(THD *thd, privilege_t want, bool write,
                                               &tbl_l, &hton);
   if (!exists || hton != duckdb_hton)
     return fail("not an existing ENGINE=DuckDB table");
-  return false;
+  return write && check_loadable(thd, &tl);
 }
 
 /* Global gate for every function that touches files or the network. */

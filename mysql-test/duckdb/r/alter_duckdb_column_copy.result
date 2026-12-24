@@ -726,14 +726,6 @@ ALTER TABLE t ADD COLUMN d INT ENGINE_ATTRIBUTE='{"KEY":"VALUE"}', ALGORITHM = C
 ERROR HY000: Unknown option 'ENGINE_ATTRIBUTE'
 ALTER TABLE t MODIFY COLUMN c INT ENGINE_ATTRIBUTE='{"KEY":"VALUE"}', ALGORITHM = COPY;
 ERROR HY000: Unknown option 'ENGINE_ATTRIBUTE'
-CREATE TABLE t1(id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a - 1) STORED) ENGINE = DuckDB;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (a - 1) STORED, ALGORITHM = COPY;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (b + 1) VIRTUAL, ALGORITHM = COPY;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t MODIFY COLUMN b INT GENERATED ALWAYS AS (a+1) STORED, ALGORITHM = COPY;
-ERROR HY000: DUCKDB storage engine does not support generated columns
 #
 # 10) Ignore column format, secondary engine attribute, storage, they can be found in DD.
 #

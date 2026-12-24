@@ -26,6 +26,12 @@ void append_field_value_to_sql(String &target_str, Field *field);
 /** CHAR has no trailing spaces in DuckDB, also with PAD_CHAR_TO_FULL_LENGTH */
 void trim_char(const Field *field, String &value);
 
+/**
+  A VIRTUAL column whose value depends on who reads it: NOW(), a user variable,
+  the time zone for a TIMESTAMP, lc_time_names. DuckDB has the one of the writer.
+*/
+bool is_changing_column(THD *thd, const Field *field);
+
 class DMLConvertor : public BaseConvertor
 {
 public:

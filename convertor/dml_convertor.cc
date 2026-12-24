@@ -305,6 +305,61 @@ void DMLConvertor::fill_index_fields_for_where(std::vector<Field *> &fields)
   }
 }
 
+static bool depends_on_session(THD *thd, Item *item)
+{
+  item= item->real_item();
+  if (item->type() == Item::FIELD_ITEM)
+  {
+    const auto type= static_cast<Item_field *>(item)->field->real_type();
+    return type == MYSQL_TYPE_TIMESTAMP || type == MYSQL_TYPE_TIMESTAMP2;
+  }
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> list(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= list++)
+      if (depends_on_session(thd, argument))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  for (const char *name :
+       {"from_unixtime", "unix_timestamp", "date_format", "time_format",
+        "dayname", "monthname", "week", "str_to_date", "convert_tz"})
+    if (!strcasecmp(function->func_name(), name))
+      return true;
+  /* It rounds or cuts, as sql_mode says */
+  if ((!strcmp(function->func_name(), "cast_as_datetime") ||
+       !strcmp(function->func_name(), "cast_as_time")) &&
+      function->decimals < function->arguments()[0]->decimals)
+    return true;
+  static const uint DEFAULT_INCREMENT= 4;
+  if (!strcmp(function->func_name(), "/") &&
+      thd->variables.div_precincrement != DEFAULT_INCREMENT)
+    return true;
+  for (uint i= 0; i < function->argument_count(); i++)
+    if (depends_on_session(thd, function->arguments()[i]))
+      return true;
+  return false;
+}
+
+bool is_changing_column(THD *thd, const Field *field)
+{
+  if (!field->vcol_info || field->stored_in_db())
+    return false;
+  const auto type= field->real_type();
+  Item *expression= field->vcol_info->expr;
+  return (field->vcol_info->flags & VCOL_NOT_STRICTLY_DETERMINISTIC) ||
+         (thd->variables.sql_mode &
+          (MODE_PAD_CHAR_TO_FULL_LENGTH | MODE_NO_UNSIGNED_SUBTRACTION)) ||
+         type == MYSQL_TYPE_TIMESTAMP || type == MYSQL_TYPE_TIMESTAMP2 ||
+         (field->cmp_type() == TIME_RESULT &&
+          field->decimals() < expression->decimals) ||
+         depends_on_session(thd, expression);
+}
+
 void DMLConvertor::generate_where_clause(String &query)
 {
   std::vector<Field *> fields;

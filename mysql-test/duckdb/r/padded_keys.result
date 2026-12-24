@@ -1,0 +1,279 @@
+#
+# Keys with spaces at the end, long numbers and columns that depend on the session
+#
+set names utf8mb4;
+create table v(id int primary key,ts timestamp null,dt datetime,u bigint,p decimal(10,2),d date as (date(ts)) virtual,h int as (hour(ts)) virtual,m varchar(20) as (monthname(dt)) virtual,x bigint as (unix_timestamp(dt)) virtual,f datetime as (from_unixtime(u)) virtual,w int as (week(dt)) virtual,q decimal(20,10) as (p/7) virtual,y int as (year(dt)) virtual,s date as (date(ts)) stored) engine=innodb;
+set time_zone='+00:00';
+insert into v(id,ts,dt,u,p) values(1,'2023-12-31 23:30:00','2023-12-31 23:30:00',1700000000,10),(2,'2023-06-30 23:30:00','2023-06-30 23:30:00',1700050000,20);
+create table t(k varchar(40) collate utf8mb4_bin not null primary key, v int) engine=innodb;
+insert into t select concat('r',seq,' '),1 from seq_1_to_500;
+replace into t select concat('r',seq),3 from seq_1_to_500;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+500	1500
+replace into t select concat('r',seq,'  '),4 from seq_1_to_500;
+select count(*),sum(v),sum(length(k)) from t;
+count(*)	sum(v)	sum(length(k))
+500	2000	2892
+insert ignore into t select concat('r',seq),5 from seq_1_to_700;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+700	3000
+insert into t select concat('r',seq,' '),5 from seq_1_to_900 on duplicate key update v=v+1;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+900	4700
+update t set k=concat(trim(k),'  ');
+select count(*),sum(length(k)) from t;
+count(*)	sum(length(k))
+900	5292
+insert into t select concat('r',seq),3 from seq_800_to_1000;
+ERROR 23000: Duplicate entry 'r800' for key 'PRIMARY'
+select count(*) from t;
+count(*)
+900
+drop table t;
+create table t(k char(40) collate utf8mb4_bin not null primary key, v int) engine=innodb;
+insert into t select concat('r',seq,' '),1 from seq_1_to_500;
+replace into t select concat('r',seq),3 from seq_1_to_500;
+insert ignore into t select concat('r',seq,'  '),5 from seq_1_to_700;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+700	2500
+drop table t;
+create table t(id int primary key,k varchar(40) collate utf8mb4_bin, v int,unique(k)) engine=innodb;
+insert into t select seq,concat('r',seq,' '),1 from seq_1_to_300;
+replace into t select seq+1000,concat('r',seq),3 from seq_1_to_300;
+select count(*),sum(v),sum(id) from t;
+count(*)	sum(v)	sum(id)
+300	900	345150
+insert ignore into t select seq+2000,concat('r',seq,'  '),5 from seq_1_to_400;
+select count(*),sum(v),sum(id) from t;
+count(*)	sum(v)	sum(id)
+400	1400	580200
+drop table t;
+create table t(a varchar(40) collate utf8mb4_bin,n int, v int,primary key(a,n)) engine=innodb;
+insert into t select concat('r',seq,' '),seq%3,1 from seq_1_to_300;
+replace into t select concat('r',seq),seq%3,3 from seq_1_to_300;
+insert into t select concat('r',seq),seq%2,3 from seq_1_to_300 on duplicate key update v=v+1;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+500	1600
+drop table t;
+create table t(k varchar(40) collate utf8mb4_nopad_bin not null primary key, v int) engine=innodb;
+insert into t select concat('r',seq,' '),1 from seq_1_to_300;
+replace into t select concat('r',seq),3 from seq_1_to_300;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+600	1200
+drop table t;
+create table t(id int primary key, d decimal(38,38),e decimal(38,0),f decimal(38,30)) engine=innodb;
+insert into t(id,d) values(1,0.5),(2,0.5);
+insert into t values(1,0,1,1) on duplicate key update d=0.12345678901234567890123456789012345679,e=99999999999999999999999999999999999999;
+update t set d=-0.12345678901234567890123456789012345677,f=12345678.123456789012345678901234567891 where id=2;
+replace into t values(3,0.99999999999999999999999999999999999999,-99999999999999999999999999999999999999,-1.000000000000000000000000000001);
+replace into t select * from t;
+select * from t order by id;
+id	d	e	f
+1	0.12345678901234567890123456789012345679	99999999999999999999999999999999999999	NULL
+2	-0.12345678901234567890123456789012345677	NULL	12345678.123456789012345678901234567891
+3	0.99999999999999999999999999999999999999	-99999999999999999999999999999999999999	-1.000000000000000000000000000001
+select id from t where d=0.12345678901234567890123456789012345679;
+id
+1
+delete from t where d=-0.12345678901234567890123456789012345677;
+select count(*) from t;
+count(*)
+2
+drop table t;
+set time_zone='+02:00';
+select id,d,h,y,s from v order by id;
+id	d	h	y	s
+1	2024-01-01	1	2023	2023-12-31
+2	2023-07-01	1	2023	2023-06-30
+set time_zone=default;
+set time_zone='+02:00';
+select id from v where d='2024-01-01';
+id
+1
+set time_zone=default;
+set time_zone='+02:00';
+select d,count(*) from v group by d order by d;
+d	count(*)
+2023-07-01	1
+2024-01-01	1
+set time_zone=default;
+set lc_time_names='de_DE';
+select id,m from v order by id;
+id	m
+1	Dezember
+2	Juni
+set lc_time_names=default;
+set time_zone='+02:00';
+select id,x,f from v order by id;
+id	x	f
+1	1704058200	2023-11-15 00:13:20
+2	1688160600	2023-11-15 14:06:40
+set time_zone=default;
+set default_week_format=3;
+select id,w from v order by id;
+id	w
+1	52
+2	26
+set default_week_format=default;
+set div_precision_increment=8;
+select id,q from v order by id;
+id	q
+1	1.4285714280
+2	2.8571428570
+set div_precision_increment=default;
+set time_zone='+02:00';
+update v set u=u+1 where d='2024-01-01';
+delete from v where h=1 and id=2;
+select id,u from v order by id;
+id	u
+1	1700000001
+set time_zone=default;
+select id,y from v where y=2023 order by id;
+id	y
+1	2023
+drop table v;
+set time_zone=default;
+set names utf8mb4;
+create table v(id int primary key,ts timestamp null,dt datetime,u bigint,p decimal(10,2),d date as (date(ts)) virtual,h int as (hour(ts)) virtual,m varchar(20) as (monthname(dt)) virtual,x bigint as (unix_timestamp(dt)) virtual,f datetime as (from_unixtime(u)) virtual,w int as (week(dt)) virtual,q decimal(20,10) as (p/7) virtual,y int as (year(dt)) virtual,s date as (date(ts)) stored) engine=duckdb;
+set time_zone='+00:00';
+insert into v(id,ts,dt,u,p) values(1,'2023-12-31 23:30:00','2023-12-31 23:30:00',1700000000,10),(2,'2023-06-30 23:30:00','2023-06-30 23:30:00',1700050000,20);
+create table t(k varchar(40) collate utf8mb4_bin not null primary key, v int) engine=duckdb;
+insert into t select concat('r',seq,' '),1 from seq_1_to_500;
+replace into t select concat('r',seq),3 from seq_1_to_500;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+500	1500
+replace into t select concat('r',seq,'  '),4 from seq_1_to_500;
+select count(*),sum(v),sum(length(k)) from t;
+count(*)	sum(v)	sum(length(k))
+500	2000	2892
+insert ignore into t select concat('r',seq),5 from seq_1_to_700;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+700	3000
+insert into t select concat('r',seq,' '),5 from seq_1_to_900 on duplicate key update v=v+1;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+900	4700
+update t set k=concat(trim(k),'  ');
+select count(*),sum(length(k)) from t;
+count(*)	sum(length(k))
+900	5292
+insert into t select concat('r',seq),3 from seq_800_to_1000;
+ERROR 23000: Duplicate entry 'r800' for key 'PRIMARY'
+select count(*) from t;
+count(*)
+900
+drop table t;
+create table t(k char(40) collate utf8mb4_bin not null primary key, v int) engine=duckdb;
+insert into t select concat('r',seq,' '),1 from seq_1_to_500;
+replace into t select concat('r',seq),3 from seq_1_to_500;
+insert ignore into t select concat('r',seq,'  '),5 from seq_1_to_700;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+700	2500
+drop table t;
+create table t(id int primary key,k varchar(40) collate utf8mb4_bin, v int,unique(k)) engine=duckdb;
+insert into t select seq,concat('r',seq,' '),1 from seq_1_to_300;
+replace into t select seq+1000,concat('r',seq),3 from seq_1_to_300;
+select count(*),sum(v),sum(id) from t;
+count(*)	sum(v)	sum(id)
+300	900	345150
+insert ignore into t select seq+2000,concat('r',seq,'  '),5 from seq_1_to_400;
+select count(*),sum(v),sum(id) from t;
+count(*)	sum(v)	sum(id)
+400	1400	580200
+drop table t;
+create table t(a varchar(40) collate utf8mb4_bin,n int, v int,primary key(a,n)) engine=duckdb;
+insert into t select concat('r',seq,' '),seq%3,1 from seq_1_to_300;
+replace into t select concat('r',seq),seq%3,3 from seq_1_to_300;
+insert into t select concat('r',seq),seq%2,3 from seq_1_to_300 on duplicate key update v=v+1;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+500	1600
+drop table t;
+create table t(k varchar(40) collate utf8mb4_nopad_bin not null primary key, v int) engine=duckdb;
+insert into t select concat('r',seq,' '),1 from seq_1_to_300;
+replace into t select concat('r',seq),3 from seq_1_to_300;
+select count(*),sum(v) from t;
+count(*)	sum(v)
+600	1200
+drop table t;
+create table t(id int primary key, d decimal(38,38),e decimal(38,0),f decimal(38,30)) engine=duckdb;
+insert into t(id,d) values(1,0.5),(2,0.5);
+insert into t values(1,0,1,1) on duplicate key update d=0.12345678901234567890123456789012345679,e=99999999999999999999999999999999999999;
+update t set d=-0.12345678901234567890123456789012345677,f=12345678.123456789012345678901234567891 where id=2;
+replace into t values(3,0.99999999999999999999999999999999999999,-99999999999999999999999999999999999999,-1.000000000000000000000000000001);
+replace into t select * from t;
+select * from t order by id;
+id	d	e	f
+1	0.12345678901234567890123456789012345679	99999999999999999999999999999999999999	NULL
+2	-0.12345678901234567890123456789012345677	NULL	12345678.123456789012345678901234567891
+3	0.99999999999999999999999999999999999999	-99999999999999999999999999999999999999	-1.000000000000000000000000000001
+select id from t where d=0.12345678901234567890123456789012345679;
+id
+1
+delete from t where d=-0.12345678901234567890123456789012345677;
+select count(*) from t;
+count(*)
+2
+drop table t;
+set time_zone='+02:00';
+select id,d,h,y,s from v order by id;
+id	d	h	y	s
+1	2024-01-01	1	2023	2023-12-31
+2	2023-07-01	1	2023	2023-06-30
+set time_zone=default;
+set time_zone='+02:00';
+select id from v where d='2024-01-01';
+id
+1
+set time_zone=default;
+set time_zone='+02:00';
+select d,count(*) from v group by d order by d;
+d	count(*)
+2023-07-01	1
+2024-01-01	1
+set time_zone=default;
+set lc_time_names='de_DE';
+select id,m from v order by id;
+id	m
+1	Dezember
+2	Juni
+set lc_time_names=default;
+set time_zone='+02:00';
+select id,x,f from v order by id;
+id	x	f
+1	1704058200	2023-11-15 00:13:20
+2	1688160600	2023-11-15 14:06:40
+set time_zone=default;
+set default_week_format=3;
+select id,w from v order by id;
+id	w
+1	52
+2	26
+set default_week_format=default;
+set div_precision_increment=8;
+select id,q from v order by id;
+id	q
+1	1.4285714280
+2	2.8571428570
+set div_precision_increment=default;
+set time_zone='+02:00';
+update v set u=u+1 where d='2024-01-01';
+delete from v where h=1 and id=2;
+select id,u from v order by id;
+id	u
+1	1700000001
+set time_zone=default;
+select id,y from v where y=2023 order by id;
+id	y
+1	2023
+drop table v;
+set time_zone=default;

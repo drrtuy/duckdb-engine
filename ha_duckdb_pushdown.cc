@@ -39,6 +39,7 @@
 #include "duckdb_log.h"
 #include "mariadb_dialect.h"
 #include "item_func.h"
+#include "dml_convertor.h"
 #include "item_cmpfunc.h"
 #include "item_sum.h"
 #include "item_windowfunc.h"
@@ -1540,7 +1541,6 @@ static bool query_has_other_functions(THD *thd)
          static_cast<Item_sum *>(item)->sum_func() ==
              Item_sum::AVG_DISTINCT_FUNC))
       found= is_long_quotient(thd, item);
-    if (found || item->type() != Item::FUNC_ITEM)
     /* DuckDB has a DOUBLE for it */
     if (item->type() == Item::CONST_ITEM &&
         item->result_type() == DECIMAL_RESULT &&
@@ -1564,6 +1564,7 @@ static bool query_has_other_functions(THD *thd)
       default:
         break;
       }
+    if (found || item->type() != Item::FUNC_ITEM)
       return;
     auto *function= static_cast<Item_func *>(item);
     if (function->functype() == Item_func::FUNC_SP ||
@@ -1863,6 +1864,17 @@ static bool is_source_table(const TABLE_LIST *table)
   replacement-scan mechanism before executing the DuckDB query.
 */
 
+static bool reads_changing_column(THD *thd, const TABLE *table)
+{
+  if (!table->vfield)
+    return false;
+  for (Field **field= table->vfield; *field; field++)
+    if (bitmap_is_set(table->read_set, (*field)->field_index) &&
+        is_changing_column(thd, *field))
+      return true;
+  return false;
+}
+
 /* DuckDB has it as text, or as DECIMAL(38) if the table is not its own */
 static bool reads_long_decimal(const TABLE *table)
 {
@@ -1885,7 +1897,8 @@ static bool can_pushdown_to_duckdb(THD *thd,
     if (!is_source_table(tbl))
       continue;
 
-    if (reads_changing_column(tbl->table) || reads_long_decimal(tbl->table))
+    if (reads_changing_column(thd, tbl->table) || reads_long_decimal(tbl->table))
+      return false;
     if (tbl->table->file->ht == duckdb_hton)
       has_duckdb_table= true;
     else

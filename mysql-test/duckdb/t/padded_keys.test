@@ -1,0 +1,101 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Keys with spaces at the end, long numbers and columns that depend on the session
+--echo #
+
+--disable_abort_on_error
+--disable_warnings
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  set names utf8mb4;
+  eval create table v(id int primary key,ts timestamp null,dt datetime,u bigint,p decimal(10,2),d date as (date(ts)) virtual,h int as (hour(ts)) virtual,m varchar(20) as (monthname(dt)) virtual,x bigint as (unix_timestamp(dt)) virtual,f datetime as (from_unixtime(u)) virtual,w int as (week(dt)) virtual,q decimal(20,10) as (p/7) virtual,y int as (year(dt)) virtual,s date as (date(ts)) stored) engine=$e;
+  set time_zone='+00:00';
+  insert into v(id,ts,dt,u,p) values(1,'2023-12-31 23:30:00','2023-12-31 23:30:00',1700000000,10),(2,'2023-06-30 23:30:00','2023-06-30 23:30:00',1700050000,20);
+  eval create table t(k varchar(40) collate utf8mb4_bin not null primary key, v int) engine=$e;
+  insert into t select concat('r',seq,' '),1 from seq_1_to_500;
+  replace into t select concat('r',seq),3 from seq_1_to_500;
+  select count(*),sum(v) from t;
+  replace into t select concat('r',seq,'  '),4 from seq_1_to_500;
+  select count(*),sum(v),sum(length(k)) from t;
+  insert ignore into t select concat('r',seq),5 from seq_1_to_700;
+  select count(*),sum(v) from t;
+  insert into t select concat('r',seq,' '),5 from seq_1_to_900 on duplicate key update v=v+1;
+  select count(*),sum(v) from t;
+  update t set k=concat(trim(k),'  ');
+  select count(*),sum(length(k)) from t;
+  insert into t select concat('r',seq),3 from seq_800_to_1000;
+  select count(*) from t;
+  drop table t;
+  eval create table t(k char(40) collate utf8mb4_bin not null primary key, v int) engine=$e;
+  insert into t select concat('r',seq,' '),1 from seq_1_to_500;
+  replace into t select concat('r',seq),3 from seq_1_to_500;
+  insert ignore into t select concat('r',seq,'  '),5 from seq_1_to_700;
+  select count(*),sum(v) from t;
+  drop table t;
+  eval create table t(id int primary key,k varchar(40) collate utf8mb4_bin, v int,unique(k)) engine=$e;
+  insert into t select seq,concat('r',seq,' '),1 from seq_1_to_300;
+  replace into t select seq+1000,concat('r',seq),3 from seq_1_to_300;
+  select count(*),sum(v),sum(id) from t;
+  insert ignore into t select seq+2000,concat('r',seq,'  '),5 from seq_1_to_400;
+  select count(*),sum(v),sum(id) from t;
+  drop table t;
+  eval create table t(a varchar(40) collate utf8mb4_bin,n int, v int,primary key(a,n)) engine=$e;
+  insert into t select concat('r',seq,' '),seq%3,1 from seq_1_to_300;
+  replace into t select concat('r',seq),seq%3,3 from seq_1_to_300;
+  insert into t select concat('r',seq),seq%2,3 from seq_1_to_300 on duplicate key update v=v+1;
+  select count(*),sum(v) from t;
+  drop table t;
+  eval create table t(k varchar(40) collate utf8mb4_nopad_bin not null primary key, v int) engine=$e;
+  insert into t select concat('r',seq,' '),1 from seq_1_to_300;
+  replace into t select concat('r',seq),3 from seq_1_to_300;
+  select count(*),sum(v) from t;
+  drop table t;
+  eval create table t(id int primary key, d decimal(38,38),e decimal(38,0),f decimal(38,30)) engine=$e;
+  insert into t(id,d) values(1,0.5),(2,0.5);
+  insert into t values(1,0,1,1) on duplicate key update d=0.12345678901234567890123456789012345679,e=99999999999999999999999999999999999999;
+  update t set d=-0.12345678901234567890123456789012345677,f=12345678.123456789012345678901234567891 where id=2;
+  replace into t values(3,0.99999999999999999999999999999999999999,-99999999999999999999999999999999999999,-1.000000000000000000000000000001);
+  replace into t select * from t;
+  select * from t order by id;
+  select id from t where d=0.12345678901234567890123456789012345679;
+  delete from t where d=-0.12345678901234567890123456789012345677;
+  select count(*) from t;
+  drop table t;
+  set time_zone='+02:00';
+  select id,d,h,y,s from v order by id;
+  set time_zone=default;
+  set time_zone='+02:00';
+  select id from v where d='2024-01-01';
+  set time_zone=default;
+  set time_zone='+02:00';
+  select d,count(*) from v group by d order by d;
+  set time_zone=default;
+  set lc_time_names='de_DE';
+  select id,m from v order by id;
+  set lc_time_names=default;
+  set time_zone='+02:00';
+  select id,x,f from v order by id;
+  set time_zone=default;
+  set default_week_format=3;
+  select id,w from v order by id;
+  set default_week_format=default;
+  set div_precision_increment=8;
+  select id,q from v order by id;
+  set div_precision_increment=default;
+  set time_zone='+02:00';
+  update v set u=u+1 where d='2024-01-01';
+  delete from v where h=1 and id=2;
+  select id,u from v order by id;
+  set time_zone=default;
+  select id,y from v where y=2023 order by id;
+  drop table v;
+  set time_zone=default;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

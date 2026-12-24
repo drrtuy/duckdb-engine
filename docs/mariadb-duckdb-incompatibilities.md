@@ -141,6 +141,10 @@ says why, if
   another, the difference of two dates,
   `AVG(date)`, an INTERVAL with a fraction, text from a column or two units such as `YEAR_MONTH`,
   or builds or searches JSON;
+- it compares or calculates with `JSON_EXTRACT()` other than in a comparison with one
+  constant, or uses `MEDIAN()` as a window function;
+- it reads a VIRTUAL column whose value depends on the session, for example the date of
+  a TIMESTAMP, or a constant with more than 38 digits;
 - it uses `GROUP_CONCAT()` with several DISTINCT values, with one sorted by another value, or with `group_concat_max_len` below 1M;
 - it uses EXCEPT ALL, INTERSECT ALL or a recursive UNION on text, or EXCEPT or INTERSECT
   whose text has different collations in three or more parts or in `x IN (SELECT ...

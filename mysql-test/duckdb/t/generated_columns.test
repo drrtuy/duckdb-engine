@@ -1,0 +1,99 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # STORED and VIRTUAL columns
+--echo #
+
+set names utf8mb4;
+set timestamp=1766462400;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  set sql_mode=default;
+  eval create table t(id int primary key, n int, price decimal(10,2), g int as (n*2) stored, v int as (n*3) virtual, w varchar(20) as (concat('x',n)) virtual, x int as (v+g) virtual, brutto decimal(12,2) as (price*1.2) stored) engine=$e charset=utf8mb4;
+  insert into t(id,n,price) values(1,5,10),(2,6,2.55),(3,null,null);
+  insert into t values(4,7,1,default,default,default,default,default);
+  insert into t(id,n,price) select id+10,n+1,price from t where id<3;
+  select * from t order by id;
+  select id from t where v=15;
+  select id from t where g>12 and w<>'x7' order by id;
+  select sum(v),sum(x),max(w),sum(brutto),count(distinct g) from t;
+  select w,count(*) from t group by w order by w;
+  select a.id,b.id from t a join t b on a.v=b.v and a.id<b.id order by 1,2;
+  update t set n=8 where id=1;
+  update t set n=n+1,price=price*2 where v>=18;
+  update t set price=3 where w='x8';
+  update t set n=20 order by id desc limit 1;
+  select * from t order by id;
+  delete from t where v=60;
+  delete from t where g=16;
+  insert into t(id,n) values(2,50) on duplicate key update n=values(n);
+  replace into t(id,n) values(3,51);
+  insert ignore into t(id,n) values(3,52);
+  select * from t order by id;
+  begin;
+  insert into t(id,n) values(30,30);
+  update t set n=31 where id=30;
+  select id,n,g,v,w,x from t where id=30;
+  rollback;
+  --error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+  insert into t(id,g) values(40,1);
+  --echo # ALTER
+  alter table t add column y int as (n+1) virtual, add column z int as (n-1) stored after n;
+  select * from t order by id;
+  alter table t modify v bigint as (n*4) virtual;
+  alter table t modify z int as (n-2) stored;
+  alter table t rename column n to m;
+  alter table t add column plain int default 7;
+  select * from t order by id;
+  insert into t(id,m) values(60,6);
+  update t set m=7 where id=60;
+  select * from t where id=60;
+  alter table t drop column y, drop column z;
+  --error ER_BAD_FIELD_ERROR
+  alter table t drop column m;
+  alter table t modify m varchar(10);
+  select id,m,g,v,w from t order by id;
+  drop table t;
+  --echo # Values that change
+  eval create table t(id int primary key, d datetime, old int as (timestampdiff(second,d,now())) virtual, y int as (year(d)) virtual) engine=$e;
+  insert into t(id,d) values(1,'2025-12-23 00:00:00'),(2,null);
+  select id,old,y from t order by id;
+  set timestamp=1766462460;
+  select id,old,y from t order by id;
+  select id from t where old>0;
+  select id,y from t where y=2025;
+  set timestamp=1766462400;
+  drop table t;
+  --echo # Of an AUTO_INCREMENT column
+  eval create table t(id int auto_increment primary key, n int, v int as (id+1) virtual, w varchar(9) as (concat('A',id)) virtual) engine=$e;
+  insert into t(n) values(1),(2);
+  insert into t(id,n) values(10,3),(0,4),(null,5);
+  insert into t(n) select n from t where id<3 order by id;
+  select * from t order by id;
+  select sum(v),max(w) from t where v>2;
+  drop table t;
+  --echo # Without a primary key, with an error in the expression
+  eval create table t(id int, n int, v int as (10/n) virtual, s varchar(3) as (repeat('a',n)) virtual) engine=$e;
+  set sql_mode='';
+  insert into t(id,n) values(1,5),(2,0),(3,null),(3,null);
+  select * from t order by id;
+  update t set n=2 where id=3;
+  set sql_mode=default;
+  insert into t(id,n) values(4,0),(5,7);
+  select id,v,s from t where id>3 order by id;
+  delete from t where id>3;
+  set sql_mode='';
+  delete from t where v=5 limit 1;
+  select * from t order by id;
+  drop table t;
+  set sql_mode=default;
+  --enable_warnings
+  dec $n;
+}
+set timestamp=default;
+--source ../include/restore_test_db.inc

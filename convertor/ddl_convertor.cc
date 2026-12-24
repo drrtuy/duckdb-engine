@@ -673,9 +673,6 @@ bool FieldConvertor::check()
     }
   }
 
-  /* No support for generated column. */
-  assert(!m_field->vcol_info);
-
   return false;
 }
 
@@ -1158,7 +1155,7 @@ bool AddColumnConvertor::has_constant_values(const TABLE *altered_table,
     if (new_field->field)
       continue;
     Field *field= find_field(new_field, altered_table);
-    if (field && added_column_value(field).empty())
+    if (field && (field->vcol_info || added_column_value(field).empty()))
       return false;
   }
   return true;

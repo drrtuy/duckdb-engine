@@ -2184,6 +2184,36 @@ void ha_duckdb::store_duplicate(uchar *buf)
   memcpy(table->record[0], new_row.data(), new_row.size());
 }
 
+/*
+  DuckDB stores VIRTUAL columns, too, so that queries can read them there.
+  MariaDB computes only the ones that a statement names. A value that does not
+  fit is an error in none of them, but a warning when it is read.
+*/
+static void compute_virtual_columns(TABLE *table)
+{
+  if (!table->vfield)
+    return;
+  THD *thd= table->in_use;
+  const bool abort_on_warning= thd->abort_on_warning;
+  const enum_check_fields check= thd->count_cuted_fields;
+  const sql_mode_t mode= thd->variables.sql_mode;
+  thd->abort_on_warning= false;
+  thd->count_cuted_fields= CHECK_FIELD_IGNORE;
+  thd->variables.sql_mode&=
+      ~(MODE_PAD_CHAR_TO_FULL_LENGTH | MODE_STRICT_TRANS_TABLES |
+        MODE_STRICT_ALL_TABLES);
+  MY_BITMAP *old_maps[2];
+  dbug_tmp_use_all_columns(table, old_maps, &table->read_set,
+                           &table->write_set);
+  for (Field **field= table->vfield; *field; field++)
+    if (!(*field)->stored_in_db())
+      table->update_virtual_field(*field, true);
+  dbug_tmp_restore_column_maps(&table->read_set, &table->write_set, old_maps);
+  thd->variables.sql_mode= mode;
+  thd->count_cuted_fields= check;
+  thd->abort_on_warning= abort_on_warning;
+}
+
 /**
   Whether an INSERT looks for its key itself. DuckDB reports a taken key only
   when the batch is written, too late for a handler of a stored program.
@@ -2317,6 +2347,8 @@ int ha_duckdb::write_row(const uchar *buf)
     dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
     DBUG_RETURN(ret);
   }
+  if (buf == table->record[0])
+    compute_virtual_columns(table);
 
   myduck::BatchState batch_state;
   bool may_be_taken= false;
@@ -2882,6 +2914,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   if (ret)
     DBUG_RETURN(ret);
 
+  compute_virtual_columns(table);
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
     ret= gives_taken_key(thd, old_row, new_row, table);
@@ -6001,6 +6034,15 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
 
   /* FORCE stores the table in the way that this version does */
   if (ha_alter_info->alter_info->flags & ALTER_RECREATE)
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
+  /* MariaDB has to compute the generated columns of all rows again */
+  if ((table->vfield || altered_table->vfield) &&
+      (ha_alter_info->handler_flags &
+       (ALTER_ADD_VIRTUAL_COLUMN | ALTER_ADD_STORED_GENERATED_COLUMN |
+        ALTER_VIRTUAL_COLUMN_TYPE | ALTER_STORED_COLUMN_TYPE |
+        ALTER_COLUMN_TYPE_CHANGE_BY_ENGINE | ALTER_VIRTUAL_GCOL_EXPR |
+        ALTER_STORED_GCOL_EXPR)))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
   /* The server checks a new constraint only for rows that it copies */

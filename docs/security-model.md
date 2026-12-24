@@ -325,7 +325,9 @@ SQL. The wrappers take the metadata locks a normal statement would take
 shared-read), so they wait for `LOCK TABLES`, `ALTER`/`DROP TABLE` and, for
 loads, `FLUSH TABLES WITH READ LOCK` / `BACKUP STAGE` in other sessions, up to
 `lock_wait_timeout`. They are refused under the caller's own `LOCK TABLES`.
-Loads honour `read_only` and read-only transactions.
+Loads honour `read_only` and read-only transactions. They write to DuckDB without
+MariaDB's checks, so a table with CHECK, ENUM, SET or generated columns is refused;
+the length of a VARCHAR and the range of a MEDIUMINT are not checked.
 
 **Statements.** Every wrapper except the read-only `duckdb_setting()`,
 `duckdb_file_size()` and `duckdb_loaded_extensions()` is refused inside an

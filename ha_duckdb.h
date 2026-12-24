@@ -137,7 +137,7 @@ public:
             HA_NULL_IN_KEY | HA_CAN_INDEX_BLOBS |
             HA_PRIMARY_KEY_REQUIRED_FOR_DELETE |
             HA_PRIMARY_KEY_REQUIRED_FOR_POSITION |
-            HA_CAN_DIRECT_UPDATE_AND_DELETE);
+            HA_CAN_DIRECT_UPDATE_AND_DELETE | HA_CAN_VIRTUAL_COLUMNS);
   }
 
   ulong index_flags(uint inx, uint part, bool all_parts) const override

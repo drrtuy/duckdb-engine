@@ -738,14 +738,6 @@ ALTER TABLE t CHANGE b b INT AFTER c, ALGORITHM = INSTANT;
 ERROR 0A000: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY
 ALTER TABLE t MODIFY COLUMN a INT FIRST, ALGORITHM = INSTANT;
 ERROR 0A000: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY
-CREATE TABLE t1(id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a - 1) STORED) ENGINE = DuckDB;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (a - 1) STORED, ALGORITHM = INSTANT;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (b + 1) VIRTUAL, ALGORITHM = INSTANT;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t MODIFY COLUMN b INT GENERATED ALWAYS AS (a+1) STORED, ALGORITHM = INSTANT;
-ERROR HY000: DUCKDB storage engine does not support generated columns
 #
 # 10) Ignore column format, secondary engine attribute, storage, they can be found in DD.
 #
@@ -1627,14 +1619,6 @@ ALTER TABLE t CHANGE b b INT AFTER c, ALGORITHM = INPLACE;
 ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
 ALTER TABLE t MODIFY COLUMN a INT FIRST, ALGORITHM = INPLACE;
 ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
-CREATE TABLE t1(id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a - 1) STORED) ENGINE = DuckDB;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (a - 1) STORED, ALGORITHM = INPLACE;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (b + 1) VIRTUAL, ALGORITHM = INPLACE;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t MODIFY COLUMN b INT GENERATED ALWAYS AS (a+1) STORED, ALGORITHM = INPLACE;
-ERROR HY000: DUCKDB storage engine does not support generated columns
 #
 # 10) Ignore column format, secondary engine attribute, storage, they can be found in DD.
 #
