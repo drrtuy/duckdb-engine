@@ -3319,6 +3319,7 @@ void report_duckdb_error(THD *thd, const std::string &error, int number)
                     text.substr(type.size() + 2).c_str());
   else if (is_conflict && StringUtil::Contains(text, "onflict"))
   {
+    myduck::get_thd_context(thd)->note_conflict();
     /* DuckDB has ended the transaction, as InnoDB does after a deadlock */
     thd->mark_transaction_to_rollback(true);
     my_printf_error(ER_LOCK_DEADLOCK, "%s; try restarting transaction", MYF(0),

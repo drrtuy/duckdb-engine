@@ -31,6 +31,7 @@
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
 #include "duckdb_mariadb_tz.h"
+#include <thread>
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -502,6 +503,36 @@ bool DuckdbThdContext::start_again(std::string &error_msg)
                  "DuckDB: the transaction sees changes of other sessions from "
                  "now on, because this statement failed");
   return false;
+}
+
+/**
+  The server repeats a transaction of an applier only a few times, at once, and then
+  stops. The other session needs time to end, as long as InnoDB would wait for it.
+*/
+void DuckdbThdContext::pause_after_conflicts()
+{
+  THD *thd= current_thd;
+  if (!m_conflicts || !thd || !thd->rgi_slave)
+    return;
+  using std::chrono::milliseconds;
+  auto pause= std::min<milliseconds>(
+      milliseconds(50) * (1 << std::min(m_conflicts - 1, 10U)),
+      std::chrono::seconds(get_thd_lock_wait_timeout(thd)));
+  for (const milliseconds step(50); pause.count() > 0 && !thd->killed; pause-= step)
+    std::this_thread::sleep_for(std::min(step, pause));
+}
+
+/** See seen_ticket(). DDL commits in several steps and must see all of them. */
+void DuckdbThdContext::note_seen_transactions()
+{
+  const THD *thd= current_thd;
+  if (thd && (sql_command_flags[thd->lex->sql_command] & CF_AUTO_COMMIT_TRANS))
+  {
+    m_seen_ticket= std::numeric_limits<uint64_t>::max();
+    return;
+  }
+  fix_snapshot(*m_con);
+  m_seen_ticket= commit_order.visible_ticket();
 }
 
 int DuckdbThdContext::lock_keys(THD *thd, const std::vector<uint64_t> &keys,

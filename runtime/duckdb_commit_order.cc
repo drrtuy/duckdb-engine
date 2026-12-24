@@ -140,7 +140,7 @@ void CommitOrder::start(uint64_t last_ticket, CommitFile *file)
   m_file= file;
 }
 
-uint64_t CommitOrder::begin(duckdb::ClientContext &context)
+uint64_t CommitOrder::begin(duckdb::ClientContext &context, KeyUse keys)
 {
   std::unique_lock<std::mutex> lock(m_mutex);
   for (;;)
@@ -164,7 +164,7 @@ uint64_t CommitOrder::begin(duckdb::ClientContext &context)
   }
   m_committing= true;
   m_committing_context= &context;
-  m_undecided[++m_last_ticket]= {};
+  m_undecided[++m_last_ticket].keys= keys;
   return m_last_ticket;
 }
 
@@ -184,15 +184,24 @@ void CommitOrder::end(uint64_t ticket, bool committed)
     m_changed.notify_all();
 }
 
-void CommitOrder::wait_for_turn(uint64_t ticket, bool until_decided)
+uint64_t CommitOrder::visible_ticket()
+{
+  std::lock_guard<std::mutex> guard(m_mutex);
+  return m_last_ticket;
+}
+
+void CommitOrder::wait_for_turn(uint64_t ticket, uint64_t seen)
 {
   std::unique_lock<std::mutex> lock(m_mutex);
+  const KeyUse keys= m_undecided[ticket].keys;
   m_changed.wait(lock, [&] {
     for (const auto &earlier : m_undecided)
     {
       if (earlier.first >= ticket)
         break;
-      if (until_decided || !earlier.second.queued)
+      if (earlier.first <= seen || !earlier.second.queued ||
+          (keys.needs_parent && earlier.second.keys.needs_free) ||
+          (keys.needs_free && earlier.second.keys.frees))
         return false;
     }
     return true;

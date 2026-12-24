@@ -210,6 +210,11 @@ duckdb::idx_t checked_delete(duckdb::DataTable *table,
                              duckdb::idx_t count)
 {
   const auto rows= row_ids(ids, count);
+  note_deleted_rows(context, entry);
+  const auto own_claims= own_parent_claims(context);
+  std::shared_lock<std::shared_mutex> claims;
+  if (state.has_delete_constraints)
+    claims= keep_parent_claims();
   const auto deleted= duckdb_delete(table, state, context, entry, ids, count);
   check_rows(*table, context, rows, true);
   return deleted;

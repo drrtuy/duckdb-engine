@@ -691,6 +691,10 @@ Requirements and limitations:
   `duckdb_ignore_pk=ON` or before primary key generation (unless a FOREIGN KEY
   child added one) can retain duplicates.
   `slave_exec_mode=STRICT` is therefore not enforced for DuckDB tables.
+- **Optimistic parallel apply** runs a transaction before earlier ones have
+  committed, and relies on the engine to notice if it needs their rows. DuckDB would
+  not notice, see above. So a worker waits for the earlier transactions before it
+  touches the first DuckDB table (`runs_ahead()`).
 - **Crash-safe with GTID positions.** The position in `mysql.gtid_slave_pos` and
   the DuckDB data are one transaction, see
   [Two-phase commit and crash recovery](#two-phase-commit-and-crash-recovery).
@@ -904,6 +908,11 @@ binary log lacks, and they are undone at the next start
   the same order, so what it lacks is always at the end of DuckDB's log. MariaDB
   writes a very large transaction past the queue of the binary log, so one of more
   than 1 MB waits until all earlier ones are decided.
+- Other sessions see the changes before the binary log has them. A transaction that
+  can have seen another one waits until that one is decided, so that the binary log
+  does not put both into one group, whose transactions are applied in parallel.
+  It also waits for one that it has not seen but needed: DuckDB compares keys with
+  what is committed by now (`KeyUse`).
 - The transaction writes its ticket and MariaDB's transaction number to the
   sequence `main.mdb_commit_order`, which puts them into DuckDB's log.
 - `<database>.commits` says up to which ticket everything is decided, at most a

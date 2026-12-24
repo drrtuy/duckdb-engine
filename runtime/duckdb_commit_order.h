@@ -50,6 +50,20 @@ private:
 };
 
 /**
+  DuckDB compares keys with what is committed by now, and not only with what the
+  transaction sees. So one can depend on another that it has not seen.
+*/
+struct KeyUse
+{
+  /** Rows were deleted or got another key, or do not refer to a parent any more */
+  bool frees= false;
+  /** Rows were inserted, or deleted, which a child row can prevent */
+  bool needs_free= false;
+  /** Child rows were inserted */
+  bool needs_parent= false;
+};
+
+/**
   Transactions that MariaDB commits in two phases. DuckDB commits them in the
   first, in the order of their tickets, and the binary log gets them in the same
   order. So those that DuckDB has and the binary log lacks after a crash are the
@@ -59,11 +73,16 @@ class CommitOrder
 {
 public:
   /** Wait for a turn and take the next ticket; COMMIT in DuckDB follows */
-  uint64_t begin(duckdb::ClientContext &context);
+  uint64_t begin(duckdb::ClientContext &context, KeyUse keys);
   /** The COMMIT has ended. After a failure the ticket is free. */
   void end(uint64_t ticket, bool committed);
-  /** Until queued(), or decided(), was called for all earlier transactions */
-  void wait_for_turn(uint64_t ticket, bool until_decided);
+  /**
+    Until queued() was called for all earlier transactions, and decided() for those
+    up to the ticket @p seen and for others that this one can depend on
+  */
+  void wait_for_turn(uint64_t ticket, uint64_t seen);
+  /** Up to which ticket DuckDB shows the changes to a new transaction */
+  uint64_t visible_ticket();
   /** Later transactions cannot get before this one in MariaDB's log any more */
   void queued(uint64_t ticket);
   void decided(uint64_t ticket);
@@ -109,6 +128,7 @@ public:
 private:
   struct Transaction
   {
+    KeyUse keys{};
     bool committing= true, queued= false;
   };
 

@@ -1,0 +1,74 @@
+--source ../include/have_duckdb.inc
+
+--echo # The target applies the transactions of one group in parallel, so they must
+--echo # not depend on each other
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+SET @saved_count= @@GLOBAL.binlog_commit_wait_count, @saved_usec= @@GLOBAL.binlog_commit_wait_usec;
+SET GLOBAL binlog_commit_wait_count= 2, binlog_commit_wait_usec= 1500000;
+connect (other, localhost, root,,);
+
+let $case= 5;
+while ($case)
+{
+  if ($case == 5)
+  {
+    --echo # Independent
+    let $first= INSERT INTO u VALUES (1);
+    let $second= INSERT INTO t VALUES (3, 3);
+  }
+  if ($case == 4)
+  {
+    --echo # The first frees a key
+    let $first= DELETE FROM t WHERE id = 1;
+    let $second= INSERT INTO t VALUES (1, 10);
+  }
+  if ($case == 3)
+  {
+    let $first= UPDATE t SET id = 20 WHERE id = 2;
+    let $second= INSERT INTO t VALUES (2, 20);
+  }
+  if ($case == 2)
+  {
+    --echo # The first inserts the parent
+    let $first= INSERT INTO p VALUES (1), (2);
+    let $second= INSERT INTO c VALUES (1, 1);
+  }
+  if ($case == 1)
+  {
+    --echo # The first gives the child another parent
+    let $first= UPDATE c SET p = 2 WHERE id = 1;
+    let $second= DELETE FROM p WHERE id = 1;
+  }
+  --connection default
+  RESET MASTER;
+  BEGIN;
+  --disable_result_log
+  SELECT COUNT(*) FROM u;
+  --enable_result_log
+  --connection other
+  --send_eval $first
+  --connection default
+  let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = 'Commit' AND time_ms > 200;
+  --source include/wait_condition.inc
+  --eval $second
+  COMMIT;
+  --connection other
+  --reap
+  --connection default
+  FLUSH BINARY LOGS;
+  let $datadir= `SELECT @@datadir`;
+  --exec $MYSQL_BINLOG $datadir/mysqld-bin.000001 > $MYSQLTEST_VARDIR/tmp/groups.sql
+  let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/groups.sql;
+  let SEARCH_PATTERN= cid=;
+  --source include/search_pattern_in_file.inc
+  --remove_file $MYSQLTEST_VARDIR/tmp/groups.sql
+  dec $case;
+}
+disconnect other;
+SET GLOBAL binlog_commit_wait_count= @saved_count, binlog_commit_wait_usec= @saved_usec;
+SELECT * FROM t ORDER BY id;
+DROP TABLE c, p, t, u;

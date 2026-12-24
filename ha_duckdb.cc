@@ -42,6 +42,10 @@
 #include "sql_table.h"
 #include "sql_acl.h"
 #include "sql_parse.h"
+#include "sp_head.h"
+#include "sp_rcontext.h"
+#include "sp_instr.h"
+#include "rpl_rli.h"
 #include "key.h"
 
 #include "duckdb_manager.h"
@@ -488,7 +492,10 @@ static int commit_in_prepare(THD *thd, bool all)
     return 1;
 
   auto &con= ctx->get_connection();
-  const auto ticket= myduck::commit_order.begin(*con.context);
+  auto keys= ctx->key_use();
+  keys.needs_parent= myduck::refers_to_parents(*con.context);
+  keys.frees|= myduck::frees_parents(*con.context);
+  const auto ticket= myduck::commit_order.begin(*con.context, keys);
   std::string error;
   bool failed;
   try
@@ -511,7 +518,8 @@ static int commit_in_prepare(THD *thd, bool all)
   ctx->commit_ticket= ticket;
   ctx->commit_to_log= kind.in_log;
   ctx->commit_logged= false;
-  myduck::commit_order.wait_for_turn(ticket, size > LARGE);
+  myduck::commit_order.wait_for_turn(
+      ticket, size > LARGE ? ticket : ctx->seen_ticket());
   return 0;
 }
 
@@ -910,12 +918,28 @@ static void register_with_server(THD *thd)
   }
 }
 
+/**
+  Whether parallel apply runs the transaction before earlier ones have
+  committed, because it hopes that they do not touch the same rows. An event does
+  not notice in DuckDB that its row is not there yet.
+*/
+static bool runs_ahead(const THD *thd)
+{
+  const rpl_group_info *group= thd->rgi_slave;
+  return group && group->is_parallel_exec &&
+         group->speculation != rpl_group_info::SPECULATE_NO;
+}
+
 static int duckdb_register_trx(THD *thd)
 {
   auto *ctx= get_duckdb_context(thd);
   if (!ctx->has_transaction())
+  {
+    if (runs_ahead(thd) && thd->wait_for_prior_commit())
+      return HA_ERR_GENERIC;
     myduck::let_checkpoint_go_first();
     ctx->set_began_in_program(thd->spcont && !thd->transaction->all.ha_list);
+  }
   std::string error_msg;
   if (ctx->duckdb_trans_begin(error_msg))
   {
@@ -1716,7 +1740,7 @@ static bool calc_row_difference(const uchar *old_row, const uchar *new_row,
 
 /* check whether PK is modified */
 static bool calc_pk_difference(const uchar *old_row, const uchar *new_row,
-                               TABLE *table) __attribute__((unused));
+                               TABLE *table);
 static bool calc_pk_difference(const uchar *old_row, const uchar *new_row,
                                TABLE *table)
 {
@@ -2319,6 +2343,20 @@ int ha_duckdb::check_inserted_keys(THD *thd)
   return HA_ERR_FOUND_DUPP_KEY;
 }
 
+/** @param is_changed  tells whether the statement changes a column */
+template <typename CHANGED>
+static bool changes_unique_key(const TABLE *table, CHANGED is_changed)
+{
+  for (uint index= 0; index < table->s->keys; index++)
+  {
+    const KEY &key= table->key_info[index];
+    for (uint i= 0; (key.flags & HA_NOSAME) && i < key.user_defined_key_parts; i++)
+      if (is_changed(key.key_part[i].field))
+        return true;
+  }
+  return false;
+}
+
 int ha_duckdb::write_row(const uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::write_row");
@@ -2357,6 +2395,7 @@ int ha_duckdb::write_row(const uchar *buf)
     m_errors_checked= thd->query_id;
     m_may_handle_errors= may_handle_errors(thd);
   }
+  get_duckdb_context(thd)->key_use().needs_free= true;
   ret= lock_new_keys(thd);
   if (!ret)
     ret= check_inserted_keys(thd);
@@ -2882,6 +2921,10 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   int ret= 0;
   THD *thd= ha_thd();
   get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
+  if (changes_unique_key(table, [&](Field *field) {
+        return calc_field_difference(old_row, new_row, table, field);
+      }))
+    get_duckdb_context(thd)->key_use()= {true, true, false};
 
   /*
     The batch path writes the whole record[0] as the new row version, so
@@ -2965,6 +3008,10 @@ int ha_duckdb::delete_row(const uchar *buf)
   int ret= 0;
   THD *thd= ha_thd();
   get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
+  if (!m_reports_duplicates || m_duplicate_key != table->s->primary_key ||
+      table->s->keys > 1)
+    get_duckdb_context(thd)->key_use().frees= true;
+  get_duckdb_context(thd)->key_use().needs_free= true;
 
   ret= duckdb_register_trx(thd);
   if (ret)
@@ -3853,6 +3900,7 @@ repeat_after_conflicts(THD *thd,
   ctx->statement_wrote();
   srv_duckdb_status.duckdb_rows_delete+= *delete_rows;
 
+  get_duckdb_context(thd)->key_use()= {true, true, false};
   get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
   if (int ret= repeat_after_conflicts(
           thd, [&](bool, std::string *conflict) {
@@ -3893,6 +3941,14 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   DBUG_ENTER("ha_duckdb::direct_update_rows");
   int ret= 0;
   THD *thd= ha_thd();
+  if (changes_unique_key(table, [&](const Field *field) {
+        return field->vcol_info ||
+               bitmap_is_set(table->write_set, field->field_index);
+      }))
+  {
+    get_duckdb_context(thd)->key_use()= {true, true, false};
+    get_duckdb_context(thd)->key_filters().erase(table->s->normalized_path.str);
+  }
   get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
   LEX_STRING *source_query= thd_query_string(thd);
   if (myduck::mariadb_query_has_lexical_mismatch(

@@ -212,6 +212,7 @@ public:
       if (m_con->HasActiveTransaction())
         return false;
 
+      pause_after_conflicts();
       m_ended_before= ended_transactions.count();
       const uint64_t replaced_before= replaced_tables();
       auto result= duckdb_query(*m_con, "BEGIN");
@@ -221,6 +222,7 @@ public:
         return true;
       }
       m_replaced_before= replaced_before;
+      note_seen_transactions();
       return false;
     }
     catch (const std::exception &e)
@@ -276,8 +278,12 @@ public:
       m_earlier_changes= false;
       end_statement(false);
       m_earlier_statements= m_repeats_duplicates= false;
+      m_conflicts= 0;
+      m_committed_tables= std::move(m_written_tables);
+      m_written_tables.clear();
       m_inserted_keys.clear();
       m_key_filters.clear();
+      m_key_use= {};
       return false;
     }
     catch (const std::exception &e)
@@ -295,6 +301,7 @@ public:
   /** @param wakes_others  see EndedTransactions */
   bool duckdb_trans_rollback(std::string &error_msg, bool wakes_others= true)
   {
+    const bool ends= wakes_others && !m_restarting;
     if (!m_restarting)
       key_locks.unlock(m_locked_keys);
     try
@@ -327,6 +334,11 @@ public:
       m_earlier_statements= m_repeats_duplicates= false;
       m_inserted_keys.clear();
       m_key_filters.clear();
+      if (ends)
+      {
+        m_key_use= {};
+        m_written_tables.clear();
+      }
       return false;
     }
     catch (const std::exception &e)
@@ -353,6 +365,14 @@ public:
   std::map<std::string, bool> &fk_tables() { return m_fk_tables; }
 
   duckdb::Connection &get_connection() { return *m_con; }
+
+  /**
+    The transaction can depend on others up to this ticket, which the binary log may
+    not have yet. It must not get into one group with them there, for the
+    transactions of a group are applied in parallel.
+  */
+  uint64_t seen_ticket() const { return m_seen_ticket; }
+  KeyUse &key_use() { return m_key_use; }
 
   /**
     Set from the COMMIT in prepare() until MariaDB has committed too, see
@@ -467,6 +487,9 @@ public:
   */
   int lock_keys(THD *thd, const std::vector<uint64_t> &keys, bool waits);
 
+  /** A conflict with another transaction has ended this one */
+  void note_conflict() { m_conflicts++; }
+
   /**
     Whether a duplicate key is new since the transaction began, although the
     statement asks MariaDB to find such rows: it should be repeated.
@@ -532,6 +555,8 @@ public:
 
 private:
   bool start_again(std::string &error_msg);
+  void pause_after_conflicts();
+  void note_seen_transactions();
 
 public:
 
@@ -596,10 +621,14 @@ private:
   bool m_repeats_duplicates= false;
   bool m_restarting= false;
   uint64_t m_ended_before= 0;
+  /** Since the last COMMIT */
+  uint m_conflicts= 0;
   std::vector<uint64_t> m_locked_keys;
   InsertedKeys m_inserted_keys;
   std::map<std::string, std::shared_ptr<KeyFilter>> m_key_filters;
   std::set<std::string> m_written_tables, m_committed_tables;
+  uint64_t m_seen_ticket= 0;
+  KeyUse m_key_use;
   ulonglong m_select_rejection_query_id= 0;
   std::string m_select_rejection_reason;
   ulonglong m_select_fallback_warning_query_id= 0;
