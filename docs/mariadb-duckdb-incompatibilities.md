@@ -90,6 +90,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | Dates outside the years 0 to 9999 | Calculated | NULL |
 | Generated columns | Not known | MariaDB computes STORED and VIRTUAL columns, and DuckDB stores the values of both, so queries can use them. An ALTER that adds a VIRTUAL column fails in a strict `sql_mode` if a value of an existing row does not fit it; InnoDB gives a warning when the row is read. A VIRTUAL column that depends on the time or the session, such as one with `NOW()`, is computed when it is read; queries that name it run in MariaDB. Adding or changing one copies the table |
 | Text | Compared by its bytes, or by `lower()` and `strip_accents()` | Compared, sorted, grouped and searched by the collation of MariaDB, see [collation-mapping.md](collation-mapping.md): `'ß' = 'ss'` and, with PAD SPACE, `'a' = 'a '`. `key = 'a'` still uses the index of the key: the scan reads the range from `'a'` to `'a!'` and a filter drops the other texts. If the column has text beyond ASCII and a collation without case, such a lookup reads the whole table. In a `_bin` collation `IN` lists and joins on a text key read the whole table, and `GROUP BY` such text with many values takes up to twice as long. |
+| Text and a number in `CASE`, `IF()`, `COALESCE()`, `<`, `BETWEEN`, `IN (SELECT ...)` | Refused | Text as a result, DOUBLE in a comparison |
 | `UPDATE` of a CHAR column | Keeps trailing spaces | The assignments of a direct UPDATE (`runtime/duckdb_direct_dml.cc`) remove them, as MariaDB does |
 
 These settings apply to the whole DuckDB instance, so also to `run_in_duckdb()` and
@@ -120,7 +121,6 @@ says why, if
   comparison with a number, or loses its form, as in `IFNULL(number, '07')`;
 - it uses the number of an ENUM or SET other than to sort by it, or sorts by one in a
   way that DuckDB's plan does not show, for example one of another engine's table;
-- it compares rows, as in `(a, b) = (1, 2)`, or a DATE with a number;
 - it compares rows that are more than columns and constants, or constants of several
   types for one column, or `x IN (SELECT y ...)`, `x > ANY (SELECT y ...)` have columns
   of different collations;
@@ -128,8 +128,27 @@ says why, if
   text of it, reads a YEAR(2), uses `%` of a FLOAT,
   compares a YEAR with a number below 100, has `SELECT DISTINCT` with ORDER BY of a column that is not
   selected, or NOT while `sql_mode` has `HIGH_NOT_PRECEDENCE`;
+- it compares a DATE, DATETIME or TIME column with a text or number column;
 - it is an `INSERT ... SELECT` that converts text to numbers and `sql_mode` is strict;
+- it takes `GREATEST()` or `LEAST()` of text with more than two arguments or one inside
+  another, the difference of two dates,
   `AVG(date)`, an INTERVAL with a fraction, text from a column or two units such as `YEAR_MONTH`,
+  or builds or searches JSON;
+- it uses `GROUP_CONCAT()` with several DISTINCT values, with one sorted by another value, or with `group_concat_max_len` below 1M;
+- it uses EXCEPT ALL, INTERSECT ALL or a recursive UNION on text, or EXCEPT or INTERSECT
+  whose text has different collations in three or more parts or in `x IN (SELECT ...
+  EXCEPT SELECT ...)`;
+- it makes text of a YEAR column that has the year 0, which is `0000` in MariaDB;
+- it takes a function other than `YEAR()` of a DATE or DATETIME column that may have the
+  date `0000-00-00`, or uses a date with a year of two digits, such as `'01-04-15'`;
+- it takes `EXTRACT()` of a TIME column with values outside a day, `DATE_FORMAT()` of a
+  TIME or with `%Z` or `%z`, or `STR_TO_DATE()` with a format from a column or one that
+  leaves out the year, month or day;
+- the pattern of LIKE has a backslash and is no constant, or ends with one;
+- it searches for a regular expression that is not a constant, that RE2 does not know
+  (`(?=`), that has `[[:upper:]]`, `[[:lower:]]` or another class that the engine does not
+  translate (it knows letters, digits, spaces, `\w`, `\d` and `\s`), or that finds empty
+  text in `REGEXP_REPLACE()`, `REGEXP_INSTR()` or `REGEXP_SUBSTR()`;
 - a quotient or average becomes text without `ROUND()`, or `a || b` is used without
   `PIPES_AS_CONCAT`, which is `OR` in MariaDB;
 - it reads a DECIMAL column with more than 38 digits and a scale above 18, or puts a VARBINARY or BLOB column
@@ -137,8 +156,6 @@ says why, if
 - it calculates with INET4, INET6 or BIT columns, which DuckDB has as text or BLOB;
 - it has `SQL_CALC_FOUND_ROWS` and a LIMIT, and is a UNION or reads a table of another engine.
 
-This is slower on large tables. An error while DuckDB runs the query, for example a
-VARCHAR column with other text compared with a DATE, still fails the query.
 This is slower on large tables.
 
 ### Potentially incompatible (not yet triggered)
@@ -343,5 +360,5 @@ These have not been triggered yet but are likely to cause issues when more compl
 
 | MariaDB function | DuckDB equivalent | Notes |
 |---|---|---|
-| Collations | -- | MariaDB collation rules do not transfer to DuckDB. Trailing spaces count in DuckDB: 'a' and 'a ' are different in comparisons, GROUP BY and keys |
 | Collations | -- | A SELECT and a PRIMARY KEY follow the collations of MariaDB. Quack sessions only know about case and accents |
+| `$` in `REGEXP` | end of the text only | Matches before a newline at the end of the text in MariaDB, too |

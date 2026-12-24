@@ -34,6 +34,7 @@
 
 #include "duckdb_mysql_compat.h"
 #include "duckdb_mariadb_date.h"
+#include "duckdb_mariadb_collation.h"
 #include "duckdb_mariadb_enum.h"
 #include "duckdb_mariadb_integer.h"
 #include "duckdb_mariadb_round.h"
@@ -1056,6 +1057,21 @@ static void register_substring_index_function(
      - non-constant       -> per-row NULL.
    ================================================================ */
 
+static duckdb::unique_ptr<duckdb::FunctionData>
+regexp_find_bind(duckdb::BindScalarFunctionInput &input)
+{
+  auto &arguments= input.GetArguments();
+  duckdb_re2::RE2::Options options;
+  options.set_log_errors(false);
+  options.set_case_sensitive(
+      !ignores_case(input.GetClientContext(), *arguments[0], *arguments[1]));
+  std::string constant;
+  const bool is_constant= duckdb::regexp_util::TryParseConstantPattern(
+      input.TryGetConstant(1), constant);
+  return duckdb::make_uniq<duckdb::RegexpMatchesBindData>(options, constant,
+                                                          is_constant);
+}
+
 /* '$' is the place before a newline at the end as well */
 static bool has_newline_before_end(const duckdb_re2::RE2 &re, const char *text,
                                    size_t size)
@@ -1076,6 +1092,16 @@ static void replace_all(std::string &text, const duckdb_re2::RE2 &re,
   text+= '\n';
 }
 
+/* Calls the visitor with the first match in each string, or an empty one */
+template <class RESULT, class VISITOR>
+static void regexp_find(duckdb::DataChunk &args, duckdb::ExpressionState &state,
+                        duckdb::Vector &result, VISITOR visitor)
+{
+  const auto &info= state.expr.Cast<duckdb::BoundFunctionExpression>()
+                        .BindInfo()
+                        ->Cast<duckdb::RegexpMatchesBindData>();
+  auto find= [&](const duckdb_re2::RE2 &re, const duckdb::string_t &text) {
+    duckdb_re2::StringPiece match(nullptr, 0);
     size_t size= text.GetSize();
     if (re.ok() &&
         !re.Match(duckdb_re2::StringPiece(text.GetData(), size), 0, size,
@@ -1083,14 +1109,67 @@ static void replace_all(std::string &text, const duckdb_re2::RE2 &re,
         has_newline_before_end(re, text.GetData(), size))
       re.Match(duckdb_re2::StringPiece(text.GetData(), size - 1), 0, size - 1,
                duckdb_re2::RE2::UNANCHORED, &match, 1);
+    return match;
+  };
+  if (info.constant_pattern)
+  {
+    const auto &re= duckdb::ExecuteFunctionState::GetFunctionState(state)
+                        ->Cast<duckdb::RegexLocalState>()
+                        .constant_pattern;
+    duckdb::UnaryExecutor::Execute<duckdb::string_t, RESULT>(
+        args.data[0], result, args.size(), [&](duckdb::string_t text) {
+          return visitor(text, find(re, text));
+        });
+    return;
+  }
+  duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t, RESULT>(
+      args.data[0], args.data[1], result, args.size(),
+      [&](duckdb::string_t text, duckdb::string_t pattern) {
+        const duckdb_re2::RE2 re(
+            duckdb_re2::StringPiece(pattern.GetData(), pattern.GetSize()),
+            info.options);
+        return visitor(text, find(re, text));
+      });
+}
+
+static void regexp_instr_func(duckdb::DataChunk &args,
+                              duckdb::ExpressionState &state,
+                              duckdb::Vector &result)
+{
+  regexp_find<int32_t>(
+      args, state, result,
+      [](const duckdb::string_t &text,
+         duckdb_re2::StringPiece match) -> int32_t {
+        if (!match.data())
+          return 0;
+        return 1 + (int32_t) std::count_if(text.GetData(), match.data(),
+                                           starts_character);
+      });
+}
+
+static void regexp_substr_func(duckdb::DataChunk &args,
+                               duckdb::ExpressionState &state,
+                               duckdb::Vector &result)
+{
+  regexp_find<duckdb::string_t>(
+      args, state, result,
+      [&](const duckdb::string_t &, duckdb_re2::StringPiece match) {
+        return duckdb::StringVector::AddString(
+            result, match.data() ? match.data() : "", match.size());
+      });
+}
+
 static duckdb::unique_ptr<duckdb::FunctionData>
 regexp_replace_bind(duckdb::BindScalarFunctionInput &input)
 {
+  auto &arguments= input.GetArguments();
   auto data= duckdb::make_uniq<duckdb::RegexpReplaceBindData>();
   data->constant_pattern= duckdb::regexp_util::TryParseConstantPattern(
       input.TryGetConstant(1), data->constant_string);
   data->global_replace= true;
   data->options.set_log_errors(false);
+  data->options.set_case_sensitive(
+      !ignores_case(input.GetClientContext(), *arguments[0], *arguments[1]));
   return duckdb::unique_ptr<duckdb::FunctionData>(std::move(data));
 }
 
@@ -2439,36 +2518,26 @@ static void register_locate_functions(duckdb::Catalog &catalog,
 static void register_regexp_functions(duckdb::Catalog &catalog,
                                       duckdb::CatalogTransaction transaction)
 {
-  /* regexp_instr(VARCHAR, VARCHAR) → INTEGER
-     Returns 1-based position of first match, 0 if no match. */
-  {
-    duckdb::ScalarFunctionSet set("regexp_instr");
-    set.AddFunction(duckdb::ScalarFunction(
-        {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
-        duckdb::LogicalType::INTEGER,
-        [](duckdb::DataChunk &args, duckdb::ExpressionState &,
-           duckdb::Vector &result) {
-          duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
-                                          int32_t>(
-              args.data[0], args.data[1], result, args.size(),
-              [](duckdb::string_t expr, duckdb::string_t pat) -> int32_t {
-                duckdb_re2::RE2 re(
-                    duckdb_re2::StringPiece(pat.GetData(), pat.GetSize()));
-                if (!re.ok())
-                  return 0;
-                duckdb_re2::StringPiece match;
-                duckdb_re2::StringPiece input(expr.GetData(), expr.GetSize());
-                if (re.Match(input, 0, expr.GetSize(),
-                             duckdb_re2::RE2::UNANCHORED, &match, 1))
-                  return (int32_t)(match.data() - expr.GetData()) + 1;
-                return 0;
-              });
-        }));
+  auto add= [&](duckdb::ScalarFunction function) {
+    duckdb::ScalarFunctionSet set(function.GetName());
+    set.AddFunction(std::move(function));
     set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
-  }
+  };
+  /* The position of the first match, from 1; 0 if there is none */
+  add(duckdb::ScalarFunction(
+      "regexp_instr",
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
+      duckdb::LogicalType::INTEGER, regexp_instr_func, regexp_find_bind,
+      nullptr, duckdb::RegexInitLocalState));
+  /* The first match, or an empty string */
+  add(duckdb::ScalarFunction(
+      "regexp_substr",
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
+      duckdb::LogicalType::VARCHAR, regexp_substr_func, regexp_find_bind,
+      nullptr, duckdb::RegexInitLocalState));
 
   /* regexp_replace(VARCHAR, VARCHAR, VARCHAR) → VARCHAR
      Global (replace-all) MariaDB semantics with bind-time pattern
@@ -2486,38 +2555,6 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
     catalog.CreateFunction(transaction, info);
   }
 
-  /* regexp_substr(VARCHAR, VARCHAR) → VARCHAR
-     Returns the substring matching pattern, or NULL if no match. */
-  {
-    duckdb::ScalarFunctionSet set("regexp_substr");
-    set.AddFunction(duckdb::ScalarFunction(
-        {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
-        duckdb::LogicalType::VARCHAR,
-        [](duckdb::DataChunk &args, duckdb::ExpressionState &,
-           duckdb::Vector &result) {
-          duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
-                                          duckdb::string_t>(
-              args.data[0], args.data[1], result,
-              [&](duckdb::string_t expr, duckdb::string_t pat)
-                  -> duckdb::optional<duckdb::string_t> {
-                duckdb_re2::RE2 re(
-                    duckdb_re2::StringPiece(pat.GetData(), pat.GetSize()));
-                if (!re.ok())
-                  return duckdb::nullopt;
-                duckdb_re2::StringPiece match;
-                duckdb_re2::StringPiece input(expr.GetData(), expr.GetSize());
-                if (re.Match(input, 0, expr.GetSize(),
-                             duckdb_re2::RE2::UNANCHORED, &match, 1))
-                  return duckdb::StringVector::AddString(
-                      result, match.data(), match.size());
-                return duckdb::nullopt;
-              });
-        }));
-    set.SetFallible();
-    duckdb::CreateScalarFunctionInfo info(std::move(set));
-    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
-    catalog.CreateFunction(transaction, info);
-  }
 }
 
 static bool read_json_code_unit(const char *data, size_t end, size_t position,
@@ -2905,6 +2942,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_mariadb_rounding(db);
   register_mariadb_integer_functions(db);
   register_mariadb_enum_functions(db);
+  register_mariadb_collation_functions(db);
   register_mariadb_date_functions(db);
 
   sql_print_information(

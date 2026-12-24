@@ -55,10 +55,11 @@ static void add_overloads(duckdb::Catalog &catalog,
    Arithmetic
    ---------------------------------------------------------------- */
 
-static void resolve_as_bigint(duckdb::ResolveScalarFunctionTypesInput &input)
+template <LogicalTypeId TYPE>
+static void resolve_as(duckdb::ResolveScalarFunctionTypesInput &input)
 {
   for (auto &argument : input.GetBoundFunction().GetArguments())
-    argument= LogicalType::BIGINT;
+    argument= LogicalType(TYPE);
 }
 
 static void negate_unsigned_func(duckdb::DataChunk &args,
@@ -70,10 +71,12 @@ static void negate_unsigned_func(duckdb::DataChunk &args,
       [](uint64_t value) { return -hugeint_t(0, value); });
 }
 
-/* Gives the smaller integer types DuckDB's own function for BIGINT */
-static void calculate_as_bigint(duckdb::Catalog &catalog,
-                                duckdb::CatalogTransaction transaction,
-                                const char *name)
+/* Gives smaller types DuckDB's own function for BIGINT or DOUBLE */
+template <LogicalTypeId TYPE>
+static void calculate_as(duckdb::Catalog &catalog,
+                         duckdb::CatalogTransaction transaction,
+                         const char *name,
+                         const std::vector<LogicalType> &smaller_types)
 {
   auto &schema=
       catalog.GetSchema(transaction, duckdb::Identifier(DEFAULT_SCHEMA));
@@ -88,28 +91,23 @@ static void calculate_as_bigint(duckdb::Catalog &catalog,
   {
     const auto &signature= function->GetSignature();
     const auto count= signature.GetParameterCount();
-    bool all_bigint= count > 0;
+    bool matches= count > 0;
     for (duckdb::idx_t i= 0; i < count; i++)
-      all_bigint&=
-          signature.GetParameter(i).GetType().id() == LogicalTypeId::BIGINT;
-    if (!all_bigint)
+      matches&= signature.GetParameter(i).GetType().id() == TYPE;
+    if (!matches)
       continue;
-    for (const auto &type :
-         {LogicalType(LogicalType::TINYINT), LogicalType(LogicalType::SMALLINT),
-          LogicalType(LogicalType::INTEGER), LogicalType(LogicalType::UTINYINT),
-          LogicalType(LogicalType::USMALLINT),
-          LogicalType(LogicalType::UINTEGER)})
+    for (const auto &type : smaller_types)
     {
       duckdb::ScalarFunction overload= *function;
       for (duckdb::idx_t i= 0; i < count; i++)
         overload.GetSignature().GetParameter(i).SetType(type);
-      overload.SetResolveTypesCallback(resolve_as_bigint);
+      overload.SetResolveTypesCallback(resolve_as<TYPE>);
       set.AddFunction(std::move(overload));
     }
   }
   if (set.functions.empty())
-    throw duckdb::InternalException("function %s for BIGINT is missing", name);
-  if (!strcmp(name, "-"))
+    throw duckdb::InternalException("function %s has changed", name);
+  if (TYPE == LogicalTypeId::BIGINT && !strcmp(name, "-"))
     set.AddFunction(duckdb::ScalarFunction({LogicalType::UBIGINT},
                                            LogicalType::HUGEINT,
                                            negate_unsigned_func));
@@ -266,7 +264,13 @@ void register_mariadb_integer_functions(duckdb::DatabaseInstance &db)
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
   auto transaction= duckdb::CatalogTransaction::GetSystemTransaction(db);
   for (auto name : {"+", "-", "*", "abs"})
-    calculate_as_bigint(catalog, transaction, name);
+    calculate_as<LogicalTypeId::BIGINT>(
+        catalog, transaction, name,
+        {LogicalType::TINYINT, LogicalType::SMALLINT, LogicalType::INTEGER,
+         LogicalType::UTINYINT, LogicalType::USMALLINT, LogicalType::UINTEGER});
+  for (auto name : {"+", "-", "*", "/", "abs"})
+    calculate_as<LogicalTypeId::DOUBLE>(catalog, transaction, name,
+                                        {LogicalType::FLOAT});
   add_overloads(catalog, transaction, binary_operator<bit_and>("&"));
   add_overloads(catalog, transaction, binary_operator<bit_or>("|"));
   add_overloads(catalog, transaction, binary_operator<shift_left>("<<"));

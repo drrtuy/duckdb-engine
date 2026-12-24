@@ -23,26 +23,42 @@
 #include "m_ctype.h"
 
 #include "duckdb_mariadb_tz.h"
+#include "duckdb_mariadb_collation.h"
+#include "duckdb_mariadb_date.h"
+#include "duckdb_mariadb_enum.h"
 #include "duckdb_mariadb_integer.h"
+#include "duckdb_mariadb_round.h"
 #include "duckdb_timezone.h"
 #include "mariadb_dialect.h"
 #include "mariadb_statement.h"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
+#include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/scalar/regexp.hpp"
+#include "duckdb/function/aggregate/distributive_function_utils.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
+#include "duckdb/storage/index.hpp"
+#include "duckdb/storage/table/index_entry.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
+#include "duckdb/storage/table/table_index_list.hpp"
+#include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -51,7 +67,22 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_delim_get.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/planner/operator/logical_cte.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -61,6 +92,7 @@
 #include <set>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 namespace myduck
@@ -653,6 +685,43 @@ static void text_to_double_func(duckdb::DataChunk &args,
       args.data[0], result, args.size(), text_to_double);
 }
 
+static const char *const WITHOUT_TRAILING_SPACES=
+    "mariadb_without_trailing_spaces";
+
+static duckdb::string_t without_trailing_spaces(duckdb::string_t text)
+{
+  const char *data= text.GetData();
+  uint32_t length= (uint32_t) text.GetSize();
+  if (!length || data[length - 1] != ' ')
+    return text;
+  while (length && data[length - 1] == ' ')
+    length--;
+  return duckdb::string_t(data, length);
+}
+
+static const char *const IS_PADDED_KEY= "mariadb_is_padded_key";
+
+static void is_padded_key_func(duckdb::DataChunk &args,
+                               duckdb::ExpressionState &,
+                               duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t, bool>(
+      args.data[0], args.data[1], result, args.size(),
+      [](duckdb::string_t text, duckdb::string_t key) {
+        return without_trailing_spaces(text) == key;
+      });
+}
+
+static void without_trailing_spaces_func(duckdb::DataChunk &args,
+                                         duckdb::ExpressionState &,
+                                         duckdb::Vector &result)
+{
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
+      args.data[0], result, args.size(), without_trailing_spaces,
+      duckdb::FunctionErrors::CANNOT_ERROR);
+  duckdb::StringVector::AddHeapReference(result, args.data[0]);
+}
+
 /* Whether MariaDB calculates a number as DOUBLE, and not as DECIMAL */
 class PlanReals : public PlanColumns<bool>
 {
@@ -858,6 +927,68 @@ private:
   bool merge(bool a, bool b) const override { return a && b; }
 };
 
+/* Puts expressions in place of the groups of an aggregate */
+class GroupReplacer : public duckdb::LogicalOperatorVisitor
+{
+public:
+  explicit GroupReplacer(duckdb::LogicalAggregate &aggregate)
+      : m_aggregate(aggregate), m_groups(aggregate.groups.size())
+  {
+  }
+  void replace(size_t group, duckdb::unique_ptr<duckdb::Expression> expression)
+  {
+    m_groups[group]= std::move(expression);
+  }
+  void VisitOperator(duckdb::LogicalOperator &op) override
+  {
+    if (&op != &m_aggregate)
+      duckdb::LogicalOperatorVisitor::VisitOperator(op);
+  }
+
+protected:
+  duckdb::unique_ptr<duckdb::Expression>
+  VisitReplace(duckdb::BoundColumnRefExpression &column,
+               duckdb::unique_ptr<duckdb::Expression> *) override
+  {
+    const auto &binding= column.Binding();
+    if (binding.table_index != m_aggregate.group_index)
+      return nullptr;
+    const auto group= binding.column_index.GetIndex();
+    if (m_groups[group])
+    {
+      auto replacement= m_groups[group]->Copy();
+      replacement->SetAlias(column.GetAlias());
+      return replacement;
+    }
+    /* A key has another type */
+    column.SetReturnType(m_aggregate.groups[group]->GetReturnType());
+    return nullptr;
+  }
+
+private:
+  duckdb::LogicalAggregate &m_aggregate;
+  std::vector<duckdb::unique_ptr<duckdb::Expression>> m_groups;
+};
+
+static const char *const SORTED_TEXT= "mariadb_sorted_text";
+
+/* 'a' and 'a ' as 'a ', which sorts after 'a' and a tab as in MariaDB */
+static void sorted_text_func(duckdb::DataChunk &args,
+                             duckdb::ExpressionState &,
+                             duckdb::Vector &result)
+{
+  std::string buffer;
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::string_t text) {
+        const duckdb::string_t key= without_trailing_spaces(text);
+        buffer.assign(key.GetData(), key.GetSize());
+        buffer+= ' ';
+        return duckdb::StringVector::AddString(result, buffer);
+      },
+      duckdb::FunctionErrors::CANNOT_ERROR);
+}
+
 static const char *const TEXT_TO_BIGINT= "mariadb_text_to_bigint";
 
 static void text_to_bigint_func(duckdb::DataChunk &args,
@@ -924,18 +1055,33 @@ public:
 
   void VisitOperator(duckdb::LogicalOperator &op) override
   {
+    const bool is_root= !root_;
+    if (is_root)
+    {
+      root_= &op;
       reals_.emplace(op);
       digits_.emplace(op);
       unsigneds_.emplace(op);
+      if (const auto *used= used_collations())
+      {
+        collations_.emplace(*used, op);
+        find_tables(op);
+      }
+    }
+    op_= &op;
     /* A strict sql_mode refuses such text when it writes */
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_UPDATE ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_DELETE ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_INSERT)
       text_as_number_= false;
+    use_keys(op);
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_UNION ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_EXCEPT ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_INTERSECT)
       unite_shown(op);
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_EXCEPT ||
+        op.type == duckdb::LogicalOperatorType::LOGICAL_INTERSECT)
+      note_text_set(op);
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN ||
         op.type == duckdb::LogicalOperatorType::LOGICAL_ASOF_JOIN)
@@ -948,13 +1094,23 @@ public:
           if (cond.GetComparisonType() !=
               duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM)
             compare_shown({&cond.LeftReference(), &cond.RightReference()});
+          /* The values of outer columns, see is_outer_column() */
+          if (cond.GetComparisonType() !=
+                  duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM ||
+              !is_outer_column(cond.GetRHS(), op))
+            compare_texts({&cond.LeftReference(), &cond.RightReference()},
+                          is_range(cond.GetComparisonType()));
         }
     }
-    duckdb::LogicalOperatorVisitor::VisitOperator(op);
+    VisitOperatorChildren(op);
+    op_= &op;
     in_condition_= op.type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION &&
                    op.type != duckdb::LogicalOperatorType::
                                   LOGICAL_AGGREGATE_AND_GROUP_BY &&
                    op.type != duckdb::LogicalOperatorType::LOGICAL_WINDOW;
+    VisitOperatorExpressions(op);
+    if (is_root)
+      remove_cast_markers(op);
   }
 
   void VisitExpression(duckdb::unique_ptr<duckdb::Expression> *expression)
@@ -970,10 +1126,13 @@ public:
         });
     in_condition_= in_condition;
     rewrite_cast(*expression);
+    rewrite_time_text(*expression);
     rewrite_condition(*expression);
     rewrite_text_cast(*expression);
     rewrite_regexp(*expression);
-    remove_cast_marker(*expression);
+    rewrite_rounded_text(*expression);
+    rewrite_collated_comparison(*expression);
+    rewrite_collated_function(*expression);
     rewrite_case(*expression);
     rewrite_part(*expression);
     rewrite_rounding(*expression);
@@ -984,6 +1143,636 @@ public:
 
 private:
   using ExprPtr= duckdb::unique_ptr<duckdb::Expression>;
+
+  using Collation= const charset_info_st *;
+
+  ExprPtr call(const char *name, duckdb::vector<ExprPtr> arguments)
+  {
+    duckdb::FunctionBinder binder(context_);
+    return binder.BindScalarFunction(duckdb::Identifier(DEFAULT_SCHEMA),
+                                     duckdb::Identifier(name),
+                                     std::move(arguments));
+  }
+
+  static bool is_text(const duckdb::Expression &expression)
+  {
+    return expression.GetReturnType().id() == duckdb::LogicalTypeId::VARCHAR;
+  }
+
+  /*
+    Puts what MariaDB compares or sorts by in place of a text. For a binary
+    collation that is the text, with PAD SPACE without its trailing spaces.
+  */
+  void use_key(ExprPtr &expression, Collation collation, bool sorts= false)
+  {
+    if (!is_text(*expression))
+      return;
+    if (!compares_bytes(collation))
+    {
+      expression= collation_key(context_, *expression, collation);
+      return;
+    }
+    duckdb::vector<ExprPtr> text;
+    text.push_back(collated_text(*expression).Copy());
+    expression= collation->state & MY_CS_NOPAD
+                    ? std::move(text[0])
+                    : call(sorts ? SORTED_TEXT : WITHOUT_TRAILING_SPACES,
+                           std::move(text));
+  }
+
+  Collation collation_of(const std::vector<ExprPtr *> &operands) const
+  {
+    std::vector<const duckdb::Expression *> texts;
+    for (const auto *operand : operands)
+      texts.push_back(operand->get());
+    return collations_->common(texts, *op_);
+  }
+
+  void find_tables(duckdb::LogicalOperator &op)
+  {
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET)
+      tables_.push_back(&op.Cast<duckdb::LogicalGet>());
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE)
+    {
+      const auto &cte= op.Cast<duckdb::LogicalCTE>();
+      ctes_.push_back(&cte);
+      if (duckdb::StringUtil::StartsWith(cte.ctename.GetIdentifierName(),
+                                         "__duckdb_delim_dedup_"))
+        outer_values_.push_back(&cte);
+    }
+    for (auto &child : op.children)
+      find_tables(*child);
+  }
+
+  /* A column of a DuckDB table, or nullptr */
+  duckdb::optional_ptr<duckdb::TableCatalogEntry>
+  table_of(const duckdb::Expression &text, duckdb::column_t &column) const
+  {
+    if (text.GetExpressionClass() != duckdb::ExpressionClass::BOUND_COLUMN_REF)
+      return nullptr;
+    const auto &binding=
+        text.Cast<duckdb::BoundColumnRefExpression>().Binding();
+    const auto position= binding.column_index.GetIndex();
+    for (const auto *get : tables_)
+    {
+      const auto &ids= get->GetColumnIds();
+      if (get->table_index != binding.table_index)
+        continue;
+      auto table= get->GetTable();
+      if (!table || !table->IsDuckTable() || position >= ids.size() ||
+          ids[position].IsVirtualColumn())
+        return nullptr;
+      column= ids[position].GetPrimaryIndex();
+      return table;
+    }
+    return nullptr;
+  }
+
+  bool is_indexed(const duckdb::Expression &text) const
+  {
+    duckdb::column_t column;
+    auto table= table_of(text, column);
+    if (!table)
+      return false;
+    const auto physical=
+        table->GetColumn(duckdb::LogicalIndex(column)).Physical().index;
+    auto &storage= table->Cast<duckdb::DuckTableEntry>().GetStorage();
+    for (const auto &entry :
+         storage.GetDataTableInfo()->GetIndexes().IndexEntries())
+    {
+      const auto index= entry->GetReadHandle<duckdb::Index>();
+      const auto &columns= index->GetColumnIds();
+      if (std::find(columns.begin(), columns.end(), physical) != columns.end())
+        return true;
+    }
+    return false;
+  }
+
+  bool get_constant(const duckdb::Expression &expression,
+                    std::string &text) const
+  {
+    duckdb::Value value;
+    if (!expression.IsFoldable() || !is_text(expression) ||
+        !duckdb::ExpressionExecutor::TryEvaluateScalar(context_, expression,
+                                                       value) ||
+        value.IsNull())
+      return false;
+    text= duckdb::StringValue::Get(value);
+    return true;
+  }
+
+  static bool is_ascii(const std::string &text)
+  {
+    return std::all_of(text.begin(), text.end(),
+                       [](unsigned char c) { return c >= ' ' && c < 0x7f; });
+  }
+
+  /*
+    For ASCII text DuckDB's own functions compare as a collation without case
+    does. The statistics of a column tell if it has other text.
+  */
+  bool compares_like_duckdb(const duckdb::Expression &expression,
+                            const std::string &constant,
+                            Collation collation) const
+  {
+    duckdb::column_t column;
+    auto table= table_of(collated_text(expression), column);
+    if (!table || !is_ascii(constant) || !compares_ascii_by_case(collation))
+      return false;
+    const auto statistics= table->GetStatistics(context_, column);
+    return statistics &&
+           statistics->GetStatsType() ==
+               duckdb::StatisticsType::STRING_STATS &&
+           !duckdb::StringStats::CanContainUnicode(*statistics);
+  }
+
+  /*
+    text < 'a' as text < 'a ' and text <> 'a': of the texts that start with
+    'a' only those with a character before the space, such as a tab, are less.
+    DuckDB can compare this with the statistics of a column.
+  */
+  static bool compare_with_spaces(ExprPtr &expression, const ExprPtr &text,
+                                  duckdb::ExpressionType type,
+                                  const std::string &constant)
+  {
+    if ((type != duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+         type != duckdb::ExpressionType::COMPARE_LESSTHAN) ||
+        (!constant.empty() && constant.back() == ' ') ||
+        !is_printable(constant))
+      return false;
+    auto compare= [&](duckdb::ExpressionType comparison,
+                      const std::string &other) {
+      return duckdb::BoundComparisonExpression::Create(
+          comparison, text->Copy(), literal(other));
+    };
+    if (type == duckdb::ExpressionType::COMPARE_LESSTHAN)
+      expression= conj(duckdb::ExpressionType::CONJUNCTION_AND,
+                       compare(type, constant + ' '),
+                       compare(duckdb::ExpressionType::COMPARE_NOTEQUAL,
+                               constant));
+    else
+      expression= conj(
+          duckdb::ExpressionType::CONJUNCTION_AND, compare(type, constant),
+          conj(duckdb::ExpressionType::CONJUNCTION_OR,
+               compare(type, constant + ' '),
+               compare(duckdb::ExpressionType::COMPARE_EQUAL, constant)));
+    return true;
+  }
+
+  static ExprPtr literal(const std::string &string)
+  {
+    return duckdb::make_uniq<duckdb::BoundConstantExpression>(
+        duckdb::Value(string));
+  }
+
+  static bool is_printable(const std::string &text)
+  {
+    return std::none_of(text.begin(), text.end(),
+                        [](unsigned char c) { return c < ' '; });
+  }
+
+  /*
+    key = 'a' with an index: the key is in the range from 'a' to 'a!', which
+    the index can find, and is 'a' without the spaces. The function counts as
+    one that can fail, so DuckDB does not make it a part of the index scan.
+  */
+  bool compare_with_index(ExprPtr &expression, ExprPtr &left, ExprPtr &right,
+                          Collation collation)
+  {
+    auto type= expression->GetExpressionType();
+    const bool flipped= left->IsFoldable();
+    ExprPtr &key= flipped ? right : left;
+    std::string text;
+    if (!get_constant(flipped ? *left : *right, text) || !is_text(*key))
+      return false;
+    if (flipped)
+      type= duckdb::FlipComparisonExpression(type);
+    const bool binary= compares_bytes(collation);
+    if (binary && &collated_text(*key) == key.get() &&
+        !(collation->state & MY_CS_NOPAD) &&
+        compare_with_spaces(expression, key, type, text))
+      return true;
+    if (type != duckdb::ExpressionType::COMPARE_EQUAL ||
+        !is_indexed(collated_text(*key)) ||
+        (!binary && !compares_like_duckdb(*key, text, collation)))
+      return false;
+    if (collation->state & MY_CS_NOPAD)
+      return true;
+    if (!binary)
+      text= duckdb::StringUtil::Lower(text);
+    text.resize(text.find_last_not_of(' ') + 1);
+    duckdb::vector<ExprPtr> children;
+    children.push_back(key->Copy());
+    children.push_back(literal(text));
+    auto is_key= call(IS_PADDED_KEY, std::move(children));
+    auto range= duckdb::BoundBetweenExpression::Create(
+        std::move(key), literal(text), literal(text + '!'), true, false);
+    expression= conj(duckdb::ExpressionType::CONJUNCTION_AND,
+                     std::move(is_key), std::move(range));
+    return true;
+  }
+
+  /* True if there is something to compare as text */
+  bool compare_texts(const std::vector<ExprPtr *> &operands, bool sorts)
+  {
+    if (!collations_ || !is_text(**operands[0]))
+      return false;
+    Collation collation= collation_of(operands);
+    for (auto *operand : operands)
+      use_key(*operand, collation, sorts);
+    return true;
+  }
+
+  static bool is_range(duckdb::ExpressionType type)
+  {
+    return type != duckdb::ExpressionType::COMPARE_EQUAL &&
+           type != duckdb::ExpressionType::COMPARE_NOTEQUAL &&
+           type != duckdb::ExpressionType::COMPARE_DISTINCT_FROM &&
+           type != duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+  }
+
+  /* LIKE and LOCATE() */
+  void rewrite_collated_function(ExprPtr &expression)
+  {
+    if (!collations_ || !is_collated_function(*expression))
+      return;
+    auto &children= expression->Cast<duckdb::BoundFunctionExpression>()
+                        .GetChildrenMutable();
+    Collation collation= collation_of({&children[0], &children[1]});
+    std::string pattern;
+    if (!is_function(expression, "locate") &&
+        (compares_bytes(collation)
+            ? &collated_text(*children[0]) == children[0].get() &&
+                  &collated_text(*children[1]) == children[1].get()
+            : children.size() == 2 && get_constant(*children[1], pattern) &&
+                  compares_like_duckdb(*children[0], pattern, collation)))
+      return;
+    if (auto function= collated_function(context_, *expression, collation))
+      expression= std::move(function);
+  }
+
+  /* A subquery in a subquery gets the values in another CTE */
+  bool has_outer_column(duckdb::TableIndex index, size_t position) const
+  {
+    for (const auto *cte : outer_values_)
+      if (cte->table_index == index)
+        return true;
+    for (const auto *cte : ctes_)
+      if (cte->table_index == index)
+      {
+        const auto bindings= cte->children[0]->GetColumnBindings();
+        return position < bindings.size() &&
+               is_outer_column(duckdb::BoundColumnRefExpression(
+                                   LogicalType::VARCHAR, bindings[position]),
+                               *cte);
+      }
+    return false;
+  }
+
+  /*
+    A column of the outer query in a correlated subquery. DuckDB computes the
+    subquery for each value of it and joins them by the exact value.
+  */
+  bool is_outer_column(const duckdb::Expression &expression,
+                       const duckdb::LogicalOperator &op) const
+  {
+    if (expression.GetExpressionClass() !=
+        duckdb::ExpressionClass::BOUND_COLUMN_REF)
+      return false;
+    const auto &binding=
+        expression.Cast<duckdb::BoundColumnRefExpression>().Binding();
+    const auto position= binding.column_index.GetIndex();
+    for (const auto &child : op.children)
+    {
+      const duckdb::vector<ExprPtr> *source= nullptr;
+      if (child->type == duckdb::LogicalOperatorType::LOGICAL_DELIM_GET &&
+          child->Cast<duckdb::LogicalDelimGet>().table_index ==
+              binding.table_index)
+        return true;
+      if (child->type == duckdb::LogicalOperatorType::LOGICAL_CTE_REF)
+      {
+        const auto &reference= child->Cast<duckdb::LogicalCTERef>();
+        if (reference.table_index == binding.table_index)
+          return has_outer_column(reference.cte_index, position);
+      }
+      if (child->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION &&
+          child->Cast<duckdb::LogicalProjection>().table_index ==
+              binding.table_index)
+        source= &child->expressions;
+      else if (child->type == duckdb::LogicalOperatorType::
+                                  LOGICAL_AGGREGATE_AND_GROUP_BY &&
+               child->Cast<duckdb::LogicalAggregate>().group_index ==
+                   binding.table_index)
+        source= &child->Cast<duckdb::LogicalAggregate>().groups;
+      if (source ? position < source->size() &&
+                       is_outer_column(*(*source)[position], *child)
+                 : is_outer_column(expression, *child))
+        return true;
+    }
+    return false;
+  }
+
+  using Column= std::pair<size_t, size_t>;
+  using Equality= std::pair<Column, Column>;
+
+  static std::optional<Column> plain_column(const duckdb::Expression &expression)
+  {
+    if (expression.GetExpressionClass() !=
+        duckdb::ExpressionClass::BOUND_COLUMN_REF)
+      return std::nullopt;
+    const auto &binding=
+        expression.Cast<duckdb::BoundColumnRefExpression>().Binding();
+    return Column(binding.table_index.index, binding.column_index.GetIndex());
+  }
+
+  static void add_equality(const duckdb::Expression &left,
+                           const duckdb::Expression &right,
+                           std::vector<Equality> &equal)
+  {
+    const auto a= plain_column(left), b= plain_column(right);
+    /* Equal text can have other bytes */
+    if (a && b && left.GetReturnType() == right.GetReturnType() &&
+        left.GetReturnType().IsNumeric())
+      equal.emplace_back(*a, *b);
+  }
+
+  static void find_equalities(const duckdb::Expression &condition,
+                              std::vector<Equality> &equal)
+  {
+    if (condition.GetExpressionType() ==
+        duckdb::ExpressionType::CONJUNCTION_AND)
+      duckdb::ExpressionIterator::EnumerateChildren(
+          condition, [&](const duckdb::Expression &part) {
+            find_equalities(part, equal);
+          });
+    else if (duckdb::BoundComparisonExpression::IsComparison(condition) &&
+             condition.GetExpressionType() ==
+                 duckdb::ExpressionType::COMPARE_EQUAL)
+    {
+      const auto &comparison= condition.Cast<duckdb::BoundFunctionExpression>();
+      add_equality(duckdb::BoundComparisonExpression::Left(comparison),
+                   duckdb::BoundComparisonExpression::Right(comparison), equal);
+    }
+  }
+
+  /* a = b that is true in every row of the operator */
+  static void find_equalities(const duckdb::LogicalOperator &op,
+                              std::vector<Equality> &equal)
+  {
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_FILTER)
+      for (const auto &condition : op.expressions)
+        find_equalities(*condition, equal);
+    else if (op.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+    {
+      const auto &join= op.Cast<duckdb::LogicalComparisonJoin>();
+      if (join.join_type != duckdb::JoinType::INNER)
+        return;
+      for (const auto &condition : join.conditions)
+        if (condition.IsComparison() &&
+            condition.GetComparisonType() ==
+                duckdb::ExpressionType::COMPARE_EQUAL)
+          add_equality(condition.GetLHS(), condition.GetRHS(), equal);
+    }
+    else if (op.type != duckdb::LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
+      return;
+    for (const auto &child : op.children)
+      find_equalities(*child, equal);
+  }
+
+  /* Whether all columns of the primary key are among these */
+  static bool has_primary_key(const duckdb::LogicalGet &get,
+                              const std::set<Column> &known)
+  {
+    const auto table= get.GetTable();
+    const auto constraint=
+        table && table->IsDuckTable() ? table->GetPrimaryKey() : nullptr;
+    if (!constraint)
+      return false;
+    const auto &ids= get.GetColumnIds();
+    const auto keys= constraint->Cast<duckdb::UniqueConstraint>()
+                         .GetLogicalIndexes(table->GetColumns());
+    return std::all_of(keys.begin(), keys.end(), [&](const auto &key) {
+      for (size_t i= 0; i < ids.size(); i++)
+        if (!ids[i].IsVirtualColumn() &&
+            ids[i].GetPrimaryIndex() == key.index &&
+            known.count({get.table_index.index, i}))
+          return true;
+      return false;
+    });
+  }
+
+  /*
+    GROUP BY id, name with the primary key id: each group has one name, so its
+    bytes do as well as its sort key. The same goes for a table that is joined by
+    its primary key. These are the columns with one value in each group.
+  */
+  std::set<Column> determined_columns(const duckdb::LogicalAggregate &op) const
+  {
+    std::set<Column> known;
+    if (op.grouping_sets.size() > 1)
+      return known;
+    for (const auto &group : op.groups)
+      if (const auto column= plain_column(*group))
+        if (!is_text(*group))
+          known.insert(*column);
+    std::vector<Equality> equal;
+    for (const auto &child : op.children)
+      find_equalities(*child, equal);
+    for (size_t before= 0; before != known.size();)
+    {
+      before= known.size();
+      for (const auto &[a, b] : equal)
+        if (known.count(a) || known.count(b))
+        {
+          known.insert(a);
+          known.insert(b);
+        }
+      for (const auto *get : tables_)
+      {
+        const size_t index= get->table_index.index;
+        if (has_primary_key(*get, known))
+          for (size_t i= 0; i < get->GetColumnIds().size(); i++)
+            known.insert({index, i});
+      }
+    }
+    return known;
+  }
+
+  /*
+    GROUP BY 'a ': groups by 'a' and returns the text of the first row. With a
+    collation DuckDB does the same for its own functions.
+  */
+  void use_group_keys(duckdb::LogicalAggregate &op)
+  {
+    for (const auto *cte : outer_values_)
+      if (cte->children[0].get() == &op)
+        return;
+    const auto determined= determined_columns(op);
+    GroupReplacer replacer(op);
+    duckdb::FunctionBinder binder(context_);
+    bool has_keys= false;
+    for (duckdb::idx_t i= 0; i < op.groups.size(); i++)
+    {
+      auto &group= op.groups[i];
+      if (!is_text(*group) || is_outer_column(*group, op))
+        continue;
+      const auto &column= collated_text(*group);
+      if (const auto plain= plain_column(column);
+          plain && determined.count(*plain))
+      {
+        if (&column != group.get())
+          group= column.Copy();
+        continue;
+      }
+      has_keys= true;
+      const ExprPtr text= group->Copy();
+      use_key(group, collation_of({&group}));
+      if (&without_collation(*text) != text.get())
+        continue;
+      const LogicalType type= text->GetReturnType();
+      duckdb::vector<ExprPtr> arguments;
+      arguments.push_back(text->Copy());
+      ExprPtr first= duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+          type, duckdb::ColumnBinding(
+                    op.aggregate_index,
+                    duckdb::ProjectionIndex(op.expressions.size())));
+      op.expressions.push_back(binder.BindAggregateFunction(
+          duckdb::FirstFunctionGetter::GetFunction(type), std::move(arguments),
+          nullptr, duckdb::AggregateType::NON_DISTINCT));
+      /* NULL in the totals of a ROLLUP */
+      if (op.grouping_sets.size() > 1)
+      {
+        auto is_null= duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+            duckdb::ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+        is_null->GetChildrenMutable().push_back(
+            duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+                group->GetReturnType(),
+                duckdb::ColumnBinding(op.group_index,
+                                      duckdb::ProjectionIndex(i))));
+        first= duckdb::make_uniq<duckdb::BoundCaseExpression>(
+            std::move(is_null),
+            duckdb::make_uniq<duckdb::BoundConstantExpression>(
+                duckdb::Value(type)),
+            std::move(first));
+      }
+      replacer.replace(i, std::move(first));
+    }
+    if (has_keys)
+      replacer.VisitOperator(*root_);
+  }
+
+  /*
+    DuckDB makes MAX(text) to arg_max(text, key) for a collation without case.
+    One with case is binary there, and a _bin one can still have PAD SPACE.
+  */
+  duckdb::unique_ptr<duckdb::BoundAggregateExpression>
+  max_by_key(const duckdb::Identifier &name,
+             const duckdb::vector<ExprPtr> &children)
+  {
+    const bool is_max= name == duckdb::Identifier("max");
+    if ((!is_max && name != duckdb::Identifier("min")) ||
+        children.size() != 1 || !is_text(*children[0]))
+      return nullptr;
+    Collation collation=
+        collations_->common({children[0].get()}, *op_);
+    if (compares_bytes(collation) && collation->state & MY_CS_NOPAD)
+      return nullptr;
+    duckdb::vector<duckdb::pair<duckdb::Identifier, ExprPtr>> arguments;
+    arguments.emplace_back(duckdb::Identifier(), children[0]->Copy());
+    arguments.emplace_back(duckdb::Identifier(), children[0]->Copy());
+    const auto &function=
+        duckdb::Catalog::GetSystemCatalog(context_)
+            .GetEntry<duckdb::AggregateFunctionCatalogEntry>(
+                context_,
+                duckdb::QualifiedName(
+                    duckdb::Identifier(SYSTEM_CATALOG),
+                    duckdb::Identifier(DEFAULT_SCHEMA),
+                    duckdb::Identifier(is_max ? "arg_max" : "arg_min")));
+    duckdb::ErrorData error;
+    auto bound= duckdb::FunctionBinder(context_).BindAggregateFunction(
+        function, std::move(arguments), error);
+    if (error.HasError())
+      error.Throw();
+    return bound;
+  }
+
+  /* The keys of GROUP BY, DISTINCT, ORDER BY and window functions */
+  void use_keys(duckdb::LogicalOperator &op)
+  {
+    if (!collations_)
+      return;
+    auto use= [&](ExprPtr &key, bool sorts) {
+      if (is_text(*key) && !is_outer_column(*key, op))
+        use_key(key, collation_of({&key}), sorts);
+    };
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+      use_group_keys(op.Cast<duckdb::LogicalAggregate>());
+    else if (op.type == duckdb::LogicalOperatorType::LOGICAL_DISTINCT)
+      for (auto &target : op.Cast<duckdb::LogicalDistinct>().distinct_targets)
+        use(target, false);
+    else if (op.type == duckdb::LogicalOperatorType::LOGICAL_ORDER_BY)
+      for (auto &order : op.Cast<duckdb::LogicalOrder>().orders)
+        use(order.expression, true);
+    /* MAX() is arg_max(text, key) */
+    auto use_in_function= [&](const duckdb::Identifier &name, bool distinct,
+                              duckdb::vector<ExprPtr> &children) {
+      if ((name == duckdb::Identifier("arg_min") ||
+           name == duckdb::Identifier("arg_max")) &&
+          children.size() == 2)
+        use(children[1], true);
+      else if (name == duckdb::Identifier(MARIADB_CONCAT_DISTINCT))
+        use(children[2], false);
+      else if (distinct && name == duckdb::Identifier("count"))
+        for (auto &child : children)
+          use(child, false);
+    };
+    duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+        op, [&](ExprPtr *expression) {
+          if ((*expression)->GetExpressionClass() ==
+              duckdb::ExpressionClass::BOUND_WINDOW)
+          {
+            auto &window= (*expression)->Cast<duckdb::BoundWindowExpression>();
+            for (auto &partition : window.PartitionsMutable())
+              use(partition, false);
+            for (auto &order : window.OrderByMutable())
+              use(order.expression, true);
+            if (window.AggregateFunction())
+              if (auto by_key= max_by_key(window.AggregateFunction()->GetName(),
+                                          window.GetChildren()))
+              {
+                window.AggregateFunctionMutable()=
+                    duckdb::make_uniq<duckdb::BoundAggregateFunction>(
+                        by_key->Function());
+                window.BindInfoMutable()= std::move(by_key->BindInfoMutable());
+                window.GetChildrenMutable()=
+                    std::move(by_key->GetChildrenMutable());
+              }
+            if (const auto &aggregate= window.AggregateFunction())
+              use_in_function(aggregate->GetName(), window.Distinct(),
+                              window.GetChildrenMutable());
+          }
+          else if ((*expression)->GetExpressionClass() ==
+                   duckdb::ExpressionClass::BOUND_AGGREGATE)
+          {
+            {
+              const auto &aggregate=
+                  (*expression)->Cast<duckdb::BoundAggregateExpression>();
+              if (auto by_key= max_by_key(aggregate.Function().GetName(),
+                                          aggregate.GetChildren()))
+                *expression= std::move(by_key);
+            }
+            auto &aggregate=
+                (*expression)->Cast<duckdb::BoundAggregateExpression>();
+            use_in_function(aggregate.Function().GetName(),
+                            aggregate.IsDistinct(),
+                            aggregate.GetChildrenMutable());
+            if (aggregate.GetOrderBysMutable())
+              for (auto &order : aggregate.GetOrderBysMutable()->orders)
+                if (!aggregate.IsDistinct())
+                  use(order.expression, true);
+          }
+        });
+  }
 
   /* Text of a column that DuckDB converts to a number or a condition */
   bool is_text_as_number(const duckdb::Expression &expr)
@@ -1004,9 +1793,14 @@ private:
   ExprPtr column_to_double(ExprPtr expression)
   {
     auto &cast= expression->Cast<duckdb::BoundFunctionExpression>();
-    duckdb::vector<ExprPtr> children;
-    children.push_back(
+    return text_as_double(
         std::move(duckdb::BoundCastExpression::ChildMutable(cast)));
+  }
+
+  ExprPtr text_as_double(ExprPtr text)
+  {
+    duckdb::vector<ExprPtr> children;
+    children.push_back(std::move(text));
     duckdb::FunctionBinder binder(context_);
     return binder.BindScalarFunction(duckdb::Identifier(DEFAULT_SCHEMA),
                                      duckdb::Identifier(TEXT_TO_DOUBLE),
@@ -1038,6 +1832,7 @@ private:
     double number;
     for (auto *op : operands)
       found|= is_text_as_number(**op) || is_cut_to_float(**op) ||
+              number_as_text(**op) != nullptr ||
               (text_as_number_ &&
                is_compared_as_double(context_, **op, &number));
     if (!found)
@@ -1045,6 +1840,11 @@ private:
     for (auto *op : operands)
       if (is_text_as_number(**op))
         *op= column_to_double(std::move(*op));
+      else if (const auto *value= number_as_text(**op))
+        *op= duckdb::BoundCastExpression::AddCastToType(
+            context_, value->Copy(), LogicalType::DOUBLE);
+      else if ((*op)->GetReturnType().id() == duckdb::LogicalTypeId::VARCHAR)
+        *op= text_as_double(without_collation(**op).Copy());
       else if (is_cut_to_float(**op))
         *op= duckdb::BoundCastExpression::AddCastToType(
             context_, without_float(std::move(*op)), LogicalType::DOUBLE);
@@ -1093,6 +1893,50 @@ private:
                                                    type, true));
     whole->GetChildrenMutable().push_back(std::move(number));
     expression= std::move(whole);
+  }
+
+  /* CONCAT(NOW()): the text of a time in DuckDB has the offset of its zone */
+  void rewrite_time_text(ExprPtr &expression)
+  {
+    if (expression->GetReturnType().id() != duckdb::LogicalTypeId::VARCHAR ||
+        expression->GetExpressionClass() !=
+            duckdb::ExpressionClass::BOUND_FUNCTION ||
+        !duckdb::BoundCastExpression::IsCast(*expression))
+      return;
+    auto &child= duckdb::BoundCastExpression::ChildMutable(
+        expression->Cast<duckdb::BoundFunctionExpression>());
+    const auto source= child->GetReturnType().id();
+    if (source != duckdb::LogicalTypeId::TIMESTAMP_TZ &&
+        source != duckdb::LogicalTypeId::TIME_TZ)
+      return;
+    auto local= duckdb::BoundCastExpression::AddCastToType(
+        context_, child->Copy(),
+        source == duckdb::LogicalTypeId::TIME_TZ ? LogicalType::TIME
+                                                 : LogicalType::TIMESTAMP);
+    expression= duckdb::BoundCastExpression::AddCastToType(
+        context_, std::move(local), expression->GetReturnType());
+  }
+
+  static const duckdb::Identifier *function_name(const ExprPtr &expression)
+  {
+    return expression->GetExpressionClass() ==
+                   duckdb::ExpressionClass::BOUND_FUNCTION
+               ? &expression->Cast<duckdb::BoundFunctionExpression>()
+                      .Function()
+                      .GetName()
+               : nullptr;
+  }
+
+  static bool is_function(const ExprPtr &expression, const char *name)
+  {
+    const auto *function= function_name(expression);
+    return function && *function == duckdb::Identifier(name);
+  }
+
+  static duckdb::vector<ExprPtr> &arguments_of(ExprPtr &expression)
+  {
+    return expression->Cast<duckdb::BoundFunctionExpression>()
+        .GetChildrenMutable();
   }
 
   void rewrite_case(ExprPtr &expression)
@@ -1368,6 +2212,10 @@ private:
               duckdb::DecimalType::GetScale(type) + more));
   }
 
+  /* CONCAT(ROUND(a/3, 2), '%') */
+  void rewrite_rounded_text(ExprPtr &expression)
+  {
+    auto print= [&](ExprPtr &argument) {
       add_zeros(argument);
       if (argument->GetReturnType().id() ==
               duckdb::LogicalTypeId::TIMESTAMP_TZ ||
@@ -1378,28 +2226,126 @@ private:
         rewrite_time_text(argument);
         return;
       }
+      if (argument->GetReturnType().id() != duckdb::LogicalTypeId::DOUBLE ||
+          argument->GetExpressionClass() !=
+              duckdb::ExpressionClass::BOUND_FUNCTION)
+        return;
+      auto &round= argument->Cast<duckdb::BoundFunctionExpression>();
       if ((!is_function(argument, "round") &&
            !is_function(argument, MARIADB_ROUND_REAL)) ||
+          round.GetChildren().size() != 2 ||
+          !round.GetChildren()[1]->IsFoldable())
+        return;
+      duckdb::vector<ExprPtr> children;
+      children.push_back(argument->Copy());
+      children.push_back(round.GetChildren()[1]->Copy());
+      duckdb::FunctionBinder binder(context_);
+      argument= binder.BindScalarFunction(
+          duckdb::Identifier(DEFAULT_SCHEMA),
+          duckdb::Identifier(MARIADB_ROUNDED_TEXT), std::move(children));
+    };
+    if (expression->GetExpressionClass() !=
+        duckdb::ExpressionClass::BOUND_FUNCTION)
+      return;
+    auto &function= expression->Cast<duckdb::BoundFunctionExpression>();
+    if (duckdb::BoundCastExpression::IsCast(*expression))
+    {
+      if (expression->GetReturnType().id() != duckdb::LogicalTypeId::VARCHAR)
+        return;
+      auto &child= duckdb::BoundCastExpression::ChildMutable(function);
+      print(child);
+      if (child->GetReturnType().id() == duckdb::LogicalTypeId::VARCHAR)
+      {
+        auto text= std::move(child);
+        expression= std::move(text);
+      }
+      return;
+    }
+    const auto &name= function.Function().GetName();
+    if (name == duckdb::Identifier("concat") ||
+        name == duckdb::Identifier("concat_ws"))
+      for (auto &child : function.GetChildrenMutable())
+        print(child);
+  }
+
   /* REGEXP follows the collation */
+  /* 'a$' finds 'a' and a newline at the end, too */
+  bool match_final_newline(ExprPtr &pattern)
+  {
+    std::string text, changed;
+    if (!get_constant(*pattern, text) || text.find('$') == std::string::npos ||
+        text.find("(?m") != std::string::npos)
+      return false;
+    bool in_class= false;
+    for (size_t i= 0; i < text.size(); i++)
+    {
+      if (text[i] == '\\' && i + 1 < text.size())
+      {
+        changed+= text.substr(i++, 2);
+        continue;
+      }
+      in_class= in_class ? text[i] != ']' : text[i] == '[';
+      changed+= text[i] == '$' && !in_class ? "(?:\\n?$)"
+                                            : std::string(1, text[i]);
+    }
+    pattern= literal(changed);
+    return true;
+  }
+
+  void rebind_regexp(ExprPtr &expression, bool any_case)
+  {
+    const std::string name=
+        expression->Cast<duckdb::BoundFunctionExpression>()
+            .Function()
+            .GetName()
+            .GetIdentifierName();
+    expression= call(name.c_str(), std::move(arguments_of(expression)));
+    if (name != "regexp_matches")
+      expression->Cast<duckdb::BoundFunctionExpression>()
+          .BindInfoMutable()
+          ->Cast<duckdb::RegexpBaseBindData>()
+          .options.set_case_sensitive(!any_case);
+  }
+
   void rewrite_regexp(ExprPtr &expression)
   {
     if (expression->GetExpressionClass() !=
         duckdb::ExpressionClass::BOUND_FUNCTION)
       return;
     auto &function= expression->Cast<duckdb::BoundFunctionExpression>();
-    if (function.Function().GetName() != duckdb::Identifier("regexp_matches") ||
-        function.GetChildren().size() != 2)
+    const auto &name= function.Function().GetName();
+    const bool is_condition= name == duckdb::Identifier("regexp_matches");
+    if (!collations_ || function.GetChildren().size() < 2 ||
+        (is_condition ? function.GetChildren().size() != 2
+                      : name != duckdb::Identifier("regexp_instr") &&
+                            name != duckdb::Identifier("regexp_substr") &&
+                            name != duckdb::Identifier("regexp_replace")))
       return;
-    bool any_case= false;
-    for (const auto &child : function.GetChildren())
-      any_case|= child->GetReturnType().id() ==
-                     duckdb::LogicalTypeId::VARCHAR &&
-                 duckdb::StringUtil::Contains(
-                     duckdb::StringUtil::Lower(duckdb::StringType::GetCollation(
-                         child->GetReturnType())),
-                     "nocase");
+    const bool any_case=
+        !(collation_of({&function.GetChildrenMutable()[0],
+                        &function.GetChildrenMutable()[1]})
+              ->state &
+          (MY_CS_BINSORT | MY_CS_CSSORT));
+    if (!is_condition)
+      function.BindInfoMutable()
+          ->Cast<duckdb::RegexpBaseBindData>()
+          .options.set_case_sensitive(!any_case);
+    if (!is_condition && name != duckdb::Identifier("regexp_instr"))
+      return;
+    const bool has_end=
+        match_final_newline(function.GetChildrenMutable()[1]);
+    if (!is_condition)
+    {
+      if (has_end)
+        rebind_regexp(expression, any_case);
+      return;
+    }
     if (!any_case)
+    {
+      if (has_end)
+        rebind_regexp(expression, false);
       return;
+    }
     duckdb::vector<ExprPtr> children;
     for (auto &child : function.GetChildrenMutable())
       children.push_back(std::move(child));
@@ -1411,8 +2357,19 @@ private:
         duckdb::Identifier("regexp_matches"), std::move(children));
   }
 
+  /* At the end, because the collation of CAST(x AS CHAR) depends on it */
+  static void remove_cast_markers(duckdb::LogicalOperator &op)
+  {
+    duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+        op, [](ExprPtr *expression) { remove_cast_marker(*expression); });
+    for (auto &child : op.children)
+      remove_cast_markers(*child);
+  }
+
   static void remove_cast_marker(ExprPtr &expression)
   {
+    duckdb::ExpressionIterator::EnumerateChildren(
+        *expression, [](ExprPtr &child) { remove_cast_marker(child); });
     if (expression->GetExpressionClass() !=
         duckdb::ExpressionClass::BOUND_FUNCTION)
       return;
@@ -1476,6 +2433,52 @@ private:
       if (compare_as_double({&input, &lower, &upper}))
         expression= duckdb::BoundBetweenExpression::Create(
             std::move(input), std::move(lower), std::move(upper), from, to);
+    }
+  }
+
+  void rewrite_collated_comparison(ExprPtr &expression)
+  {
+    if (!collations_)
+      return;
+    auto &expr= *expression;
+    const auto type= expr.GetExpressionType();
+    if (expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_OPERATOR &&
+        (type == duckdb::ExpressionType::COMPARE_IN ||
+         type == duckdb::ExpressionType::COMPARE_NOT_IN))
+    {
+      std::vector<ExprPtr *> operands;
+      for (auto &child :
+           expr.Cast<duckdb::BoundOperatorExpression>().GetChildrenMutable())
+        operands.push_back(&child);
+      compare_texts(operands, false);
+      return;
+    }
+    if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION)
+      return;
+    auto &func= expr.Cast<duckdb::BoundFunctionExpression>();
+    if (duckdb::BoundComparisonExpression::IsComparison(expr))
+    {
+      auto &left= duckdb::BoundComparisonExpression::LeftMutable(func);
+      auto &right= duckdb::BoundComparisonExpression::RightMutable(func);
+      if (is_text(*left) &&
+          !compare_with_index(expression, left, right,
+                              collation_of({&left, &right})))
+      {
+        compare_texts({&left, &right}, is_range(type));
+        expression= duckdb::BoundComparisonExpression::Create(
+            type, std::move(left), std::move(right));
+      }
+    }
+    else if (type == duckdb::ExpressionType::COMPARE_BETWEEN)
+    {
+      auto &input= duckdb::BoundBetweenExpression::InputMutable(func);
+      auto &lower= duckdb::BoundBetweenExpression::LowerBoundMutable(func);
+      auto &upper= duckdb::BoundBetweenExpression::UpperBoundMutable(func);
+      if (compare_texts({&input, &lower, &upper}, true))
+        expression= duckdb::BoundBetweenExpression::Create(
+            std::move(input), std::move(lower), std::move(upper),
+            duckdb::BoundBetweenExpression::LowerInclusive(func),
+            duckdb::BoundBetweenExpression::UpperInclusive(func));
     }
   }
 
@@ -1896,6 +2899,78 @@ private:
     }
   }
 
+  static ExprPtr column_of(duckdb::LogicalOperator &source, size_t position)
+  {
+    return duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+        source.types[position], source.GetColumnBindings()[position]);
+  }
+
+  /* EXCEPT and INTERSECT of text need the collations, see join_text_sets() */
+  void note_text_set(duckdb::LogicalOperator &op)
+  {
+    if (!collations_ || op.Cast<duckdb::LogicalSetOperation>().setop_all)
+      return;
+    op.ResolveOperatorTypes();
+    if (std::none_of(op.types.begin(), op.types.end(),
+                     [](const LogicalType &type) {
+                       return type.id() == duckdb::LogicalTypeId::VARCHAR;
+                     }))
+      return;
+    auto &collations= text_sets_[&op];
+    for (size_t i= 0; i < op.types.size(); i++)
+    {
+      const auto left= column_of(*op.children[0], i),
+                 right= column_of(*op.children[1], i);
+      collations.push_back(
+          collations_->common({left.get(), right.get()}, op));
+    }
+  }
+
+public:
+  /*
+    DuckDB compares the text itself in EXCEPT and INTERSECT. It runs them as the
+    joins that these become here, with the keys of MariaDB.
+  */
+  void join_text_sets(duckdb::unique_ptr<duckdb::LogicalOperator> &op,
+                      duckdb::Binder &binder)
+  {
+    for (auto &child : op->children)
+      join_text_sets(child, binder);
+    const auto set= text_sets_.find(op.get());
+    if (set == text_sets_.end())
+      return;
+    auto join= duckdb::make_uniq<duckdb::LogicalComparisonJoin>(
+        op->type == duckdb::LogicalOperatorType::LOGICAL_EXCEPT
+            ? duckdb::JoinType::ANTI
+            : duckdb::JoinType::SEMI);
+    join->children= std::move(op->children);
+    for (auto &child : join->children)
+      child->ResolveOperatorTypes();
+    duckdb::vector<ExprPtr> keys, columns;
+    for (size_t i= 0; i < set->second.size(); i++)
+    {
+      auto left= column_of(*join->children[0], i),
+           right= column_of(*join->children[1], i);
+      columns.push_back(left->Copy());
+      use_key(left, set->second[i]);
+      use_key(right, set->second[i]);
+      keys.push_back(left->Copy());
+      join->conditions.emplace_back(
+          std::move(left), std::move(right),
+          duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM);
+    }
+    auto distinct= duckdb::make_uniq<duckdb::LogicalDistinct>(
+        std::move(keys), duckdb::DistinctType::DISTINCT);
+    distinct->children.push_back(std::move(join));
+    auto result= duckdb::make_uniq<duckdb::LogicalProjection>(
+        op->Cast<duckdb::LogicalSetOperation>().table_index,
+        std::move(columns));
+    result->children.push_back(std::move(distinct));
+    result->ResolveOperatorTypes();
+    op= std::move(result);
+  }
+
+private:
   void rewrite_shown_comparison(ExprPtr &expression)
   {
     const auto type= expression->GetExpressionType();
@@ -2106,11 +3181,20 @@ private:
   duckdb::ClientContext &context_;
   duckdb::unique_ptr<TimeZone> zone_; /* session TimeZone */
   bool text_as_number_= true;
+  duckdb::LogicalOperator *root_= nullptr;
+  duckdb::LogicalOperator *op_= nullptr;
+  std::optional<PlanCollations> collations_;
   std::optional<PlanReals> reals_;
   std::optional<PlanDigits> digits_;
   std::optional<PlanUnsigned> unsigneds_;
   /* Inside a condition or a part of one */
   bool in_condition_= false;
+  std::vector<const duckdb::LogicalGet *> tables_;
+  std::vector<const duckdb::LogicalCTE *> ctes_;
+  /** The collations of each column of an EXCEPT or INTERSECT */
+  std::unordered_map<const duckdb::LogicalOperator *, std::vector<Collation>>
+      text_sets_;
+  std::vector<const duckdb::LogicalCTE *> outer_values_;
 };
 
 static void rewrite_casts(duckdb::OptimizerExtensionInput &input,
@@ -2118,8 +3202,11 @@ static void rewrite_casts(duckdb::OptimizerExtensionInput &input,
 {
   if (!get_bool_variable(input.context, MARIADB_TZ_RULES_VAR))
     return;
+  keep_text_constants(false);
+  sort_used_enums(input.context, *plan);
   MariadbCastRewriter rewriter(input.context);
   rewriter.VisitOperator(*plan);
+  rewriter.join_text_sets(plan, input.optimizer.binder);
 }
 
 /* ----------------------------------------------------------------
@@ -2157,6 +3244,21 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
     set.AddFunction(duckdb::ScalarFunction(
         {LogicalType::VARCHAR}, LogicalType::DOUBLE, text_to_double_func));
     register_function(db, std::move(set));
+    duckdb::ScalarFunctionSet pad(WITHOUT_TRAILING_SPACES);
+    pad.AddFunction(duckdb::ScalarFunction({LogicalType::VARCHAR},
+                                           LogicalType::VARCHAR,
+                                           without_trailing_spaces_func));
+    register_function(db, std::move(pad));
+    duckdb::ScalarFunctionSet key(IS_PADDED_KEY);
+    key.AddFunction(
+        duckdb::ScalarFunction({LogicalType::VARCHAR, LogicalType::VARCHAR},
+                               LogicalType::BOOLEAN, is_padded_key_func));
+    key.SetFallible();
+    register_function(db, std::move(key));
+    duckdb::ScalarFunctionSet sorted(SORTED_TEXT);
+    sorted.AddFunction(duckdb::ScalarFunction(
+        {LogicalType::VARCHAR}, LogicalType::VARCHAR, sorted_text_func));
+    register_function(db, std::move(sorted));
     duckdb::ScalarFunctionSet integer(TEXT_TO_BIGINT);
     integer.AddFunction(duckdb::ScalarFunction(
         {LogicalType::VARCHAR}, LogicalType::BIGINT, text_to_bigint_func));
@@ -2187,6 +3289,34 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
 
   register_function(db, to_timestamptz_functions(false));
   register_function(db, to_timestamptz_functions(true));
+
+  /*
+    Text and a number: text in CASE or UNION. A comparison takes the type of the
+    number then, and rewrite_text_comparison() makes it one of DOUBLEs.
+  */
+  duckdb::CombineTypesRule text_and_number;
+  text_and_number.matches= [](const LogicalType &left,
+                              const LogicalType &right) {
+    auto is_number= [](const LogicalType &type) {
+      return type.IsNumeric() ||
+             type.id() == duckdb::LogicalTypeId::INTEGER_LITERAL;
+    };
+    auto is_text= [](const LogicalType &type) {
+      return type.id() == duckdb::LogicalTypeId::VARCHAR ||
+             type.id() == duckdb::LogicalTypeId::STRING_LITERAL;
+    };
+    return (is_text(left) && is_number(right)) ||
+           (is_text(right) && is_number(left));
+  };
+  text_and_number.function= [](duckdb::LogicalTypeResolver &,
+                               const LogicalType &left,
+                               const LogicalType &right, LogicalType &result) {
+    result= left.id() == duckdb::LogicalTypeId::VARCHAR    ? left
+            : right.id() == duckdb::LogicalTypeId::VARCHAR ? right
+                                                           : LogicalType::VARCHAR;
+    return true;
+  };
+  duckdb::CastFunctionSet::Get(db).RegisterCombineTypesRule(text_and_number);
 
   /* COALESCE(int, float): a FLOAT has 7 digits, so MariaDB takes DOUBLE */
   duckdb::CombineTypesRule number_and_float;

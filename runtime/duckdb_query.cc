@@ -33,6 +33,7 @@
 #include "duckdb_context.h"
 #include "duckdb_manager.h"
 #include "duckdb_log.h"
+#include "duckdb_mariadb_collation.h"
 #include "duckdb_mariadb_tz.h"
 #include "duckdb_plan_bounds.h"
 #include "mariadb_statement.h"
@@ -40,13 +41,17 @@
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_recursive_cte.hpp"
+#include "re2/re2.h"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
@@ -282,6 +287,7 @@ stream_mariadb_query(duckdb::Connection &connection, const std::string &query,
     */
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
+    const KeepTextConstants keep;
     const UseDecimalPlan decimals(statement.get() == last_bound.statement
                                       ? last_bound.decimals
                                       : DecimalPlan());
@@ -322,6 +328,24 @@ static std::string get_thd_schema(THD *thd)
 static const char lexical_mismatch_error[]=
     "Unsafe MariaDB lexical mismatch in forwarded SQL";
 
+/* NOW() has no fraction, CURRENT_TIMESTAMP(6) has */
+static bool asks_for_microseconds(THD *thd)
+{
+  static const char name[]= "CURRENT_TIME";
+  const char *end= thd->query() + thd->query_length();
+  for (const char *at= thd->query(); at && end - at > 12; at++)
+    if ((*at | 32) == 'c' && !strncasecmp(at, name, sizeof(name) - 1))
+    {
+      while (at < end && (my_isalnum(&my_charset_latin1, *at) || *at == '_'))
+        at++;
+      while (at < end && my_isspace(&my_charset_latin1, *at))
+        at++;
+      if (at < end && *at == '(')
+        return true;
+    }
+  return false;
+}
+
 static duckdb::Connection &prepare_thd_connection(THD *thd, bool need_config)
 {
   auto *ctx= get_thd_context(thd);
@@ -333,13 +357,13 @@ static duckdb::Connection &prepare_thd_connection(THD *thd, bool need_config)
     ctx->config_duckdb_env(get_thd_schema(thd));
     ctx->config_duckdb_session(thd);
   }
-  ctx->config_rounding(thd);
   /* now() is the start of the DuckDB transaction, in MariaDB of the statement */
   auto &context= *ctx->get_connection().context;
   if (context.transaction.HasActiveTransaction())
     context.transaction.ActiveTransaction().start_timestamp=
         duckdb::Timestamp::FromEpochMicroSeconds(
-            (int64_t) thd->start_time * 1000000 + thd->start_time_sec_part);
+            (int64_t) thd->start_time * 1000000 +
+            (asks_for_microseconds(thd) ? thd->start_time_sec_part : 0));
   return ctx->get_connection();
 }
 
@@ -596,6 +620,11 @@ static bool loses_text(duckdb::ClientContext &context,
   if (duckdb::BoundCastExpression::GetBoundCast(cast).IsNullCast() &&
       source.id() != duckdb::LogicalTypeId::SQLNULL)
     return true;
+  if (type.IsJSONType() || type.id() == duckdb::LogicalTypeId::BLOB)
+    return source.id() == duckdb::LogicalTypeId::VARCHAR &&
+           !source.IsJSONType();
+  if (type.id() == duckdb::LogicalTypeId::INTERVAL)
+    return child.ToString().find('.') != std::string::npos;
   /* price = 1e30: no price is that large, but the cast is an error */
   if (type.id() == duckdb::LogicalTypeId::DECIMAL && source.IsNumeric() &&
       child.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONSTANT)
@@ -605,8 +634,8 @@ static bool loses_text(duckdb::ClientContext &context,
            !duckdb::ExpressionExecutor::TryEvaluateScalar(context, expression,
                                                           value);
   }
+  /* MariaDB has NULL for text that is no date, DuckDB an error */
   if (!child.IsFoldable())
-    return false;
     return type.IsTemporal() &&
            (source.id() == duckdb::LogicalTypeId::VARCHAR ||
             source.id() == duckdb::LogicalTypeId::ENUM);
@@ -637,7 +666,7 @@ static bool loses_text(duckdb::ClientContext &context,
   if (!given || !taken || !std::isfinite(given->GetValue<double>()))
     return true;
   if (use == TextUse::CAST)
-    return false;
+    return type.IsIntegral() && *given != *taken;
   /* A DOUBLE does not tell these numbers apart */
   if (type.IsIntegral() && std::fabs(given->GetValue<double>()) >= 1e15)
     return value->ToString() != text.ToString();
@@ -719,26 +748,110 @@ static bool compares_rows(duckdb::ClientContext &context,
   return rows && !same;
 }
 
+/* number > ALL (SELECT text), where DuckDB took the MAX() of the text */
+static bool orders_numbers_as_text(duckdb::ExpressionType type,
+                                   const duckdb::Expression &left,
+                                   const duckdb::Expression &right)
+{
+  return type != duckdb::ExpressionType::COMPARE_EQUAL &&
+         (number_as_text(left) || number_as_text(right));
+}
+
+static bool is_integer_cast(const duckdb::Expression &expression)
+{
+  return is_cast(expression) &&
+         duckdb::BoundCastExpression::SourceType(
+             expression.Cast<duckdb::BoundFunctionExpression>())
+             .IsIntegral();
+}
+
+static bool is_text_cast(const duckdb::Expression &expression)
+{
+  return is_cast(expression) &&
+         duckdb::BoundCastExpression::SourceType(
+             expression.Cast<duckdb::BoundFunctionExpression>())
+                 .id() == duckdb::LogicalTypeId::VARCHAR &&
+         duckdb::BoundCastExpression::TargetType(
+             expression.Cast<duckdb::BoundFunctionExpression>())
+                 .id() != duckdb::LogicalTypeId::VARCHAR;
+}
+
+/* Patterns that RE2 does not know or reads in another way than PCRE */
+static bool is_other_regexp(const duckdb::BoundFunctionExpression &function)
+{
+  const auto &name= function.Function().GetName();
+  bool finds= false;
+  for (const char *finder : {"regexp_instr", "regexp_substr", "regexp_replace"})
+    finds|= name == duckdb::Identifier(finder);
+  if (!finds && name != duckdb::Identifier("regexp_matches") &&
+      name != duckdb::Identifier("regexp_full_match"))
+    return false;
+  const auto &pattern= *function.GetChildren()[1];
+  if (pattern.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT)
+    return true;
+  const auto &value=
+      pattern.Cast<duckdb::BoundConstantExpression>().GetValue();
+  if (value.IsNull())
+    return false;
+  const std::string text= value.ToString();
+  /* Only ASCII letters in RE2, see translate_pattern() */
+  if (text.find("[[:") != std::string::npos ||
+      (text.find("[:") != std::string::npos &&
+       text.find(":]") != std::string::npos))
+    return true;
+  for (size_t i= 0; i + 1 < text.size(); i++)
+    if (text[i] == '\\' && strchr("wWbBdDsS", text[++i]))
+      return true;
+  duckdb_re2::RE2::Options options;
+  options.set_log_errors(false);
+  const duckdb_re2::RE2 re(text, options);
+  return !re.ok() || (finds && duckdb_re2::RE2::PartialMatch("", re));
+}
+
 /*
   a || b is OR in MariaDB, unless sql_mode has PIPES_AS_CONCAT.
   DATE_FORMAT() is only there for constant formats.
 */
 static bool is_not_the_same(const duckdb::Expression &expression)
 {
+  if (duckdb::BoundComparisonExpression::IsComparison(expression))
+  {
+    const auto &comparison= expression.Cast<duckdb::BoundFunctionExpression>();
+    /* The rewriter of the plan compares text with a number as DOUBLE only for = */
+    if (expression.GetExpressionType() ==
+            duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
+        (is_text_cast(duckdb::BoundComparisonExpression::Left(comparison)) ||
+         is_text_cast(duckdb::BoundComparisonExpression::Right(comparison))))
+      return true;
+    if (orders_numbers_as_text(
+            expression.GetExpressionType(),
+            duckdb::BoundComparisonExpression::Left(comparison),
+            duckdb::BoundComparisonExpression::Right(comparison)))
+      return true;
+  }
   if (expression.GetExpressionClass() !=
       duckdb::ExpressionClass::BOUND_FUNCTION)
     return false;
   const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
   const auto &name= function.Function().GetName();
-  return name == duckdb::Identifier("||") ||
-         (name == duckdb::Identifier("mariadb_date_format") &&
-          !function.BindInfo());
+  if (is_other_regexp(function))
+    return true;
+  if (name == duckdb::Identifier("mariadb_date_format"))
+    return !function.BindInfo();
+  for (const char *other :
+       {"||", "json_contains", "json_keys", "json_array", "json_object"})
+    if (name == duckdb::Identifier(other))
+      return true;
   /* A time of day in DuckDB: 23:59 + INTERVAL 2 MINUTE is 00:01 */
   for (const char *sum :
        {"+", "-", "duckdb_native_add", "duckdb_native_subtract"})
     if (name == duckdb::Identifier(sum) &&
         function.GetReturnType().id() == duckdb::LogicalTypeId::TIME)
       return true;
+  if (name == duckdb::Identifier("-"))
+    return function.GetReturnType().id() == duckdb::LogicalTypeId::INTERVAL &&
+           function.GetChildren()[0]->GetReturnType().id() !=
+               duckdb::LogicalTypeId::INTERVAL;
   if (duckdb::BoundCastExpression::IsCast(expression) &&
       function.GetReturnType().IsNumeric() &&
       function.GetChildren()[0]->GetReturnType().id() ==
@@ -755,6 +868,18 @@ static bool is_not_the_same(const duckdb::Expression &expression)
                            duckdb::LogicalTypeId::BLOB;
                   }))
     return true;
+  /* By the bytes, not by the collation */
+  if (name == duckdb::Identifier("greatest") ||
+      name == duckdb::Identifier("least"))
+    return function.GetReturnType().id() == duckdb::LogicalTypeId::VARCHAR;
+  /* EXTRACT(MICROSECOND) has the seconds, too */
+  if (name == duckdb::Identifier("date_part"))
+    return function.GetChildren()[0]->ToString().find("microsecond") !=
+           std::string::npos;
+  /* INTERVAL 1.5 HOUR: DuckDB cuts the fraction off, MariaDB rounds */
+  if (name == duckdb::Identifier("trunc"))
+    return !is_integer_cast(*function.GetChildren()[0]);
+  return false;
 }
 
 static bool loses_text_below(duckdb::ClientContext &context,
@@ -767,6 +892,15 @@ static bool loses_text_below(duckdb::ClientContext &context,
   const TextUse arguments= use_of_arguments(expression);
   filter= filter && expression.GetExpressionType() ==
                         duckdb::ExpressionType::CONJUNCTION_AND;
+  if (expression.GetExpressionClass() ==
+      duckdb::ExpressionClass::BOUND_AGGREGATE)
+  {
+    /* AVG(date) is a date in DuckDB, a number in MariaDB */
+    const auto &aggregate= expression.Cast<duckdb::BoundAggregateExpression>();
+    found= found ||
+           (aggregate.Function().GetName() == duckdb::Identifier("avg") &&
+            aggregate.GetReturnType().IsTemporal());
+  }
   duckdb::ExpressionIterator::EnumerateChildren(
       expression, [&](const duckdb::Expression &child) {
         found= found || loses_text_below(context, child, arguments, filter);
@@ -774,21 +908,53 @@ static bool loses_text_below(duckdb::ClientContext &context,
   return found;
 }
 
+/*
+  Set operations on text, where the rewriter of the plan has no key to compare
+  instead
+*/
+static bool counts_trailing_spaces(duckdb::LogicalOperator &plan)
+{
+  auto has_text= [](const duckdb::vector<duckdb::LogicalType> &types) {
+    return std::any_of(types.begin(), types.end(),
+                       [](const duckdb::LogicalType &type) {
+                         return type.id() == duckdb::LogicalTypeId::VARCHAR;
+                       });
+  };
+  switch (plan.type)
+  {
+  case duckdb::LogicalOperatorType::LOGICAL_EXCEPT:
+  case duckdb::LogicalOperatorType::LOGICAL_INTERSECT:
+    return plan.Cast<duckdb::LogicalSetOperation>().setop_all &&
+           has_text(plan.types);
+  case duckdb::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+    return !plan.Cast<duckdb::LogicalRecursiveCTE>().union_all &&
+           has_text(plan.types);
+  default:
+    return false;
+  }
+}
+
 static bool loses_text(duckdb::ClientContext &context,
                        duckdb::LogicalOperator &plan)
 {
   const bool filter= plan.type == duckdb::LogicalOperatorType::LOGICAL_FILTER;
-  bool found= false;
+  bool found= counts_trailing_spaces(plan);
+  TextUse use= TextUse::OPERAND;
   if (plan.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
       plan.type == duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN)
+  {
+    use= TextUse::COMPARED;
     for (const auto &condition :
          plan.Cast<duckdb::LogicalComparisonJoin>().conditions)
       found|= condition.IsComparison() &&
-              condition.GetLHS().GetReturnType().IsNested();
+              (condition.GetLHS().GetReturnType().IsNested() ||
+               orders_numbers_as_text(condition.GetComparisonType(),
+                                      condition.GetLHS(), condition.GetRHS()));
+  }
   duckdb::LogicalOperatorVisitor::EnumerateExpressions(
       plan, [&](duckdb::unique_ptr<duckdb::Expression> *expression) {
         found= found ||
-                loses_text_below(context, **expression, TextUse::OPERAND, filter);
+                loses_text_below(context, **expression, use, filter);
       });
   for (auto &child : plan.children)
     found= found || loses_text(context, *child);
@@ -819,6 +985,14 @@ static bool converts_text(const duckdb::Expression &expression)
 static bool converts_text(duckdb::LogicalOperator &plan)
 {
   bool found= false;
+  /* number IN (SELECT text) */
+  if (plan.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+      plan.type == duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN)
+    for (const auto &condition :
+         plan.Cast<duckdb::LogicalComparisonJoin>().conditions)
+      found|= condition.IsComparison() &&
+              (number_as_text(condition.GetLHS()) ||
+               number_as_text(condition.GetRHS()));
   duckdb::LogicalOperatorVisitor::EnumerateExpressions(
       plan, [&](duckdb::unique_ptr<duckdb::Expression> *expression) {
         found= found || converts_text(**expression);
@@ -857,6 +1031,7 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
     auto &context= *connection.context;
     context.RunFunctionInTransaction([&]() {
       auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
+      bound.plan->ResolveOperatorTypes();
       last_bound= {statement.get(), plan_decimals(context, *bound.plan)};
       /* The statistics do not have the rows of this transaction yet */
       auto *ctx= get_thd_context(thd);

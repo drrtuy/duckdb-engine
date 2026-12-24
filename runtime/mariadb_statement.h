@@ -1,3 +1,24 @@
+/*
+  Copyright (c) 2026, MariaDB Foundation.
+  Copyright (c) 2026, Roman Nozdrin <drrtuy@gmail.com>
+  Copyright (c) 2026, Leonid Fedorov <leontodys@gmail.com>
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; version 2 of the License.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, write to the Free Software
+  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335 USA
+*/
+
+#pragma once
+
 #include "duckdb/common/unique_ptr.hpp"
 
 #include <string>
@@ -8,8 +29,21 @@ class SelectStatement;
 class SQLStatement;
 }
 
+namespace myduck
+{
+
 /* (time): a TIMESTAMP as the local time of the session, others as they are */
 #define MARIADB_LOCAL_TIME "mariadb_local_time"
+
+/* Function names that MARIADB_LOWER etc. get in a parsed statement */
+#define MARIADB_LOWER "mariadb_lower"
+#define MARIADB_UPPER "mariadb_upper"
+
+/*
+  GROUP_CONCAT(DISTINCT text): an aggregate of the text, the separator and the
+  text again, which becomes its sort key in the plan
+*/
+#define MARIADB_CONCAT_DISTINCT "mariadb_concat_distinct"
 
 /**
   Changes a parsed statement where DuckDB would calculate in another way and
@@ -47,3 +81,4 @@ std::string adapt_mariadb_statement(duckdb::SelectStatement &statement,
 duckdb::unique_ptr<duckdb::SQLStatement>
 count_without_limit(const duckdb::SQLStatement &statement);
 
+} // namespace myduck

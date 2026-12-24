@@ -309,6 +309,8 @@ col1 NOT REGEXP col2
 0
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 31. OCT()
@@ -404,6 +406,8 @@ col1 REGEXP col2
 1
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 37. REGEXP_INSTR()
@@ -450,6 +454,8 @@ REGEXP_INSTR(col1, col2)
 8
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 38. REGEXP_LIKE() — skipped, not available in MariaDB 11.4
@@ -483,6 +489,8 @@ X X X
 NULL
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 40. REGEXP_SUBSTR()
@@ -506,6 +514,8 @@ SELECT REGEXP_SUBSTR(col1, col2) FROM t_regexp;
 REGEXP_SUBSTR(col1, col2)
 b
 abc
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 41. REPEAT()

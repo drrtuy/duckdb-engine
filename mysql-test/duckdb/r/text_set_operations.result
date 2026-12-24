@@ -1,0 +1,119 @@
+#
+# EXCEPT and INTERSECT of text run in DuckDB with the collations of MariaDB
+#
+# InnoDB
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(10), b VARCHAR(10) COLLATE utf8mb4_bin, n INT, p DECIMAL(10,2)) COLLATE utf8mb4_unicode_ci ENGINE=InnoDB;
+INSERT INTO t VALUES (1,'a','a',1,1), (2,'A ','A ',1,2), (3,'ß','a ',2,3), (4,'ss','b',2,3), (5,NULL,NULL,3,NULL), (6,'é','B',4,4), (7,'e','x',4,5), (8,'x','x',5,1), (9,'y',NULL,NULL,2), (10,NULL,'q',3,1);
+SELECT n FROM (SELECT s, n FROM t WHERE id IN (1,3,5,6,8) INTERSECT SELECT s, n FROM t WHERE id IN (2,4,7,10)) q ORDER BY n;
+n
+1
+3
+SELECT n FROM (SELECT s, n FROM t WHERE id IN (1,3,5,6,8,9) EXCEPT SELECT s, n FROM t WHERE id IN (2,4,7,10)) q ORDER BY n;
+n
+NULL
+2
+4
+5
+SELECT COUNT(*) FROM (SELECT s FROM t EXCEPT SELECT 'A') q;
+COUNT(*)
+7
+SELECT COUNT(*) FROM (SELECT b FROM t EXCEPT SELECT 'A') q;
+COUNT(*)
+6
+SELECT COUNT(*) FROM (SELECT s FROM t INTERSECT SELECT s FROM t WHERE id <> 2 INTERSECT SELECT 'SS') q;
+COUNT(*)
+1
+SELECT s FROM t WHERE id > 7 EXCEPT (SELECT s FROM t WHERE id = 8 UNION SELECT 'zz') ORDER BY 1;
+s
+NULL
+y
+SELECT p FROM (SELECT b, p FROM t) q INTERSECT SELECT 3;
+p
+3.00
+SELECT b, p / 3 FROM t WHERE id < 9 EXCEPT SELECT b, 0.3333 FROM t ORDER BY 2, 1;
+b	p / 3
+NULL	NULL
+a	0.333333
+x	0.333333
+A 	0.666667
+a 	1.000000
+b	1.000000
+B	1.333333
+x	1.666667
+SELECT COUNT(*) FROM t WHERE s IN (SELECT s FROM t WHERE id < 3 INTERSECT SELECT s FROM t);
+COUNT(*)
+2
+WITH x AS (SELECT s FROM t INTERSECT SELECT s FROM t WHERE id > 1) SELECT COUNT(*) FROM x a JOIN x b ON a.s = b.s;
+COUNT(*)
+7
+# In MariaDB: one collation for three parts, and each part compared in IN
+SELECT id FROM t WHERE b IN (SELECT b FROM t WHERE id < 5 EXCEPT SELECT s FROM t WHERE id = 1) ORDER BY id;
+id
+2
+4
+SELECT UPPER(s) FROM t WHERE id = 4 INTERSECT SELECT 'SS ' UNION ALL SELECT b FROM t WHERE id = 9;
+UPPER(s)
+SS
+NULL
+DROP TABLE t;
+# DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(10), b VARCHAR(10) COLLATE utf8mb4_bin, n INT, p DECIMAL(10,2)) COLLATE utf8mb4_unicode_ci ENGINE=DuckDB;
+INSERT INTO t VALUES (1,'a','a',1,1), (2,'A ','A ',1,2), (3,'ß','a ',2,3), (4,'ss','b',2,3), (5,NULL,NULL,3,NULL), (6,'é','B',4,4), (7,'e','x',4,5), (8,'x','x',5,1), (9,'y',NULL,NULL,2), (10,NULL,'q',3,1);
+SELECT n FROM (SELECT s, n FROM t WHERE id IN (1,3,5,6,8) INTERSECT SELECT s, n FROM t WHERE id IN (2,4,7,10)) q ORDER BY n;
+n
+1
+3
+SELECT n FROM (SELECT s, n FROM t WHERE id IN (1,3,5,6,8,9) EXCEPT SELECT s, n FROM t WHERE id IN (2,4,7,10)) q ORDER BY n;
+n
+NULL
+2
+4
+5
+SELECT COUNT(*) FROM (SELECT s FROM t EXCEPT SELECT 'A') q;
+COUNT(*)
+7
+SELECT COUNT(*) FROM (SELECT b FROM t EXCEPT SELECT 'A') q;
+COUNT(*)
+6
+SELECT COUNT(*) FROM (SELECT s FROM t INTERSECT SELECT s FROM t WHERE id <> 2 INTERSECT SELECT 'SS') q;
+COUNT(*)
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+SELECT s FROM t WHERE id > 7 EXCEPT (SELECT s FROM t WHERE id = 8 UNION SELECT 'zz') ORDER BY 1;
+s
+NULL
+y
+SELECT p FROM (SELECT b, p FROM t) q INTERSECT SELECT 3;
+p
+3.00
+SELECT b, p / 3 FROM t WHERE id < 9 EXCEPT SELECT b, 0.3333 FROM t ORDER BY 2, 1;
+b	p / 3
+NULL	NULL
+a	0.333333
+x	0.333333
+A 	0.666667
+a 	1.000000
+b	1.000000
+B	1.333333
+x	1.666667
+SELECT COUNT(*) FROM t WHERE s IN (SELECT s FROM t WHERE id < 3 INTERSECT SELECT s FROM t);
+COUNT(*)
+2
+WITH x AS (SELECT s FROM t INTERSECT SELECT s FROM t WHERE id > 1) SELECT COUNT(*) FROM x a JOIN x b ON a.s = b.s;
+COUNT(*)
+7
+# In MariaDB: one collation for three parts, and each part compared in IN
+SELECT id FROM t WHERE b IN (SELECT b FROM t WHERE id < 5 EXCEPT SELECT s FROM t WHERE id = 1) ORDER BY id;
+id
+2
+4
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+SELECT UPPER(s) FROM t WHERE id = 4 INTERSECT SELECT 'SS ' UNION ALL SELECT b FROM t WHERE id = 9;
+UPPER(s)
+SS
+NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+DROP TABLE t;

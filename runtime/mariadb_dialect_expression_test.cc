@@ -61,7 +61,6 @@ void test_base_expression_forms(duckdb::Connection &connection)
                      "Base CURRENT_DATE() should already execute successfully");
 
   for (const char *sql : {
-           "SELECT CAST(42 AS CHAR(8)) AS s",
            "SELECT 'abc' ~ 'b' AS matched, 'abc' !~ 'z' AS rejected",
            "SELECT NOT 'abc' ~ 'b' AND TRUE AS matched"})
     require_mariadb_query_parity(connection, sql, sql);
@@ -300,7 +299,7 @@ void test_convert_expressions(duckdb::Connection &connection)
       {"SELECT CONVERT(-42, signed) AS value",
        "SELECT mariadb_cast(CAST(-42 AS BIGINT)) AS value"},
       {"SELECT CONVERT(42, CHAR(2)) AS value",
-       "SELECT CAST(42 AS VARCHAR(2)) AS value"},
+       "SELECT \"left\"(CAST(42 AS VARCHAR(2)), 2) AS value"},
       {"SELECT CONVERT('123.45', DECIMAL(12,2)) AS value",
        "SELECT mariadb_cast(CAST('123.45' AS DECIMAL(12,2))) AS value"},
       {"SELECT CONVERT('2024-02-29', DATE) AS value",
@@ -322,18 +321,18 @@ void test_convert_expressions(duckdb::Connection &connection)
        "SELECT CASE WHEN mariadb_cast(CAST('3' AS BIGINT)) > 2 THEN CAST(7 AS VARCHAR) "
        "ELSE 'no' END AS value"},
       {"SELECT CONVERT((SELECT 42), CHAR) AS value",
-       "SELECT CAST((SELECT 42) AS VARCHAR) AS value"},
+       "SELECT mariadb_cast(CAST((SELECT 42) AS VARCHAR)) AS value"},
       {"SELECT cOnVeRt /* function */ (concat('1', ',', '2'), /* type */ CHAR(8)) AS value",
-       "SELECT CAST(concat('1', ',', '2') AS VARCHAR(8)) AS value"},
+       "SELECT mariadb_cast(\"left\"(CAST(concat('1', ',', '2') AS VARCHAR(8)), 8)) AS value"},
       {"SELECT CONVERT(\n -- argument\n '42',\n INTEGER) AS value",
        "SELECT mariadb_cast(CAST('42' AS BIGINT)) AS value"},
       {"SELECT CONVERT(`CONVERT`, CHAR) AS `RLIKE` "
        "FROM (VALUES (2), (1)) AS t(`CONVERT`) ORDER BY `RLIKE`",
-       "SELECT CAST(\"CONVERT\" AS VARCHAR) AS \"RLIKE\" "
+       "SELECT mariadb_cast(CAST(\"CONVERT\" AS VARCHAR)) AS \"RLIKE\" "
        "FROM (VALUES (2), (1)) AS t(\"CONVERT\") ORDER BY \"RLIKE\""},
       {"SELECT CONVERT(\"odd,name\", CHAR) AS value "
        "FROM (VALUES ('a''b')) AS t(\"odd,name\")",
-       "SELECT CAST(\"odd,name\" AS VARCHAR) AS value "
+       "SELECT mariadb_cast(CAST(\"odd,name\" AS VARCHAR)) AS value "
        "FROM (VALUES ('a''b')) AS t(\"odd,name\")"}};
   for (const auto &pair : pairs)
     require_mariadb_query_parity(connection, pair[0], pair[1]);
@@ -400,7 +399,7 @@ void test_current_time_expressions(duckdb::Connection &connection)
       connection,
       "SELECT CONVERT(CURRENT_TIMESTAMP(), DATE) AS d, "
       "CURRENT_TIME() IS NOT NULL AND CURRENT_DATE() IS NOT NULL AS present",
-      "SELECT CAST(get_current_timestamp() AS DATE) AS d, "
+      "SELECT mariadb_cast(CAST(get_current_timestamp() AS DATE)) AS d, "
       "get_current_time() IS NOT NULL AND current_date() IS NOT NULL AS present");
   for (const char *precision : {"0", "1", "2", "3", "4", "5", "6"})
   {
@@ -440,7 +439,7 @@ void test_expression_parameter_order(duckdb::Connection &connection)
   const char *normalized=
       "SELECT mariadb_cast(CAST(? + ? AS DECIMAL(12,2))) AS amount, get_current_time() AS t, "
       "? ~ ? AS matched, get_current_timestamp() AS ts, "
-      "CAST(CAST(? AS VARCHAR) AS VARCHAR) !~ ? AS rejected, ? AS last";
+      "mariadb_cast(CAST(mariadb_cast(CAST(? AS VARCHAR)) AS VARCHAR)) !~ ? AS rejected, ? AS last";
   require_expression_ast_parity(connection, source, normalized);
   auto statement= myduck::parse_mariadb_statement(connection, source);
   std::vector<std::string> parameters;
@@ -456,7 +455,7 @@ void test_expression_parameter_order(duckdb::Connection &connection)
       "SELECT mariadb_cast(CAST($2 AS BIGINT)) AS n, $1 !~ $3 AS r");
   require_expression_ast_parity(
       connection, "SELECT CONVERT($value, CHAR) RLIKE $pattern AS r, $value AS v",
-      "SELECT CAST($value AS VARCHAR) ~ $pattern AS r, $value AS v");
+      "SELECT mariadb_cast(CAST($value AS VARCHAR)) ~ $pattern AS r, $value AS v");
 }
 
 void test_expression_boundaries(duckdb::Connection &connection)

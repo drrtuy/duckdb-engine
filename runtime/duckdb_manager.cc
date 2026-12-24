@@ -296,9 +296,10 @@ bool DuckdbManager::Initialize()
                "(date_part('hour', t)*3600 + date_part('minute', t)*60 "
                "+ date_part('second', t))::BIGINT");
     create_macro(*con, "insert", "(str, pos, len, newstr) AS "
-               "CASE WHEN pos < 1 OR pos > length(str) THEN str "
+               "CASE WHEN pos < 1 OR pos > char_length(str) THEN str "
                "ELSE concat(substr(str, 1, pos - 1), newstr, "
-               "substr(str, pos + len)) END");
+               "CASE WHEN len < 0 THEN '' ELSE substr(str, pos + len) END) "
+               "END");
     /* to_base64 / from_base64 — DuckDB uses base64()/from_base64() */
     create_macro(*con, "to_base64", "(x) AS "
                "base64(encode(x))");
@@ -315,7 +316,8 @@ bool DuckdbManager::Initialize()
                "END");
     /* strcmp(s1, s2) — returns 0, -1 or 1 */
     create_macro(*con, "strcmp", "(a, b) AS "
-               "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 ELSE 1 END");
+               "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 WHEN a > b THEN 1 "
+               "END");
     create_macro(*con, "mid", "(s, p) AS substr(s, p), "
                "(s, p, n) AS substr(s, p, n)");
     /* oct, bin, hex, locate are now registered as native C++ scalar functions

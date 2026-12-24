@@ -30,10 +30,12 @@ GROUP_CONCAT(x ORDER BY id)
 10:00:00,-12:30:00,838:59:59,-838:59:59
 SELECT JSON_OBJECT('a', x) FROM t ORDER BY id;
 JSON_OBJECT('a', x)
-{"a":"10:00:00"}
-{"a":"-12:30:00"}
-{"a":"838:59:59"}
-{"a":"-838:59:59"}
+{"a": "10:00:00"}
+{"a": "-12:30:00"}
+{"a": "838:59:59"}
+{"a": "-838:59:59"}
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 SELECT id FROM t WHERE x = '-12:30:00';
 id
 2
@@ -77,6 +79,8 @@ HOUR(x)	MINUTE(x)	SECOND(x)	MICROSECOND(y)
 SELECT MICROSECOND(CAST('1960-01-01 10:00:01.25' AS DATETIME(6))), MICROSECOND(CAST('2024-01-01 10:00:01.25' AS DATETIME(6))) FROM t LIMIT 1;
 MICROSECOND(CAST('1960-01-01 10:00:01.25' AS DATETIME(6)))	MICROSECOND(CAST('2024-01-01 10:00:01.25' AS DATETIME(6)))
 250000	250000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 SELECT OCT(SUM(id)), OCT(SUM(-id)), OCT(-id) FROM t WHERE id < 3 GROUP BY id ORDER BY id;
 OCT(SUM(id))	OCT(SUM(-id))	OCT(-id)
 1	1777777777777777777777	1777777777777777777777

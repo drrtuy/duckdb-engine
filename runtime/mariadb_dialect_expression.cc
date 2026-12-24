@@ -341,6 +341,16 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_bitwise(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
 
+/* '1.9' and all other text but plain integers */
+bool is_rounded_text(const duckdb::ParsedExpression &constant)
+{
+  const auto &literal=
+      constant.Cast<duckdb::ConstantExpression>().GetLiteral();
+  return literal.kind == duckdb::LiteralKind::STRING &&
+         (literal.text.empty() || literal.text.size() > 18 ||
+          literal.text.find_first_not_of("0123456789") != std::string::npos);
+}
+
 void initialize_convert(duckdb::PEGTransformer &,
                         duckdb::GeneratedTransformProcess &process)
 {
@@ -368,14 +378,38 @@ duckdb::arena_ptr<duckdb::TransformResultValue> finalize_convert(
             duckdb::make_uniq<duckdb::FunctionExpression>(
                 "mariadb_bits", std::move(children)));
   }
+  const bool constant=
+      expression->GetExpressionClass() == duckdb::ExpressionClass::CONSTANT;
   if (name == "signed" || name == "int" || name == "integer")
+  {
     type= duckdb::LogicalType::BIGINT;
+    /* '1.9' is 1; DuckDB rounds it when it reads the query */
+    if (constant && is_rounded_text(*expression))
+    {
+      duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> arguments;
+      arguments.push_back(std::move(expression));
+      expression= duckdb::make_uniq<duckdb::FunctionExpression>(
+          "mariadb_text_to_bigint", std::move(arguments));
+    }
+  }
   duckdb::unique_ptr<duckdb::ParsedExpression> result=
       duckdb::make_uniq<duckdb::CastExpression>(type, std::move(expression));
+  /* CHAR(7) cuts the text off; DuckDB ignores the length */
+  const size_t length= name.find("char(");
+  if (length != std::string::npos)
+  {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> arguments;
+    arguments.push_back(std::move(result));
+    arguments.push_back(duckdb::ConstantExpression::Integer(
+        std::strtoll(name.c_str() + length + 5, nullptr, 10)));
+    result= duckdb::make_uniq<duckdb::FunctionExpression>(
+        "left", std::move(arguments));
+  }
   bool numeric= type.IsNumeric();
   for (const char *numeric_name : {"decimal", "numeric", "double", "float"})
     numeric|= duckdb::StringUtil::StartsWith(name, numeric_name);
-  if (numeric)
+  /* Around a constant loses_text() would not see CAST('infinity' AS DATE) */
+  if (numeric || !constant)
   {
     duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
     children.push_back(std::move(result));
@@ -395,15 +429,17 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_convert(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
 
-void initialize_extract_week(duckdb::PEGTransformer &,
-                             duckdb::GeneratedTransformProcess &process)
+/* EXTRACT(WEEK FROM date) is WEEK(date), so MICROSECOND */
+void initialize_extract(duckdb::PEGTransformer &,
+                        duckdb::GeneratedTransformProcess &process)
 {
   auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
   process.ReserveChildSlots(1);
   process.PushChild(list.GetChild(4), 0);
 }
 
-duckdb::arena_ptr<duckdb::TransformResultValue> finalize_extract_week(
+template <bool WEEK>
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_extract(
     duckdb::PEGTransformer &transformer,
     duckdb::GeneratedTransformProcess &process)
 {
@@ -411,16 +447,18 @@ duckdb::arena_ptr<duckdb::TransformResultValue> finalize_extract_week(
   children.push_back(
       process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0));
   return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
-      duckdb::make_uniq<duckdb::FunctionExpression>("week",
-                                                    std::move(children)));
+      duckdb::make_uniq<duckdb::FunctionExpression>(
+          WEEK ? "week" : "microsecond", std::move(children)));
 }
 
-duckdb::arena_ptr<duckdb::TransformProcess> start_extract_week(
+template <bool WEEK>
+duckdb::arena_ptr<duckdb::TransformProcess> start_extract(
     duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
 {
   static const duckdb::TransformFrameOps operations{
-      "MariadbExtractWeekExpression", initialize_extract_week,
-      finalize_extract_week, nullptr};
+      WEEK ? "MariadbExtractWeekExpression"
+           : "MariadbExtractMicrosecondExpression",
+      initialize_extract, finalize_extract<WEEK>, nullptr};
   return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
@@ -730,10 +768,18 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   grammar.PrependChoice("SingleExpression", "MariadbCastExpression");
   grammar.AddRule(
       "MariadbExtractWeekExpression <- 'EXTRACT' '(' 'WEEK' 'FROM' Expression ')'",
-      start_extract_week);
+      start_extract<true>);
   grammar.SetExpressionDepth("MariadbExtractWeekExpression",
                              duckdb::ExpressionDepthKind::NESTING);
   grammar.PrependChoice("SingleExpression", "MariadbExtractWeekExpression");
+  grammar.AddRule(
+      "MariadbExtractMicrosecondExpression <- "
+      "'EXTRACT' '(' 'MICROSECOND' 'FROM' Expression ')'",
+      start_extract<false>);
+  grammar.SetExpressionDepth("MariadbExtractMicrosecondExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression",
+                        "MariadbExtractMicrosecondExpression");
   grammar.AddRule("MariadbIntervalExpression <- 'INTERVAL' Expression Interval",
                   start_interval);
   grammar.SetExpressionDepth("MariadbIntervalExpression",

@@ -1410,7 +1410,9 @@ static void hash_key_part(Field *field, Hasher *hasher)
   if (type == MYSQL_TYPE_BIT)
     return duckdb::Hash<uint64_t>((uint64_t) field->val_int());
   StringBuffer<MAX_FIELD_WIDTH> buffer;
-                    field->real_type() == MYSQL_TYPE_VARCHAR) &&
+  const bool binary= field->charset() == &my_charset_bin ||
+                     is_uuid_field(field) || is_inet_field(field);
+  if (type == MYSQL_TYPE_VARCHAR && binary)
   {
     const String *value= field->val_str(&buffer);
     return hash_bytes(value->ptr(), value->length());

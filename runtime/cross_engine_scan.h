@@ -25,11 +25,13 @@
 #include <string>
 
 struct TABLE;
+struct charset_info_st;
 class THD;
 
 namespace duckdb
 {
 class DatabaseInstance;
+class LogicalGet;
 }
 
 namespace myduck
@@ -72,5 +74,9 @@ duckdb::unique_ptr<duckdb::TableRef> mariadb_replacement_scan(
   with the DuckDB instance.  Called once during DuckdbManager::Initialize().
 */
 void register_cross_engine_scan(duckdb::DatabaseInstance &db);
+
+/* The collation of a text column of such a table, or nullptr */
+const charset_info_st *external_collation(const duckdb::LogicalGet &get,
+                                          size_t column);
 
 } /* namespace myduck */

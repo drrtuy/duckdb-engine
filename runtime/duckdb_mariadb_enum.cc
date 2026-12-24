@@ -521,11 +521,10 @@ SortedEnums::SortedEnums(const EnumColumns &columns)
 
 SortedEnums::~SortedEnums() { sorted_enums= nullptr; }
 
-static void sort_enums(duckdb::OptimizerExtensionInput &input,
-                       duckdb::unique_ptr<LogicalOperator> &plan)
+void sort_used_enums(duckdb::ClientContext &context, LogicalOperator &plan)
 {
   if (sorted_enums)
-    sort_enums_by_number(input.context, *plan, *sorted_enums);
+    sort_enums_by_number(context, plan, *sorted_enums);
 }
 
 void register_mariadb_enum_functions(duckdb::DatabaseInstance &db)
@@ -539,11 +538,6 @@ void register_mariadb_enum_functions(duckdb::DatabaseInstance &db)
   info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
   duckdb::Catalog::GetSystemCatalog(db).CreateFunction(
       duckdb::CatalogTransaction::GetSystemTransaction(db), info);
-
-  duckdb::OptimizerExtension extension;
-  extension.pre_optimize_function= sort_enums;
-  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(db),
-                                       std::move(extension));
 }
 
 } // namespace myduck

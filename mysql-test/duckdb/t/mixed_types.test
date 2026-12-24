@@ -94,6 +94,7 @@ while ($n)
   select instr('fooBAR','bar'),locate('A','cba'),position('B' in 'abc'),instr('fooBAR',binary 'bar') from n where id=1;
   select id from n where day=20260105 order by id;
   select id from n where day=i order by id;
+  select id from n where day=s order by id;
   select id,ut-1 from n order by id;
   update n set ut=0 where id=1;
   --error ER_DATA_OUT_OF_RANGE,ER_GET_ERRMSG

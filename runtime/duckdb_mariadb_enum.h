@@ -83,6 +83,9 @@ public:
   SortedEnums &operator=(const SortedEnums &)= delete;
 };
 
+void sort_used_enums(duckdb::ClientContext &context,
+                     duckdb::LogicalOperator &plan);
+
 void register_mariadb_enum_functions(duckdb::DatabaseInstance &db);
 
 } // namespace myduck

@@ -1,0 +1,1668 @@
+#
+# Trailing spaces do not count in a collation with PAD SPACE
+#
+set names utf8mb4;
+set sql_mode='';
+create table n(id int primary key, s varchar(20) collate utf8mb4_general_ci, b varchar(20) collate utf8mb4_bin, t text collate utf8mb4_general_ci, c char(5), g int, np varchar(9) collate utf8mb4_general_nopad_ci, vb varbinary(9)) engine=innodb;
+insert into n values(1,'abc','abc','abc','abc',1,'abc','abc'),(2,'abc ','abc ','abc ','abc ',1,'abc ','abc '),(3,'ABC  ','ABC  ','ABC  ','ABC',2,'ABC  ','ABC '),(4,'','','','',2,'',''),(5,' ',' ',' ',' ',3,' ',' '),(6,null,null,null,null,3,null,null),(7,' abc',' abc',' abc',' abc',4,' abc',' abc'),(8,'a long text with many letters   ','a long text here   ','a long text with many letters   ','ab',4,'x','x');
+select id from n where s='abc' order by id;
+id
+1
+2
+3
+select id from n where s='abc  ' order by id;
+id
+1
+2
+3
+select id from n where b='abc' order by id;
+id
+1
+2
+select id from n where t='abc' order by id;
+id
+1
+2
+3
+select id from n where s='' order by id;
+id
+4
+5
+select id from n where s<>'' order by id;
+id
+1
+2
+3
+7
+8
+select id from n where s in ('abc','') order by id;
+id
+1
+2
+3
+4
+5
+select id from n where b not in ('abc ') order by id;
+id
+3
+4
+5
+7
+8
+select id from n where s between 'abc' and 'abc' order by id;
+id
+1
+2
+3
+select id from n where s>'abc' order by id;
+id
+select id from n where s>='abc ' order by id;
+id
+1
+2
+3
+select id from n where concat(s,' ')='abc' order by id;
+id
+1
+2
+3
+select id from n where s like 'abc' order by id;
+id
+1
+select id from n where s like 'abc ' order by id;
+id
+2
+select id from n where s like 'abc%' order by id;
+id
+1
+2
+3
+select id from n where np='abc' order by id;
+id
+1
+select id from n where vb='abc' order by id;
+id
+1
+select count(*) from n group by s order by 1;
+count(*)
+1
+1
+1
+2
+3
+select count(*),count(distinct s),count(distinct b),count(distinct t) from n;
+count(*)	count(distinct s)	count(distinct b)	count(distinct t)
+8	4	5	4
+select upper(trim(s)) x,count(*) from n group by s order by 1,2;
+x	count(*)
+NULL	1
+	2
+A LONG TEXT WITH MAN	1
+ABC	1
+ABC	3
+select g,count(distinct s) from n group by g order by g;
+g	count(distinct s)
+1	1
+2	2
+3	1
+4	2
+select count(*) from (select distinct s from n) x;
+count(*)
+5
+select count(*) from (select distinct b,g from n) x;
+count(*)
+7
+select a.id,x.id from n a join n x on a.s=x.s order by 1,2;
+id	id
+1	1
+1	2
+1	3
+2	1
+2	2
+2	3
+3	1
+3	2
+3	3
+4	4
+4	5
+5	4
+5	5
+7	7
+8	8
+select a.id,x.id from n a join n x on a.b=x.b and a.id<x.id order by 1,2;
+id	id
+1	2
+4	5
+select a.id,x.id from n a left join n x on a.s=x.t order by 1,2;
+id	id
+1	1
+1	2
+1	3
+2	1
+2	2
+2	3
+3	1
+3	2
+3	3
+4	4
+4	5
+5	4
+5	5
+6	NULL
+7	7
+8	NULL
+select id from n where s in (select b from n where id=1) order by id;
+id
+1
+2
+select id,(select count(*) from n x where x.s=n.s) c from n order by id;
+id	c
+1	3
+2	3
+3	3
+4	2
+5	2
+6	0
+7	1
+8	1
+select id,(select max(x.id) from n x where x.b=n.b) c from n order by id;
+id	c
+1	2
+2	2
+3	3
+4	5
+5	5
+6	NULL
+7	7
+8	8
+select id,row_number() over (partition by s order by id) r from n order by id;
+id	r
+1	1
+2	2
+3	3
+4	1
+5	2
+6	1
+7	1
+8	1
+select id,rank() over (order by s) r from n order by id;
+id	r
+1	6
+2	6
+3	6
+4	2
+5	2
+6	1
+7	4
+8	5
+select id from n order by s,id desc;
+id
+6
+5
+4
+7
+8
+3
+2
+1
+select id from n order by b desc,id;
+id
+1
+2
+8
+3
+7
+4
+5
+6
+select id,s='abc',s<>'ABC',nullif(s,'abc') is null,if(s='','e','f'),case s when 'abc' then 1 else 0 end from n order by id;
+id	s='abc'	s<>'ABC'	nullif(s,'abc') is null	if(s='','e','f')	case s when 'abc' then 1 else 0 end
+1	1	0	1	f	1
+2	1	0	1	f	1
+3	1	0	1	f	1
+4	0	1	0	e	0
+5	0	1	0	e	0
+6	NULL	NULL	1	f	0
+7	0	1	0	f	0
+8	0	1	0	f	0
+select 'a'='a ' x,'a'<'a ' y from n where id=1;
+x	y
+1	0
+select s,'|' from n where id<4 order by id;
+s	|
+abc	|
+abc 	|
+ABC  	|
+select length(s),length(b),length(max(s)) from n where id in (2,3) group by id order by id;
+length(s)	length(b)	length(max(s))
+4	4	4
+5	5	5
+select id from n where s='abc' or b='x' order by id;
+id
+1
+2
+3
+select id from n where exists(select 1 from n x where x.b=n.s and x.id<>n.id) order by id;
+id
+1
+2
+4
+5
+select id from n where g=1 and s='abc ' order by id;
+id
+1
+2
+select s from n where id=1 union select s from n where id=1;
+s
+abc
+select id from n where (s,g)=('abc',1) order by id;
+id
+1
+2
+select id from n where not s='abc' order by id;
+id
+4
+5
+7
+8
+select id,s=b from n order by id;
+id	s=b
+1	1
+2	1
+3	1
+4	1
+5	1
+6	NULL
+7	1
+8	0
+select strcmp(s,'abc') from n order by id;
+strcmp(s,'abc')
+0
+0
+0
+-1
+-1
+NULL
+-1
+-1
+select id,(select count(distinct x.s) from n x where x.s=n.s or x.g=n.g) c from n order by id;
+id	c
+1	1
+2	1
+3	2
+4	2
+5	1
+6	1
+7	2
+8	2
+select id,(select x.id from n x where x.s=n.s order by x.id desc limit 1) c from n order by id;
+id	c
+1	3
+2	3
+3	3
+4	5
+5	5
+6	NULL
+7	7
+8	8
+select id,(select group_concat(x.id order by x.id) from n x where x.s=n.s group by x.b order by x.b limit 1) c from n order by id;
+id	c
+1	3
+2	3
+3	3
+4	4,5
+5	4,5
+6	NULL
+7	7
+8	8
+select id from n where s=(select max(x.s) from n x where x.g=n.g) order by id;
+id
+1
+2
+3
+5
+8
+select max(id) over (partition by b),id from n order by id;
+max(id) over (partition by b)	id
+2	1
+2	2
+3	3
+5	4
+5	5
+6	6
+7	7
+8	8
+select g,s from n group by g,s having s='abc' order by g;
+g	s
+1	abc
+2	ABC  
+select count(*) from n group by s,b with rollup;
+count(*)
+1
+1
+1
+1
+1
+1
+1
+2
+2
+2
+3
+8
+select id from n where s in (select s from n group by s having count(*)>1) order by id;
+id
+1
+2
+3
+4
+5
+select id from n where coalesce(s,'')='' order by id;
+id
+4
+5
+6
+drop table n;
+create table k(k varchar(30) primary key, v int) engine=innodb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into k values('SKU-1',1),('sku-2  ',2),('sku-3',3),('',4),('sku-3!',5),('Ärger ',6);
+create table kb(k varchar(30) collate utf8mb4_bin primary key, v int) engine=innodb;
+insert into kb select k,v from k;
+select v from k where k='sku-1';
+v
+1
+select v from k where k='sku-1   ';
+v
+1
+select v from k where 'SKU-2'=k;
+v
+2
+select v from k where k='sku-3' or k='sku-2' order by v;
+v
+2
+3
+select v from k where k='arger';
+v
+6
+select v from k where k='';
+v
+4
+select v from k where k=' ';
+v
+4
+select v from k where k='sku-3' and v>2;
+v
+3
+select v from k where not k='sku-3' order by v;
+v
+1
+2
+4
+5
+6
+select v from k where k in ('sku-1','sku-2') order by v;
+v
+1
+2
+select v from kb where k='sku-2';
+v
+2
+select v from kb where k='SKU-1 ';
+v
+1
+select v from kb where k='sku-1';
+v
+select k.v from k join kb on k.k=kb.k where kb.k='sku-3' order by 1;
+v
+3
+update k set v=20 where k='sku-2';
+delete from k where k='SKU-3 ';
+update kb set v=20 where k='sku-2';
+delete from kb where k='sku-3   ';
+update kb set v=v+1 where k in ('SKU-1','x');
+delete from k where k<>'sku-1' and k>='sku-2' and k<'sku-3';
+select v,k from k order by v;
+v	k
+1	SKU-1
+4	
+5	sku-3!
+6	Ärger 
+select v,k from kb order by v;
+v	k
+2	SKU-1
+4	
+5	sku-3!
+6	Ärger 
+20	sku-2  
+drop table k;
+drop table kb;
+# Groups, set operations and keys
+create table bn(id int primary key,s varchar(20) collate utf8mb4_bin,c varchar(20) collate utf8mb4_general_ci,q int,p decimal(10,2),d datetime) engine=innodb;
+insert into bn values(1,'c ','c ',1,1.25,'2024-01-05 10:00:00'),(2,'a','A',2,2.50,'2024-01-31 23:00:00'),(3,'a ','a ',null,10.00,'2024-02-01 00:30:00'),(4,null,null,4,null,null),(5,'Köln','köln',5,0.05,'2023-12-31 12:00:00'),(6,'','',6,7.77,'2024-03-01 01:00:00');
+create table b2(id int primary key,s varchar(20) collate utf8mb4_bin,c varchar(20) collate utf8mb4_general_ci) engine=innodb;
+insert into b2 values(1,'c','C'),(2,'a  ','a'),(3,'z','z');
+create table kb(k varchar(20) collate utf8mb4_bin,n int,v int,primary key(k,n)) engine=innodb;
+insert into kb values('x',1,1),('x ',2,2),('y',1,3),('xa',1,4),('w',1,5);
+create table kc(k varchar(20) collate utf8mb4_general_ci primary key,v int) engine=innodb;
+insert into kc values('x',1),('Xa ',2),('y',3),('W',5),('x-1',6);
+select concat('[',s,']') from bn group by id,s order by id;
+concat('[',s,']')
+[c ]
+[a]
+[a ]
+NULL
+[Köln]
+[]
+select concat('[',min(s),']'),length(s),count(*) from bn where id<>3 group by s order by 2,1;
+concat('[',min(s),']')	length(s)	count(*)
+NULL	NULL	1
+[]	0	1
+[a]	1	1
+[c ]	2	1
+[Köln]	5	1
+select length(s),q from bn group by s,q order by 1,2;
+length(s)	q
+NULL	4
+0	6
+1	2
+2	NULL
+2	1
+5	5
+select x.s,length(x.s),bn.id from (select s,count(*) c from bn where id<>3 group by s) x join bn on bn.s=x.s order by 3;
+s	length(x.s)	id
+c 	2	1
+a	1	2
+a	1	3
+Köln	5	5
+	0	6
+select concat(s,'x ') g,count(*) from bn group by concat(s,'x ') order by 1;
+g	count(*)
+NULL	1
+Kölnx 	1
+a x 	1
+ax 	1
+c x 	1
+x 	1
+select concat('[',c,']') from bn where id<>3 group by c,id order by id;
+concat('[',c,']')
+[c ]
+[A]
+NULL
+[köln]
+[]
+select s,count(*) from bn where id<>3 group by s having s>'a' order by s;
+s	count(*)
+c 	1
+select s,sum(q) from bn group by s with rollup;
+s	sum(q)
+	6
+Köln	5
+NULL	18
+NULL	4
+a	2
+c 	1
+select upper(s) u,count(*) from bn group by u order by u;
+u	count(*)
+NULL	1
+	1
+A	2
+C 	1
+KÖLN	1
+select count(*) from (select s from bn group by s) x;
+count(*)
+5
+select id,(select count(*) from bn b where b.s=bn.s group by b.s) x from bn order by id;
+id	x
+1	1
+2	2
+3	2
+4	NULL
+5	1
+6	1
+select id,(select concat('[',b.s,']') from bn b where b.id=bn.id group by b.s) x from bn order by id;
+id	x
+1	[c ]
+2	[a]
+3	[a ]
+4	NULL
+5	[Köln]
+6	[]
+select s from b2 where s in (select s from bn group by s) order by id;
+s
+c
+a  
+select id,date_sub(d,interval 0.5 hour),d+interval 1.5 hour from bn order by id;
+id	date_sub(d,interval 0.5 hour)	d+interval 1.5 hour
+1	2024-01-05 09:00:00	2024-01-05 12:00:00
+2	2024-01-31 22:00:00	2024-02-01 01:00:00
+3	2024-01-31 23:30:00	2024-02-01 02:30:00
+4	NULL	NULL
+5	2023-12-31 11:00:00	2023-12-31 14:00:00
+6	2024-03-01 00:00:00	2024-03-01 03:00:00
+select count(*) from bn where d+interval 0.9 day>='2024-01-06';
+count(*)
+4
+select id,d+interval '1.5' day from bn order by id;
+id	d+interval '1.5' day
+1	2024-01-06 10:00:00
+2	2024-02-01 23:00:00
+3	2024-02-02 00:30:00
+4	NULL
+5	2024-01-01 12:00:00
+6	2024-03-02 01:00:00
+select id,d+interval 1.5 second from bn order by id;
+id	d+interval 1.5 second
+1	2024-01-05 10:00:01.5
+2	2024-01-31 23:00:01.5
+3	2024-02-01 00:30:01.5
+4	NULL
+5	2023-12-31 12:00:01.5
+6	2024-03-01 01:00:01.5
+select id,d+interval '1-2' year_month from bn order by id;
+id	d+interval '1-2' year_month
+1	2025-03-05 10:00:00
+2	2025-03-31 23:00:00
+3	2025-04-01 00:30:00
+4	NULL
+5	2025-02-28 12:00:00
+6	2025-05-01 01:00:00
+select id,d+interval '1 2' day_hour from bn order by id;
+id	d+interval '1 2' day_hour
+1	2024-01-06 12:00:00
+2	2024-02-02 01:00:00
+3	2024-02-02 02:30:00
+4	NULL
+5	2024-01-01 14:00:00
+6	2024-03-02 03:00:00
+select id,d+interval 2 hour,d+interval q day,date_sub(d,interval '3' day) from bn order by id;
+id	d+interval 2 hour	d+interval q day	date_sub(d,interval '3' day)
+1	2024-01-05 12:00:00	2024-01-06 10:00:00	2024-01-02 10:00:00
+2	2024-02-01 01:00:00	2024-02-02 23:00:00	2024-01-28 23:00:00
+3	2024-02-01 02:30:00	NULL	2024-01-29 00:30:00
+4	NULL	NULL	NULL
+5	2023-12-31 14:00:00	2024-01-05 12:00:00	2023-12-28 12:00:00
+6	2024-03-01 03:00:00	2024-03-07 01:00:00	2024-02-27 01:00:00
+select count(*) from (select s from bn except select s from b2) x;
+count(*)
+3
+select count(*) from (select s from bn intersect select s from b2) x;
+count(*)
+2
+select count(*) from (select c from bn except select c from b2) x;
+count(*)
+3
+select count(*) from (select id from bn except select id from b2) x;
+count(*)
+3
+select group_concat(distinct c order by c separator '|') from bn where id in(2,3);
+group_concat(distinct c order by c separator '|')
+A
+select group_concat(distinct s order by s separator '|') from bn where id in(2);
+group_concat(distinct s order by s separator '|')
+a
+select cast(d as char(7)) m,count(*) from bn group by m order by m;
+m	count(*)
+NULL	1
+2023-12	1
+2024-01	2
+2024-02	1
+2024-03	1
+select id from bn where cast(d as char(7))='2024-01' order by id;
+id
+1
+2
+select id,length(cast(c as char(2))),concat(cast(p as char(3)),'|'),convert(q,char(1)),cast(c as char) from bn order by id;
+id	length(cast(c as char(2)))	concat(cast(p as char(3)),'|')	convert(q,char(1))	cast(c as char)
+1	2	1.2|	1	c 
+2	1	2.5|	2	A
+3	2	10.|	NULL	a 
+4	NULL	NULL	4	NULL
+5	3	0.0|	5	köln
+6	0	7.7|	6	
+select concat(a,'%') from (select c s,round(100*count(*)/8,1) a from bn group by c) x order by 1;
+concat(a,'%')
+12.5%
+12.5%
+12.5%
+12.5%
+25.0%
+select id,concat(ifnull(round(q/2,2),0)),concat(if(q>1,round(q/2,1),0),'%'),concat(round(q/2,2)*1) from bn order by id;
+id	concat(ifnull(round(q/2,2),0))	concat(if(q>1,round(q/2,1),0),'%')	concat(round(q/2,2)*1)
+1	0.50	0.0%	0.50
+2	1.00	1.0%	1.00
+3	0.00	0.0%	NULL
+4	2.00	2.0%	2.00
+5	2.50	2.5%	2.50
+6	3.00	3.0%	3.00
+select concat(max(round(q/2,2))) from bn;
+concat(max(round(q/2,2)))
+3.00
+select concat(a) from (select avg(q) a from bn group by s limit 2) x order by 1;
+concat(a)
+4.0000
+6.0000
+select sum(q)/4 from bn union all select 'x';
+sum(q)/4
+4.500000000
+x
+select id,concat(p,' EUR'),concat(p*q),concat(ifnull(p,0)),concat(p+1.5),concat(round(p,1)),concat(sum(p)) from bn group by id,p,q order by id;
+id	concat(p,' EUR')	concat(p*q)	concat(ifnull(p,0))	concat(p+1.5)	concat(round(p,1))	concat(sum(p))
+1	1.25 EUR	1.25	1.25	2.75	1.3	1.25
+2	2.50 EUR	5.00	2.50	4.00	2.5	2.50
+3	10.00 EUR	NULL	10.00	11.50	10.0	10.00
+4	NULL	NULL	0.00	NULL	NULL	NULL
+5	0.05 EUR	0.25	0.05	1.55	0.1	0.05
+6	7.77 EUR	46.62	7.77	9.27	7.8	7.77
+select concat(t,' EUR') from (select c,sum(p) t from bn group by c) x order by 1;
+concat(t,' EUR')
+NULL
+0.05 EUR
+1.25 EUR
+12.50 EUR
+7.77 EUR
+select concat('Total ',round(sum(p),2)),concat(round(avg(p),2),'%'),concat(floor(sum(p)/3)) from bn;
+concat('Total ',round(sum(p),2))	concat(round(avg(p),2),'%')	concat(floor(sum(p)/3))
+Total 21.57	4.31%	7
+select id,concat(case when q>1 then p else 0 end) from bn order by id;
+id	concat(case when q>1 then p else 0 end)
+1	0.00
+2	2.50
+3	0.00
+4	NULL
+5	0.05
+6	7.77
+select id,regexp_instr(c,'k(?=ö)') from bn order by id;
+id	regexp_instr(c,'k(?=ö)')
+1	0
+2	0
+3	0
+4	NULL
+5	1
+6	0
+select id,regexp_instr(c,concat(left(c,1),'(?=','ö)')) from bn order by id;
+id	regexp_instr(c,concat(left(c,1),'(?=','ö)'))
+1	0
+2	0
+3	0
+4	NULL
+5	1
+6	0
+select id,regexp_substr(c,'[[:alpha:]]+'),regexp_replace(c,'x*','_'),regexp_replace(c,'^','_') from bn order by id;
+id	regexp_substr(c,'[[:alpha:]]+')	regexp_replace(c,'x*','_')	regexp_replace(c,'^','_')
+1	c	c 	c 
+2	A	A	A
+3	a	a 	a 
+4	NULL	NULL	NULL
+5	köln	köln	köln
+6			
+select id from bn where c regexp '^k' order by id;
+id
+5
+select id,regexp_replace(c,'[0-9a-c]+','_') from bn order by id;
+id	regexp_replace(c,'[0-9a-c]+','_')
+1	_ 
+2	_
+3	_ 
+4	NULL
+5	köln
+6	
+select id from bn where c regexp '\\w+n' order by id;
+id
+5
+select v from kb where k='x' and n=2;
+v
+2
+select v from kb where k>='x' and k<'y' order by v;
+v
+1
+2
+4
+select v from kc where k>='x' and k<'y' order by v;
+v
+1
+2
+6
+select v from kc where k>'x' and k<='y' order by v;
+v
+2
+3
+6
+select v from kc where k between 'x' and 'xa' order by v;
+v
+1
+2
+6
+select v from kb where 'x'<=k and 'xa'>k order by v;
+v
+1
+2
+select v from kb where k>='x ' order by v;
+v
+1
+2
+3
+4
+select id,ifnull(q,'-'),if(q>1,q,''),coalesce(q,'x') from bn order by id;
+id	ifnull(q,'-')	if(q>1,q,'')	coalesce(q,'x')
+1	1		1
+2	2	2	2
+3	-		x
+4	4	4	4
+5	5	5	5
+6	6	6	6
+select id from bn where q='2' or q in ('5','6') order by id;
+id
+2
+5
+6
+select id,case q when '2' then 'two' when 5 then 'five' end from bn order by id;
+id	case q when '2' then 'two' when 5 then 'five' end
+1	NULL
+2	two
+3	NULL
+4	NULL
+5	five
+6	NULL
+select q from bn union select '5' order by 1;
+q
+NULL
+1
+2
+4
+5
+6
+with recursive r as (select s,1 n from bn where id=1 union select concat(s,' '),1 from r where n<5) select count(*) from r;
+count(*)
+1
+with recursive r as (select 1 n union select n+1 from r where n<5) select count(*) from r;
+count(*)
+5
+select id,concat(r,'%') from (select id,round(q/2,2) r from bn) x order by id;
+id	concat(r,'%')
+1	0.50%
+2	1.00%
+3	NULL
+4	2.00%
+5	2.50%
+6	3.00%
+select id,substr(c,-2),right(c,2),substr(c,2),substr(c,0) from bn order by id;
+id	substr(c,-2)	right(c,2)	substr(c,2)	substr(c,0)
+1	c 	c 	 	
+2		A		
+3	a 	a 	 	
+4	NULL	NULL	NULL	NULL
+5	ln	ln	öln	
+6				
+select id from bn where cast(d+interval 5 microsecond as datetime)=d order by id;
+id
+1
+2
+3
+5
+6
+select id,cast(d+interval 5 microsecond as datetime) from bn order by id;
+id	cast(d+interval 5 microsecond as datetime)
+1	2024-01-05 10:00:00
+2	2024-01-31 23:00:00
+3	2024-02-01 00:30:00
+4	NULL
+5	2023-12-31 12:00:00
+6	2024-03-01 01:00:00
+create table txt(id int primary key,v varchar(30)) engine=innodb;
+insert into txt select id,q/2 from bn;
+insert into txt(v,id) select avg(q),id+10 from bn group by id;
+insert into txt select id+20,p from bn;
+select * from txt order by id;
+id	v
+1	0.500000000
+2	1.000000000
+3	NULL
+4	2.000000000
+5	2.500000000
+6	3.000000000
+11	1.000000000
+12	2.000000000
+13	NULL
+14	4.000000000
+15	5.000000000
+16	6.000000000
+21	1.25
+22	2.50
+23	10.00
+24	NULL
+25	0.05
+26	7.77
+drop table txt;
+drop table bn,b2,kb,kc;
+set sql_mode=default;
+set sql_mode='';
+create table n(id int primary key, s varchar(20) collate utf8mb4_general_ci, b varchar(20) collate utf8mb4_bin, t text collate utf8mb4_general_ci, c char(5), g int, np varchar(9) collate utf8mb4_general_nopad_ci, vb varbinary(9)) engine=duckdb;
+insert into n values(1,'abc','abc','abc','abc',1,'abc','abc'),(2,'abc ','abc ','abc ','abc ',1,'abc ','abc '),(3,'ABC  ','ABC  ','ABC  ','ABC',2,'ABC  ','ABC '),(4,'','','','',2,'',''),(5,' ',' ',' ',' ',3,' ',' '),(6,null,null,null,null,3,null,null),(7,' abc',' abc',' abc',' abc',4,' abc',' abc'),(8,'a long text with many letters   ','a long text here   ','a long text with many letters   ','ab',4,'x','x');
+select id from n where s='abc' order by id;
+id
+1
+2
+3
+select id from n where s='abc  ' order by id;
+id
+1
+2
+3
+select id from n where b='abc' order by id;
+id
+1
+2
+select id from n where t='abc' order by id;
+id
+1
+2
+3
+select id from n where s='' order by id;
+id
+4
+5
+select id from n where s<>'' order by id;
+id
+1
+2
+3
+7
+8
+select id from n where s in ('abc','') order by id;
+id
+1
+2
+3
+4
+5
+select id from n where b not in ('abc ') order by id;
+id
+3
+4
+5
+7
+8
+select id from n where s between 'abc' and 'abc' order by id;
+id
+1
+2
+3
+select id from n where s>'abc' order by id;
+id
+select id from n where s>='abc ' order by id;
+id
+1
+2
+3
+select id from n where concat(s,' ')='abc' order by id;
+id
+1
+2
+3
+select id from n where s like 'abc' order by id;
+id
+1
+select id from n where s like 'abc ' order by id;
+id
+2
+select id from n where s like 'abc%' order by id;
+id
+1
+2
+3
+select id from n where np='abc' order by id;
+id
+1
+select id from n where vb='abc' order by id;
+id
+1
+select count(*) from n group by s order by 1;
+count(*)
+1
+1
+1
+2
+3
+select count(*),count(distinct s),count(distinct b),count(distinct t) from n;
+count(*)	count(distinct s)	count(distinct b)	count(distinct t)
+8	4	5	4
+select upper(trim(s)) x,count(*) from n group by s order by 1,2;
+x	count(*)
+NULL	1
+	2
+A LONG TEXT WITH MAN	1
+ABC	1
+ABC	3
+select g,count(distinct s) from n group by g order by g;
+g	count(distinct s)
+1	1
+2	2
+3	1
+4	2
+select count(*) from (select distinct s from n) x;
+count(*)
+5
+select count(*) from (select distinct b,g from n) x;
+count(*)
+7
+select a.id,x.id from n a join n x on a.s=x.s order by 1,2;
+id	id
+1	1
+1	2
+1	3
+2	1
+2	2
+2	3
+3	1
+3	2
+3	3
+4	4
+4	5
+5	4
+5	5
+7	7
+8	8
+select a.id,x.id from n a join n x on a.b=x.b and a.id<x.id order by 1,2;
+id	id
+1	2
+4	5
+select a.id,x.id from n a left join n x on a.s=x.t order by 1,2;
+id	id
+1	1
+1	2
+1	3
+2	1
+2	2
+2	3
+3	1
+3	2
+3	3
+4	4
+4	5
+5	4
+5	5
+6	NULL
+7	7
+8	NULL
+select id from n where s in (select b from n where id=1) order by id;
+id
+1
+2
+select id,(select count(*) from n x where x.s=n.s) c from n order by id;
+id	c
+1	3
+2	3
+3	3
+4	2
+5	2
+6	0
+7	1
+8	1
+select id,(select max(x.id) from n x where x.b=n.b) c from n order by id;
+id	c
+1	2
+2	2
+3	3
+4	5
+5	5
+6	NULL
+7	7
+8	8
+select id,row_number() over (partition by s order by id) r from n order by id;
+id	r
+1	1
+2	2
+3	3
+4	1
+5	2
+6	1
+7	1
+8	1
+select id,rank() over (order by s) r from n order by id;
+id	r
+1	6
+2	6
+3	6
+4	2
+5	2
+6	1
+7	4
+8	5
+select id from n order by s,id desc;
+id
+6
+5
+4
+7
+8
+3
+2
+1
+select id from n order by b desc,id;
+id
+1
+2
+8
+3
+7
+4
+5
+6
+select id,s='abc',s<>'ABC',nullif(s,'abc') is null,if(s='','e','f'),case s when 'abc' then 1 else 0 end from n order by id;
+id	s='abc'	s<>'ABC'	nullif(s,'abc') is null	if(s='','e','f')	case s when 'abc' then 1 else 0 end
+1	1	0	1	f	1
+2	1	0	1	f	1
+3	1	0	1	f	1
+4	0	1	0	e	0
+5	0	1	0	e	0
+6	NULL	NULL	1	f	0
+7	0	1	0	f	0
+8	0	1	0	f	0
+select 'a'='a ' x,'a'<'a ' y from n where id=1;
+x	y
+1	0
+select s,'|' from n where id<4 order by id;
+s	|
+abc	|
+abc 	|
+ABC  	|
+select length(s),length(b),length(max(s)) from n where id in (2,3) group by id order by id;
+length(s)	length(b)	length(max(s))
+4	4	4
+5	5	5
+select id from n where s='abc' or b='x' order by id;
+id
+1
+2
+3
+select id from n where exists(select 1 from n x where x.b=n.s and x.id<>n.id) order by id;
+id
+1
+2
+4
+5
+select id from n where g=1 and s='abc ' order by id;
+id
+1
+2
+select s from n where id=1 union select s from n where id=1;
+s
+abc
+select id from n where (s,g)=('abc',1) order by id;
+id
+1
+2
+select id from n where not s='abc' order by id;
+id
+4
+5
+7
+8
+select id,s=b from n order by id;
+id	s=b
+1	1
+2	1
+3	1
+4	1
+5	1
+6	NULL
+7	1
+8	0
+select strcmp(s,'abc') from n order by id;
+strcmp(s,'abc')
+0
+0
+0
+-1
+-1
+NULL
+-1
+-1
+select id,(select count(distinct x.s) from n x where x.s=n.s or x.g=n.g) c from n order by id;
+id	c
+1	1
+2	1
+3	2
+4	2
+5	1
+6	1
+7	2
+8	2
+select id,(select x.id from n x where x.s=n.s order by x.id desc limit 1) c from n order by id;
+id	c
+1	3
+2	3
+3	3
+4	5
+5	5
+6	NULL
+7	7
+8	8
+select id,(select group_concat(x.id order by x.id) from n x where x.s=n.s group by x.b order by x.b limit 1) c from n order by id;
+id	c
+1	3
+2	3
+3	3
+4	4,5
+5	4,5
+6	NULL
+7	7
+8	8
+select id from n where s=(select max(x.s) from n x where x.g=n.g) order by id;
+id
+1
+2
+3
+5
+8
+select max(id) over (partition by b),id from n order by id;
+max(id) over (partition by b)	id
+2	1
+2	2
+3	3
+5	4
+5	5
+6	6
+7	7
+8	8
+select g,s from n group by g,s having s='abc' order by g;
+g	s
+1	abc
+2	ABC  
+select count(*) from n group by s,b with rollup;
+count(*)
+1
+1
+1
+1
+1
+1
+1
+2
+2
+2
+3
+8
+select id from n where s in (select s from n group by s having count(*)>1) order by id;
+id
+1
+2
+3
+4
+5
+select id from n where coalesce(s,'')='' order by id;
+id
+4
+5
+6
+drop table n;
+create table k(k varchar(30) primary key, v int) engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into k values('SKU-1',1),('sku-2  ',2),('sku-3',3),('',4),('sku-3!',5),('Ärger ',6);
+create table kb(k varchar(30) collate utf8mb4_bin primary key, v int) engine=duckdb;
+insert into kb select k,v from k;
+select v from k where k='sku-1';
+v
+1
+select v from k where k='sku-1   ';
+v
+1
+select v from k where 'SKU-2'=k;
+v
+2
+select v from k where k='sku-3' or k='sku-2' order by v;
+v
+2
+3
+select v from k where k='arger';
+v
+6
+select v from k where k='';
+v
+4
+select v from k where k=' ';
+v
+4
+select v from k where k='sku-3' and v>2;
+v
+3
+select v from k where not k='sku-3' order by v;
+v
+1
+2
+4
+5
+6
+select v from k where k in ('sku-1','sku-2') order by v;
+v
+1
+2
+select v from kb where k='sku-2';
+v
+2
+select v from kb where k='SKU-1 ';
+v
+1
+select v from kb where k='sku-1';
+v
+select k.v from k join kb on k.k=kb.k where kb.k='sku-3' order by 1;
+v
+3
+update k set v=20 where k='sku-2';
+delete from k where k='SKU-3 ';
+update kb set v=20 where k='sku-2';
+delete from kb where k='sku-3   ';
+update kb set v=v+1 where k in ('SKU-1','x');
+delete from k where k<>'sku-1' and k>='sku-2' and k<'sku-3';
+select v,k from k order by v;
+v	k
+1	SKU-1
+4	
+5	sku-3!
+6	Ärger 
+select v,k from kb order by v;
+v	k
+2	SKU-1
+4	
+5	sku-3!
+6	Ärger 
+20	sku-2  
+drop table k;
+drop table kb;
+# Groups, set operations and keys
+create table bn(id int primary key,s varchar(20) collate utf8mb4_bin,c varchar(20) collate utf8mb4_general_ci,q int,p decimal(10,2),d datetime) engine=duckdb;
+insert into bn values(1,'c ','c ',1,1.25,'2024-01-05 10:00:00'),(2,'a','A',2,2.50,'2024-01-31 23:00:00'),(3,'a ','a ',null,10.00,'2024-02-01 00:30:00'),(4,null,null,4,null,null),(5,'Köln','köln',5,0.05,'2023-12-31 12:00:00'),(6,'','',6,7.77,'2024-03-01 01:00:00');
+create table b2(id int primary key,s varchar(20) collate utf8mb4_bin,c varchar(20) collate utf8mb4_general_ci) engine=duckdb;
+insert into b2 values(1,'c','C'),(2,'a  ','a'),(3,'z','z');
+create table kb(k varchar(20) collate utf8mb4_bin,n int,v int,primary key(k,n)) engine=duckdb;
+insert into kb values('x',1,1),('x ',2,2),('y',1,3),('xa',1,4),('w',1,5);
+create table kc(k varchar(20) collate utf8mb4_general_ci primary key,v int) engine=duckdb;
+insert into kc values('x',1),('Xa ',2),('y',3),('W',5),('x-1',6);
+select concat('[',s,']') from bn group by id,s order by id;
+concat('[',s,']')
+[c ]
+[a]
+[a ]
+NULL
+[Köln]
+[]
+select concat('[',min(s),']'),length(s),count(*) from bn where id<>3 group by s order by 2,1;
+concat('[',min(s),']')	length(s)	count(*)
+NULL	NULL	1
+[]	0	1
+[a]	1	1
+[c ]	2	1
+[Köln]	5	1
+select length(s),q from bn group by s,q order by 1,2;
+length(s)	q
+NULL	4
+0	6
+1	2
+2	NULL
+2	1
+5	5
+select x.s,length(x.s),bn.id from (select s,count(*) c from bn where id<>3 group by s) x join bn on bn.s=x.s order by 3;
+s	length(x.s)	id
+c 	2	1
+a	1	2
+a	1	3
+Köln	5	5
+	0	6
+select concat(s,'x ') g,count(*) from bn group by concat(s,'x ') order by 1;
+g	count(*)
+NULL	1
+Kölnx 	1
+a x 	1
+ax 	1
+c x 	1
+x 	1
+select concat('[',c,']') from bn where id<>3 group by c,id order by id;
+concat('[',c,']')
+[c ]
+[A]
+NULL
+[köln]
+[]
+select s,count(*) from bn where id<>3 group by s having s>'a' order by s;
+s	count(*)
+c 	1
+select s,sum(q) from bn group by s with rollup;
+s	sum(q)
+	6
+Köln	5
+NULL	18
+NULL	4
+a	2
+c 	1
+select upper(s) u,count(*) from bn group by u order by u;
+u	count(*)
+NULL	1
+	1
+A	2
+C 	1
+KÖLN	1
+select count(*) from (select s from bn group by s) x;
+count(*)
+5
+select id,(select count(*) from bn b where b.s=bn.s group by b.s) x from bn order by id;
+id	x
+1	1
+2	2
+3	2
+4	NULL
+5	1
+6	1
+select id,(select concat('[',b.s,']') from bn b where b.id=bn.id group by b.s) x from bn order by id;
+id	x
+1	[c ]
+2	[a]
+3	[a ]
+4	NULL
+5	[Köln]
+6	[]
+select s from b2 where s in (select s from bn group by s) order by id;
+s
+c
+a  
+select id,date_sub(d,interval 0.5 hour),d+interval 1.5 hour from bn order by id;
+id	date_sub(d,interval 0.5 hour)	d+interval 1.5 hour
+1	2024-01-05 09:00:00	2024-01-05 12:00:00
+2	2024-01-31 22:00:00	2024-02-01 01:00:00
+3	2024-01-31 23:30:00	2024-02-01 02:30:00
+4	NULL	NULL
+5	2023-12-31 11:00:00	2023-12-31 14:00:00
+6	2024-03-01 00:00:00	2024-03-01 03:00:00
+select count(*) from bn where d+interval 0.9 day>='2024-01-06';
+count(*)
+4
+select id,d+interval '1.5' day from bn order by id;
+id	d+interval '1.5' day
+1	2024-01-06 10:00:00
+2	2024-02-01 23:00:00
+3	2024-02-02 00:30:00
+4	NULL
+5	2024-01-01 12:00:00
+6	2024-03-02 01:00:00
+select id,d+interval 1.5 second from bn order by id;
+id	d+interval 1.5 second
+1	2024-01-05 10:00:01.5
+2	2024-01-31 23:00:01.5
+3	2024-02-01 00:30:01.5
+4	NULL
+5	2023-12-31 12:00:01.5
+6	2024-03-01 01:00:01.5
+select id,d+interval '1-2' year_month from bn order by id;
+id	d+interval '1-2' year_month
+1	2025-03-05 10:00:00
+2	2025-03-31 23:00:00
+3	2025-04-01 00:30:00
+4	NULL
+5	2025-02-28 12:00:00
+6	2025-05-01 01:00:00
+select id,d+interval '1 2' day_hour from bn order by id;
+id	d+interval '1 2' day_hour
+1	2024-01-06 12:00:00
+2	2024-02-02 01:00:00
+3	2024-02-02 02:30:00
+4	NULL
+5	2024-01-01 14:00:00
+6	2024-03-02 03:00:00
+select id,d+interval 2 hour,d+interval q day,date_sub(d,interval '3' day) from bn order by id;
+id	d+interval 2 hour	d+interval q day	date_sub(d,interval '3' day)
+1	2024-01-05 12:00:00	2024-01-06 10:00:00	2024-01-02 10:00:00
+2	2024-02-01 01:00:00	2024-02-02 23:00:00	2024-01-28 23:00:00
+3	2024-02-01 02:30:00	NULL	2024-01-29 00:30:00
+4	NULL	NULL	NULL
+5	2023-12-31 14:00:00	2024-01-05 12:00:00	2023-12-28 12:00:00
+6	2024-03-01 03:00:00	2024-03-07 01:00:00	2024-02-27 01:00:00
+select count(*) from (select s from bn except select s from b2) x;
+count(*)
+3
+select count(*) from (select s from bn intersect select s from b2) x;
+count(*)
+2
+select count(*) from (select c from bn except select c from b2) x;
+count(*)
+3
+select count(*) from (select id from bn except select id from b2) x;
+count(*)
+3
+select group_concat(distinct c order by c separator '|') from bn where id in(2,3);
+group_concat(distinct c order by c separator '|')
+A
+select group_concat(distinct s order by s separator '|') from bn where id in(2);
+group_concat(distinct s order by s separator '|')
+a
+select cast(d as char(7)) m,count(*) from bn group by m order by m;
+m	count(*)
+NULL	1
+2023-12	1
+2024-01	2
+2024-02	1
+2024-03	1
+select id from bn where cast(d as char(7))='2024-01' order by id;
+id
+1
+2
+select id,length(cast(c as char(2))),concat(cast(p as char(3)),'|'),convert(q,char(1)),cast(c as char) from bn order by id;
+id	length(cast(c as char(2)))	concat(cast(p as char(3)),'|')	convert(q,char(1))	cast(c as char)
+1	2	1.2|	1	c 
+2	1	2.5|	2	A
+3	2	10.|	NULL	a 
+4	NULL	NULL	4	NULL
+5	3	0.0|	5	köln
+6	0	7.7|	6	
+select concat(a,'%') from (select c s,round(100*count(*)/8,1) a from bn group by c) x order by 1;
+concat(a,'%')
+12.5%
+12.5%
+12.5%
+12.5%
+25.0%
+select id,concat(ifnull(round(q/2,2),0)),concat(if(q>1,round(q/2,1),0),'%'),concat(round(q/2,2)*1) from bn order by id;
+id	concat(ifnull(round(q/2,2),0))	concat(if(q>1,round(q/2,1),0),'%')	concat(round(q/2,2)*1)
+1	0.50	0.0%	0.50
+2	1.00	1.0%	1.00
+3	0.00	0.0%	NULL
+4	2.00	2.0%	2.00
+5	2.50	2.5%	2.50
+6	3.00	3.0%	3.00
+select concat(max(round(q/2,2))) from bn;
+concat(max(round(q/2,2)))
+3.00
+select concat(a) from (select avg(q) a from bn group by s limit 2) x order by 1;
+concat(a)
+4.0000
+6.0000
+select sum(q)/4 from bn union all select 'x';
+sum(q)/4
+4.500000000
+x
+select id,concat(p,' EUR'),concat(p*q),concat(ifnull(p,0)),concat(p+1.5),concat(round(p,1)),concat(sum(p)) from bn group by id,p,q order by id;
+id	concat(p,' EUR')	concat(p*q)	concat(ifnull(p,0))	concat(p+1.5)	concat(round(p,1))	concat(sum(p))
+1	1.25 EUR	1.25	1.25	2.75	1.3	1.25
+2	2.50 EUR	5.00	2.50	4.00	2.5	2.50
+3	10.00 EUR	NULL	10.00	11.50	10.0	10.00
+4	NULL	NULL	0.00	NULL	NULL	NULL
+5	0.05 EUR	0.25	0.05	1.55	0.1	0.05
+6	7.77 EUR	46.62	7.77	9.27	7.8	7.77
+select concat(t,' EUR') from (select c,sum(p) t from bn group by c) x order by 1;
+concat(t,' EUR')
+NULL
+0.05 EUR
+1.25 EUR
+12.50 EUR
+7.77 EUR
+select concat('Total ',round(sum(p),2)),concat(round(avg(p),2),'%'),concat(floor(sum(p)/3)) from bn;
+concat('Total ',round(sum(p),2))	concat(round(avg(p),2),'%')	concat(floor(sum(p)/3))
+Total 21.57	4.31%	7
+select id,concat(case when q>1 then p else 0 end) from bn order by id;
+id	concat(case when q>1 then p else 0 end)
+1	0.00
+2	2.50
+3	0.00
+4	NULL
+5	0.05
+6	7.77
+select id,regexp_instr(c,'k(?=ö)') from bn order by id;
+id	regexp_instr(c,'k(?=ö)')
+1	0
+2	0
+3	0
+4	NULL
+5	1
+6	0
+select id,regexp_instr(c,concat(left(c,1),'(?=','ö)')) from bn order by id;
+id	regexp_instr(c,concat(left(c,1),'(?=','ö)'))
+1	0
+2	0
+3	0
+4	NULL
+5	1
+6	0
+select id,regexp_substr(c,'[[:alpha:]]+'),regexp_replace(c,'x*','_'),regexp_replace(c,'^','_') from bn order by id;
+id	regexp_substr(c,'[[:alpha:]]+')	regexp_replace(c,'x*','_')	regexp_replace(c,'^','_')
+1	c	c 	c 
+2	A	A	A
+3	a	a 	a 
+4	NULL	NULL	NULL
+5	köln	köln	köln
+6			
+select id from bn where c regexp '^k' order by id;
+id
+5
+select id,regexp_replace(c,'[0-9a-c]+','_') from bn order by id;
+id	regexp_replace(c,'[0-9a-c]+','_')
+1	_ 
+2	_
+3	_ 
+4	NULL
+5	köln
+6	
+select id from bn where c regexp '\\w+n' order by id;
+id
+5
+select v from kb where k='x' and n=2;
+v
+2
+select v from kb where k>='x' and k<'y' order by v;
+v
+1
+2
+4
+select v from kc where k>='x' and k<'y' order by v;
+v
+1
+2
+6
+select v from kc where k>'x' and k<='y' order by v;
+v
+2
+3
+6
+select v from kc where k between 'x' and 'xa' order by v;
+v
+1
+2
+6
+select v from kb where 'x'<=k and 'xa'>k order by v;
+v
+1
+2
+select v from kb where k>='x ' order by v;
+v
+1
+2
+3
+4
+select id,ifnull(q,'-'),if(q>1,q,''),coalesce(q,'x') from bn order by id;
+id	ifnull(q,'-')	if(q>1,q,'')	coalesce(q,'x')
+1	1		1
+2	2	2	2
+3	-		x
+4	4	4	4
+5	5	5	5
+6	6	6	6
+select id from bn where q='2' or q in ('5','6') order by id;
+id
+2
+5
+6
+select id,case q when '2' then 'two' when 5 then 'five' end from bn order by id;
+id	case q when '2' then 'two' when 5 then 'five' end
+1	NULL
+2	two
+3	NULL
+4	NULL
+5	five
+6	NULL
+select q from bn union select '5' order by 1;
+q
+NULL
+1
+2
+4
+5
+6
+with recursive r as (select s,1 n from bn where id=1 union select concat(s,' '),1 from r where n<5) select count(*) from r;
+count(*)
+1
+with recursive r as (select 1 n union select n+1 from r where n<5) select count(*) from r;
+count(*)
+5
+select id,concat(r,'%') from (select id,round(q/2,2) r from bn) x order by id;
+id	concat(r,'%')
+1	0.50%
+2	1.00%
+3	NULL
+4	2.00%
+5	2.50%
+6	3.00%
+select id,substr(c,-2),right(c,2),substr(c,2),substr(c,0) from bn order by id;
+id	substr(c,-2)	right(c,2)	substr(c,2)	substr(c,0)
+1	c 	c 	 	
+2		A		
+3	a 	a 	 	
+4	NULL	NULL	NULL	NULL
+5	ln	ln	öln	
+6				
+select id from bn where cast(d+interval 5 microsecond as datetime)=d order by id;
+id
+1
+2
+3
+5
+6
+select id,cast(d+interval 5 microsecond as datetime) from bn order by id;
+id	cast(d+interval 5 microsecond as datetime)
+1	2024-01-05 10:00:00
+2	2024-01-31 23:00:00
+3	2024-02-01 00:30:00
+4	NULL
+5	2023-12-31 12:00:00
+6	2024-03-01 01:00:00
+create table txt(id int primary key,v varchar(30)) engine=innodb;
+insert into txt select id,q/2 from bn;
+insert into txt(v,id) select avg(q),id+10 from bn group by id;
+insert into txt select id+20,p from bn;
+select * from txt order by id;
+id	v
+1	0.500000000
+2	1.000000000
+3	NULL
+4	2.000000000
+5	2.500000000
+6	3.000000000
+11	1.000000000
+12	2.000000000
+13	NULL
+14	4.000000000
+15	5.000000000
+16	6.000000000
+21	1.25
+22	2.50
+23	10.00
+24	NULL
+25	0.05
+26	7.77
+drop table txt;
+drop table bn,b2,kb,kc;
+set sql_mode=default;

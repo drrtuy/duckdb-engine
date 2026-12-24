@@ -118,16 +118,113 @@ static bool any_window_key(SELECT_LEX *sl, VISITOR visit)
   return false;
 }
 
+static bool has_unresolved_item(SELECT_LEX *sl)
+{
+  auto is_unresolved= [](const Item *item) { return item && !item->fixed(); };
+  List_iterator_fast<Item> items(sl->item_list);
+  while (const Item *item= items++)
+    if (is_unresolved(item))
+      return true;
+  List_iterator_fast<Window_spec> windows(sl->window_specs);
+  while (const Window_spec *window= windows++)
+    for (const auto *keys : {window->partition_list, window->order_list})
+      for (const ORDER *key= keys ? keys->first : nullptr; key; key= key->next)
+        if (is_unresolved(*key->item))
+          return true;
+  for (const auto *keys : {&sl->group_list, &sl->order_list})
+    for (const ORDER *key= keys->first; key; key= key->next)
+      if (is_unresolved(*key->item))
+        return true;
+  return is_unresolved(sl->where) || is_unresolved(sl->having) ||
+         any_join_condition(sl, is_unresolved);
+}
+
+/**
+  The SELECTs of a statement. A CTE that is used twice is copied, and MariaDB
+  does not resolve a CTE in the copy that nothing uses: its items must not be
+  asked for their types, and what is wrong with them is found in the original.
+*/
+static std::vector<SELECT_LEX *> resolved_selects(THD *thd)
+{
   auto is_unresolved= [](SELECT_LEX *sl) {
     return !sl->join && has_unresolved_item(sl);
   };
+  std::vector<SELECT_LEX *> selects;
+  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
   {
     /* Nothing is wrong with the literals of SELECT 1 UNION SELECT a alone */
     SELECT_LEX *part= sl->master_unit()->first_select();
     while (part && !is_unresolved(part))
       part= part->next_select();
     if (!part)
+      selects.push_back(sl);
   }
+  return selects;
+}
+
+static uint own_argument_count(const Item_func *function)
+{
+  return !strcmp(function->func_name(), "nullif") &&
+                 function->argument_count() == 3
+             ? 2
+             : function->argument_count();
+}
+
+/* Calls the visitor for an item and all its arguments */
+template <typename VISITOR>
+static void visit_item(Item *item, VISITOR &visitor)
+{
+  if (!item)
+    return;
+  item= item->real_item();
+  visitor(item);
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      visit_item(argument, visitor);
+  }
+  else if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    for (uint i= 0; i < own_argument_count(function); i++)
+      visit_item(function->arguments()[i], visitor);
+  }
+  else if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      visit_item(sum->get_arg(i), visitor);
+  }
+  else if (item->type() == Item::WINDOW_FUNC_ITEM)
+    visit_item(static_cast<Item_window_func *>(item)->window_func(), visitor);
+}
+
+/* Calls the visitor for all items of a statement */
+template <typename VISITOR>
+static void visit_all_items(THD *thd, VISITOR &visitor)
+{
+  auto visit= [&](Item *item) {
+    visit_item(item, visitor);
+    return false;
+  };
+  for (SELECT_LEX *sl : resolved_selects(thd))
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      visit(item);
+    visit(sl->where);
+    visit(sl->having);
+    for (auto *keys : {&sl->group_list, &sl->order_list})
+      for (ORDER *order= keys->first; order; order= order->next)
+        visit(*order->item);
+    any_window_key(sl, visit);
+    any_join_condition(sl, visit);
+  }
+}
+
 static bool query_references_invisible_fields(THD *thd)
 {
   Invisible_field_enumerator enumerator(thd);
@@ -485,23 +582,201 @@ static bool query_takes_enum_as_number(THD *thd)
   return false;
 }
 
-static bool is_exact_quotient(Item *item)
+static bool has_known_digits(Item *item);
+
+/* The columns of a derived table or subquery */
+static bool has_known_digits(SELECT_LEX_UNIT *unit, uint column)
+{
+  if (!unit)
+    return false;
+  for (SELECT_LEX *sl= unit->first_select(); sl; sl= sl->next_select())
+  {
+    if (column >= sl->item_list.elements ||
+        !has_known_digits(sl->item_list.elem(column)))
+      return false;
+  }
+  return true;
+}
+
+/*
+  Whether DuckDB calculates this as DECIMAL with the same digits. It has
+  quotients and averages as DOUBLE, also in all that is made of them.
+*/
+static bool has_known_digits(Item *item)
 {
   item= item->real_item();
+  if (item->result_type() == INT_RESULT || item->basic_const_item())
+    return true;
   if (item->result_type() != DECIMAL_RESULT)
     return false;
-  if (item->type() == Item::FUNC_ITEM)
-    return !strcmp(static_cast<Item_func *>(item)->func_name(), "/");
-  if (item->type() != Item::SUM_FUNC_ITEM)
+  if (item->type() == Item::FIELD_ITEM)
+  {
+    const Field *field= static_cast<Item_field *>(item)->field;
+    if (!field)
+      return false;
+    TABLE_LIST *table= field->table->pos_in_table_list;
+    return !table || !table->is_view_or_derived() ||
+           has_known_digits(table->get_unit(), field->field_index);
+  }
+  if (item->type() == Item::SUBSELECT_ITEM)
+    return has_known_digits(static_cast<Item_subselect *>(item)->unit, 0);
+  if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    switch (sum->sum_func())
+    {
+    case Item_sum::SUM_FUNC:
+    case Item_sum::SUM_DISTINCT_FUNC:
+    case Item_sum::MIN_FUNC:
+    case Item_sum::MAX_FUNC:
+      return has_known_digits(sum->get_arg(0));
+    default:
+      return false;
+    }
+  }
   if (item->type() == Item::WINDOW_FUNC_ITEM)
     return has_known_digits(
         static_cast<Item_window_func *>(item)->window_func());
+  if (item->type() != Item::FUNC_ITEM)
     return false;
-  const auto kind= static_cast<Item_sum *>(item)->sum_func();
-  return kind == Item_sum::AVG_FUNC || kind == Item_sum::AVG_DISTINCT_FUNC;
+  auto *function= static_cast<Item_func *>(item);
+  const char *name= function->func_name();
+  if (!strcmp(name, "decimal_typecast") || !strcmp(name, "floor") ||
+      !strcmp(name, "ceiling"))
+    return true;
   if (!strcmp(name, "round") || !strcmp(name, "truncate"))
+  {
+    Item *digits= function->arguments()[1];
+    return digits->const_item() &&
+           (digits->val_int() == 0 ||
+            has_known_digits(function->arguments()[0]));
+  }
+  uint first= 0;
+  if (!strcmp(name, "if"))
+    first= 1;
+  else
+  {
+    bool passes= false;
+    for (const char *passing : {"+", "-", "*", "ifnull", "coalesce", "nullif",
+                                "abs", "greatest", "least", "case"})
+      passes|= !strcmp(name, passing);
+    if (!passes)
+      return false;
+  }
+  for (uint i= first; i < function->argument_count(); i++)
+    if (!has_known_digits(function->arguments()[i]))
+      return false;
+  return true;
+}
+
+static bool has_hidden_digits(Item *item)
+{
+  const bool is_direct= item->type() == Item::FUNC_ITEM;
+  item= item->real_item();
+  /* DATETIME(6): DuckDB leaves out zeros at the end */
+  if (item->cmp_type() == TIME_RESULT)
+    return item->decimals > 0;
+  if (item->result_type() != DECIMAL_RESULT)
+    return false;
+  /* rewrite_rounded_text() prints these, but not a column of a derived table */
+  if (is_direct)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    if (!strcmp(function->func_name(), "round") &&
+        function->arguments()[1]->const_item())
+      return false;
+  }
+  return !has_known_digits(item);
+}
+
+/* SELECT a/2 UNION SELECT 'x' */
+static bool unites_quotient_with_text(SELECT_LEX *first)
+{
+  if (!first->next_select() || first->master_unit()->first_select() != first)
+    return false;
+  std::vector<bool> text(first->item_list.elements),
+      hidden(first->item_list.elements);
+  for (SELECT_LEX *sl= first; sl; sl= sl->next_select())
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    for (size_t i= 0; Item *item= items++; i++)
+    {
+      if (i >= text.size())
+        return false;
+      if (item->result_type() == STRING_RESULT &&
+          item->cmp_type() == STRING_RESULT)
+        text[i]= true;
+      else if (has_hidden_digits(item))
+        hidden[i]= true;
+      if (text[i] && hidden[i])
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool has_fraction(Item *constant)
+{
+  StringBuffer<64> buffer;
+  const String *text= constant->val_str(&buffer);
+  return text && memchr(text->ptr(), '.', text->length());
+}
+
+/* DuckDB cuts the fraction of an INTERVAL off and knows no '1-2' YEAR_MONTH */
+static bool is_other_interval(const Item_date_add_interval *add)
+{
+  Item *amount= add->arguments()[1];
+  if (add->int_type > INTERVAL_MICROSECOND ||
+      amount->result_type() == REAL_RESULT ||
+      (amount->result_type() == DECIMAL_RESULT && amount->decimals))
+    return true;
   return amount->result_type() == STRING_RESULT &&
          (!amount->const_item() || has_fraction(amount));
+}
+
+/*
+  '2024-02-29' or '2024-02-29 12:34:56' that is a date of the calendar:
+  MariaDB and DuckDB read it as the same time, in any SQL mode
+*/
+static bool is_plain_datetime_constant(Item *item)
+{
+  if (!item->const_item() || item->result_type() != STRING_RESULT)
+    return false;
+  StringBuffer<64> buffer;
+  const String *text= item->val_str(&buffer);
+  if (!text || item->null_value)
+    return false;
+  const char *chars= text->ptr();
+  const size_t length= text->length();
+  if (length != 10 && length != 19)
+    return false;
+  auto number= [&](size_t from, size_t count, uint &value) {
+    value= 0;
+    for (size_t i= from; i < from + count; i++)
+    {
+      if (chars[i] < '0' || chars[i] > '9')
+        return false;
+      value= value * 10 + (chars[i] - '0');
+    }
+    return true;
+  };
+  uint year, month, day, hour= 0, minute= 0, second= 0;
+  if (!number(0, 4, year) || chars[4] != '-' || !number(5, 2, month) ||
+      chars[7] != '-' || !number(8, 2, day) || year < 1 || month < 1 ||
+      month > 12)
+    return false;
+  static const uint days_of_month[]= {31, 28, 31, 30, 31, 30,
+                                      31, 31, 30, 31, 30, 31};
+  const bool leap= year % 4 == 0 && (year % 100 || year % 400 == 0);
+  if (day < 1 || day > days_of_month[month - 1] + (month == 2 && leap))
+    return false;
+  if (length == 10)
+    return true;
+  return chars[10] == ' ' && number(11, 2, hour) && chars[13] == ':' &&
+         number(14, 2, minute) && chars[16] == ':' && number(17, 2, second) &&
+         hour < 24 && minute < 60 && second < 60;
+}
+
 static bool query_mentions(THD *thd, std::initializer_list<const char *> names)
 {
   std::string query(thd->query(), thd->query_length());
@@ -1239,6 +1514,8 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
   return is({"unix_timestamp", "time_to_sec"}) && function->decimals;
 }
 
+static bool query_has_other_functions(THD *thd)
+{
   /* NOT a = b is (NOT a) = b then */
   bool found= sorts_distinct_rows_by_others(thd) ||
               ((thd->variables.sql_mode & MODE_HIGH_NOT_PRECEDENCE) &&
@@ -1249,11 +1526,13 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
     found|= mixes_sets_of_text(sl);
   found|= shows_zerofill(thd);
   bool calculates= false;
+  auto visitor= [&](Item *item) {
     if (!found && item->type() == Item::SUM_FUNC_ITEM &&
         (static_cast<Item_sum *>(item)->sum_func() == Item_sum::AVG_FUNC ||
          static_cast<Item_sum *>(item)->sum_func() ==
              Item_sum::AVG_DISTINCT_FUNC))
       found= is_long_quotient(thd, item);
+    if (found || item->type() != Item::FUNC_ITEM)
     /* DuckDB has a DOUBLE for it */
     if (item->type() == Item::CONST_ITEM &&
         item->result_type() == DECIMAL_RESULT &&
@@ -1277,12 +1556,17 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
       default:
         break;
       }
+      return;
+    auto *function= static_cast<Item_func *>(item);
     if (function->functype() == Item_func::FUNC_SP ||
         function->functype() == Item_func::UDF_FUNC)
     {
       found= true;
       return;
     }
+    Item **arguments= function->arguments();
+    const char *name= function->func_name();
+    calculates|= calculates_with_date(function);
     if (uses_short_round(function) || negates_bits_first(function) ||
         groups_in_another_way(thd, function) ||
         needs_constants_compared(function) ||
@@ -1290,6 +1574,7 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
         takes_unsuitable_value(thd, function))
       found= true;
     else if (const auto *add= dynamic_cast<Item_date_add_interval *>(function))
+      found= is_other_interval(add);
     else if (!strcmp(name, "/"))
       found= is_long_quotient(thd, arguments[0]);
     else if (!strcmp(name, "timestampdiff"))
@@ -1322,6 +1607,13 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
         found|= is_unsigned_bigint(arguments[0]) ||
                 is_unsigned_bigint(arguments[1]);
     }
+    /* The microseconds stay in DuckDB */
+    else if (!strcmp(name, "cast_as_datetime") || !strcmp(name, "cast_as_time"))
+      found= function->decimals < arguments[0]->decimals &&
+             (!arguments[0]->const_item() || has_fraction(arguments[0]));
+  };
+  visit_all_items(thd, visitor);
+  return found || (calculates && reads_zero_date(thd));
 }
 
 /* CONCAT(1/2) is 0.5000 in MariaDB; DuckDB does not know the digits */
@@ -1342,21 +1634,66 @@ static bool prints_quotient(Item *item)
     arguments= static_cast<Item_sum *>(item)->arguments();
     count= static_cast<Item_sum *>(item)->argument_count();
   }
-  const bool text= item->result_type() == STRING_RESULT &&
-                   item->cmp_type() == STRING_RESULT;
-    if ((text && is_exact_quotient(arguments[i])) ||
   return item->result_type() == STRING_RESULT &&
          item->cmp_type() == STRING_RESULT &&
          std::any_of(arguments, arguments + count, has_hidden_digits);
+}
+
+/* INSERT INTO t (text) SELECT a/2 */
+static bool stores_quotient_as_text(THD *thd)
+{
+  const TABLE_LIST *target= thd->lex->query_tables;
+  if (thd->lex->sql_command != SQLCOM_INSERT_SELECT || !target ||
+      !target->table)
+    return false;
+  List_iterator_fast<Item> columns(thd->lex->field_list);
+  List_iterator_fast<Item> values(thd->lex->first_select_lex()->item_list);
+  Field **next= target->table->field;
+  while (Item *value= values++)
+  {
+    const Field *field= nullptr;
+    if (Item *column= columns++)
+    {
+      column= column->real_item();
+      if (column->type() == Item::FIELD_ITEM)
+        field= static_cast<Item_field *>(column)->field;
+    }
+    else if (!thd->lex->field_list.elements && *next)
+      field= *next++;
+    if (field && field->cmp_type() == STRING_RESULT &&
+        !has_known_digits(value) && value->result_type() == DECIMAL_RESULT)
+      return true;
+  }
+  return false;
 }
 
 static bool query_prints_quotient(THD *thd)
 {
   bool found= stores_quotient_as_text(thd);
   for (SELECT_LEX *sl : resolved_selects(thd))
-    if (prints_quotient(sl->where) || prints_quotient(sl->having))
     found|= unites_quotient_with_text(sl);
   auto visitor= [&](Item *item) { found= found || prints_quotient(item); };
+  visit_all_items(thd, visitor);
+  return found;
+}
+
+/*
+  DuckDB returns the whole text, and compares DISTINCT values joined to one
+  text: 1, 11 is not 11, 1
+*/
+static bool query_has_other_group_concat(THD *thd)
+{
+  const bool is_cut= thd->variables.group_concat_max_len < 1024 * 1024;
+  bool found= false;
+  auto visitor= [&](Item *item) {
+    if (item->type() != Item::SUM_FUNC_ITEM ||
+        static_cast<Item_sum *>(item)->sum_func() !=
+            Item_sum::GROUP_CONCAT_FUNC)
+      return;
+    auto *concat= static_cast<Item_func_group_concat *>(item);
+    found|= is_cut;
+    found|= concat->get_distinct() && concat->get_count_field() > 1;
+  };
   visit_all_items(thd, visitor);
   return found;
 }
@@ -1434,57 +1771,34 @@ static bool query_has_explicit_system_time(THD *thd)
   const SELECT_LEX *last= thd->lex->unit.global_parameters();
   return thd->lex->first_select_lex()->limit_params.explicit_limit ||
          (last && last->limit_params.explicit_limit);
-/* Calls the visitor for an item and all its arguments */
-template <typename VISITOR>
-static void visit_item(Item *item, VISITOR &visitor)
+static myduck::TextCollations read_collations(THD *thd)
 {
-  if (!item)
-    return;
-  item= item->real_item();
-  visitor(item);
-  if (item->type() == Item::COND_ITEM)
-  {
-    List_iterator_fast<Item> arguments(
-        *static_cast<Item_cond *>(item)->argument_list());
-    while (Item *argument= arguments++)
-      visit_item(argument, visitor);
-  }
-  else if (item->type() == Item::FUNC_ITEM)
-  {
-    auto *function= static_cast<Item_func *>(item);
-    for (uint i= 0; i < function->argument_count(); i++)
-      visit_item(function->arguments()[i], visitor);
-  }
-  else if (item->type() == Item::SUM_FUNC_ITEM)
-  {
-    auto *sum= static_cast<Item_sum *>(item);
-    for (uint i= 0; i < sum->get_arg_count(); i++)
-      visit_item(sum->get_arg(i), visitor);
-  }
-  else if (item->type() == Item::WINDOW_FUNC_ITEM)
-    visit_item(static_cast<Item_window_func *>(item)->window_func(), visitor);
-}
-
-  auto visit= [&](Item *item) {
-    visit_item(item, visitor);
-    return false;
-  };
-  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
-       sl= sl->next_select_in_list())
-  {
-    List_iterator_fast<Item> items(sl->item_list);
-    while (Item *item= items++)
-      visit(item);
-    visit(sl->where);
-    visit(sl->having);
-    for (auto *keys : {&sl->group_list, &sl->order_list})
-      for (ORDER *order= keys->first; order; order= order->next)
-        visit(*order->item);
-    any_window_key(sl, visit);
-    any_join_condition(sl, visit);
-  }
+  myduck::TextCollations collations;
+  collations.session= thd->variables.collation_connection;
   collations.checks_unsigned=
       !(thd->variables.sql_mode & MODE_NO_UNSIGNED_SUBTRACTION);
+  if (myduck::get_thd_force_no_collation(thd))
+    collations.session= collations.session->state & MY_CS_NOPAD
+                            ? &my_charset_utf8mb4_nopad_bin
+                            : &my_charset_utf8mb4_bin;
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+  {
+    if (!tbl->table || tbl->is_view_or_derived() ||
+        tbl->table->file->ht != duckdb_hton)
+      continue;
+    const TABLE_SHARE *share= tbl->table->s;
+    for (Field **f= tbl->table->field; *f; f++)
+      if ((*f)->has_charset() &&
+          bitmap_is_set(tbl->table->read_set, (*f)->field_index))
+        collations.columns.push_back(
+            {std::string(share->db.str, share->db.length),
+             std::string(share->table_name.str, share->table_name.length),
+             std::string((*f)->field_name.str, (*f)->field_name.length),
+             (*f)->charset()});
+  }
+  return collations;
+}
+
 static bool query_has_views(THD *thd)
 {
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
@@ -2694,7 +3008,13 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
           thd, "DuckDB has INET4, INET6 and BIT columns in another form");
     if (query_prints_quotient(thd))
       return reject_select_pushdown(
-          thd, "the digits of a quotient or average are part of a text");
+          thd, "digits that DuckDB does not know are part of a text");
+    if (query_has_other_group_concat(thd))
+      return reject_select_pushdown(
+          thd, "group_concat_max_len or several DISTINCT values in GROUP_CONCAT");
+    if (query_has_other_functions(thd))
+      return reject_select_pushdown(
+          thd, "a function that DuckDB calculates in another way");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
     if (query_shows_padding(thd))
@@ -2789,7 +3109,13 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
           thd, "DuckDB has INET4, INET6 and BIT columns in another form");
     if (query_prints_quotient(thd))
       return reject_select_pushdown(
-          thd, "the digits of a quotient or average are part of a text");
+          thd, "digits that DuckDB does not know are part of a text");
+    if (query_has_other_group_concat(thd))
+      return reject_select_pushdown(
+          thd, "group_concat_max_len or several DISTINCT values in GROUP_CONCAT");
+    if (query_has_other_functions(thd))
+      return reject_select_pushdown(
+          thd, "a function that DuckDB calculates in another way");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
     if (query_shows_padding(thd))

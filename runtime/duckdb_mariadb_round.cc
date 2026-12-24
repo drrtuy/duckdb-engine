@@ -18,6 +18,7 @@
 */
 
 #include <my_global.h>
+#include "m_string.h"
 
 #include "duckdb_mariadb_round.h"
 #include "duckdb_mariadb_collation.h"
@@ -47,6 +48,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
@@ -71,6 +73,15 @@ static double possible_error(double value)
   return std::min(std::fabs(value) / FIRST_INTEGER, 0.01);
 }
 
+/*
+  12345.67 - 12345.67/1.2 has the error of its operands, which is much more in
+  relation to a small difference.
+*/
+static double error_of_difference(double value)
+{
+  return std::max(possible_error(value), 1e-7);
+}
+
 static double exact_floor(double value)
 {
   if (!(std::fabs(value) < FIRST_INTEGER))
@@ -80,12 +91,23 @@ static double exact_floor(double value)
 
 static double exact_ceil(double value) { return -exact_floor(-value); }
 
-static double exact_round(double value)
+template <double (*ERROR)(double)>
+static double round_half_up(double value)
 {
   if (!(std::fabs(value) < FIRST_INTEGER))
     return value;
-  const double size= std::fabs(value);
-  return std::copysign(std::floor(size + 0.5 + possible_error(value)), value);
+  return std::copysign(std::floor(std::fabs(value) + 0.5 + ERROR(value)),
+                       value);
+}
+
+static double exact_round(double value)
+{
+  return round_half_up<possible_error>(value);
+}
+
+static double exact_round_difference(double value)
+{
+  return round_half_up<error_of_difference>(value);
 }
 
 /* ROUND() of a DOUBLE column in MariaDB: my_double_round() */
@@ -138,16 +160,50 @@ static void round_float_to_func(duckdb::DataChunk &args,
       args.data[0], args.data[1], result, args.size(), round_to<nearest>);
 }
 
+static bool has_difference(const duckdb::Expression &expression)
+{
+  bool found= expression.GetExpressionClass() ==
+                  duckdb::ExpressionClass::BOUND_FUNCTION &&
+              expression.GetReturnType().id() ==
+                  duckdb::LogicalTypeId::DOUBLE &&
+              (expression.Cast<duckdb::BoundFunctionExpression>()
+                       .Function()
+                       .GetName() == duckdb::Identifier("-") ||
+               expression.Cast<duckdb::BoundFunctionExpression>()
+                       .Function()
+                       .GetName() == duckdb::Identifier("+"));
+  duckdb::ExpressionIterator::EnumerateChildren(
+      expression, [&](const duckdb::Expression &child) {
+        found= found || has_difference(child);
+      });
+  return found;
+}
+
 using Function= void (*)(duckdb::DataChunk &, duckdb::ExpressionState &,
                          duckdb::Vector &);
 
-template <Function FUNCTION>
 template <Function OF_DIFFERENCE>
 static duckdb::unique_ptr<duckdb::FunctionData>
 bind_rounding(duckdb::BindScalarFunctionInput &input)
 {
   if (has_difference(*input.GetArguments()[0]))
+    input.GetBoundFunction().SetFunctionCallback(OF_DIFFERENCE);
   return nullptr;
+}
+
+/* The text of ROUND(value, digits), with all the digits */
+static void rounded_text_func(duckdb::DataChunk &args,
+                              duckdb::ExpressionState &,
+                              duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::Execute<double, int32_t, duckdb::string_t>(
+      args.data[0], args.data[1], result, args.size(),
+      [&](double value, int32_t digits) {
+        char text[FLOATING_POINT_BUFFER];
+        const size_t length=
+            my_fcvt(value, std::min(std::max(digits, 0), 38), text, nullptr);
+        return duckdb::StringVector::AddString(result, text, length);
+      });
 }
 
 static void add_function(duckdb::Catalog &catalog,
@@ -179,11 +235,11 @@ static void register_rounding_functions(duckdb::Catalog &catalog,
   add_function(catalog, transaction, "round",
                duckdb::ScalarFunction({DOUBLE}, DOUBLE,
                                       unary_func<exact_round>,
-                                      bind_rounding<unary_func<nearest>>));
+                                      bind_rounding<
+                                          unary_func<exact_round_difference>>));
   add_function(catalog, transaction, "round",
                duckdb::ScalarFunction({DOUBLE, INTEGER}, DOUBLE,
                                       round_to_func<exact_round>,
-                                      bind_rounding<round_to_func<nearest>>));
                                       bind_rounding<round_to_func<
                                           exact_round_difference>>));
   add_function(catalog, transaction, "round",
@@ -192,7 +248,9 @@ static void register_rounding_functions(duckdb::Catalog &catalog,
   add_function(catalog, transaction, "round",
                duckdb::ScalarFunction({LogicalType::FLOAT, INTEGER}, DOUBLE,
                                       round_float_to_func));
+  add_function(catalog, transaction, MARIADB_ROUNDED_TEXT,
                duckdb::ScalarFunction({DOUBLE, INTEGER}, LogicalType::VARCHAR,
+                                      rounded_text_func));
   add_function(catalog, transaction, "floor",
                duckdb::ScalarFunction({DOUBLE}, DOUBLE,
                                       unary_func<exact_floor>));
@@ -1018,6 +1076,21 @@ static duckdb::BoundCastInfo bind_cast_to_bigint(duckdb::BindCastInput &,
   return duckdb::BoundCastInfo(&cast_to_bigint<exact_round>);
 }
 
+/* 1 and 1e20, not 1.0 and 100000000000000000000.0 */
+template <class T, my_gcvt_arg_type TYPE>
+static bool number_to_text(duckdb::Vector &source, duckdb::Vector &result,
+                           duckdb::idx_t count, duckdb::CastParameters &)
+{
+  duckdb::UnaryExecutor::Execute<T, duckdb::string_t>(
+      source, result, count, [&](T value) {
+        char text[FLOATING_POINT_BUFFER];
+        const size_t length=
+            my_gcvt(value, TYPE, sizeof(text) - 1, text, nullptr);
+        return duckdb::StringVector::AddString(result, text, length);
+      });
+  return true;
+}
+
 /* Gives the aggregate for DOUBLE the implementation of a more exact one */
 static void replace_aggregate(duckdb::Catalog &catalog,
                               duckdb::CatalogTransaction transaction,
@@ -1076,12 +1149,19 @@ void register_mariadb_rounding(duckdb::DatabaseInstance &db)
                                   LogicalType::ANY, quotient_func);
   truncate.SetResolveTypesCallback(resolve_truncate);
   add_function(catalog, transaction, MARIADB_TRUNCATE, std::move(truncate));
-  duckdb::CastFunctionSet::Get(db).RegisterCastFunction(
+  auto &casts= duckdb::CastFunctionSet::Get(db);
   casts.RegisterCombineTypesRule(COMMON_DECIMAL);
+  casts.RegisterCastFunction(
       LogicalType::DOUBLE, LogicalType(duckdb::LogicalTypeId::DECIMAL),
       bind_cast_to_decimal);
-  duckdb::CastFunctionSet::Get(db).RegisterCastFunction(
-      LogicalType::DOUBLE, LogicalType::BIGINT, bind_cast_to_bigint);
+  casts.RegisterCastFunction(LogicalType::DOUBLE, LogicalType::BIGINT,
+                             bind_cast_to_bigint);
+  casts.RegisterCastFunction(
+      LogicalType::DOUBLE, LogicalType::VARCHAR,
+      duckdb::BoundCastInfo(&number_to_text<double, MY_GCVT_ARG_DOUBLE>));
+  casts.RegisterCastFunction(
+      LogicalType::FLOAT, LogicalType::VARCHAR,
+      duckdb::BoundCastInfo(&number_to_text<float, MY_GCVT_ARG_FLOAT>));
 }
 
 } // namespace myduck

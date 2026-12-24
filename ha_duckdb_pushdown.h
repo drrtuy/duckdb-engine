@@ -28,6 +28,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb_query.h"
+#include "duckdb_mariadb_collation.h"
 
 #include <vector>
 #include <string>

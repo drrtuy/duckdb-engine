@@ -31,8 +31,9 @@ namespace myduck
 #define MARIADB_UNSIGNED "mariadb_unsigned"
 
 /**
-  MariaDB's integer operators. MariaDB adds, subtracts and multiplies in 64
-  bits, DuckDB in the type of the columns: 100 + 100 of a TINYINT was an error.
+  MariaDB's operators. MariaDB adds, subtracts and multiplies in BIGINT or
+  DOUBLE, DuckDB in the type of the columns: 100 + 100 of a TINYINT was an
+  error, and FLOAT lost digits.
   Bit operators work on BIGINT UNSIGNED in MariaDB.
 */
 void register_mariadb_integer_functions(duckdb::DatabaseInstance &db);

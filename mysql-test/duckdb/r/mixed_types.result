@@ -454,6 +454,8 @@ id
 1
 select id from n where day=i order by id;
 id
+select id from n where day=s order by id;
+id
 select id,ut-1 from n order by id;
 id	ut-1
 1	0
@@ -960,6 +962,8 @@ select id from n where day=20260105 order by id;
 id
 1
 select id from n where day=i order by id;
+id
+select id from n where day=s order by id;
 id
 select id,ut-1 from n order by id;
 id	ut-1

@@ -30,6 +30,7 @@
 #include "duckdb_types.h"
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
+#include "duckdb_mariadb_tz.h"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -180,8 +181,6 @@ duckdb::Connection &DuckdbThdContext::parse_connection()
   return *m_parse_con;
 }
 
-void DuckdbThdContext::config_rounding(THD *thd)
-{
 void DuckdbThdContext::add_background_reader(THD *thd, THD *reader)
 {
   std::lock_guard<std::mutex> guard(m_interrupt_mutex);

@@ -38,6 +38,7 @@
 #include "duckdb_timezone.h"
 #include "quack_guard/quack_guard.hpp"
 
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -370,6 +371,21 @@ struct MdbScanBindData : duckdb::FunctionData
     return table == other.Cast<MdbScanBindData>().table;
   }
 };
+
+const charset_info_st *external_collation(const duckdb::LogicalGet &get,
+                                          size_t column)
+{
+  const auto *data= dynamic_cast<const MdbScanBindData *>(get.bind_data.get());
+  if (!data || !data->table || column >= get.names.size())
+    return nullptr;
+  for (Field **field= data->table->field; *field; field++)
+    if ((*field)->has_charset() &&
+        duckdb::Identifier(std::string((*field)->field_name.str,
+                                       (*field)->field_name.length)) ==
+            get.names[column])
+      return (*field)->charset();
+  return nullptr;
+}
 
 struct MdbScanGlobalState : duckdb::GlobalTableFunctionState
 {

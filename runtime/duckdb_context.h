@@ -529,7 +529,6 @@ public:
 
   /* A parse error ends the transaction of the connection that parses */
   duckdb::Connection &parse_connection();
-  void config_rounding(THD *thd);
   /* The same connection, looking for tables in this database */
   duckdb::Connection &bind_connection(const std::string &schema);
 

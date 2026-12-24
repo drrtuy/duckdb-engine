@@ -1,4 +1,358 @@
+#
+# Regular expressions, parts of dates and numbers as text
+#
+set names utf8mb4;
 set timestamp=1798027200.5;
+set sql_mode='';
+create table n(id int primary key, s varchar(40) collate utf8mb4_general_ci, b varchar(40) collate utf8mb4_bin, d6 datetime(6), dt datetime, tz timestamp null, day date, p decimal(10,2), f float, g double, i int, j varchar(200)) engine=innodb;
+insert into n values(1,'Zoé Café','Zoé Café','2026-12-23 10:00:59.123456','2026-12-23 10:00:00','2026-12-23 10:00:00','2026-12-23',12345.69,1.1,1.1,1,'{"a":{"b":[1,2,"x"]},"n":"x","f":1.5,"t":true}'),(2,'abcabc','abcabc','2026-12-23 10:00:00','2026-12-22 10:00:00',null,'2026-12-24',0.03,2.2,2.2,2,'[1,2]'),(3,'Привет мир','Привет мир',null,null,null,null,99.99,3.5,-2.5,3,'5'),(4,null,null,null,null,null,null,null,null,null,null,null),(5,'xCAFx','xCAFx','2024-02-29 00:00:01.5','2024-02-29 00:00:01','2024-02-29 00:00:01','2024-02-29',19.95,16777216,0,5,'{"n":"y"}');
+select id,regexp_replace(s,'[abc]','_'),regexp_replace(b,'[abc]','_') from n order by id;
+id	regexp_replace(s,'[abc]','_')	regexp_replace(b,'[abc]','_')
+1	Zoé __fé	Zoé C_fé
+2	______	______
+3	Привет мир	Привет мир
+4	NULL	NULL
+5	x__Fx	xCAFx
+select id,regexp_substr(s,'[a-c]+'),regexp_substr(b,'[a-c]+'),regexp_substr(s,'q') from n order by id;
+id	regexp_substr(s,'[a-c]+')	regexp_substr(b,'[a-c]+')	regexp_substr(s,'q')
+1	Ca	a	
+2	abcabc	abcabc	
+3			
+4	NULL	NULL	NULL
+5	CA		
+select id,regexp_instr(s,'c'),regexp_instr(s,'м'),regexp_instr(b,'c'),regexp_instr(s,s) from n order by id;
+id	regexp_instr(s,'c')	regexp_instr(s,'м')	regexp_instr(b,'c')	regexp_instr(s,s)
+1	5	0	0	1
+2	3	0	3	1
+3	0	8	0	1
+4	NULL	NULL	NULL	NULL
+5	2	0	0	1
+select id,regexp_replace(s,b,'z'),regexp_replace('abab','B',s) from n order by id;
+id	regexp_replace(s,b,'z')	regexp_replace('abab','B',s)
+1	z	aZoé CaféaZoé Café
+2	z	aabcabcaabcabc
+3	z	aПривет мирaПривет мир
+4	NULL	NULL
+5	z	axCAFxaxCAFx
+select sum(round(p/1.2,2)),sum(round(p-p/1.2,2)),sum(round(p*0.2/1.2,2)),sum(round(p/1.2+p,2)) from n;
+sum(round(p/1.2,2))	sum(round(p-p/1.2,2))	sum(round(p*0.2/1.2,2))	sum(round(p/1.2+p,2))
+10388.07	2077.63	2077.63	22853.73
+select id,round(p-p/1.2,2),floor(p-p/3),ceil(p/1.1-p/2) from n order by id;
+id	round(p-p/1.2,2)	floor(p-p/3)	ceil(p/1.1-p/2)
+1	2057.62	8230	5051
+2	0.01	0	1
+3	16.67	66	41
+4	NULL	NULL	NULL
+5	3.33	13	9
+select id,concat('Avg ',round(i/3,2),' %'),concat(round(i/3)),concat_ws('-',round(p/7,3),round(g,1)),cast(round(p/3,2) as char) from n order by id;
+id	concat('Avg ',round(i/3,2),' %')	concat(round(i/3))	concat_ws('-',round(p/7,3),round(g,1))	cast(round(p/3,2) as char)
+1	Avg 0.33 %	0	1763.670-1.1	4115.23
+2	Avg 0.67 %	1	0.004-2.2	0.01
+3	Avg 1.00 %	1	14.284--2.5	33.33
+4	NULL	NULL		NULL
+5	Avg 1.67 %	2	2.850-0.0	6.65
+select concat(round(100*sum(p)/sum(i),1),'%'),concat(round(avg(p),2)),group_concat(round(p/3,1) order by id) from n;
+concat(round(100*sum(p)/sum(i),1),'%')	concat(round(avg(p),2))	group_concat(round(p/3,1) order by id)
+113324.2%	3116.42	4115.2,0.0,33.3,6.7
+select id,concat(round(g,2)),concat(round(p,1)),concat(round(p/2,i)),concat(floor(p/2)) from n order by id;
+id	concat(round(g,2))	concat(round(p,1))	concat(round(p/2,i))	concat(floor(p/2))
+1	1.10	12345.7	6172.800000	6172
+2	2.20	0.0	0.020000	0
+3	-2.50	100.0	49.995000	49
+4	NULL	NULL	NULL	NULL
+5	0.00	20.0	9.975000	9
+select id,f*10,f+0,f-1,f/3,f*i,f*f,-f,abs(f),f*1.5 from n order by id;
+id	f*10	f+0	f-1	f/3	f*i	f*f	-f	abs(f)	f*1.5
+1	11.000000238418579	1.100000023841858	0.10000002384185791	0.36666667461395264	1.100000023841858	1.210000052452088	-1.100000023841858	1.100000023841858	1.6500000357627869
+2	22.000000476837158	2.200000047683716	1.2000000476837158	0.7333333492279053	4.400000095367432	4.840000209808352	-2.200000047683716	2.200000047683716	3.3000000715255737
+3	35	3.5	2.5	1.1666666666666667	10.5	12.25	-3.5	3.5	5.25
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+5	167772160	16777216	16777215	5592405.333333333	83886080	281474976710656	-16777216	16777216	25165824
+select sum(f*i),avg(f*i),sum(f),round(sum(f*i),3) from n;
+sum(f*i)	avg(f*i)	sum(f)	round(sum(f*i),3)
+83886096.00000012	20971524.00000003	16777222.80000007	83886096.000
+select id from n where json_extract(j,'$.n')='x' order by id;
+id
 1
+select id from n where json_value(j,'$.n')='x' order by id;
+id
 1
+select id,json_contains(j,'5','$.a'),json_contains(j,'1'),json_keys(j) from n order by id;
+id	json_contains(j,'5','$.a')	json_contains(j,'1')	json_keys(j)
+1	0	0	["a", "n", "f", "t"]
+2	0	1	NULL
+3	0	0	NULL
+4	NULL	NULL	NULL
+5	0	0	["n"]
+select id,json_array(1,'a'),json_object('a',i) from n order by id;
+id	json_array(1,'a')	json_object('a',i)
+1	[1, "a"]	{"a": 1}
+2	[1, "a"]	{"a": 2}
+3	[1, "a"]	{"a": 3}
+4	[1, "a"]	{"a": null}
+5	[1, "a"]	{"a": 5}
+select id,extract(microsecond from d6),microsecond(d6),extract(second from d6),extract(hour from d6) from n order by id;
+id	extract(microsecond from d6)	microsecond(d6)	extract(second from d6)	extract(hour from d6)
+1	123456	123456	59	10
+2	0	0	0	10
+3	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL
+5	500000	500000	1	0
+select id,cast(d6 as char),concat(d6),concat(dt),concat(tz),concat(day) from n order by id;
+id	cast(d6 as char)	concat(d6)	concat(dt)	concat(tz)	concat(day)
+1	2026-12-23 10:00:59.123456	2026-12-23 10:00:59.123456	2026-12-23 10:00:00	2026-12-23 10:00:00	2026-12-23
+2	2026-12-23 10:00:00.000000	2026-12-23 10:00:00.000000	2026-12-22 10:00:00	NULL	2026-12-24
+3	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL
+5	2024-02-29 00:00:01.500000	2024-02-29 00:00:01.500000	2024-02-29 00:00:01	2024-02-29 00:00:01	2024-02-29
+select id,cast(b as binary)='abcabc' from n order by id;
+id	cast(b as binary)='abcabc'
+1	0
+2	1
+3	0
+4	NULL
+5	0
+select id,cast('1.9' as signed),cast(1.9 as signed),cast('-1.5' as signed),cast('12' as signed) from n where id=1;
+id	cast('1.9' as signed)	cast(1.9 as signed)	cast('-1.5' as signed)	cast('12' as signed)
+1	1	2	-1	12
+select concat(now())=left(now(),19),length(concat(curdate())),length(concat(current_timestamp)),length(concat(curtime())) from n where id=1;
+concat(now())=left(now(),19)	length(concat(curdate()))	length(concat(current_timestamp))	length(concat(curtime()))
+1	10	19	8
+select length(concat(current_timestamp(6)))>19 from n where id=1;
+length(concat(current_timestamp(6)))>19
+1
+select id,insert(s,2,3,'XX'),insert(s,12,2,'_'),insert(s,1,-1,'_'),insert(s,10,1,'_'),insert(s,0,1,'_') from n order by id;
+id	insert(s,2,3,'XX')	insert(s,12,2,'_')	insert(s,1,-1,'_')	insert(s,10,1,'_')	insert(s,0,1,'_')
+1	ZXXCafé	Zoé Café	_	Zoé Café	Zoé Café
+2	aXXbc	abcabc	_	abcabc	abcabc
+3	ПXXет мир	Привет мир	_	Привет ми_	Привет мир
+4	NULL	NULL	NULL	NULL	NULL
+5	xXXx	xCAFx	_	xCAFx	xCAFx
+select id,date_add(dt,interval 1.5 hour),date_add(dt,interval '1' day),dt+interval i day,dt+interval i+1 hour,dt+interval 90 minute from n order by id;
+id	date_add(dt,interval 1.5 hour)	date_add(dt,interval '1' day)	dt+interval i day	dt+interval i+1 hour	dt+interval 90 minute
+1	2026-12-23 12:00:00	2026-12-24 10:00:00	2026-12-24 10:00:00	2026-12-23 12:00:00	2026-12-23 11:30:00
+2	2026-12-22 12:00:00	2026-12-23 10:00:00	2026-12-24 10:00:00	2026-12-22 13:00:00	2026-12-22 11:30:00
+3	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL
+5	2024-02-29 02:00:01	2024-03-01 00:00:01	2024-03-05 00:00:01	2024-02-29 06:00:01	2024-02-29 01:30:01
+select id,greatest('a','B'),greatest(s,'b'),least(s,b),greatest(i,2) from n order by id;
+id	greatest('a','B')	greatest(s,'b')	least(s,b)	greatest(i,2)
+1	B	Zoé Café	Zoé Café	2
+2	B	b	abcabc	2
+3	B	Привет мир	Привет мир	3
+4	B	NULL	NULL	NULL
+5	B	xCAFx	xCAFx	5
+select id,dt-dt,dt-day,day-day from n order by id;
+id	dt-dt	dt-day	day-day
+1	0	20261202838777	0
+2	0	20261201838776	0
+3	NULL	NULL	NULL
+4	NULL	NULL	NULL
+5	0	20240208759772	0
+select avg(day),avg(dt),sum(day),max(day) from n;
+avg(day)	avg(dt)	sum(day)	max(day)
+20254225.3333	20254224733333.6667	60762676	2026-12-24
+set group_concat_max_len=5;
+select group_concat(s order by id) from n;
+group_concat(s order by id)
+Zoé 
+set group_concat_max_len=default;
+select id from n where dt<=now() and tz<now() order by id;
+id
+1
+5
+select id from n where s like '%caf%' order by id;
+id
+1
+5
+select group_concat(tz order by id),count(distinct concat(tz)) from n;
+group_concat(tz order by id)	count(distinct concat(tz))
+2026-12-23 10:00:00,2024-02-29 00:00:01	2
+select id from n where concat(tz)='2026-12-23 10:00:00';
+id
+1
+select id from n where tz like '2026-12-23 10:00:00';
+id
+1
+select cast('  12abc' as signed),cast('99999999999999999999' as signed),cast('' as signed),cast('1.9' as decimal(3,1)) from n where id=1;
+cast('  12abc' as signed)	cast('99999999999999999999' as signed)	cast('' as signed)	cast('1.9' as decimal(3,1))
+12	-1	0	1.9
+drop table n;
+set sql_mode=default;
+set sql_mode='';
+create table n(id int primary key, s varchar(40) collate utf8mb4_general_ci, b varchar(40) collate utf8mb4_bin, d6 datetime(6), dt datetime, tz timestamp null, day date, p decimal(10,2), f float, g double, i int, j varchar(200)) engine=duckdb;
+insert into n values(1,'Zoé Café','Zoé Café','2026-12-23 10:00:59.123456','2026-12-23 10:00:00','2026-12-23 10:00:00','2026-12-23',12345.69,1.1,1.1,1,'{"a":{"b":[1,2,"x"]},"n":"x","f":1.5,"t":true}'),(2,'abcabc','abcabc','2026-12-23 10:00:00','2026-12-22 10:00:00',null,'2026-12-24',0.03,2.2,2.2,2,'[1,2]'),(3,'Привет мир','Привет мир',null,null,null,null,99.99,3.5,-2.5,3,'5'),(4,null,null,null,null,null,null,null,null,null,null,null),(5,'xCAFx','xCAFx','2024-02-29 00:00:01.5','2024-02-29 00:00:01','2024-02-29 00:00:01','2024-02-29',19.95,16777216,0,5,'{"n":"y"}');
+select id,regexp_replace(s,'[abc]','_'),regexp_replace(b,'[abc]','_') from n order by id;
+id	regexp_replace(s,'[abc]','_')	regexp_replace(b,'[abc]','_')
+1	Zoé __fé	Zoé C_fé
+2	______	______
+3	Привет мир	Привет мир
+4	NULL	NULL
+5	x__Fx	xCAFx
+select id,regexp_substr(s,'[a-c]+'),regexp_substr(b,'[a-c]+'),regexp_substr(s,'q') from n order by id;
+id	regexp_substr(s,'[a-c]+')	regexp_substr(b,'[a-c]+')	regexp_substr(s,'q')
+1	Ca	a	
+2	abcabc	abcabc	
+3			
+4	NULL	NULL	NULL
+5	CA		
+select id,regexp_instr(s,'c'),regexp_instr(s,'м'),regexp_instr(b,'c'),regexp_instr(s,s) from n order by id;
+id	regexp_instr(s,'c')	regexp_instr(s,'м')	regexp_instr(b,'c')	regexp_instr(s,s)
+1	5	0	0	1
+2	3	0	3	1
+3	0	8	0	1
+4	NULL	NULL	NULL	NULL
+5	2	0	0	1
+select id,regexp_replace(s,b,'z'),regexp_replace('abab','B',s) from n order by id;
+id	regexp_replace(s,b,'z')	regexp_replace('abab','B',s)
+1	z	aZoé CaféaZoé Café
+2	z	aabcabcaabcabc
+3	z	aПривет мирaПривет мир
+4	NULL	NULL
+5	z	axCAFxaxCAFx
+select sum(round(p/1.2,2)),sum(round(p-p/1.2,2)),sum(round(p*0.2/1.2,2)),sum(round(p/1.2+p,2)) from n;
+sum(round(p/1.2,2))	sum(round(p-p/1.2,2))	sum(round(p*0.2/1.2,2))	sum(round(p/1.2+p,2))
+10388.07	2077.63	2077.63	22853.73
+select id,round(p-p/1.2,2),floor(p-p/3),ceil(p/1.1-p/2) from n order by id;
+id	round(p-p/1.2,2)	floor(p-p/3)	ceil(p/1.1-p/2)
+1	2057.62	8230	5051
+2	0.01	0	1
+3	16.67	66	41
+4	NULL	NULL	NULL
+5	3.33	13	9
+select id,concat('Avg ',round(i/3,2),' %'),concat(round(i/3)),concat_ws('-',round(p/7,3),round(g,1)),cast(round(p/3,2) as char) from n order by id;
+id	concat('Avg ',round(i/3,2),' %')	concat(round(i/3))	concat_ws('-',round(p/7,3),round(g,1))	cast(round(p/3,2) as char)
+1	Avg 0.33 %	0	1763.670-1.1	4115.23
+2	Avg 0.67 %	1	0.004-2.2	0.01
+3	Avg 1.00 %	1	14.284--2.5	33.33
+4	NULL	NULL		NULL
+5	Avg 1.67 %	2	2.850-0.0	6.65
+select concat(round(100*sum(p)/sum(i),1),'%'),concat(round(avg(p),2)),group_concat(round(p/3,1) order by id) from n;
+concat(round(100*sum(p)/sum(i),1),'%')	concat(round(avg(p),2))	group_concat(round(p/3,1) order by id)
+113324.2%	3116.42	4115.2,0.0,33.3,6.7
+select id,concat(round(g,2)),concat(round(p,1)),concat(round(p/2,i)),concat(floor(p/2)) from n order by id;
+id	concat(round(g,2))	concat(round(p,1))	concat(round(p/2,i))	concat(floor(p/2))
+1	1.10	12345.7	6172.800000	6172
+2	2.20	0.0	0.020000	0
+3	-2.50	100.0	49.995000	49
+4	NULL	NULL	NULL	NULL
+5	0.00	20.0	9.975000	9
+select id,f*10,f+0,f-1,f/3,f*i,f*f,-f,abs(f),f*1.5 from n order by id;
+id	f*10	f+0	f-1	f/3	f*i	f*f	-f	abs(f)	f*1.5
+1	11.000000238418579	1.100000023841858	0.10000002384185791	0.36666667461395264	1.100000023841858	1.210000052452088	-1.100000023841858	1.100000023841858	1.6500000357627869
+2	22.000000476837158	2.200000047683716	1.2000000476837158	0.7333333492279053	4.400000095367432	4.840000209808352	-2.200000047683716	2.200000047683716	3.3000000715255737
+3	35	3.5	2.5	1.1666666666666667	10.5	12.25	-3.5	3.5	5.25
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+5	167772160	16777216	16777215	5592405.333333333	83886080	281474976710656	-16777216	16777216	25165824
+select sum(f*i),avg(f*i),sum(f),round(sum(f*i),3) from n;
+sum(f*i)	avg(f*i)	sum(f)	round(sum(f*i),3)
+83886096.00000012	20971524.00000003	16777222.80000007	83886096.000
+select id from n where json_extract(j,'$.n')='x' order by id;
+id
+1
+select id from n where json_value(j,'$.n')='x' order by id;
+id
+1
+select id,json_contains(j,'5','$.a'),json_contains(j,'1'),json_keys(j) from n order by id;
+id	json_contains(j,'5','$.a')	json_contains(j,'1')	json_keys(j)
+1	0	0	["a", "n", "f", "t"]
+2	0	1	NULL
+3	0	0	NULL
+4	NULL	NULL	NULL
+5	0	0	["n"]
+select id,json_array(1,'a'),json_object('a',i) from n order by id;
+id	json_array(1,'a')	json_object('a',i)
+1	[1, "a"]	{"a": 1}
+2	[1, "a"]	{"a": 2}
+3	[1, "a"]	{"a": 3}
+4	[1, "a"]	{"a": null}
+5	[1, "a"]	{"a": 5}
+select id,extract(microsecond from d6),microsecond(d6),extract(second from d6),extract(hour from d6) from n order by id;
+id	extract(microsecond from d6)	microsecond(d6)	extract(second from d6)	extract(hour from d6)
+1	123456	123456	59	10
+2	0	0	0	10
+3	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL
+5	500000	500000	1	0
+select id,cast(d6 as char),concat(d6),concat(dt),concat(tz),concat(day) from n order by id;
+id	cast(d6 as char)	concat(d6)	concat(dt)	concat(tz)	concat(day)
+1	2026-12-23 10:00:59.123456	2026-12-23 10:00:59.123456	2026-12-23 10:00:00	2026-12-23 10:00:00	2026-12-23
+2	2026-12-23 10:00:00.000000	2026-12-23 10:00:00.000000	2026-12-22 10:00:00	NULL	2026-12-24
+3	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL
+5	2024-02-29 00:00:01.500000	2024-02-29 00:00:01.500000	2024-02-29 00:00:01	2024-02-29 00:00:01	2024-02-29
+select id,cast(b as binary)='abcabc' from n order by id;
+id	cast(b as binary)='abcabc'
+1	0
+2	1
+3	0
+4	NULL
+5	0
+select id,cast('1.9' as signed),cast(1.9 as signed),cast('-1.5' as signed),cast('12' as signed) from n where id=1;
+id	cast('1.9' as signed)	cast(1.9 as signed)	cast('-1.5' as signed)	cast('12' as signed)
+1	1	2	-1	12
+select concat(now())=left(now(),19),length(concat(curdate())),length(concat(current_timestamp)),length(concat(curtime())) from n where id=1;
+concat(now())=left(now(),19)	length(concat(curdate()))	length(concat(current_timestamp))	length(concat(curtime()))
+1	10	19	8
+select length(concat(current_timestamp(6)))>19 from n where id=1;
+length(concat(current_timestamp(6)))>19
+1
+select id,insert(s,2,3,'XX'),insert(s,12,2,'_'),insert(s,1,-1,'_'),insert(s,10,1,'_'),insert(s,0,1,'_') from n order by id;
+id	insert(s,2,3,'XX')	insert(s,12,2,'_')	insert(s,1,-1,'_')	insert(s,10,1,'_')	insert(s,0,1,'_')
+1	ZXXCafé	Zoé Café	_	Zoé Café	Zoé Café
+2	aXXbc	abcabc	_	abcabc	abcabc
+3	ПXXет мир	Привет мир	_	Привет ми_	Привет мир
+4	NULL	NULL	NULL	NULL	NULL
+5	xXXx	xCAFx	_	xCAFx	xCAFx
+select id,date_add(dt,interval 1.5 hour),date_add(dt,interval '1' day),dt+interval i day,dt+interval i+1 hour,dt+interval 90 minute from n order by id;
+id	date_add(dt,interval 1.5 hour)	date_add(dt,interval '1' day)	dt+interval i day	dt+interval i+1 hour	dt+interval 90 minute
+1	2026-12-23 12:00:00	2026-12-24 10:00:00	2026-12-24 10:00:00	2026-12-23 12:00:00	2026-12-23 11:30:00
+2	2026-12-22 12:00:00	2026-12-23 10:00:00	2026-12-24 10:00:00	2026-12-22 13:00:00	2026-12-22 11:30:00
+3	NULL	NULL	NULL	NULL	NULL
+4	NULL	NULL	NULL	NULL	NULL
+5	2024-02-29 02:00:01	2024-03-01 00:00:01	2024-03-05 00:00:01	2024-02-29 06:00:01	2024-02-29 01:30:01
+select id,greatest('a','B'),greatest(s,'b'),least(s,b),greatest(i,2) from n order by id;
+id	greatest('a','B')	greatest(s,'b')	least(s,b)	greatest(i,2)
+1	B	Zoé Café	Zoé Café	2
+2	B	b	abcabc	2
+3	B	Привет мир	Привет мир	3
+4	B	NULL	NULL	NULL
+5	B	xCAFx	xCAFx	5
+select id,dt-dt,dt-day,day-day from n order by id;
+id	dt-dt	dt-day	day-day
+1	0	20261202838777	0
+2	0	20261201838776	0
+3	NULL	NULL	NULL
+4	NULL	NULL	NULL
+5	0	20240208759772	0
+select avg(day),avg(dt),sum(day),max(day) from n;
+avg(day)	avg(dt)	sum(day)	max(day)
+20254225.3333	20254224733333.6667	60762676	2026-12-24
+set group_concat_max_len=5;
+select group_concat(s order by id) from n;
+group_concat(s order by id)
+Zoé 
+set group_concat_max_len=default;
+select id from n where dt<=now() and tz<now() order by id;
+id
+1
+5
+select id from n where s like '%caf%' order by id;
+id
+1
+5
+select group_concat(tz order by id),count(distinct concat(tz)) from n;
+group_concat(tz order by id)	count(distinct concat(tz))
+2026-12-23 10:00:00,2024-02-29 00:00:01	2
+select id from n where concat(tz)='2026-12-23 10:00:00';
+id
+1
+select id from n where tz like '2026-12-23 10:00:00';
+id
+1
+select cast('  12abc' as signed),cast('99999999999999999999' as signed),cast('' as signed),cast('1.9' as decimal(3,1)) from n where id=1;
+cast('  12abc' as signed)	cast('99999999999999999999' as signed)	cast('' as signed)	cast('1.9' as decimal(3,1))
+12	-1	0	1.9
+drop table n;
+set sql_mode=default;
 set timestamp=default;

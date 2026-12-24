@@ -38,6 +38,9 @@ namespace myduck
 #define MARIADB_FLOOR_REAL "mariadb_floor_real"
 #define MARIADB_CEIL_REAL "mariadb_ceil_real"
 
+/* A function: the text of ROUND(value, digits), 1.00 and not 1 */
+#define MARIADB_ROUNDED_TEXT "mariadb_rounded_text"
+
 /*
   Quotients (a, b, div_precision_increment) of integers and DECIMALs. MariaDB
   cuts them after 9, 18, ... digits, and shows a few more than a has.
