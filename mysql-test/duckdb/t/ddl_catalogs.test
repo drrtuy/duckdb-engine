@@ -1,0 +1,133 @@
+--source ../include/have_duckdb.inc
+--source ../include/min_mariadb_13.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+CREATE DATABASE db_cat;
+USE db_cat;
+
+--write_file $MYSQL_TMP_DIR/catalogs.inc
+  --sorted_result
+  SHOW TABLES;
+  SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+EOF
+
+CREATE TABLE src (id INT) ENGINE=InnoDB;
+INSERT INTO src VALUES (5), (5);
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO d VALUES (1, 10), (-2, 20);
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1);
+
+--echo # A failed CREATE ... SELECT leaves no table and keeps the replaced one
+--replace_regex /'.*'/'...'/
+--error ER_GET_ERRMSG
+CREATE TABLE n (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
+--replace_regex /'.*'/'...'/
+--error ER_GET_ERRMSG
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
+--error ER_ILLEGAL_HA_CREATE_OPTION
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT INVISIBLE) ENGINE=DuckDB;
+SELECT * FROM t;
+--source $MYSQL_TMP_DIR/catalogs.inc
+
+--echo # Replace a table in every way
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, a INT, b INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 2, 3);
+SELECT * FROM t;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB SELECT * FROM d;
+SELECT * FROM t ORDER BY id;
+CREATE OR REPLACE TABLE t LIKE d;
+SELECT * FROM t;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB SELECT id FROM d;
+SELECT * FROM t ORDER BY id;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+LOCK TABLES t WRITE;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, w INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 2, 3);
+UNLOCK TABLES;
+SELECT * FROM t;
+SET drop_before_create_or_replace=1;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB SELECT * FROM d;
+SET drop_before_create_or_replace=DEFAULT;
+SET autocommit=0;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB SELECT * FROM d;
+ROLLBACK;
+SET autocommit=1;
+SELECT * FROM t ORDER BY id;
+--source $MYSQL_TMP_DIR/catalogs.inc
+
+--echo # ALTER TABLE with a table copy
+--error ER_WARN_DATA_OUT_OF_RANGE
+ALTER TABLE d MODIFY id INT UNSIGNED, ALGORITHM=COPY;
+--source $MYSQL_TMP_DIR/catalogs.inc
+ALTER TABLE d ADD x INT FIRST, ALGORITHM=COPY;
+ALTER TABLE d ADD y INT FIRST, RENAME TO e, ALGORITHM=COPY;
+SELECT * FROM e ORDER BY id;
+ALTER TABLE e RENAME e, MODIFY v BIGINT, ALGORITHM=COPY;
+ALTER TABLE e ENGINE=InnoDB;
+ALTER TABLE e ENGINE=DuckDB, RENAME TO d;
+SELECT * FROM d ORDER BY id;
+--source $MYSQL_TMP_DIR/catalogs.inc
+
+--echo # The same through CREATE INDEX and a stored function
+CREATE INDEX k ON d (v) ALGORITHM=COPY;
+CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN x + 100;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT f(id) AS id FROM d;
+SELECT * FROM t ORDER BY id;
+DROP FUNCTION f;
+--source $MYSQL_TMP_DIR/catalogs.inc
+
+--echo # A function writes to another table and the statement fails
+CREATE TABLE other (id INT PRIMARY KEY) ENGINE=DuckDB;
+DELIMITER |;
+CREATE FUNCTION f(x INT) RETURNS INT
+BEGIN
+  INSERT INTO other VALUES (x);
+  RETURN 1;
+END|
+DELIMITER ;|
+--replace_regex /'.*'/'...'/
+--error ER_GET_ERRMSG
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT f(id) AS id FROM d;
+SELECT * FROM other;
+SELECT * FROM t ORDER BY id;
+DROP FUNCTION f;
+DROP TABLE other;
+
+--echo # The replaced table is dropped first and the SELECT fails
+SET autocommit=0, drop_before_create_or_replace=1;
+--replace_regex /'.*'/'...'/
+--error ER_GET_ERRMSG
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT 1 AS id FROM d;
+SET autocommit=1, drop_before_create_or_replace=DEFAULT;
+--source $MYSQL_TMP_DIR/catalogs.inc
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+
+--echo # DROP TABLE of several tables, DROP DATABASE with a FOREIGN KEY
+DROP TABLE src, t;
+CREATE TABLE a_parent (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b_child (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES a_parent (id)) ENGINE=DuckDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+DROP TABLE d, a_parent;
+--source $MYSQL_TMP_DIR/catalogs.inc
+DROP DATABASE db_cat;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main')");
+
+--echo # DROP DATABASE stops halfway, the parent does not stay in DuckDB
+CREATE DATABASE db_cat;
+CREATE TABLE test.outside (id INT PRIMARY KEY, x INT) ENGINE=InnoDB;
+CREATE TABLE db_cat.x (id INT PRIMARY KEY) ENGINE=InnoDB;
+ALTER TABLE test.outside ADD FOREIGN KEY (x) REFERENCES db_cat.x (id);
+CREATE TABLE db_cat.a_parent (id INT PRIMARY KEY) ENGINE=DuckDB;
+--disable_warnings
+CREATE TABLE db_cat.b_child (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES a_parent (id)) ENGINE=DuckDB;
+--enable_warnings
+--error ER_ROW_IS_REFERENCED_2
+DROP DATABASE db_cat;
+USE db_cat;
+--source $MYSQL_TMP_DIR/catalogs.inc
+DROP TABLE test.outside;
+DROP DATABASE db_cat;
+--remove_file $MYSQL_TMP_DIR/catalogs.inc
+--source ../include/restore_test_db.inc

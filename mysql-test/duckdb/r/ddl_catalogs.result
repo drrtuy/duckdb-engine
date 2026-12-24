@@ -1,0 +1,240 @@
+CREATE DATABASE db_cat;
+USE db_cat;
+CREATE TABLE src (id INT) ENGINE=InnoDB;
+INSERT INTO src VALUES (5), (5);
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO d VALUES (1, 10), (-2, 20);
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1);
+# A failed CREATE ... SELECT leaves no table and keeps the replaced one
+CREATE TABLE n (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
+ERROR HY000: Got error 168 '...' from DuckDB
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT id FROM src;
+ERROR HY000: Got error 168 '...' from DuckDB
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT INVISIBLE) ENGINE=DuckDB;
+ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
+SELECT * FROM t;
+id	v
+1	1
+SHOW TABLES;
+Tables_in_db_cat
+d
+src
+t
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 2]
+db_cat	d	2
+db_cat	t	2
+
+
+# Replace a table in every way
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, a INT, b INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 2, 3);
+SELECT * FROM t;
+id	a	b
+1	2	3
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB SELECT * FROM d;
+SELECT * FROM t ORDER BY id;
+id	v
+-2	20
+1	10
+CREATE OR REPLACE TABLE t LIKE d;
+SELECT * FROM t;
+id	v
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB SELECT id FROM d;
+SELECT * FROM t ORDER BY id;
+id
+-2
+1
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+LOCK TABLES t WRITE;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, w INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 2, 3);
+UNLOCK TABLES;
+SELECT * FROM t;
+id	v	w
+1	2	3
+SET drop_before_create_or_replace=1;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB SELECT * FROM d;
+SET drop_before_create_or_replace=DEFAULT;
+SET autocommit=0;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB SELECT * FROM d;
+ROLLBACK;
+SET autocommit=1;
+SELECT * FROM t ORDER BY id;
+id	v
+-2	20
+1	10
+SHOW TABLES;
+Tables_in_db_cat
+d
+src
+t
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 2]
+db_cat	d	2
+db_cat	t	2
+
+
+# ALTER TABLE with a table copy
+ALTER TABLE d MODIFY id INT UNSIGNED, ALGORITHM=COPY;
+ERROR 22003: Out of range value for column 'id' at row 2
+SHOW TABLES;
+Tables_in_db_cat
+d
+src
+t
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 2]
+db_cat	d	2
+db_cat	t	2
+
+
+ALTER TABLE d ADD x INT FIRST, ALGORITHM=COPY;
+ALTER TABLE d ADD y INT FIRST, RENAME TO e, ALGORITHM=COPY;
+SELECT * FROM e ORDER BY id;
+y	x	id	v
+NULL	NULL	-2	20
+NULL	NULL	1	10
+ALTER TABLE e RENAME e, MODIFY v BIGINT, ALGORITHM=COPY;
+ALTER TABLE e ENGINE=InnoDB;
+ALTER TABLE e ENGINE=DuckDB, RENAME TO d;
+SELECT * FROM d ORDER BY id;
+y	x	id	v
+NULL	NULL	-2	20
+NULL	NULL	1	10
+SHOW TABLES;
+Tables_in_db_cat
+d
+src
+t
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 2]
+db_cat	d	4
+db_cat	t	2
+
+
+# The same through CREATE INDEX and a stored function
+CREATE INDEX k ON d (v) ALGORITHM=COPY;
+CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN x + 100;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT f(id) AS id FROM d;
+SELECT * FROM t ORDER BY id;
+id
+98
+101
+DROP FUNCTION f;
+SHOW TABLES;
+Tables_in_db_cat
+d
+src
+t
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 2]
+db_cat	d	4
+db_cat	t	1
+
+
+# A function writes to another table and the statement fails
+CREATE TABLE other (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE FUNCTION f(x INT) RETURNS INT
+BEGIN
+INSERT INTO other VALUES (x);
+RETURN 1;
+END|
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT f(id) AS id FROM d;
+ERROR HY000: Got error 168 '...' from DuckDB
+SELECT * FROM other;
+id
+SELECT * FROM t ORDER BY id;
+id
+98
+101
+DROP FUNCTION f;
+DROP TABLE other;
+# The replaced table is dropped first and the SELECT fails
+SET autocommit=0, drop_before_create_or_replace=1;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB SELECT 1 AS id FROM d;
+ERROR HY000: Got error 168 '...' from DuckDB
+SET autocommit=1, drop_before_create_or_replace=DEFAULT;
+SHOW TABLES;
+Tables_in_db_cat
+d
+src
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 1]
+db_cat	d	4
+
+
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+# DROP TABLE of several tables, DROP DATABASE with a FOREIGN KEY
+DROP TABLE src, t;
+CREATE TABLE a_parent (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b_child (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES a_parent (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'b_child' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+DROP TABLE d, a_parent;
+ERROR 0A000: DuckDB: cannot drop 'a_parent': it is referenced by a FOREIGN KEY of a table not dropped before it
+SHOW TABLES;
+Tables_in_db_cat
+a_parent
+b_child
+d
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 3]
+db_cat	a_parent	1
+db_cat	b_child	2
+db_cat	d	4
+
+
+DROP DATABASE db_cat;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main')");
+run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main')")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+
+# DROP DATABASE stops halfway, the parent does not stay in DuckDB
+CREATE DATABASE db_cat;
+CREATE TABLE test.outside (id INT PRIMARY KEY, x INT) ENGINE=InnoDB;
+CREATE TABLE db_cat.x (id INT PRIMARY KEY) ENGINE=InnoDB;
+ALTER TABLE test.outside ADD FOREIGN KEY (x) REFERENCES db_cat.x (id);
+CREATE TABLE db_cat.a_parent (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE db_cat.b_child (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES a_parent (id)) ENGINE=DuckDB;
+DROP DATABASE db_cat;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+USE db_cat;
+SHOW TABLES;
+Tables_in_db_cat
+x
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 0]
+
+
+DROP TABLE test.outside;
+DROP DATABASE db_cat;

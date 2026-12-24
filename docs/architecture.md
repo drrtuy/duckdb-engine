@@ -475,6 +475,59 @@ before MariaDB creates a partition handler or starts the table-copy protocol.
 
 DROP DATABASE: `duckdb_drop_database()` → `DROP SCHEMA IF EXISTS "db"`.
 
+#### DDL and crash recovery
+
+MariaDB keeps a DDL log of a running statement. After a crash it undoes the
+statement, or finishes it if it is already in the binary log. It closes the log
+before it commits the statement. Changes that waited in DuckDB for that commit
+were lost if the server died in between, and the two catalogs then differed.
+
+DuckDB changes are therefore committed before the DDL log is closed, each group
+in one DuckDB transaction, so readers that go around MariaDB's locks see it as
+one step:
+
+| Statement | Committed in DuckDB |
+|---|---|
+| `CREATE TABLE`, `DROP TABLE`, `DROP DATABASE`, `TRUNCATE TABLE` | each table when the server creates, drops or empties it |
+| `CREATE TABLE ... SELECT` | the table with its rows, in `extra(HA_EXTRA_END_COPY)` |
+| `CREATE OR REPLACE TABLE` | the old table moved aside and the new one created, with its rows for `SELECT`; only the old one moved aside if the new one belongs to another engine |
+| `RENAME TABLE`, `ALTER TABLE ... RENAME` | all renames, with the last DuckDB table |
+| in-place `ALTER TABLE` | all its changes; a RENAME in the same statement follows |
+| `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX` with a table copy | the copy by the server, then the old table moved aside and the new one put in its place |
+
+Recovery has to know how far DuckDB got. Where the catalog alone does not tell,
+the same transaction writes a change log: a table `mdb_change_log_<number>` in
+the DuckDB schema `main`, with a name longer than a MariaDB table name can be. It
+is dropped when the server can no longer undo the statement, or at the next
+start. A row is one of:
+
+| old_name | new_name | done | Meaning |
+|---|---|---|---|
+| a | b | true | renamed; undo renames b back to a |
+| a | b | false | an in-place ALTER is committed, its RENAME is still to come; recovery finishes it |
+| a | | true | an in-place ALTER is committed; `check_version()` then accepts the new definition |
+| a | | false | `DROP DATABASE` left a to the end, because a FOREIGN KEY references it |
+| | a | false | a is about to be replaced; undo must not drop it, it is still the old table |
+| | a | true | the replacement of a is committed; undo drops it |
+
+A rename that is not in the log did not happen in DuckDB and is not undone. The
+exception is a finished table copy (`#sql-alter...`): recovery puts it in the
+place of the old table.
+
+If `DROP DATABASE` stops before its last step, a table that waited for its
+FOREIGN KEY children is dropped at once if those are gone. Otherwise it stays in
+DuckDB, with its row in the change log, until `DROP DATABASE` is repeated or the
+server starts again without the children.
+
+Two gaps are left. If a stored function in `CREATE TABLE ... SELECT` writes to
+another DuckDB table, all of it is committed at the end of the statement as
+before, so that a failure undoes both. And if the server dies after `CREATE
+TABLE` has started and before the engine has refused a name that only DuckDB
+knows, recovery removes that leftover table.
+
+The server empties a table before it writes `TRUNCATE TABLE` to the binary log.
+A crash between the two leaves an empty table and no log entry, as with InnoDB.
+
 #### AUTO_INCREMENT sequences
 
 An AUTO_INCREMENT column takes its ids from a DuckDB sequence named
@@ -797,6 +850,7 @@ storage/duckdb/
 │   ├── duckdb_manager.h/cc       — DuckdbManager singleton, DuckDB instance lifecycle
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
 │   ├── duckdb_autoinc.h/cc       — finds, names and drops AUTO_INCREMENT sequences
+│   ├── duckdb_change_log.h/cc    — what a DDL statement committed, for crash recovery
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers

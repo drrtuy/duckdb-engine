@@ -212,6 +212,10 @@ public:
                                   bool commit) override;
 
 private:
+  int create_in_duckdb(const char *name, TABLE *form,
+                       HA_CREATE_INFO *create_info, bool own_transaction);
+  int drop_in_duckdb(const char *name);
+
   struct NativeScan;
   std::unique_ptr<NativeScan> scan_state;
   void note_given_id();

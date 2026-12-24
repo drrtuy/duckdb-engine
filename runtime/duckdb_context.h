@@ -23,6 +23,7 @@
 #include "dt_stage.h"
 #include "duckdb_manager.h"
 #include "duckdb_query.h"
+#include "duckdb_change_log.h"
 #include "delta_appender.h"
 
 #include <my_global.h>
@@ -282,6 +283,8 @@ public:
 
   duckdb::Connection &get_connection() { return *m_con; }
 
+  DdlStatement &ddl_statement() { return m_ddl_statement; }
+
   /** Set DuckDB current schema (CREATE SCHEMA IF NOT EXISTS + USE). */
   void config_duckdb_env(const std::string &schema);
 
@@ -404,6 +407,7 @@ private:
   ulonglong m_select_fallback_warning_query_id= 0;
   bool m_select_fallback_warned= false;
   std::map<std::string, bool> m_fk_tables;
+  DdlStatement m_ddl_statement;
 
   /* Cached session variable values — propagated to DuckDB on change */
   ulonglong m_merge_join_threshold= 4611686018427387904ULL;
