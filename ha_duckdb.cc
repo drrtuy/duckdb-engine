@@ -4258,7 +4258,10 @@ void ha_duckdb::use_row_ids(NativeScan &scan)
   scan.filtered= true;
 }
 
-/* The largest integer that an item can give, or infinity if it may be an error */
+/*
+  The largest integer that an item can give, or infinity if it may be an error in
+  DuckDB
+*/
 static double largest_integer(Item *item)
 {
   static const double ERROR= std::numeric_limits<double>::infinity();
@@ -4285,11 +4288,21 @@ static double largest_integer(Item *item)
         return ERROR;
     return 1;
   }
-  const double largest=
-      item->result_type() != INT_RESULT ? 0
-      : item->field_type() == MYSQL_TYPE_LONGLONG
-          ? std::ldexp(1.0, 63 + item->unsigned_flag)
-          : std::ldexp(1.0, 32);
+  double largest= 0;
+  if (item->result_type() == INT_RESULT)
+    switch (item->field_type())
+    {
+    case MYSQL_TYPE_LONGLONG:
+      largest= std::ldexp(1.0, 63 + item->unsigned_flag);
+      break;
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_YEAR:
+      largest= 65536;
+      break;
+    default:
+      largest= std::ldexp(1.0, 32);
+    }
   if (item->type() == Item::SUBSELECT_ITEM)
     return ERROR;
   if (item->type() != Item::FUNC_ITEM)
@@ -4308,7 +4321,21 @@ static double largest_integer(Item *item)
   for (const char *other : {"exp", "pow", "cot"})
     if (!strcmp(name, other))
       return ERROR;
+  /* A date that is too far away, and -9223372036854775808 */
+  if (const auto *add= dynamic_cast<Item_date_add_interval *>(function))
+    return largest_integer(add->arguments()[1]) > 65536 ? ERROR : 0;
+  if (!strcmp(name, "abs") && largest > 9.2e18)
+    return ERROR;
   const bool multiplies= !strcmp(name, "*");
+  if (item->result_type() == DECIMAL_RESULT && function->argument_count() == 2 &&
+      (multiplies || !strcmp(name, "+") || !strcmp(name, "-")))
+  {
+    Item **arguments= function->arguments();
+    const uint a= arguments[0]->decimal_precision(),
+               b= arguments[1]->decimal_precision();
+    if ((multiplies ? a + b : std::max(a, b) + 1) > 38)
+      return ERROR;
+  }
   if (item->result_type() != INT_RESULT ||
       (!multiplies && strcmp(name, "+") && strcmp(name, "-")))
     return std::min(largest, std::ldexp(1.0, 62));
@@ -4405,6 +4432,8 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
   /* That may have ended the transaction */
   if (!ret)
     ret= duckdb_register_trx(thd);
+  if (!ret)
+    ret= see_earlier_transactions(thd);
   if (ret)
     DBUG_RETURN(ret);
 

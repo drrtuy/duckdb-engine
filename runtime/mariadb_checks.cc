@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 
 namespace myduck
@@ -59,6 +60,9 @@ const char *const CHECKED_DIVISOR= "mariadb_checked_divisor";
 const char *const CHECKED_DATE= "mariadb_checked_date";
 const char *const NOTED= "mariadb_noted";
 const char *const NOTED_NULL= MARIADB_NOTED_NULL;
+/* A number that is out of range in MariaDB: infinity, or no BIGINT */
+const char *const NOTED_RANGE= "mariadb_noted_range";
+const char *const NOTED_SIGNED_RANGE= "mariadb_noted_signed_range";
 const char *const NEXT_STEP= "mariadb_next_step";
 const char *const STEP_COLUMN= "mariadb recursion step";
 
@@ -460,19 +464,26 @@ private:
     return is_date_sum(expression) || is_function(expression, {"str_to_date"});
   }
 
-  bool needs_note(const ParsedExpression &expression) const
+  static bool is_calculation(const ParsedExpression &expression)
+  {
+    return is_function(expression, {"+", "-", "*"});
+  }
+
+  bool needs_note(const ParsedExpression &expression,
+                  bool in_subquery= false) const
   {
     bool found= is_division(expression) || is_noted_if_null(expression) ||
-                is_logarithm(expression) || is_json_function(expression);
+                is_logarithm(expression) || is_json_function(expression) ||
+                (!in_subquery && is_calculation(expression));
     if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY)
       ParsedExpressionIterator::EnumerateQueryNodeChildren(
           *expression.Copy()->Cast<duckdb::SubqueryExpression>()
                .SubqueryMutable()
                ->node,
-          [&](ParsedPtr &child) { found= found || needs_note(*child); });
+          [&](ParsedPtr &child) { found= found || needs_note(*child, true); });
     ParsedExpressionIterator::EnumerateChildren(
         expression, [&](const ParsedExpression &child) {
-          found= found || needs_note(child);
+          found= found || needs_note(child, in_subquery);
         });
     return found;
   }
@@ -574,6 +585,17 @@ private:
     }
     if (original->GetExpressionClass() != ExpressionClass::FUNCTION)
       return;
+    if (is_calculation(*original))
+    {
+      const bool negates=
+          original->Cast<FunctionExpression>().GetArguments().size() == 1;
+      const auto name= original->GetName();
+      expression= call(negates ? NOTED_SIGNED_RANGE : NOTED_RANGE,
+                       std::move(expression),
+                       any(constant(duckdb::Value::BOOLEAN(false)), skips));
+      expression->SetAlias(name);
+      return;
+    }
     auto &arguments=
         expression->Cast<FunctionExpression>().GetArgumentsMutable();
     const auto &originals= original->Cast<FunctionExpression>().GetArguments();
@@ -912,6 +934,55 @@ void noted(duckdb::DataChunk &args, duckdb::ExpressionState &state,
   }
   if (found)
     note_warning(state.GetContext());
+  result.Reference(args.data[0]);
+}
+
+template <bool IS_SIGNED>
+void noted_range(duckdb::DataChunk &args, duckdb::ExpressionState &state,
+                 duckdb::Vector &result)
+{
+  duckdb::UnifiedVectorFormat values, passes;
+  args.data[0].ToUnifiedFormat(values);
+  args.data[1].ToUnifiedFormat(passes);
+  const auto *is_passed= duckdb::UnifiedVectorFormat::GetData<bool>(passes);
+  auto look_for= [&](auto is_out) {
+    bool found= false;
+    for (duckdb::idx_t row= 0; row < args.size(); row++)
+    {
+      const auto place= values.sel->get_index(row),
+                 pass= passes.sel->get_index(row);
+      found|= values.validity.RowIsValid(place) && is_out(place) &&
+              passes.validity.RowIsValid(pass) && !is_passed[pass];
+    }
+    if (found)
+      note_warning(state.GetContext());
+  };
+  const auto &type= args.data[0].GetType();
+  if (type.id() == duckdb::LogicalTypeId::DOUBLE)
+  {
+    const auto *numbers= duckdb::UnifiedVectorFormat::GetData<double>(values);
+    look_for([&](size_t place) { return !std::isfinite(numbers[place]); });
+  }
+  else if (type.id() == duckdb::LogicalTypeId::FLOAT)
+  {
+    const auto *numbers= duckdb::UnifiedVectorFormat::GetData<float>(values);
+    look_for([&](size_t place) { return !std::isfinite(numbers[place]); });
+  }
+  else if (type.id() == duckdb::LogicalTypeId::HUGEINT)
+  {
+    using duckdb::hugeint_t;
+    using duckdb::Hugeint;
+    using duckdb::NumericLimits;
+    const auto *numbers= duckdb::UnifiedVectorFormat::GetData<hugeint_t>(values);
+    const hugeint_t low= Hugeint::Convert(NumericLimits<int64_t>::Minimum()),
+                    high= IS_SIGNED
+                              ? Hugeint::Convert(NumericLimits<int64_t>::Maximum())
+                              : Hugeint::Convert(
+                                    NumericLimits<uint64_t>::Maximum());
+    look_for([&](size_t place) {
+      return numbers[place] < low || numbers[place] > high;
+    });
+  }
   result.Reference(args.data[0]);
 }
 
@@ -1263,6 +1334,8 @@ void register_mariadb_checks(duckdb::DatabaseInstance &db)
   add(CHECKED_DATE, checked_date);
   add(NOTED, noted<false>);
   add(NOTED_NULL, noted<true>);
+  add(NOTED_RANGE, noted_range<false>);
+  add(NOTED_SIGNED_RANGE, noted_range<true>);
   add(MARIADB_CHANGE, change, 2, true);
   {
     duckdb::ScalarFunctionSet set{Identifier(MARIADB_BYTES)};

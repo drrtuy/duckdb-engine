@@ -222,6 +222,30 @@ while ($engine)
   SELECT * FROM z ORDER BY id;
   SELECT MONTH(q), WEEK(q) FROM (SELECT DISTINCT id, d q FROM z) t ORDER BY id;
   DROP TABLE z;
+  --echo # Numbers that are too large, also later in a transaction
+  eval CREATE TABLE v (id INT PRIMARY KEY, bu BIGINT UNSIGNED, d DECIMAL(6,2), f DOUBLE, i INT, s VARCHAR(5)) ENGINE=$engine;
+  INSERT INTO v VALUES (1,5,1.5,1e300,2147483647,'x'), (2,18446744073709551615,2,2,1,NULL);
+  --error ER_DATA_OUT_OF_RANGE
+  DELETE FROM v WHERE f * 1e10 > 1;
+  --error ER_DATA_OUT_OF_RANGE
+  DELETE FROM v WHERE 5 > -bu;
+  BEGIN;
+  UPDATE v SET i = 5 WHERE id = 2;
+  --error ER_DATA_OUT_OF_RANGE
+  UPDATE v SET d = (bu + 1) * (bu + 1) WHERE id = 2;
+  COMMIT;
+  SELECT * FROM v ORDER BY id;
+  --echo # Several columns of one row
+  UPDATE v SET i = i + 1, s = 'y', d = d * 2 WHERE id = 2;
+  SELECT ROW_COUNT();
+  UPDATE v SET i = i, s = s, d = d WHERE id = 2;
+  SELECT ROW_COUNT();
+  UPDATE v SET i = i + 0, s = 'z' WHERE id = 2;
+  SELECT ROW_COUNT();
+  --error ER_WARN_DATA_OUT_OF_RANGE,ER_DATA_OUT_OF_RANGE
+  UPDATE v SET d = d + 1, i = i + 1 WHERE id = 1;
+  SELECT * FROM v ORDER BY id;
+  DROP TABLE v;
   --echo # ROWNUM counts the changed rows
   SET sql_mode= ORACLE;
   eval CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=$engine;

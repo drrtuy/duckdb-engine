@@ -346,6 +346,42 @@ MONTH(q)	WEEK(q)
 0	NULL
 NULL	NULL
 DROP TABLE z;
+# Numbers that are too large, also later in a transaction
+CREATE TABLE v (id INT PRIMARY KEY, bu BIGINT UNSIGNED, d DECIMAL(6,2), f DOUBLE, i INT, s VARCHAR(5)) ENGINE=InnoDB;
+INSERT INTO v VALUES (1,5,1.5,1e300,2147483647,'x'), (2,18446744073709551615,2,2,1,NULL);
+DELETE FROM v WHERE f * 1e10 > 1;
+ERROR 22003: DOUBLE value is out of range in '`test`.`v`.`f` * 1e10'
+DELETE FROM v WHERE 5 > -bu;
+ERROR 22003: BIGINT value is out of range in '-`test`.`v`.`bu`'
+BEGIN;
+UPDATE v SET i = 5 WHERE id = 2;
+UPDATE v SET d = (bu + 1) * (bu + 1) WHERE id = 2;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`v`.`bu` + 1'
+COMMIT;
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	2.00	2	5	NULL
+# Several columns of one row
+UPDATE v SET i = i + 1, s = 'y', d = d * 2 WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET i = i, s = s, d = d WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE v SET i = i + 0, s = 'z' WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET d = d + 1, i = i + 1 WHERE id = 1;
+Got one of the listed errors
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	4.00	2	6	z
+DROP TABLE v;
 # ROWNUM counts the changed rows
 SET sql_mode= ORACLE;
 CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=InnoDB;
@@ -702,6 +738,42 @@ NULL	NULL
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 DROP TABLE z;
+# Numbers that are too large, also later in a transaction
+CREATE TABLE v (id INT PRIMARY KEY, bu BIGINT UNSIGNED, d DECIMAL(6,2), f DOUBLE, i INT, s VARCHAR(5)) ENGINE=DuckDB;
+INSERT INTO v VALUES (1,5,1.5,1e300,2147483647,'x'), (2,18446744073709551615,2,2,1,NULL);
+DELETE FROM v WHERE f * 1e10 > 1;
+ERROR 22003: DOUBLE value is out of range in '`test`.`v`.`f` * 1e10'
+DELETE FROM v WHERE 5 > -bu;
+ERROR 22003: BIGINT value is out of range in '-`test`.`v`.`bu`'
+BEGIN;
+UPDATE v SET i = 5 WHERE id = 2;
+UPDATE v SET d = (bu + 1) * (bu + 1) WHERE id = 2;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`v`.`bu` + 1'
+COMMIT;
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	2.00	2	5	NULL
+# Several columns of one row
+UPDATE v SET i = i + 1, s = 'y', d = d * 2 WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET i = i, s = s, d = d WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE v SET i = i + 0, s = 'z' WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET d = d + 1, i = i + 1 WHERE id = 1;
+Got one of the listed errors
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	4.00	2	6	z
+DROP TABLE v;
 # ROWNUM counts the changed rows
 SET sql_mode= ORACLE;
 CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=DuckDB;

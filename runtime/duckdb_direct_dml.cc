@@ -908,6 +908,13 @@ struct ExactNumber
            "," + std::to_string(digits) + ")";
   }
   std::string as_decimal() const { return as_decimal(scale); }
+  /** For a product, which can have more digits than a BIGINT */
+  std::string as_factor() const
+  {
+    const uint width= std::min(std::max(integer_digits + scale, 1U), 38U);
+    return sql + "::DECIMAL(" + std::to_string(width) + "," +
+           std::to_string(scale) + ")";
+  }
 };
 
 /**
@@ -1230,7 +1237,7 @@ bool NumberBuilder::build(Item *item, ExactNumber &number)
     number.largest= a.largest * b.largest;
     if (number.integer_digits + number.scale > 38)
       return false;
-    number.sql= "(" + a.as_decimal(a.scale) + " * " + b.as_decimal() + ")";
+    number.sql= "(" + a.as_factor() + " * " + b.as_factor() + ")";
     number.is_nullable= a.is_nullable || b.is_nullable;
   }
   else
