@@ -265,6 +265,27 @@ duckdb_query(duckdb::Connection &connection, const std::string &query)
   }
 }
 
+bool commit_transaction(duckdb::Connection &connection, std::string &error)
+{
+  log_query("COMMIT");
+  try
+  {
+    connection.Commit();
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    const duckdb::ErrorData data(e);
+    if (duckdb::Exception::InvalidatesDatabase(data.Type()))
+      duckdb::ValidChecker::Invalidate(
+          duckdb::DatabaseInstance::GetDatabase(*connection.context),
+          data.RawMessage());
+    error= data.Message();
+  }
+  log_error(error);
+  return true;
+}
+
 /* What duckdb_can_bind() has found out for the statement that comes next */
 static thread_local struct
 {

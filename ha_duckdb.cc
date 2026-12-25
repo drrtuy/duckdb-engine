@@ -70,6 +70,7 @@
 #include "duckdb_checkpoint.h"
 #include "mariadb_checks.h"
 #include "duckdb_commit_order.h"
+#include "duckdb_log_sync.h"
 #include "log.h"
 #include "duckdb_types.h"
 #include "duckdb_select.h"
@@ -482,6 +483,169 @@ static bool has_other_engines(const THD *thd, bool all)
   return false;
 }
 
+/** Lets the server roll back a parallel applier that an earlier one waits for */
+extern "C" int thd_rpl_deadlock_check(MYSQL_THD thd, MYSQL_THD other_thd);
+
+static bool applies_in_parallel(const THD *thd)
+{
+  return thd->rgi_slave && thd->rgi_slave->is_parallel_exec;
+}
+
+/* THD::backup_commit_lock has different types in the versions of the server */
+[[maybe_unused]] static void unlock_backup(THD *thd, MDL_ticket *&lock)
+{
+  thd->mdl_context.release_lock(lock);
+  lock= nullptr;
+}
+
+[[maybe_unused]] static void unlock_backup(THD *thd, MDL_request *lock)
+{
+  if (lock->ticket)
+    thd->mdl_context.release_lock(lock->ticket);
+  lock->ticket= nullptr;
+}
+
+[[maybe_unused]] static void lock_backup(THD *thd, MDL_ticket *&lock)
+{
+  MDL_request request;
+  MDL_REQUEST_INIT(&request, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
+                   MDL_EXPLICIT);
+  thd->mdl_context.acquire_lock(&request, thd->variables.lock_wait_timeout);
+  lock= request.ticket;
+}
+
+[[maybe_unused]] static void lock_backup(THD *thd, MDL_request *lock)
+{
+  thd->mdl_context.acquire_lock(lock, thd->variables.lock_wait_timeout);
+}
+
+/** Waits as the server does, so that KILL ends it */
+class ApplierWait
+{
+public:
+  /** @param id  see ParallelApply::Watch */
+  ApplierWait(THD *thd, uint64_t id)
+      : m_thd(thd), m_own(thd->wait_for_commit_ptr),
+        m_watch(myduck::parallel_apply, thd->rgi_slave->parallel_entry, id,
+                [this] {
+                  mysql_mutex_lock(&m_own->LOCK_wait_commit);
+                  m_is_over= true;
+                  mysql_cond_signal(&m_own->COND_wait_commit);
+                  mysql_mutex_unlock(&m_own->LOCK_wait_commit);
+                })
+  {
+  }
+
+  /** @param or_all_committed  whether to end when all earlier transactions have
+                               committed in every engine */
+  void wait(bool or_all_committed)
+  {
+    PSI_stage_info old_stage;
+    mysql_mutex_lock(&m_own->LOCK_wait_commit);
+    m_thd->ENTER_COND(&m_own->COND_wait_commit, &m_own->LOCK_wait_commit,
+                      &stage_waiting_for_prior_transaction_to_commit,
+                      &old_stage);
+    while (!m_is_over && !m_thd->check_killed(1) &&
+           !(or_all_committed &&
+             !m_own->waitee.load(std::memory_order_relaxed)))
+      mysql_cond_wait(&m_own->COND_wait_commit, &m_own->LOCK_wait_commit);
+    m_thd->EXIT_COND(&old_stage);
+  }
+
+private:
+  THD *m_thd;
+  wait_for_commit *m_own;
+  bool m_is_over= false;
+  myduck::ParallelApply::Watch m_watch;
+};
+
+/** Whether the previous transaction of the source is in the binary log's queue */
+static bool previous_is_queued(wait_for_commit *own)
+{
+  mysql_mutex_lock(&own->LOCK_wait_commit);
+  const wait_for_commit *previous= own->waitee.load(std::memory_order_relaxed);
+  const bool queued= previous && previous->commit_started;
+  mysql_mutex_unlock(&own->LOCK_wait_commit);
+  return queued;
+}
+
+/**
+  Parallel appliers commit in the order of the source. This waits until all earlier
+  transactions of the source have committed in DuckDB. They wait for no lock of this
+  one any more then, although the binary log may lack them still. So several can
+  share a sync of each log.
+  @param trusts_queue  whether a place in the queue of the binary log is enough
+  @param is_strict     whether the numbers of the source have to grow
+*/
+static int wait_for_earlier_commits(THD *thd, bool trusts_queue, bool is_strict)
+{
+  wait_for_commit *own= thd->wait_for_commit_ptr;
+  if (!applies_in_parallel(thd) || !own ||
+      !own->waitee.load(std::memory_order_acquire))
+    return thd->wait_for_prior_commit();
+  const uint64_t previous= thd->rgi_slave->wait_commit_sub_id;
+  const auto position= myduck::applied_position(thd);
+  /* As in wait_for_prior_commit(): the earlier ones can need this lock */
+  const bool had_backup_lock= thd->backup_commit_lock != nullptr;
+  if (had_backup_lock)
+    unlock_backup(thd, thd->backup_commit_lock);
+  const auto have_committed= [&] {
+    return myduck::parallel_apply.last_committed(position.domain).id >= previous;
+  };
+  bool committed;
+  {
+    ApplierWait wait(thd, previous);
+    committed= have_committed() || (trusts_queue && previous_is_queued(own));
+    if (!committed)
+    {
+      wait.wait(true);
+      committed= have_committed();
+    }
+  }
+  if (is_strict && myduck::parallel_apply.last_committed(position.domain).seq_no >=
+                       position.seq_no)
+    committed= false;
+  if (had_backup_lock)
+    lock_backup(thd, thd->backup_commit_lock);
+  return committed && !thd->killed ? 0 : thd->wait_for_prior_commit();
+}
+
+/** The rest of that wait, in which a KILL would come too late */
+static void wait_until_previous_cannot_fail(THD *thd, bool in_log)
+{
+  wait_for_commit *own= thd->wait_for_commit_ptr;
+  if (!own || !own->waitee.load(std::memory_order_acquire))
+    return;
+  if (in_log)
+  {
+    /* The server holds this from prepare_ordered() until it sets commit_started. It
+       puts this one into the queue without a wait then. */
+    mysql_mutex_lock(&LOCK_prepare_ordered);
+    mysql_mutex_unlock(&LOCK_prepare_ordered);
+    if (previous_is_queued(own))
+      return;
+  }
+  /* The server would give this lock back meanwhile. A backup that gets it then waits
+     for this transaction, see duckdb_start_consistent_snapshot(). */
+  const auto backup_lock= thd->backup_commit_lock;
+  thd->backup_commit_lock= nullptr;
+  own->wait_for_prior_commit(thd, false);
+  thd->backup_commit_lock= backup_lock;
+}
+
+/** The server applies the transaction again after all earlier ones */
+static int repeat_applied(THD *thd)
+{
+  thd->mark_transaction_to_rollback(true);
+  my_error(ER_LOCK_DEADLOCK, MYF(0));
+  return HA_ERR_LOCK_DEADLOCK;
+}
+
+static void restart_later_applier(THD *thd, THD *later)
+{
+  thd_rpl_deadlock_check(thd, later);
+}
+
 static int commit_in_prepare(THD *thd, bool all)
 {
   auto *ctx= get_duckdb_context(thd);
@@ -493,28 +657,38 @@ static int commit_in_prepare(THD *thd, bool all)
       flush_log_cache(thd, size))
     return 1;
   const myduck::TransactionKind kind{size > 0, has_other_engines(thd, all)};
-  /* An applier commits in the order of the source */
-  if (thd->wait_for_prior_commit())
+  /* The binary log would find only after the COMMIT that the numbers do not grow */
+  const bool is_strict= size && opt_gtid_strict_mode;
+  if (wait_for_earlier_commits(thd, !is_strict, is_strict))
     return 1;
   /* The binary log would refuse the transaction after the COMMIT in DuckDB */
-  if (size && opt_gtid_strict_mode && thd->variables.gtid_seq_no &&
+  if (is_strict && thd->variables.gtid_seq_no &&
       mysql_bin_log.check_strict_gtid_sequence(
           thd->variables.gtid_domain_id, thd->variables.server_id,
           thd->variables.gtid_seq_no, false))
     return 1;
 
   auto &con= ctx->get_connection();
-  auto keys= ctx->key_use();
-  keys.needs_parent= myduck::refers_to_parents(*con.context);
-  keys.frees|= myduck::frees_parents(*con.context);
-  const auto ticket= myduck::commit_order.begin(*con.context, keys);
+  myduck::Dependencies dependencies;
+  dependencies.keys= ctx->key_use();
+  dependencies.deletes= dependencies.keys.frees;
+  dependencies.frees_parents= myduck::frees_parents(*con.context);
+  dependencies.keys.needs_parent= myduck::refers_to_parents(*con.context);
+  dependencies.keys.frees|= dependencies.frees_parents;
+  dependencies.rows= std::move(ctx->applied_rows());
+  dependencies.seen= ctx->seen_ticket();
+  const auto ticket=
+      myduck::commit_order.begin(*con.context, std::move(dependencies));
   std::string error;
   bool failed;
+  uint64_t log_number= 0;
   try
   {
+    myduck::LogSync::Defer defer;
     myduck::mark_transaction(
         con, ticket, thd->transaction->implicit_xid.get_my_xid(), kind);
-    failed= ctx->duckdb_trans_commit(error);
+    failed= ctx->duckdb_trans_commit(error, true);
+    log_number= defer.number();
   }
   catch (const std::exception &e)
   {
@@ -527,11 +701,12 @@ static int commit_in_prepare(THD *thd, bool all)
     report_duckdb_error(thd, error, HA_ERR_GENERIC);
     return 1;
   }
+  myduck::log_sync.wait(log_number);
   ctx->commit_ticket= ticket;
   ctx->commit_to_log= kind.in_log;
   ctx->commit_logged= false;
-  myduck::commit_order.wait_for_turn(
-      ticket, size > LARGE ? ticket : ctx->seen_ticket());
+  myduck::commit_order.wait_for_turn(ticket, size > LARGE);
+  wait_until_previous_cannot_fail(thd, kind.in_log);
   return 0;
 }
 
@@ -1007,23 +1182,73 @@ static void register_with_server(THD *thd)
 }
 
 /**
-  Whether earlier transactions of the source may still be on their way, because
-  several threads apply them. In every mode a transaction can start before the one
-  before it has committed, and an event does not notice in DuckDB that its row is
-  not there yet.
+  Let a parallel applier see all earlier transactions of the source, for a change that
+  ParallelApply cannot watch.
 */
-static bool applies_in_parallel(const THD *thd)
+static int see_earlier_transactions(THD *thd)
 {
-  return thd->rgi_slave && thd->rgi_slave->is_parallel_exec;
+  auto *ctx= get_duckdb_context(thd);
+  if (!ctx->applies_in_parallel() || ctx->sees_earlier())
+    return 0;
+  if (ctx->has_applied_rows())
+    return repeat_applied(thd);
+  if (wait_for_earlier_commits(thd, false, false))
+    return HA_ERR_GENERIC;
+  std::string error;
+  if (ctx->renew_snapshot(error))
+  {
+    report_duckdb_error(thd, error, HA_ERR_GENERIC);
+    return HA_ERR_GENERIC;
+  }
+  ctx->set_sees_earlier();
+  return 0;
+}
+
+/**
+  Later transactions can have changed the same rows already, after a conflict in
+  DuckDB or if this one does not claim its rows. They must start again before the
+  COMMIT of this one begins: the server may let others run then that rely on them.
+*/
+static int restart_later_appliers(THD *thd)
+{
+  auto *ctx= get_duckdb_context(thd);
+  for (;;)
+  {
+    ApplierWait wait(thd, 0);
+    if (!myduck::parallel_apply.restart_later(
+            ctx, [thd](THD *later) { restart_later_applier(thd, later); }))
+      return 0;
+    wait.wait(false);
+    if (thd->killed)
+    {
+      thd->send_kill_message();
+      return HA_ERR_ABORTED_BY_USER;
+    }
+  }
+}
+
+/** Without that an applier cannot repeat a transaction whose COMMIT has begun */
+static bool can_undo_position()
+{
+  using Participant= std::remove_pointer_t<decltype(
+      std::declval<const Ha_trx_info>().ht())>;
+  auto *table= rpl_global_gtid_slave_state->gtid_pos_tables.load(
+      std::memory_order_acquire);
+  for (; table; table= table->next)
+  {
+    const auto *engine= static_cast<const Participant *>(table->table_hton);
+    if (!engine || !engine->commit || engine->flags & HTON_NO_ROLLBACK)
+      return false;
+  }
+  return true;
 }
 
 static int duckdb_register_trx(THD *thd)
 {
   auto *ctx= get_duckdb_context(thd);
-  if (!ctx->has_transaction())
+  const bool is_first= !ctx->has_transaction();
+  if (is_first)
   {
-    if (applies_in_parallel(thd) && thd->wait_for_prior_commit())
-      return HA_ERR_GENERIC;
     myduck::let_checkpoint_go_first();
     ctx->set_began_in_program(thd->spcont && !thd->transaction->all.ha_list);
   }
@@ -1038,6 +1263,17 @@ static int duckdb_register_trx(THD *thd)
   }
 
   register_with_server(thd);
+  if (!ctx->applies_in_parallel())
+    return 0;
+  const bool claims_rows= myduck::thd_is_row_injection(thd);
+  if (!claims_rows || !can_undo_position())
+    if (int error= see_earlier_transactions(thd))
+      return error;
+  if (claims_rows ? is_first && ctx->had_conflict() : !ctx->restarted_later())
+    if (int error= restart_later_appliers(thd))
+      return error;
+  if (!claims_rows)
+    ctx->set_restarted_later();
   return 0;
 }
 
@@ -2559,6 +2795,178 @@ static bool changes_unique_key(const TABLE *table, CHANGED is_changed)
   return false;
 }
 
+static int refuse_without_row_id()
+{
+  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+           "this change needs a primary key in DuckDB, because the table has a "
+           "column named rowid",
+           "DuckDB");
+  return HA_DUCKDB_DML_ERROR;
+}
+
+/** A row event goes to the tables of the applier, which merges them itself */
+int ha_duckdb::stage_row(RowEvent event, const uchar *old_row)
+{
+  THD *thd= ha_thd();
+  auto *ctx= get_duckdb_context(thd);
+  myduck::BatchState state;
+  if (int ret= get_batch_state(thd, event == RowEvent::INSERT, table, &state))
+    return ret;
+  const longlong row_id= event != RowEvent::INSERT &&
+                                 table->s->primary_key == MAX_KEY
+                             ? ambiguous_row_id()
+                             : -1;
+  if (event == RowEvent::UPDATE)
+  {
+    if (row_id == DMLConvertor::ALL_COLUMNS)
+      return refuse_without_row_id();
+    compute_virtual_columns(table);
+  }
+  int ret= 0;
+  switch (event)
+  {
+  case RowEvent::INSERT:
+    if (m_first_write)
+    {
+      build_duckdb_blob_map(table->field, &m_blob_map);
+      m_first_write= false;
+    }
+    if ((ret= ctx->append_row_insert(table, &m_blob_map)))
+      return ret;
+    srv_duckdb_status.duckdb_rows_insert_in_batch++;
+    break;
+  case RowEvent::UPDATE:
+    if ((ret= ctx->append_row_update(table, row_id, old_row)))
+      return ret;
+    srv_duckdb_status.duckdb_rows_update_in_batch++;
+    break;
+  case RowEvent::DELETE:
+    if ((ret= ctx->append_row_delete(table, row_id)))
+      return ret;
+    srv_duckdb_status.duckdb_rows_delete_in_batch++;
+  }
+  if (event == RowEvent::INSERT ||
+      (event == RowEvent::UPDATE && table->found_next_number_field))
+    note_given_id();
+  return 0;
+}
+
+static bool has_unique_key(const TABLE *table)
+{
+  for (uint i= 0; i < table->s->keys; i++)
+    if (table->key_info[i].flags & HA_NOSAME)
+      return true;
+  return false;
+}
+
+/** Hash values of the unique keys in the row, also with the name of the table */
+std::vector<uint64_t> ha_duckdb::hash_row(const uchar *row)
+{
+  const auto move= [&](my_ptrdiff_t distance) {
+    for (uint i= 0; distance && i < table->s->fields; i++)
+      table->field[i]->move_field_offset(distance);
+  };
+  const my_ptrdiff_t distance= row - table->record[0];
+  move(distance);
+  auto keys= hash_keys(table, true);
+  move(-distance);
+  const uint64_t name= duckdb::Hash(table->s->normalized_path.str,
+                                    table->s->normalized_path.length);
+  for (auto &key : keys)
+    key= duckdb::CombineHash(key, name);
+  return keys;
+}
+
+/**
+  A parallel applier waits here for others that change the same row, see
+  ParallelApply.
+  @param old_row  as it was, if an UPDATE changes a unique key. The row itself is in
+                  record[0].
+*/
+int ha_duckdb::claim_applied_row(THD *thd, bool is_new, const uchar *old_row)
+{
+  auto *ctx= get_duckdb_context(thd);
+  if (!ctx->applies_in_parallel() || !myduck::thd_is_row_injection(thd))
+    return 0;
+  auto &rows= ctx->applied_rows();
+  if (table->s->primary_key == MAX_KEY)
+  {
+    if (!is_new)
+      if (int error= see_earlier_transactions(thd))
+        return error;
+    ctx->set_has_applied_rows();
+    rows.add_without_key(duckdb::Hash(table->s->normalized_path.str,
+                                      table->s->normalized_path.length),
+                         is_new && !has_unique_key(table));
+    return 0;
+  }
+  bool has_foreign_keys= false, has_unknown_key= false;
+  if (table_in_foreign_key(thd, table, &has_foreign_keys))
+    return HA_DUCKDB_DML_ERROR;
+  for (uint i= 0; i < table->s->keys; i++)
+    has_unknown_key|= table->key_info[i].flags & HA_NOSAME &&
+                      !is_checked_key(table->key_info[i]);
+  if (has_foreign_keys || has_unknown_key)
+    if (int error= see_earlier_transactions(thd))
+      return error;
+  if (has_unknown_key)
+  {
+    ctx->set_has_applied_rows();
+    rows.set_unknown();
+    myduck::parallel_apply.set_unknown(ctx);
+    if (ctx->restarted_later())
+      return 0;
+    if (int error= restart_later_appliers(thd))
+      return error;
+    ctx->set_restarted_later();
+    return 0;
+  }
+
+  auto keys= hash_row(table->record[0]);
+  if (old_row)
+  {
+    const auto old_keys= hash_row(old_row);
+    keys.insert(keys.end(), old_keys.begin(), old_keys.end());
+  }
+  using Answer= myduck::ParallelApply::Answer;
+  for (;;)
+  {
+    ApplierWait wait(thd, 0);
+    const auto answer= myduck::parallel_apply.claim(
+        ctx, keys, [thd](THD *later) { restart_later_applier(thd, later); });
+    if (answer == Answer::CLAIMED)
+      break;
+    if (answer == Answer::FULL)
+    {
+      if (wait_for_earlier_commits(thd, false, false))
+        return HA_ERR_GENERIC;
+      myduck::parallel_apply.set_unknown(ctx);
+      continue;
+    }
+    if (answer == Answer::STALE)
+    {
+      if (ctx->has_applied_rows())
+        return repeat_applied(thd);
+      std::string error;
+      if (ctx->renew_snapshot(error))
+      {
+        report_duckdb_error(thd, error, HA_ERR_GENERIC);
+        return HA_ERR_GENERIC;
+      }
+      continue;
+    }
+    wait.wait(false);
+    if (thd->killed)
+    {
+      thd->send_kill_message();
+      return HA_ERR_ABORTED_BY_USER;
+    }
+  }
+  ctx->set_has_applied_rows();
+  rows.add(keys);
+  return 0;
+}
+
 int ha_duckdb::write_row(const uchar *buf)
 {
   DBUG_ENTER("ha_duckdb::write_row");
@@ -2589,6 +2997,12 @@ int ha_duckdb::write_row(const uchar *buf)
   }
   if (buf == table->record[0])
     compute_virtual_columns(table);
+  if (myduck::CdcStage::Active())
+  {
+    ret= stage_row(RowEvent::INSERT, nullptr);
+    dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
+    DBUG_RETURN(ret);
+  }
 
   myduck::BatchState batch_state;
   bool may_be_taken= false;
@@ -2608,7 +3022,9 @@ int ha_duckdb::write_row(const uchar *buf)
       ((has_savepoint(thd) ||
         (m_may_handle_errors && has_checked_primary_key(thd))) &&
        !has_generated_key());
-  ret= lock_new_keys(thd);
+  ret= claim_applied_row(thd, true);
+  if (!ret)
+    ret= lock_new_keys(thd);
   if (!ret)
     ret= check_inserted_keys(thd);
   if (!ret && reports_duplicates)
@@ -2652,7 +3068,7 @@ int ha_duckdb::write_row(const uchar *buf)
     ret= ctx->append_row_insert(table, &m_blob_map);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_insert_in_batch++;
-    else if (!myduck::CdcStage::Active() && !thd->is_error())
+    else if (!thd->is_error())
     {
       /* Appender failed (e.g. table not yet created during ALTER TABLE).
          Fall back to non-batch SQL insert. */
@@ -3139,25 +3555,21 @@ static bool finds_row_of_event(THD *thd, const TABLE *table)
          myduck::thd_is_row_injection(thd) && !myduck::CdcStage::Active();
 }
 
-static int refuse_without_row_id()
-{
-  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
-           "this change needs a primary key in DuckDB, because the table has a "
-           "column named rowid",
-           "DuckDB");
-  return HA_DUCKDB_DML_ERROR;
-}
-
 int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
 {
   DBUG_ENTER("ha_duckdb::update_row");
   int ret= 0;
   THD *thd= ha_thd();
-  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
-  if (changes_unique_key(table, [&](Field *field) {
-        return calc_field_difference(old_row, new_row, table, field);
-      }))
-    get_duckdb_context(thd)->key_use()= {true, true, false};
+  bool changes_unique= false;
+  if (!myduck::CdcStage::Active())
+  {
+    get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
+    changes_unique= changes_unique_key(table, [&](Field *field) {
+      return calc_field_difference(old_row, new_row, table, field);
+    });
+    if (changes_unique)
+      get_duckdb_context(thd)->key_use()= {true, true, false};
+  }
 
   /*
     The batch path writes the whole record[0] as the new row version, so
@@ -3182,6 +3594,12 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   }
 
   ret= duckdb_register_trx(thd);
+  if (ret)
+    DBUG_RETURN(ret);
+
+  if (myduck::CdcStage::Active())
+    DBUG_RETURN(stage_row(RowEvent::UPDATE, old_row));
+  ret= claim_applied_row(thd, false, changes_unique ? old_row : nullptr);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -3231,7 +3649,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     ret= ctx->append_row_update(table, row_id, old_row);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_update_in_batch++;
-    else if (!myduck::CdcStage::Active() && !thd->is_error())
+    else if (!thd->is_error())
     {
       UpdateConvertor update_convertor(table, old_row, row_id);
       update_convertor.set_key_rule({key_has_weights(thd)});
@@ -3381,6 +3799,12 @@ int ha_duckdb::delete_row(const uchar *buf)
   DBUG_ENTER("ha_duckdb::delete_row");
   int ret= 0;
   THD *thd= ha_thd();
+  if (myduck::CdcStage::Active())
+  {
+    if (!(ret= duckdb_register_trx(thd)))
+      ret= stage_row(RowEvent::DELETE, nullptr);
+    DBUG_RETURN(ret);
+  }
   get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
   if (!m_reports_duplicates || m_duplicate_key != table->s->primary_key ||
       table->s->keys > 1)
@@ -3391,6 +3815,9 @@ int ha_duckdb::delete_row(const uchar *buf)
   if (ret)
     DBUG_RETURN(ret);
 
+  ret= claim_applied_row(thd, false);
+  if (ret)
+    DBUG_RETURN(ret);
   myduck::BatchState batch_state;
   const bool by_event= finds_row_of_event(thd, table);
   ret= get_batch_state(thd, false, table, &batch_state,
@@ -3417,7 +3844,7 @@ int ha_duckdb::delete_row(const uchar *buf)
     ret= ctx->append_row_delete(table, row_id);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_delete_in_batch++;
-    else if (!myduck::CdcStage::Active() && !thd->is_error())
+    else if (!thd->is_error())
     {
       DeleteConvertor convertor(table, buf, row_id);
       convertor.set_key_rule({key_has_weights(thd)});

@@ -61,6 +61,13 @@ bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query,
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(duckdb::Connection &connection, const std::string &query);
 
+/**
+  The COMMIT statement without its parser and planner, for no other session can
+  commit meanwhile. It runs in this thread.
+  @return true on error
+*/
+bool commit_transaction(duckdb::Connection &connection, std::string &error);
+
 /*
   Submits the query and opens a chunk stream on it, so rows are produced
   on demand and the result is never materialized. On failure returns

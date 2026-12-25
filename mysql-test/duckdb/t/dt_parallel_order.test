@@ -1,0 +1,105 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+--echo # An earlier transaction needs a row of a later one that is ready to commit
+--connection master
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE gate (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO gate VALUES (1, 0);
+--sync_slave_with_master
+ALTER TABLE t ENGINE=DuckDB;
+--source include/stop_slave.inc
+let $positions= `SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'gtid_slave_pos'`;
+ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+SET @saved_threads= @@GLOBAL.slave_parallel_threads;
+SET @saved_mode= @@GLOBAL.slave_parallel_mode;
+SET GLOBAL slave_parallel_threads= 4;
+
+--echo # The later one has more rows than are remembered
+SET GLOBAL slave_parallel_mode= 'optimistic';
+--connection master
+SET max_recursive_iterations= 20000;
+INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM n WHERE id < 12000) SELECT id, 1 FROM n WHERE id <> 7;
+--source include/save_master_gtid.inc
+--connection slave
+--source include/start_slave.inc
+--source include/sync_with_master_gtid.inc
+--source include/stop_slave.inc
+--connection master
+BEGIN;
+UPDATE gate SET v = v + 1 WHERE id = 1;
+INSERT INTO t VALUES (7, 1);
+COMMIT;
+DELETE FROM t WHERE id BETWEEN 1 AND 11999;
+INSERT INTO t VALUES (7, 2);
+--source include/save_master_gtid.inc
+--connection slave1
+BEGIN;
+SELECT * FROM gate FOR UPDATE;
+--connection slave
+--source include/start_slave.inc
+let $wait_condition= SELECT COUNT(*) >= 2 FROM information_schema.processlist WHERE command = 'Slave_worker' AND state LIKE 'Waiting for prior transaction%';
+--source include/wait_condition.inc
+--connection slave1
+COMMIT;
+--connection slave
+--source include/sync_with_master_gtid.inc
+SELECT * FROM t;
+--source include/stop_slave.inc
+
+--echo # The earlier one is a statement, and a third one needs the later one
+SET GLOBAL slave_parallel_mode= 'conservative';
+--connection master
+SET @saved_count= @@GLOBAL.binlog_commit_wait_count, @saved_usec= @@GLOBAL.binlog_commit_wait_usec;
+SET GLOBAL binlog_commit_wait_count= 2, binlog_commit_wait_usec= 5000000;
+SET binlog_format= STATEMENT;
+BEGIN;
+UPDATE gate SET v = v + 1 WHERE id = 1;
+UPDATE t SET v = v + 1 WHERE id = 12000;
+--connection master1
+BEGIN;
+INSERT INTO i VALUES (1, 1);
+INSERT INTO t VALUES (8, 1);
+--connection master
+--send COMMIT
+--connection master1
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info = 'COMMIT' AND time_ms > 100;
+--source include/wait_condition.inc
+COMMIT;
+--connection master
+--reap
+SET binlog_format= DEFAULT;
+SET GLOBAL binlog_commit_wait_count= @saved_count, binlog_commit_wait_usec= @saved_usec;
+UPDATE i SET v = 2 WHERE id = 1;
+--source include/save_master_gtid.inc
+--connection slave1
+BEGIN;
+SELECT * FROM gate FOR UPDATE;
+--connection slave
+--source include/start_slave.inc
+let $wait_condition= SELECT COUNT(*) >= 1 FROM information_schema.processlist WHERE command = 'Slave_worker' AND state LIKE 'Waiting for prior transaction to commit%';
+--source include/wait_condition.inc
+--connection slave1
+COMMIT;
+--connection slave
+--source include/sync_with_master_gtid.inc
+SELECT * FROM t ORDER BY id;
+SELECT * FROM i;
+--source include/stop_slave.inc
+
+--disable_query_log
+eval ALTER TABLE mysql.gtid_slave_pos ENGINE=$positions;
+--enable_query_log
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+SET GLOBAL slave_parallel_threads= @saved_threads;
+SET GLOBAL slave_parallel_mode= @saved_mode;
+--source include/start_slave.inc
+--connection master
+DROP TABLE t, i, gate;
+--sync_slave_with_master
+--source include/rpl_end.inc

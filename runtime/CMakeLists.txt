@@ -9,6 +9,8 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_foreign_key_tables.cc
   duckdb_checkpoint.cc
   duckdb_commit_order.cc
+  duckdb_log_sync.cc
+  duckdb_parallel_apply.cc
   duckdb_macro.cc
   duckdb_table_changes.cc
   duckdb_null_order.cc

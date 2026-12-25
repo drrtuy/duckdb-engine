@@ -21,6 +21,7 @@
 #include <my_global.h>
 #include "sql_class.h"
 #include "log.h"
+#include "rpl_rli.h"
 
 #undef UNKNOWN
 
@@ -554,6 +555,35 @@ void DuckdbThdContext::pause_after_conflicts()
       std::chrono::seconds(get_thd_lock_wait_timeout(thd)));
   for (const milliseconds step(50); pause.count() > 0 && !thd->killed; pause-= step)
     std::this_thread::sleep_for(std::min(step, pause));
+}
+
+/** Whether this is a row event of a parallel applier */
+bool DuckdbThdContext::applies_rows()
+{
+  THD *thd= current_thd;
+  return thd && thd->rgi_slave && thd->rgi_slave->is_parallel_exec &&
+         thd_is_row_injection(thd);
+}
+
+void DuckdbThdContext::register_applier(bool applies_rows)
+{
+  THD *thd= current_thd;
+  m_sees_earlier= m_has_applied_rows= m_restarted_later= false;
+  m_applies_in_parallel=
+      thd && thd->rgi_slave && thd->rgi_slave->is_parallel_exec;
+  if (!m_applies_in_parallel)
+    return;
+  const wait_for_commit *own= thd->wait_for_commit_ptr;
+  m_sees_earlier= !own || !own->waitee.load(std::memory_order_acquire);
+  parallel_apply.begin(this, thd, applied_position(thd));
+  if (!applies_rows)
+    parallel_apply.set_unknown(this);
+}
+
+ParallelApply::Position applied_position(const THD *thd)
+{
+  const rpl_group_info *rgi= thd->rgi_slave;
+  return {rgi->parallel_entry, rgi->gtid_sub_id, thd->variables.gtid_seq_no};
 }
 
 /** See seen_ticket(). DDL commits in several steps and must see all of them. */

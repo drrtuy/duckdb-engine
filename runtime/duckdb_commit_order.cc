@@ -140,8 +140,82 @@ void CommitOrder::start(uint64_t last_ticket, CommitFile *file)
   m_file= file;
 }
 
-uint64_t CommitOrder::begin(duckdb::ClientContext &context, KeyUse keys)
+void AppliedRows::begin_statement(bool is_first, bool applied)
 {
+  if (is_first)
+  {
+    m_known= true;
+    m_changed.clear();
+    m_needed.clear();
+  }
+  if (!applied)
+    set_unknown();
+}
+
+void AppliedRows::set_unknown()
+{
+  m_known= false;
+  m_changed.clear();
+  m_needed.clear();
+}
+
+void AppliedRows::add(const std::vector<uint64_t> &keys)
+{
+  if (!m_known)
+    return;
+  if (m_changed.size() + keys.size() > MOST)
+  {
+    set_unknown();
+    return;
+  }
+  m_changed.insert(m_changed.end(), keys.begin(), keys.end());
+  m_needed.insert(m_needed.end(), keys.begin(), keys.end());
+}
+
+void AppliedRows::add_without_key(uint64_t table, bool is_new)
+{
+  for (auto *rows : {&m_changed, &m_needed})
+    if (m_known && (rows == &m_changed || !is_new) &&
+        (rows->empty() || rows->back() != table))
+      rows->push_back(table);
+}
+
+void AppliedRows::sort()
+{
+  std::sort(m_changed.begin(), m_changed.end());
+  std::sort(m_needed.begin(), m_needed.end());
+}
+
+bool AppliedRows::need(const AppliedRows &earlier) const
+{
+  auto needed= m_needed.begin();
+  for (auto changed= earlier.m_changed.begin();
+       changed != earlier.m_changed.end() && needed != m_needed.end();)
+    if (*changed == *needed)
+      return true;
+    else if (*changed < *needed)
+      changed++;
+    else
+      needed++;
+  return false;
+}
+
+static bool depends(const Dependencies &later, const Dependencies &earlier,
+                    uint64_t earlier_ticket)
+{
+  if (later.keys.needs_parent && earlier.keys.needs_free)
+    return true;
+  if (later.rows.are_known() && earlier.rows.are_known())
+    return (later.deletes && earlier.frees_parents) ||
+           later.rows.need(earlier.rows);
+  return earlier_ticket <= later.seen ||
+         (later.keys.needs_free && earlier.keys.frees);
+}
+
+uint64_t CommitOrder::begin(duckdb::ClientContext &context,
+                            Dependencies dependencies)
+{
+  dependencies.rows.sort();
   std::unique_lock<std::mutex> lock(m_mutex);
   for (;;)
   {
@@ -164,7 +238,13 @@ uint64_t CommitOrder::begin(duckdb::ClientContext &context, KeyUse keys)
   }
   m_committing= true;
   m_committing_context= &context;
-  m_undecided[++m_last_ticket].keys= keys;
+  uint64_t depends_on= 0;
+  for (const auto &earlier : m_undecided)
+    if (depends(dependencies, earlier.second.dependencies, earlier.first))
+      depends_on= earlier.first;
+  auto &transaction= m_undecided[++m_last_ticket];
+  transaction.dependencies= std::move(dependencies);
+  transaction.depends_on= depends_on;
   return m_last_ticket;
 }
 
@@ -177,7 +257,10 @@ void CommitOrder::end(uint64_t ticket, bool committed)
     if (committed)
       m_undecided[ticket].committing= false;
     else
+    {
       m_undecided.erase(ticket);
+      wake_next();
+    }
   }
   m_may_begin.notify_one();
   if (!committed)
@@ -190,33 +273,49 @@ uint64_t CommitOrder::visible_ticket()
   return m_last_ticket;
 }
 
-void CommitOrder::wait_for_turn(uint64_t ticket, uint64_t seen)
+bool CommitOrder::has_turn(const Undecided::value_type &transaction) const
 {
-  std::unique_lock<std::mutex> lock(m_mutex);
-  const KeyUse keys= m_undecided[ticket].keys;
-  m_changed.wait(lock, [&] {
-    for (const auto &earlier : m_undecided)
+  for (const auto &earlier : m_undecided)
+  {
+    if (earlier.first >= transaction.first)
+      break;
+    if (earlier.first <= transaction.second.depends_on || !earlier.second.queued)
+      return false;
+  }
+  return true;
+}
+
+/** Only the first that is not queued can have its turn */
+void CommitOrder::wake_next()
+{
+  for (const auto &transaction : m_undecided)
+    if (!transaction.second.queued)
     {
-      if (earlier.first >= ticket)
-        break;
-      if (earlier.first <= seen || !earlier.second.queued ||
-          (keys.needs_parent && earlier.second.keys.needs_free) ||
-          (keys.needs_free && earlier.second.keys.frees))
-        return false;
+      if (transaction.second.waits && has_turn(transaction))
+        transaction.second.waits->notify_one();
+      return;
     }
-    return true;
-  });
+}
+
+void CommitOrder::wait_for_turn(uint64_t ticket, bool all_decided)
+{
+  std::condition_variable turn;
+  std::unique_lock<std::mutex> lock(m_mutex);
+  auto &transaction= *m_undecided.find(ticket);
+  if (all_decided)
+    transaction.second.depends_on= ticket;
+  transaction.second.waits= &turn;
+  turn.wait(lock, [&] { return has_turn(transaction); });
+  transaction.second.waits= nullptr;
 }
 
 void CommitOrder::queued(uint64_t ticket)
 {
-  {
-    std::lock_guard<std::mutex> guard(m_mutex);
-    auto found= m_undecided.find(ticket);
-    if (found != m_undecided.end())
-      found->second.queued= true;
-  }
-  m_changed.notify_all();
+  std::lock_guard<std::mutex> guard(m_mutex);
+  auto found= m_undecided.find(ticket);
+  if (found != m_undecided.end())
+    found->second.queued= true;
+  wake_next();
 }
 
 void CommitOrder::decided(uint64_t ticket)
@@ -224,6 +323,7 @@ void CommitOrder::decided(uint64_t ticket)
   {
     std::lock_guard<std::mutex> guard(m_mutex);
     m_undecided.erase(ticket);
+    wake_next();
   }
   m_changed.notify_all();
 }
@@ -261,6 +361,8 @@ bool CommitOrder::store_decided(uint64_t ticket)
   {
     std::unique_lock<std::mutex> lock(m_mutex);
     m_changed.wait(lock, [&] { return all_decided_up_to() >= ticket; });
+    /* Saves a write to others that wait here */
+    ticket= all_decided_up_to();
   }
   return store(ticket);
 }

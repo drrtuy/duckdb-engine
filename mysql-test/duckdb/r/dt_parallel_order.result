@@ -1,0 +1,101 @@
+include/master-slave.inc
+[connection master]
+# An earlier transaction needs a row of a later one that is ready to commit
+connection master;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE gate (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO gate VALUES (1, 0);
+connection slave;
+ALTER TABLE t ENGINE=DuckDB;
+include/stop_slave.inc
+ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+SET @saved_threads= @@GLOBAL.slave_parallel_threads;
+SET @saved_mode= @@GLOBAL.slave_parallel_mode;
+SET GLOBAL slave_parallel_threads= 4;
+# The later one has more rows than are remembered
+SET GLOBAL slave_parallel_mode= 'optimistic';
+connection master;
+SET max_recursive_iterations= 20000;
+INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM n WHERE id < 12000) SELECT id, 1 FROM n WHERE id <> 7;
+include/save_master_gtid.inc
+connection slave;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+include/stop_slave.inc
+connection master;
+BEGIN;
+UPDATE gate SET v = v + 1 WHERE id = 1;
+INSERT INTO t VALUES (7, 1);
+COMMIT;
+DELETE FROM t WHERE id BETWEEN 1 AND 11999;
+INSERT INTO t VALUES (7, 2);
+include/save_master_gtid.inc
+connection slave1;
+BEGIN;
+SELECT * FROM gate FOR UPDATE;
+id	v
+1	0
+connection slave;
+include/start_slave.inc
+connection slave1;
+COMMIT;
+connection slave;
+include/sync_with_master_gtid.inc
+SELECT * FROM t;
+id	v
+12000	1
+7	2
+include/stop_slave.inc
+# The earlier one is a statement, and a third one needs the later one
+SET GLOBAL slave_parallel_mode= 'conservative';
+connection master;
+SET @saved_count= @@GLOBAL.binlog_commit_wait_count, @saved_usec= @@GLOBAL.binlog_commit_wait_usec;
+SET GLOBAL binlog_commit_wait_count= 2, binlog_commit_wait_usec= 5000000;
+SET binlog_format= STATEMENT;
+BEGIN;
+UPDATE gate SET v = v + 1 WHERE id = 1;
+UPDATE t SET v = v + 1 WHERE id = 12000;
+connection master1;
+BEGIN;
+INSERT INTO i VALUES (1, 1);
+INSERT INTO t VALUES (8, 1);
+connection master;
+COMMIT;
+connection master1;
+COMMIT;
+connection master;
+SET binlog_format= DEFAULT;
+SET GLOBAL binlog_commit_wait_count= @saved_count, binlog_commit_wait_usec= @saved_usec;
+UPDATE i SET v = 2 WHERE id = 1;
+include/save_master_gtid.inc
+connection slave1;
+BEGIN;
+SELECT * FROM gate FOR UPDATE;
+id	v
+1	1
+connection slave;
+include/start_slave.inc
+connection slave1;
+COMMIT;
+connection slave;
+include/sync_with_master_gtid.inc
+SELECT * FROM t ORDER BY id;
+id	v
+7	2
+8	1
+12000	2
+SELECT * FROM i;
+id	v
+1	2
+include/stop_slave.inc
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+SET GLOBAL slave_parallel_threads= @saved_threads;
+SET GLOBAL slave_parallel_mode= @saved_mode;
+include/start_slave.inc
+connection master;
+DROP TABLE t, i, gate;
+connection slave;
+include/rpl_end.inc

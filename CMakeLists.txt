@@ -108,6 +108,7 @@ IF(TARGET duckdb)
   # cache (Duckdb_share::autoinc_range) to libatomic calls.
   target_link_libraries(duckdb duckdb_runtime duckdb_convertor duckdb_common
     quack_bridge quack_guard ${DUCKDB_LIBRARY} atomic
+    -Wl,--wrap=_ZN6duckdb18BufferedFileWriter4SyncEv
   )
   TARGET_SOURCES(duckdb PRIVATE ${DUCKDB_STATIC_EXTENSION_LOADER})
 

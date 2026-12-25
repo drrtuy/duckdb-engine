@@ -27,6 +27,7 @@
 #include "duckdb_mariadb_round.h"
 #include "duckdb_change_log.h"
 #include "duckdb_key_locks.h"
+#include "duckdb_parallel_apply.h"
 #include "delta_appender.h"
 #include "duckdb_savepoints.h"
 
@@ -202,7 +203,11 @@ public:
   {
     m_began_in_program= in_program;
   }
-  void snapshot_begins() { m_replaced_before= replaced_tables(); }
+  void snapshot_begins()
+  {
+    m_replaced_before= replaced_tables();
+    m_unchanged_tables.clear();
+  }
 
   bool duckdb_trans_begin(std::string &error_msg)
   {
@@ -213,8 +218,15 @@ public:
     }
     try
     {
-      if (m_con->HasActiveTransaction())
+      const bool is_first= !m_con->HasActiveTransaction();
+      const bool applies= applies_rows();
+      m_applied_rows.begin_statement(is_first, applies);
+      if (!is_first)
+      {
+        if (m_applies_in_parallel && !applies)
+          parallel_apply.set_unknown(this);
         return false;
+      }
 
       forget_old_savepoints();
       pause_after_conflicts();
@@ -222,6 +234,7 @@ public:
       const uint64_t replaced_before= replaced_tables();
       if (begin_in_duckdb(error_msg))
         return true;
+      register_applier(applies);
       m_replaced_before= replaced_before;
       note_seen_transactions();
       return false;
@@ -251,7 +264,8 @@ public:
   /** Whether the open transaction writes to a database */
   bool changes_data() const;
 
-  bool duckdb_trans_commit(std::string &error_msg)
+  /** @param is_last  whether no other COMMIT of the same transaction follows */
+  bool duckdb_trans_commit(std::string &error_msg, bool is_last= false)
   {
     if (!m_con)
     {
@@ -266,15 +280,15 @@ public:
         if (m_savepoints.drop_all(*m_con, error_msg))
           return true;
         const bool changed= changes_data();
-        auto result= duckdb_query(*m_con, "COMMIT");
+        const bool failed= commit_transaction(*m_con, error_msg);
+        unregister_applier(failed    ? ParallelApply::End::ROLLBACK
+                           : is_last ? ParallelApply::End::COMMIT
+                                     : ParallelApply::End::PARTIAL_COMMIT);
         if (changed)
           ended_transactions.add();
         key_locks.unlock(m_locked_keys);
-        if (result->HasError())
-        {
-          error_msg= result->GetError().c_str();
+        if (failed)
           return true;
-        }
       }
       set_batch_state(BatchState::UNDEFINED);
       m_fk_tables.clear();
@@ -322,6 +336,7 @@ public:
       {
         wakes_others= wakes_others && changes_data();
         auto result= duckdb_query(*m_con, "ROLLBACK");
+        unregister_applier(ParallelApply::End::ROLLBACK);
         if (wakes_others)
           ended_transactions.add();
         if (result->HasError())
@@ -378,6 +393,24 @@ public:
   */
   uint64_t seen_ticket() const { return m_seen_ticket; }
   KeyUse &key_use() { return m_key_use; }
+  AppliedRows &applied_rows() { return m_applied_rows; }
+
+  /** See ParallelApply */
+  bool applies_in_parallel() const { return m_applies_in_parallel; }
+  /** Whether the snapshot has all earlier transactions of the source */
+  bool sees_earlier() const { return m_sees_earlier; }
+  void set_sees_earlier() { m_sees_earlier= true; }
+  bool has_applied_rows() const { return m_has_applied_rows; }
+  void set_has_applied_rows() { m_has_applied_rows= true; }
+  bool had_conflict() const { return m_conflicts; }
+  /** Whether no later transaction can have claims from before this one */
+  bool restarted_later() const { return m_restarted_later; }
+  void set_restarted_later() { m_restarted_later= true; }
+  /** Take a new snapshot, before the first change */
+  bool renew_snapshot(std::string &error_msg)
+  {
+    return rollback_and_go_on(error_msg, false) || duckdb_trans_begin(error_msg);
+  }
 
   /**
     Set from the COMMIT in prepare() until MariaDB has committed too, see
@@ -602,6 +635,14 @@ private:
   bool start_again(std::string &error_msg);
   void pause_after_conflicts();
   void note_seen_transactions();
+  static bool applies_rows();
+  void register_applier(bool applies_rows);
+  void unregister_applier(ParallelApply::End how)
+  {
+    if (m_applies_in_parallel)
+      parallel_apply.end(this, how);
+    m_applies_in_parallel= false;
+  }
 
 public:
 
@@ -673,6 +714,11 @@ private:
   std::map<std::string, std::shared_ptr<KeyFilter>> m_key_filters;
   std::set<std::string> m_written_tables, m_committed_tables;
   uint64_t m_seen_ticket= 0;
+  AppliedRows m_applied_rows;
+  bool m_applies_in_parallel= false;
+  bool m_sees_earlier= false;
+  bool m_has_applied_rows= false;
+  bool m_restarted_later= false;
   KeyUse m_key_use;
   ulonglong m_select_rejection_query_id= 0;
   std::string m_select_rejection_reason;
@@ -715,6 +761,8 @@ ulong get_thd_lock_wait_timeout(THD *thd);
 
 /** Return true when THD applies row events (replication or BINLOG). */
 bool thd_is_row_injection(THD *thd);
+/** Of a parallel applier */
+ParallelApply::Position applied_position(const THD *thd);
 bool thd_is_binlog_row_injection(THD *thd);
 
 } // namespace myduck

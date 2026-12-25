@@ -740,8 +740,16 @@ Requirements and limitations:
   `slave_exec_mode=STRICT` is therefore not enforced for DuckDB tables.
 - **Several applier threads** can start a transaction before the one before it has
   committed, in every mode, and rely on the engine to notice if it needs those rows.
-  DuckDB would not notice, see above. So a thread waits for the earlier transactions
-  before it touches the first DuckDB table (`applies_in_parallel()`).
+  DuckDB would not notice, see above. So a thread claims the unique keys of each row
+  before it changes the row (`ParallelApply`, `ha_duckdb::claim_applied_row()`). It
+  waits for an earlier transaction that has the same key, and then takes a new
+  snapshot, or the server repeats it if it has changed rows already. A later
+  transaction that has the key is rolled back and repeated. A change without known
+  keys waits until DuckDB has all earlier transactions: a statement event, an UPDATE or
+  DELETE in a table without a primary key, a table with a FOREIGN KEY or with a unique
+  key on a prefix. So does every transaction if `mysql.gtid_slave_pos` is an Aria or
+  MyISAM table, for the server cannot repeat a COMMIT then. A statement event also has
+  all later transactions with claims repeated, and waits until they are rolled back.
 - **Crash-safe with GTID positions.** The position in `mysql.gtid_slave_pos` and
   the DuckDB data are one transaction, see
   [Two-phase commit and crash recovery](#two-phase-commit-and-crash-recovery).
@@ -1024,11 +1032,18 @@ binary log lacks, and they are undone at the next start
   the same order, so what it lacks is always at the end of DuckDB's log. MariaDB
   writes a very large transaction past the queue of the binary log, so one of more
   than 1 MB waits until all earlier ones are decided.
+- DuckDB would sync its log in each COMMIT and let nobody else commit meanwhile.
+  `LogSync` takes the sync out of the COMMIT, and one sync serves all transactions
+  that have written by then. No transaction goes on to the binary log before its
+  changes are on the disk. If the sync fails, the server stops, as InnoDB does it.
 - Other sessions see the changes before the binary log has them. A transaction that
   can have seen another one waits until that one is decided, so that the binary log
   does not put both into one group, whose transactions are applied in parallel.
   It also waits for one that it has not seen but needed: DuckDB compares keys with
-  what is committed by now (`KeyUse`).
+  what is committed by now (`KeyUse`). Of two transactions of parallel appliers the
+  changed keys are known (`AppliedRows`), so only those that share one wait.
+- Parallel appliers commit in the order of the source. Each one waits until DuckDB has
+  committed the one before it, and not for the binary log, so they share its syncs.
 - The transaction writes its ticket and MariaDB's transaction number to the
   sequence `main.mdb_commit_order`, which puts them into DuckDB's log.
 - `<database>.commits` says up to which ticket everything is decided, at most a
@@ -1056,9 +1071,6 @@ again. `ABORT_SERVER` stops the server, and the next start undoes the transactio
 DuckDB. A full disk is not such an
 error at first, for MariaDB waits for free space; killing the session that waits
 is. Errors of the binary log cache are found before the COMMIT.
-
-The turns cost time if many sessions commit only DuckDB tables: about 15 % with
-`sync_binlog=0`, nothing with `sync_binlog=1` or with one session.
 
 Other sessions can see the changes in DuckDB a moment before those in InnoDB. DDL,
 the staged apply, Galera and a binary log inside InnoDB (`--binlog-storage-engine`)

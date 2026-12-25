@@ -64,6 +64,43 @@ struct KeyUse
 };
 
 /**
+  The rows that a parallel applier has changed, as hash values of their unique keys.
+  Other transactions can depend on everything that they see.
+*/
+class AppliedRows
+{
+public:
+  static constexpr size_t MOST= 10000;
+
+  /** @param applied  whether the statement is a row event of a parallel applier */
+  void begin_statement(bool is_first, bool applied);
+  void add(const std::vector<uint64_t> &keys);
+  /** Such a row can only be told apart from those of other tables */
+  void add_without_key(uint64_t table, bool is_new);
+  void set_unknown();
+  bool are_known() const { return m_known; }
+  void sort();
+  bool need(const AppliedRows &earlier) const;
+
+private:
+  bool m_known= false;
+  std::vector<uint64_t> m_changed, m_needed;
+};
+
+/** What a transaction can depend on */
+struct Dependencies
+{
+  KeyUse keys{};
+  /** Rows were deleted, or got another key, which a child row can prevent */
+  bool deletes= false;
+  /** Child rows do not refer to their parent any more */
+  bool frees_parents= false;
+  AppliedRows rows{};
+  /** Up to which ticket the transaction can have seen others */
+  uint64_t seen= 0;
+};
+
+/**
   Transactions that MariaDB commits in two phases. DuckDB commits them in the
   first, in the order of their tickets, and the binary log gets them in the same
   order. So those that DuckDB has and the binary log lacks after a crash are the
@@ -73,14 +110,14 @@ class CommitOrder
 {
 public:
   /** Wait for a turn and take the next ticket; COMMIT in DuckDB follows */
-  uint64_t begin(duckdb::ClientContext &context, KeyUse keys);
+  uint64_t begin(duckdb::ClientContext &context, Dependencies dependencies);
   /** The COMMIT has ended. After a failure the ticket is free. */
   void end(uint64_t ticket, bool committed);
   /**
     Until queued() was called for all earlier transactions, and decided() for those
-    up to the ticket @p seen and for others that this one can depend on
+    that this one can depend on, or for all
   */
-  void wait_for_turn(uint64_t ticket, uint64_t seen);
+  void wait_for_turn(uint64_t ticket, bool all_decided);
   /** Up to which ticket DuckDB shows the changes to a new transaction */
   uint64_t visible_ticket();
   /** Later transactions cannot get before this one in MariaDB's log any more */
@@ -128,17 +165,25 @@ public:
 private:
   struct Transaction
   {
-    KeyUse keys{};
+    Dependencies dependencies{};
+    /** The last one that this one depends on */
+    uint64_t depends_on= 0;
     bool committing= true, queued= false;
+    /** Set while wait_for_turn() waits */
+    std::condition_variable *waits= nullptr;
   };
+
+  using Undecided= std::map<uint64_t, Transaction>;
+  bool has_turn(const Undecided::value_type &transaction) const;
+  void wake_next();
 
   uint64_t all_decided_up_to() const;
   bool store(uint64_t ticket);
 
   std::mutex m_mutex, m_file_mutex, m_checkpoint_mutex;
-  /** For begin(), and for those that wait for other transactions */
+  /** For begin(), and for those that wait until others are decided */
   std::condition_variable m_may_begin, m_changed;
-  std::map<uint64_t, Transaction> m_undecided;
+  Undecided m_undecided;
   uint64_t m_last_ticket= 0;
   uint m_closed= 0;
   bool m_committing= false;

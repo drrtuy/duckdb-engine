@@ -33,6 +33,7 @@
 #include "duckdb_mysql_compat.h"
 #include "duckdb_macro.h"
 #include "duckdb_commit_order.h"
+#include "duckdb_log_sync.h"
 #include "duckdb_null_order.h"
 #include "duckdb_time_cast.h"
 #include "duckdb_mariadb_tz.h"
@@ -503,6 +504,7 @@ void DuckdbManager::Cleanup()
   {
     automatic_checkpoints.stop();
     commit_order.store_all_decided();
+    log_sync.close();
   }
   delete m_instance;
   m_instance= nullptr;

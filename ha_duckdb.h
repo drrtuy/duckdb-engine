@@ -353,7 +353,11 @@ private:
   bool may_have_padded_key(THD *thd);
   bool has_checked_primary_key(THD *thd) const;
   int lock_new_keys(THD *thd);
+  std::vector<uint64_t> hash_row(const uchar *row);
+  int claim_applied_row(THD *thd, bool is_new, const uchar *old_row= nullptr);
   int check_inserted_keys(THD *thd);
+  enum class RowEvent { INSERT, UPDATE, DELETE };
+  int stage_row(RowEvent event, const uchar *old_row);
   KeyRule key_rule(THD *thd, uint index);
   bool m_looks_for_padded_key= false;
   std::shared_ptr<myduck::KeyFilter> m_key_filter;

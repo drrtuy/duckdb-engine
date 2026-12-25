@@ -12,10 +12,17 @@ ALTER TABLE t ENGINE=DuckDB;
 SET @saved_threads= @@GLOBAL.slave_parallel_threads;
 SET @saved_mode= @@GLOBAL.slave_parallel_mode;
 SET GLOBAL slave_parallel_threads= 4;
+--echo # The position in a table that cannot be rolled back, then in InnoDB
+let $positions= `SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'gtid_slave_pos'`;
+ALTER TABLE mysql.gtid_slave_pos ENGINE=Aria;
 let $mode= optimistic;
-let $run= 2;
+let $run= 3;
 while ($run)
 {
+  if ($run == 2)
+  {
+    ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+  }
   eval SET GLOBAL slave_parallel_mode= '$mode';
   --connection master
   --disable_query_log
@@ -25,6 +32,10 @@ while ($run)
     eval INSERT INTO t VALUES ($i, 1), (100 + $i, 1);
     eval UPDATE t SET v = v + 1 WHERE id = $i;
     eval DELETE FROM t WHERE id = 100 + $i;
+    BEGIN;
+    eval UPDATE t SET v = v + 1 WHERE id = $i;
+    UPDATE t SET v = v + 1 WHERE id = 40;
+    COMMIT;
     dec $i;
   }
   --enable_query_log
@@ -38,10 +49,16 @@ while ($run)
   --connection master
   DELETE FROM t;
   --connection slave
-  let $mode= conservative;
+  if ($run == 2)
+  {
+    let $mode= conservative;
+  }
   dec $run;
 }
 
+--disable_query_log
+eval ALTER TABLE mysql.gtid_slave_pos ENGINE=$positions;
+--enable_query_log
 SET GLOBAL slave_parallel_threads= @saved_threads;
 SET GLOBAL slave_parallel_mode= @saved_mode;
 --source include/start_slave.inc
