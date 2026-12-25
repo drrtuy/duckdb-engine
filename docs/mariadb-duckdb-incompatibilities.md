@@ -128,53 +128,60 @@ says why, if
   comparison with a number, or loses its form, as in `IFNULL(number, '07')`;
 - it uses the number of an ENUM or SET other than to sort by it, or sorts by one in a
   way that DuckDB's plan does not show, for example one of another engine's table;
-- it compares rows that are more than columns and constants, or constants of several
+- it compares rows that are more than columns, constants and `+`, `-` or `*` of them, or constants of several
   types for one column, or `x IN (SELECT y ...)`, `x > ANY (SELECT y ...)` have columns
   of different collations;
 - it calculates with `~a` (`~a & 1` runs in DuckDB), shows a ZEROFILL column or makes
   text of it, reads a YEAR(2), uses `%` of a FLOAT,
   compares a YEAR with a number below 100, has `SELECT DISTINCT` with ORDER BY of a column that is not
   selected, or NOT while `sql_mode` has `HIGH_NOT_PRECEDENCE`;
-- it compares a DATE, DATETIME or TIME column with a text or number column;
+- it makes a DATE, DATETIME or TIME of text, or compares one with a text column, and
+  among the rows is a text that is no whole date or that DuckDB reads in another way, such as
+  `''`, `'20240131'` or `'0000-00-00'`. The engine looks for such text before the query starts, in
+  the rows that its conditions on numbers and dates leave. If the text is calculated in a way that
+  it does not follow, MariaDB runs the query, too;
+- it compares a DATETIME, TIMESTAMP or TIME column with a number column, or a DATETIME column with a text column without a CAST;
 - it is an `INSERT ... SELECT` that converts text to numbers and `sql_mode` is strict;
-- it takes `GREATEST()` or `LEAST()` of text with more than two arguments or one inside
-  another, the difference of two dates,
-  `AVG(date)`, an INTERVAL with a fraction, text from a column or two units such as `YEAR_MONTH`,
+- it takes `GREATEST()` or `LEAST()` of more than four texts, the difference of two dates,
+  `AVG(date)`, an INTERVAL with a fraction that is no constant, text from a column or two units such as `YEAR_MONTH`,
   or builds or searches JSON;
 - it compares or calculates with `JSON_EXTRACT()` other than in a comparison with one
-  constant, or uses `MEDIAN()` as a window function;
+  constant;
 - it reads a VIRTUAL column whose value depends on the session, for example the date of
   a TIMESTAMP, or a constant with more than 38 digits;
-- it uses `GROUP_CONCAT()` with several DISTINCT values, with one sorted by another value, or with `group_concat_max_len` below 1M;
-- it uses EXCEPT ALL, INTERSECT ALL or a recursive UNION on text, or EXCEPT or INTERSECT
+- it uses `GROUP_CONCAT()` with several DISTINCT values or with one sorted by another value. A text
+  that `group_concat_max_len` cuts has no warning in DuckDB;
+- it uses a recursive UNION on text, or EXCEPT or INTERSECT
   whose text has different collations in three or more parts or in `x IN (SELECT ...
   EXCEPT SELECT ...)`;
 - it makes text of a YEAR column that has the year 0, which is `0000` in MariaDB;
 - it takes a function other than `YEAR()` of a DATE or DATETIME column that may have the
   date `0000-00-00`, or uses a date with a year of two digits, such as `'01-04-15'`;
 - it takes `EXTRACT()` of a TIME column with values outside a day, `DATE_FORMAT()` of a
-  TIME or with `%Z` or `%z`, or `STR_TO_DATE()` with a format from a column or one that
-  leaves out the year, month or day;
+  TIME or with `%Z` or `%z`, or `STR_TO_DATE()` with a format that leaves out the year,
+  month or day, also if only one row of the column has such a format;
 - the pattern of LIKE has a backslash and is no constant, or ends with one;
 - it searches for a regular expression that is not a constant, that RE2 does not know
-  (`(?=`), that has `[[:upper:]]`, `[[:lower:]]` or another class that the engine does not
-  translate (it knows letters, digits, spaces, `\w`, `\d` and `\s`), or that finds empty
+  (`(?=`), that has `[:graph:]`, `[:print:]` or `[:word:]`, or `[:upper:]` or `[:lower:]` together with
+  other characters, or that finds empty
   text in `REGEXP_REPLACE()`, `REGEXP_INSTR()` or `REGEXP_SUBSTR()`;
-- a quotient or average becomes text without `ROUND()`, or `a || b` is used without
+- it adds the numbers of an ENUM or SET, or makes text of a FLOAT or DOUBLE column with numbers whose text
+  is longer than the 12 or 22 characters that MariaDB gives it;
+- a quotient, average or `MEDIAN()` becomes text without `ROUND()`, or `a || b` is used without
   `PIPES_AS_CONCAT`, which is `OR` in MariaDB;
 - it reads a DECIMAL column with more than 38 digits and a scale above 18, or puts a VARBINARY or BLOB column
-  into `CONCAT()`;
-- it calculates with INET4, INET6 or BIT columns, which DuckDB has as text or BLOB;
+  into `CONCAT()` that has other bytes than ASCII, quotes or backslashes;
+- it calculates with INET4, INET6 or BIT columns, which DuckDB has as text or BLOB. `bit_column = b'101'`
+  runs in DuckDB if both have the same number of bytes;
 - it reads a table of another engine that has a date such as `0000-00-00` or `2024-01-00`
   among the rows and columns that the query needs. A query reads the DATE, DATETIME and
   TIMESTAMP columns of such tables once before it starts to look for one;
 - it has `ROUND()` or `TRUNCATE()` of a constant with more digits than the constant,
-  such as `ROUND(1000, 1)`, inside another function, or `ROUND(integer, -1)`;
-- it takes `TO_DAYS()` or `YEARWEEK()` of a text column, `UNHEX()`, `FROM_BASE64()`,
-  `ACOS()` or `ASIN()` of a column, `FORMAT()` of text, `BIN()` or `OCT()` of anything
-  but an integer, `STRCMP()` or `JSON_QUOTE()` of a number, `UNIX_TIMESTAMP()` or
-  `TIME_TO_SEC()` with a fraction of a second, or `AVG()` of `YEARWEEK()`, `HOUR()`,
-  `BIT_COUNT()` or `ORD()`;
+  such as `ROUND(1000, 1)`, inside another function, or `ROUND(integer, -1)` where the result may not fit;
+- it takes `FORMAT()` of text, `BIN()` or `OCT()` of anything
+  but an integer, `JSON_QUOTE()` of a number, `UNIX_TIMESTAMP()` or
+  `TIME_TO_SEC()` with a fraction of a second, `AVG()` of `YEARWEEK()`, or `AVG()` of `HOUR()`,
+  `BIT_COUNT()` or `ORD()` if a value in the column is so large that the average has more digits than MariaDB says;
 - it compares a UUID column with text that is no UUID, or a number with `b'1'` or `x'01'`;
 - it compares two constants inside a function that are equal only by the collation, as in
   `NULLIF('A ', 'a')`;

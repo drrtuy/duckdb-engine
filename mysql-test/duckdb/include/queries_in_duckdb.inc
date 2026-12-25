@@ -105,3 +105,54 @@ SET sql_mode= DEFAULT;
 select id, week(d), month(dt), weekday(d), dayofweek(d), dayofyear(d), last_day(d), quarter(d), to_days(d), yearweek(dt), date_format(dt,'%Y %m') from z order by id;
 select id, year(d), d, ifnull(d,1) from z where d = '0000-00-00' or month(d) = 0 order by id;
 DROP TABLE z;
+--echo # Dates, numbers and bytes that are kept as text
+eval CREATE TABLE x (id INT PRIMARY KEY, a VARCHAR(30), h VARCHAR(30), z DATE, dt DATETIME(3), ts TIMESTAMP NULL, vb VARBINARY(20), b8 BIT(8), n INT, big BIGINT, st ENUM('new','paid','done')) ENGINE=$engine;
+INSERT INTO x VALUES (1,'2024-01-31','2024-01-31 10:20:30','2024-01-31','2024-01-31 10:20:30','2024-01-31 10:20:30','Ab',b'101',15,-155,'paid'),
+  (2,'2024-2-9','2024-02-09 00:00:00','2024-02-09','2024-02-09','2024-02-09','aB9',b'1',-5,1234567890123,'new'), (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+  (4,'2024-03-01','2024-03-01 23:59:59','2024-03-01','2024-03-01 23:59:59','2024-03-01 23:59:59','',b'11111111',50,55,'done');
+select id, cast(a as date), cast(h as datetime), date(h), cast(h as time), datediff(a,'2024-01-01'), datediff(z,h), to_days(a), yearweek(a) from x order by id;
+select id from x where z=a order by id;
+select id from x where ts=h and z in (a,'2024-02-09') order by id;
+select x.id, y.id from x join x y on x.z=y.a order by 1, 2;
+select count(*) from x join (select concat(z) t, count(*) n from x group by t) y on x.z=cast(y.t as date);
+select sum(datediff(dt,cast(t as date))) from (select dt, concat(z) t from x) q;
+select date(concat(z)) k, count(*) from x group by k order by k;
+select id, unix_timestamp(dt), unix_timestamp(h) from x order by id;
+select id, concat(vb,'x'), cast(vb as char), concat_ws('-',vb,id) from x order by id;
+select id from x where b8=b'101' or b8<>b'1' order by id;
+select id, round(big,-2), round(n,-1), strcmp(n,'15'), strcmp(a,n), strcmp(n,3), strcmp('AB9',vb), from_base64(to_base64(a)) from x order by id;
+select avg(bit_count(id)), avg(ord(a)), max(ord(a)) from x;
+select id, a regexp '[[:punct:]]', h regexp '^[[:punct:][:digit:][:space:]]+$', concat(a,'+') regexp '[[:punct:]]$', a regexp '[[:xdigit:]]{4}' from x order by id;
+select st, group_concat(distinct n order by n desc), group_concat(distinct a order by a separator '|') from x group by st order by st;
+SET group_concat_max_len= 11;
+--disable_warnings
+select group_concat(a order by id), group_concat(distinct 'éé' separator '') from x;
+--enable_warnings
+SET group_concat_max_len= DEFAULT;
+select x.id, y.id from x join x y on x.id=y.id+1 where x.st<>y.st and x.id<100 order by 1, 2;
+select id, ifnull(z,''), coalesce(ts,'none'), if(n>5,z,'-'), length(ifnull(z,'')) from x order by id;
+select ifnull(z,'') k, count(*) from x where ifnull(z,'')<>'2024-02-09' group by k order by k;
+select sum(ifnull(n,'07')), avg(concat(n)) from x;
+select id, median(n) over (), median(n/4) over (partition by n>0) from x order by id;
+--echo # One text that DuckDB would read in another way
+INSERT INTO x (id, a, z, vb) VALUES (5,'20240301','2024-03-01',x'00ff');
+select id, cast(a as date) from x order by id;
+select id, cast(a as date) from x where id<5 order by id;
+select id from x where z=a order by id;
+select id, hex(concat(vb,'x')) from x order by id;
+select sum(st), avg(st) from x;
+select id, concat(median(n) over ()) from x where id<5 order by id;
+with recursive r as (select 1 n union all select n+1 from r where n<5) select sum(n) from r;
+DROP TABLE x;
+--echo # Texts that are equal
+eval CREATE TABLE e (id INT PRIMARY KEY, s VARCHAR(20), g VARCHAR(20) COLLATE utf8mb4_general_ci, n VARCHAR(20) COLLATE utf8mb4_uca1400_nopad_ai_ci, c VARCHAR(20) COLLATE utf8mb4_uca1400_as_cs, w VARCHAR(20) COLLATE utf8mb4_german2_ci) ENGINE=$engine;
+INSERT INTO e (id, s) VALUES (1,'a'), (2,'A '), (3,'ä'), (4,'ae'), (5,'æ'), (6,'ß'), (7,'ss'), (8,'s'), (9,''), (10,' '), (11,'a\t'), (12,'aя'), (13,'Aя '), (14,'1'), (15,'１'), (16,'a-b'), (17,'ab'), (18,NULL), (19,'😀'), (20,'😁');
+UPDATE e SET g=s, n=s, c=s, w=s;
+select min(id), count(*) from e group by s order by 1;
+select min(id), count(*) from e group by g order by 1;
+select min(id), count(*) from e group by n order by 1;
+select min(id), count(*) from e group by c order by 1;
+select min(id), count(*) from e group by w order by 1;
+select x.id, y.id from e x join e y on x.s=y.s and x.id<y.id order by 1, 2;
+select count(*) from (select s from e except select s from e where id%2) q;
+DROP TABLE e;

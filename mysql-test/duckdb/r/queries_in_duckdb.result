@@ -425,6 +425,263 @@ select id, year(d), d, ifnull(d,1) from z where d = '0000-00-00' or month(d) = 0
 id	year(d)	d	ifnull(d,1)
 2	0	0000-00-00	0000-00-00
 DROP TABLE z;
+# Dates, numbers and bytes that are kept as text
+CREATE TABLE x (id INT PRIMARY KEY, a VARCHAR(30), h VARCHAR(30), z DATE, dt DATETIME(3), ts TIMESTAMP NULL, vb VARBINARY(20), b8 BIT(8), n INT, big BIGINT, st ENUM('new','paid','done')) ENGINE=InnoDB;
+INSERT INTO x VALUES (1,'2024-01-31','2024-01-31 10:20:30','2024-01-31','2024-01-31 10:20:30','2024-01-31 10:20:30','Ab',b'101',15,-155,'paid'),
+(2,'2024-2-9','2024-02-09 00:00:00','2024-02-09','2024-02-09','2024-02-09','aB9',b'1',-5,1234567890123,'new'), (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+(4,'2024-03-01','2024-03-01 23:59:59','2024-03-01','2024-03-01 23:59:59','2024-03-01 23:59:59','',b'11111111',50,55,'done');
+select id, cast(a as date), cast(h as datetime), date(h), cast(h as time), datediff(a,'2024-01-01'), datediff(z,h), to_days(a), yearweek(a) from x order by id;
+id	cast(a as date)	cast(h as datetime)	date(h)	cast(h as time)	datediff(a,'2024-01-01')	datediff(z,h)	to_days(a)	yearweek(a)
+1	2024-01-31	2024-01-31 10:20:30	2024-01-31	10:20:30	30	0	739281	202404
+2	2024-02-09	2024-02-09 00:00:00	2024-02-09	00:00:00	39	0	739290	202405
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	2024-03-01	2024-03-01 23:59:59	2024-03-01	23:59:59	60	0	739311	202408
+select id from x where z=a order by id;
+id
+1
+2
+4
+select id from x where ts=h and z in (a,'2024-02-09') order by id;
+id
+1
+2
+4
+select x.id, y.id from x join x y on x.z=y.a order by 1, 2;
+id	id
+1	1
+2	2
+4	4
+select count(*) from x join (select concat(z) t, count(*) n from x group by t) y on x.z=cast(y.t as date);
+count(*)
+3
+select sum(datediff(dt,cast(t as date))) from (select dt, concat(z) t from x) q;
+sum(datediff(dt,cast(t as date)))
+0
+select date(concat(z)) k, count(*) from x group by k order by k;
+k	count(*)
+NULL	1
+2024-01-31	1
+2024-02-09	1
+2024-03-01	1
+select id, unix_timestamp(dt), unix_timestamp(h) from x order by id;
+id	unix_timestamp(dt)	unix_timestamp(h)
+1	1706696430.000	1706696430.000000
+2	1707436800.000	1707436800.000000
+3	NULL	NULL
+4	1709337599.000	1709337599.000000
+select id, concat(vb,'x'), cast(vb as char), concat_ws('-',vb,id) from x order by id;
+id	concat(vb,'x')	cast(vb as char)	concat_ws('-',vb,id)
+1	Abx	Ab	Ab-1
+2	aB9x	aB9	aB9-2
+3	NULL	NULL	3
+4	x		-4
+select id from x where b8=b'101' or b8<>b'1' order by id;
+id
+1
+4
+select id, round(big,-2), round(n,-1), strcmp(n,'15'), strcmp(a,n), strcmp(n,3), strcmp('AB9',vb), from_base64(to_base64(a)) from x order by id;
+id	round(big,-2)	round(n,-1)	strcmp(n,'15')	strcmp(a,n)	strcmp(n,3)	strcmp('AB9',vb)	from_base64(to_base64(a))
+1	-200	20	0	1	-1	-1	2024-01-31
+2	1234567890100	-10	-1	1	-1	-1	2024-2-9
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	100	50	1	-1	1	1	2024-03-01
+select avg(bit_count(id)), avg(ord(a)), max(ord(a)) from x;
+avg(bit_count(id))	avg(ord(a))	max(ord(a))
+1.2500	50.0000	50
+select id, a regexp '[[:punct:]]', h regexp '^[[:punct:][:digit:][:space:]]+$', concat(a,'+') regexp '[[:punct:]]$', a regexp '[[:xdigit:]]{4}' from x order by id;
+id	a regexp '[[:punct:]]'	h regexp '^[[:punct:][:digit:][:space:]]+$'	concat(a,'+') regexp '[[:punct:]]$'	a regexp '[[:xdigit:]]{4}'
+1	1	1	1	1
+2	1	1	1	1
+3	NULL	NULL	NULL	NULL
+4	1	1	1	1
+select st, group_concat(distinct n order by n desc), group_concat(distinct a order by a separator '|') from x group by st order by st;
+st	group_concat(distinct n order by n desc)	group_concat(distinct a order by a separator '|')
+NULL	NULL	NULL
+new	-5	2024-2-9
+paid	15	2024-01-31
+done	50	2024-03-01
+SET group_concat_max_len= 11;
+select group_concat(a order by id), group_concat(distinct 'éé' separator '') from x;
+group_concat(a order by id)	group_concat(distinct 'éé' separator '')
+2024-01-31,	éé
+SET group_concat_max_len= DEFAULT;
+select x.id, y.id from x join x y on x.id=y.id+1 where x.st<>y.st and x.id<100 order by 1, 2;
+id	id
+2	1
+select id, ifnull(z,''), coalesce(ts,'none'), if(n>5,z,'-'), length(ifnull(z,'')) from x order by id;
+id	ifnull(z,'')	coalesce(ts,'none')	if(n>5,z,'-')	length(ifnull(z,''))
+1	2024-01-31	2024-01-31 10:20:30	2024-01-31	10
+2	2024-02-09	2024-02-09 00:00:00	-	10
+3		none	-	0
+4	2024-03-01	2024-03-01 23:59:59	2024-03-01	10
+select ifnull(z,'') k, count(*) from x where ifnull(z,'')<>'2024-02-09' group by k order by k;
+k	count(*)
+	1
+2024-01-31	1
+2024-03-01	1
+select sum(ifnull(n,'07')), avg(concat(n)) from x;
+sum(ifnull(n,'07'))	avg(concat(n))
+67	20
+select id, median(n) over (), median(n/4) over (partition by n>0) from x order by id;
+id	median(n) over ()	median(n/4) over (partition by n>0)
+1	15.0000000000	8.1250000000
+2	15.0000000000	-1.2500000000
+3	15.0000000000	NULL
+4	15.0000000000	8.1250000000
+# One text that DuckDB would read in another way
+INSERT INTO x (id, a, z, vb) VALUES (5,'20240301','2024-03-01',x'00ff');
+select id, cast(a as date) from x order by id;
+id	cast(a as date)
+1	2024-01-31
+2	2024-02-09
+3	NULL
+4	2024-03-01
+5	2024-03-01
+select id, cast(a as date) from x where id<5 order by id;
+id	cast(a as date)
+1	2024-01-31
+2	2024-02-09
+3	NULL
+4	2024-03-01
+select id from x where z=a order by id;
+id
+1
+2
+4
+5
+select id, hex(concat(vb,'x')) from x order by id;
+id	hex(concat(vb,'x'))
+1	416278
+2	61423978
+3	NULL
+4	78
+5	00FF78
+select sum(st), avg(st) from x;
+sum(st)	avg(st)
+6	2.0000
+select id, concat(median(n) over ()) from x where id<5 order by id;
+id	concat(median(n) over ())
+1	15.0000000000
+2	15.0000000000
+3	15.0000000000
+4	15.0000000000
+with recursive r as (select 1 n union all select n+1 from r where n<5) select sum(n) from r;
+sum(n)
+15
+DROP TABLE x;
+# Texts that are equal
+CREATE TABLE e (id INT PRIMARY KEY, s VARCHAR(20), g VARCHAR(20) COLLATE utf8mb4_general_ci, n VARCHAR(20) COLLATE utf8mb4_uca1400_nopad_ai_ci, c VARCHAR(20) COLLATE utf8mb4_uca1400_as_cs, w VARCHAR(20) COLLATE utf8mb4_german2_ci) ENGINE=InnoDB;
+INSERT INTO e (id, s) VALUES (1,'a'), (2,'A '), (3,'ä'), (4,'ae'), (5,'æ'), (6,'ß'), (7,'ss'), (8,'s'), (9,''), (10,' '), (11,'a\t'), (12,'aя'), (13,'Aя '), (14,'1'), (15,'１'), (16,'a-b'), (17,'ab'), (18,NULL), (19,'😀'), (20,'😁');
+UPDATE e SET g=s, n=s, c=s, w=s;
+select min(id), count(*) from e group by s order by 1;
+min(id)	count(*)
+1	2
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	2
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by g order by 1;
+min(id)	count(*)
+1	2
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	2
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by n order by 1;
+min(id)	count(*)
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by c order by 1;
+min(id)	count(*)
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	1
+13	1
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by w order by 1;
+min(id)	count(*)
+1	2
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	2
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select x.id, y.id from e x join e y on x.s=y.s and x.id<y.id order by 1, 2;
+id	id
+1	2
+9	10
+12	13
+select count(*) from (select s from e except select s from e where id%2) q;
+count(*)
+7
+DROP TABLE e;
 # DuckDB
 CREATE TABLE u (id INT PRIMARY KEY, s VARCHAR(40), n INT, d DATE, dt DATETIME, tm TIME, y YEAR, b VARCHAR(40) COLLATE utf8mb4_bin, p DECIMAL(10,2)) ENGINE=DuckDB;
 INSERT INTO u VALUES (1,'O\'Brien',5,'2024-01-01','2024-01-01 10:00:00','100:00:00',2024,'a\\b',1.5),
@@ -886,6 +1143,275 @@ id	year(d)	d	ifnull(d,1)
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 DROP TABLE z;
+# Dates, numbers and bytes that are kept as text
+CREATE TABLE x (id INT PRIMARY KEY, a VARCHAR(30), h VARCHAR(30), z DATE, dt DATETIME(3), ts TIMESTAMP NULL, vb VARBINARY(20), b8 BIT(8), n INT, big BIGINT, st ENUM('new','paid','done')) ENGINE=DuckDB;
+INSERT INTO x VALUES (1,'2024-01-31','2024-01-31 10:20:30','2024-01-31','2024-01-31 10:20:30','2024-01-31 10:20:30','Ab',b'101',15,-155,'paid'),
+(2,'2024-2-9','2024-02-09 00:00:00','2024-02-09','2024-02-09','2024-02-09','aB9',b'1',-5,1234567890123,'new'), (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+(4,'2024-03-01','2024-03-01 23:59:59','2024-03-01','2024-03-01 23:59:59','2024-03-01 23:59:59','',b'11111111',50,55,'done');
+select id, cast(a as date), cast(h as datetime), date(h), cast(h as time), datediff(a,'2024-01-01'), datediff(z,h), to_days(a), yearweek(a) from x order by id;
+id	cast(a as date)	cast(h as datetime)	date(h)	cast(h as time)	datediff(a,'2024-01-01')	datediff(z,h)	to_days(a)	yearweek(a)
+1	2024-01-31	2024-01-31 10:20:30	2024-01-31	10:20:30	30	0	739281	202404
+2	2024-02-09	2024-02-09 00:00:00	2024-02-09	00:00:00	39	0	739290	202405
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	2024-03-01	2024-03-01 23:59:59	2024-03-01	23:59:59	60	0	739311	202408
+select id from x where z=a order by id;
+id
+1
+2
+4
+select id from x where ts=h and z in (a,'2024-02-09') order by id;
+id
+1
+2
+4
+select x.id, y.id from x join x y on x.z=y.a order by 1, 2;
+id	id
+1	1
+2	2
+4	4
+select count(*) from x join (select concat(z) t, count(*) n from x group by t) y on x.z=cast(y.t as date);
+count(*)
+3
+select sum(datediff(dt,cast(t as date))) from (select dt, concat(z) t from x) q;
+sum(datediff(dt,cast(t as date)))
+0
+select date(concat(z)) k, count(*) from x group by k order by k;
+k	count(*)
+NULL	1
+2024-01-31	1
+2024-02-09	1
+2024-03-01	1
+select id, unix_timestamp(dt), unix_timestamp(h) from x order by id;
+id	unix_timestamp(dt)	unix_timestamp(h)
+1	1706696430.000	1706696430.000000
+2	1707436800.000	1707436800.000000
+3	NULL	NULL
+4	1709337599.000	1709337599.000000
+select id, concat(vb,'x'), cast(vb as char), concat_ws('-',vb,id) from x order by id;
+id	concat(vb,'x')	cast(vb as char)	concat_ws('-',vb,id)
+1	Abx	Ab	Ab-1
+2	aB9x	aB9	aB9-2
+3	NULL	NULL	3
+4	x		-4
+select id from x where b8=b'101' or b8<>b'1' order by id;
+id
+1
+4
+select id, round(big,-2), round(n,-1), strcmp(n,'15'), strcmp(a,n), strcmp(n,3), strcmp('AB9',vb), from_base64(to_base64(a)) from x order by id;
+id	round(big,-2)	round(n,-1)	strcmp(n,'15')	strcmp(a,n)	strcmp(n,3)	strcmp('AB9',vb)	from_base64(to_base64(a))
+1	-200	20	0	1	-1	-1	2024-01-31
+2	1234567890100	-10	-1	1	-1	-1	2024-2-9
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	100	50	1	-1	1	1	2024-03-01
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select avg(bit_count(id)), avg(ord(a)), max(ord(a)) from x;
+avg(bit_count(id))	avg(ord(a))	max(ord(a))
+1.2500	50.0000	50
+select id, a regexp '[[:punct:]]', h regexp '^[[:punct:][:digit:][:space:]]+$', concat(a,'+') regexp '[[:punct:]]$', a regexp '[[:xdigit:]]{4}' from x order by id;
+id	a regexp '[[:punct:]]'	h regexp '^[[:punct:][:digit:][:space:]]+$'	concat(a,'+') regexp '[[:punct:]]$'	a regexp '[[:xdigit:]]{4}'
+1	1	1	1	1
+2	1	1	1	1
+3	NULL	NULL	NULL	NULL
+4	1	1	1	1
+select st, group_concat(distinct n order by n desc), group_concat(distinct a order by a separator '|') from x group by st order by st;
+st	group_concat(distinct n order by n desc)	group_concat(distinct a order by a separator '|')
+NULL	NULL	NULL
+new	-5	2024-2-9
+paid	15	2024-01-31
+done	50	2024-03-01
+SET group_concat_max_len= 11;
+select group_concat(a order by id), group_concat(distinct 'éé' separator '') from x;
+group_concat(a order by id)	group_concat(distinct 'éé' separator '')
+2024-01-31,	éé
+SET group_concat_max_len= DEFAULT;
+select x.id, y.id from x join x y on x.id=y.id+1 where x.st<>y.st and x.id<100 order by 1, 2;
+id	id
+2	1
+select id, ifnull(z,''), coalesce(ts,'none'), if(n>5,z,'-'), length(ifnull(z,'')) from x order by id;
+id	ifnull(z,'')	coalesce(ts,'none')	if(n>5,z,'-')	length(ifnull(z,''))
+1	2024-01-31	2024-01-31 10:20:30	2024-01-31	10
+2	2024-02-09	2024-02-09 00:00:00	-	10
+3		none	-	0
+4	2024-03-01	2024-03-01 23:59:59	2024-03-01	10
+select ifnull(z,'') k, count(*) from x where ifnull(z,'')<>'2024-02-09' group by k order by k;
+k	count(*)
+	1
+2024-01-31	1
+2024-03-01	1
+select sum(ifnull(n,'07')), avg(concat(n)) from x;
+sum(ifnull(n,'07'))	avg(concat(n))
+67	20
+select id, median(n) over (), median(n/4) over (partition by n>0) from x order by id;
+id	median(n) over ()	median(n/4) over (partition by n>0)
+1	15.0000000000	8.1250000000
+2	15.0000000000	-1.2500000000
+3	15.0000000000	NULL
+4	15.0000000000	8.1250000000
+# One text that DuckDB would read in another way
+INSERT INTO x (id, a, z, vb) VALUES (5,'20240301','2024-03-01',x'00ff');
+select id, cast(a as date) from x order by id;
+id	cast(a as date)
+1	2024-01-31
+2	2024-02-09
+3	NULL
+4	2024-03-01
+5	2024-03-01
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a text that DuckDB reads in another way)
+select id, cast(a as date) from x where id<5 order by id;
+id	cast(a as date)
+1	2024-01-31
+2	2024-02-09
+3	NULL
+4	2024-03-01
+select id from x where z=a order by id;
+id
+1
+2
+4
+5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a text that DuckDB reads in another way)
+select id, hex(concat(vb,'x')) from x order by id;
+id	hex(concat(vb,'x'))
+1	416278
+2	61423978
+3	NULL
+4	78
+5	00FF78
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a text that DuckDB reads in another way)
+select sum(st), avg(st) from x;
+sum(st)	avg(st)
+6	2.0000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types 'sum(VARCHAR)'. You might need to add explicit type casts.)
+select id, concat(median(n) over ()) from x where id<5 order by id;
+id	concat(median(n) over ())
+1	15.0000000000
+2	15.0000000000
+3	15.0000000000
+4	15.0000000000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (digits that DuckDB does not know are part of a text)
+with recursive r as (select 1 n union all select n+1 from r where n<5) select sum(n) from r;
+sum(n)
+15
+DROP TABLE x;
+# Texts that are equal
+CREATE TABLE e (id INT PRIMARY KEY, s VARCHAR(20), g VARCHAR(20) COLLATE utf8mb4_general_ci, n VARCHAR(20) COLLATE utf8mb4_uca1400_nopad_ai_ci, c VARCHAR(20) COLLATE utf8mb4_uca1400_as_cs, w VARCHAR(20) COLLATE utf8mb4_german2_ci) ENGINE=DuckDB;
+INSERT INTO e (id, s) VALUES (1,'a'), (2,'A '), (3,'ä'), (4,'ae'), (5,'æ'), (6,'ß'), (7,'ss'), (8,'s'), (9,''), (10,' '), (11,'a\t'), (12,'aя'), (13,'Aя '), (14,'1'), (15,'１'), (16,'a-b'), (17,'ab'), (18,NULL), (19,'😀'), (20,'😁');
+UPDATE e SET g=s, n=s, c=s, w=s;
+select min(id), count(*) from e group by s order by 1;
+min(id)	count(*)
+1	2
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	2
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by g order by 1;
+min(id)	count(*)
+1	2
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	2
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by n order by 1;
+min(id)	count(*)
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by c order by 1;
+min(id)	count(*)
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	1
+13	1
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select min(id), count(*) from e group by w order by 1;
+min(id)	count(*)
+1	2
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	2
+11	1
+12	2
+14	1
+15	1
+16	1
+17	1
+18	1
+19	1
+20	1
+select x.id, y.id from e x join e y on x.s=y.s and x.id<y.id order by 1, 2;
+id	id
+1	2
+9	10
+12	13
+select count(*) from (select s from e except select s from e where id%2) q;
+count(*)
+7
+DROP TABLE e;
 # Many rows in one transaction, with handlers and triggers
 CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
 CREATE TABLE l (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
