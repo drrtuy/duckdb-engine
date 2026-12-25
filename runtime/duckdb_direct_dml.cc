@@ -1685,6 +1685,7 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
   size_t next_type= 0;
   std::vector<std::pair<std::string, std::string>> casts;
   std::string counted, stored;
+  bool stores_all= true;
   auto add= [&](Field *field, const std::string &value) {
     const std::string column= column_name(field),
                       cast= "CAST(" + value + " AS " + column_type(field) + ")",
@@ -1760,6 +1761,8 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
               ")";
     else
       stored.clear();
+    stores_all= stores_all && !stored.empty();
+    result.one_row_set+= (result.one_row_set.empty() ? "" : ", ") + stored;
     add(field, sql);
     result.changed+= (result.changed.empty() ? "(" : " OR ") +
                      differs(field, sql, "TRY_CAST");
@@ -1792,6 +1795,9 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
                    ")");
   if (casts.size() == 1 && !stored.empty())
     result.counting_set= result.storing_set= stored;
+  /* With a column ON UPDATE it has to be known whether the row changes */
+  if (!stores_all || casts.size() != assignments)
+    result.one_row_set.clear();
   by_row= by_row || has_generated_column_on(table, &assigned) ||
           find_violations(thd, table, &assigned, result.violations);
   dbug_tmp_restore_column_maps(&table->read_set, &table->write_set, old_maps);

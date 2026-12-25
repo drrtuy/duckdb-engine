@@ -800,7 +800,7 @@ tree. All of them run with the plan rules of MariaDB, others of the engine do no
 The first statement of a transaction, so each one with autocommit, runs in one pass
 (`change_in_one_pass()`), whether its parts were translated or parsed: an UPDATE of all
 matching rows. The function `mariadb_store()`, or `mariadb_change()` if there are
-several new values, around the first one counts the
+several new values and the condition does not name the whole primary key, around the first one counts the
 rows that change and notes a value that would be stored in another way or not at all
 (`ask_for_value()`): too long, out of range, no label of the ENUM, a time that the
 clocks skip, NULL. If there is one, or an error, the transaction starts again and

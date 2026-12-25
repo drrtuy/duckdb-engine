@@ -69,6 +69,11 @@ struct DuckdbAssignments
   std::string counting_set;
   /** The same if MARIADB_STORE can do all of it: one column, or empty */
   std::string storing_set;
+  /**
+    The same for several columns, or empty. A row that changes counts once for
+    each of them, which only a single row allows.
+  */
+  std::string one_row_set;
   /** Rows that the statement changes */
   std::string changed;
   /** Rows whose new value does not fit into its column; may be empty */

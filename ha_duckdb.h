@@ -314,7 +314,9 @@ private:
   int prepare_direct_update(List<Item> *update_fields);
   bool can_change_in_one_pass();
   int change_in_one_pass();
-  bool can_change_one_row(Item *condition);
+  bool can_change_one_row();
+  bool names_one_row(Item *condition);
+  bool m_names_one_row= false;
   int change_one_row();
   void note_direct_change();
   bool build_direct_condition(Item *condition, std::string &where);

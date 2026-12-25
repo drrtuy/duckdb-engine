@@ -5399,9 +5399,12 @@ int ha_duckdb::change_in_one_pass()
   THD *thd= ha_thd();
   auto *ctx= get_duckdb_context(thd);
   auto &context= *ctx->get_connection().context;
-  const std::string sql= m_direct_update
-                             ? "SET " + m_direct_update->counting_set
-                             : "";
+  const bool counts_columns= m_direct_update && m_names_one_row &&
+                             !m_direct_update->one_row_set.empty();
+  const std::string sql=
+      !m_direct_update ? ""
+                       : "SET " + (counts_columns ? m_direct_update->one_row_set
+                                                  : m_direct_update->counting_set);
   bool has_warnings= false;
   const int ret= repeat_after_conflicts(
       thd, [&](bool, std::string *conflict) {
@@ -5436,6 +5439,9 @@ int ha_duckdb::change_in_one_pass()
           has_warnings= myduck::take_noted_warning(context);
         }
         m_direct_changed_rows= myduck::take_counted_changes(context);
+        if (counts_columns)
+          m_direct_changed_rows=
+              std::min(m_direct_changed_rows, m_direct_found_rows);
         if (!failed && !has_warnings)
           return 0;
         if (error.find("Error: Conflict on ") != std::string::npos)
@@ -5467,13 +5473,17 @@ int ha_duckdb::change_in_one_pass()
   DBUG_RETURN(m_direct_changed_rows ? 0 : undo_without_changes(thd));
 }
 
-/** Whether an UPDATE has WHERE key = constant for the whole primary key */
-bool ha_duckdb::can_change_one_row(Item *condition)
+bool ha_duckdb::can_change_one_row()
 {
   THD *thd= ha_thd();
-  if (m_direct_query || !m_direct_update->violations.empty() || !condition ||
-      thd->lex->describe || thd->in_sub_stmt || has_savepoint(thd) ||
-      !has_checked_primary_key(thd))
+  return m_names_one_row && m_direct_update->violations.empty() &&
+         !thd->lex->describe && !thd->in_sub_stmt && !has_savepoint(thd);
+}
+
+/** Whether an UPDATE has WHERE key = constant for the whole primary key */
+bool ha_duckdb::names_one_row(Item *condition)
+{
+  if (m_direct_query || !condition || !has_checked_primary_key(ha_thd()))
     return false;
   const KEY &key= table->key_info[table->s->primary_key];
   std::set<const Field *> found;
@@ -5713,10 +5723,11 @@ int ha_duckdb::prepare_direct_update(List<Item> *update_fields)
   }
   m_direct_update= std::move(update);
   m_direct_condition= where;
+  m_names_one_row= names_one_row(condition);
   if (int ret= duckdb_register_trx(thd))
     DBUG_RETURN(ret);
   DBUG_RETURN(can_change_in_one_pass()        ? change_in_one_pass()
-              : can_change_one_row(condition) ? change_one_row()
+              : can_change_one_row() ? change_one_row()
                                               : find_updated_rows(nullptr));
 }
 
