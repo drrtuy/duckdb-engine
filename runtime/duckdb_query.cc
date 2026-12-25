@@ -879,7 +879,7 @@ static bool loses_text_below(duckdb::ClientContext &context,
 }
 
 /*
-  Set operations on text, where the rewriter of the plan has no key to compare
+  A recursive UNION of text, where the rewriter of the plan has no key to compare
   instead
 */
 static bool counts_trailing_spaces(duckdb::LogicalOperator &plan)
@@ -892,10 +892,6 @@ static bool counts_trailing_spaces(duckdb::LogicalOperator &plan)
   };
   switch (plan.type)
   {
-  case duckdb::LogicalOperatorType::LOGICAL_EXCEPT:
-  case duckdb::LogicalOperatorType::LOGICAL_INTERSECT:
-    return plan.Cast<duckdb::LogicalSetOperation>().setop_all &&
-           has_text(plan.types);
   case duckdb::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
     return !plan.Cast<duckdb::LogicalRecursiveCTE>().union_all &&
            has_text(plan.types);

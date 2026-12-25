@@ -36,6 +36,9 @@
 #include "mariadb_dialect.h"
 #include "mariadb_statement.h"
 
+#include "duckdb/planner/operator/logical_window.hpp"
+#include "duckdb/function/window_function.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
@@ -3132,7 +3135,7 @@ private:
   /* EXCEPT and INTERSECT of text need the collations, see join_text_sets() */
   void note_text_set(duckdb::LogicalOperator &op)
   {
-    if (!collations_ || op.Cast<duckdb::LogicalSetOperation>().setop_all)
+    if (!collations_)
       return;
     op.ResolveOperatorTypes();
     if (std::none_of(op.types.begin(), op.types.end(),
@@ -3150,6 +3153,57 @@ private:
     }
   }
 
+  /**
+    Adds the keys of the columns, so that each is calculated once
+    @return the position of the key of each column
+  */
+  std::vector<size_t> add_keys(duckdb::unique_ptr<duckdb::LogicalOperator> &rows,
+                               const std::vector<Collation> &collations,
+                               duckdb::Binder &binder)
+  {
+    std::vector<size_t> positions;
+    duckdb::vector<ExprPtr> columns, keys;
+    for (size_t i= 0; i < collations.size(); i++)
+    {
+      columns.push_back(column_of(*rows, i));
+      auto key= columns.back()->Copy();
+      use_key(key, collations[i]);
+      const bool is_column=
+          key->GetExpressionClass() == duckdb::ExpressionClass::BOUND_COLUMN_REF;
+      positions.push_back(is_column ? i : collations.size() + keys.size());
+      if (!is_column)
+        keys.push_back(std::move(key));
+    }
+    for (auto &key : keys)
+      columns.push_back(std::move(key));
+    auto projection= duckdb::make_uniq<duckdb::LogicalProjection>(
+        binder.GenerateTableIndex(), std::move(columns));
+    projection->children.push_back(std::move(rows));
+    projection->ResolveOperatorTypes();
+    rows= std::move(projection);
+    return positions;
+  }
+
+  /* Adds ROW_NUMBER() OVER (PARTITION BY the keys) */
+  void number_equal_rows(duckdb::unique_ptr<duckdb::LogicalOperator> &rows,
+                         const std::vector<size_t> &keys,
+                         duckdb::Binder &binder)
+  {
+    auto number=
+        duckdb::GetBuiltinWindowFunction(context_, "row_number", {})
+            ->Bind(context_);
+    number->WindowStartMutable()= duckdb::WindowBoundary::UNBOUNDED_PRECEDING;
+    number->WindowEndMutable()= duckdb::WindowBoundary::CURRENT_ROW_ROWS;
+    for (const size_t key : keys)
+      number->PartitionsMutable().push_back(column_of(*rows, key));
+    auto window= duckdb::make_uniq<duckdb::LogicalWindow>(
+        binder.GenerateTableIndex());
+    window->expressions.push_back(std::move(number));
+    window->children.push_back(std::move(rows));
+    window->ResolveOperatorTypes();
+    rows= std::move(window);
+  }
+
 public:
   /*
     DuckDB compares the text itself in EXCEPT and INTERSECT. It runs them as the
@@ -3158,8 +3212,21 @@ public:
   void join_text_sets(duckdb::unique_ptr<duckdb::LogicalOperator> &op,
                       duckdb::Binder &binder)
   {
+    /* DuckDB drops equal rows after the set operation, which happens here */
+    const bool drops_equal=
+        op->type == duckdb::LogicalOperatorType::LOGICAL_DISTINCT &&
+        op->Cast<duckdb::LogicalDistinct>().distinct_type ==
+            duckdb::DistinctType::DISTINCT &&
+        text_sets_.count(op->children[0].get()) &&
+        !op->children[0]->Cast<duckdb::LogicalSetOperation>().setop_all;
     for (auto &child : op->children)
       join_text_sets(child, binder);
+    if (drops_equal)
+    {
+      auto rows= std::move(op->children[0]);
+      op= std::move(rows);
+      return;
+    }
     const auto set= text_sets_.find(op.get());
     if (set == text_sets_.end())
       return;
@@ -3170,26 +3237,47 @@ public:
     join->children= std::move(op->children);
     for (auto &child : join->children)
       child->ResolveOperatorTypes();
+    /* INTERSECT ALL: the second 'a' matches only a second one on the other side */
+    const bool is_all= op->Cast<duckdb::LogicalSetOperation>().setop_all;
+    std::vector<std::vector<size_t>> positions;
+    for (auto &child : join->children)
+    {
+      positions.push_back(add_keys(child, set->second, binder));
+      if (is_all)
+        number_equal_rows(child, positions.back(), binder);
+    }
     duckdb::vector<ExprPtr> keys, columns;
     for (size_t i= 0; i < set->second.size(); i++)
     {
-      auto left= column_of(*join->children[0], i),
-           right= column_of(*join->children[1], i);
-      columns.push_back(left->Copy());
-      use_key(left, set->second[i]);
-      use_key(right, set->second[i]);
+      auto left= column_of(*join->children[0], positions[0][i]),
+           right= column_of(*join->children[1], positions[1][i]);
+      columns.push_back(column_of(*join->children[0], i));
       keys.push_back(left->Copy());
       join->conditions.emplace_back(
           std::move(left), std::move(right),
           duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM);
     }
-    auto distinct= duckdb::make_uniq<duckdb::LogicalDistinct>(
-        std::move(keys), duckdb::DistinctType::DISTINCT);
-    distinct->children.push_back(std::move(join));
+    duckdb::unique_ptr<duckdb::LogicalOperator> rows;
+    if (is_all)
+    {
+      auto number_of= [](duckdb::LogicalOperator &child) {
+        return column_of(child, child.types.size() - 1);
+      };
+      join->conditions.emplace_back(
+          number_of(*join->children[0]), number_of(*join->children[1]),
+          duckdb::ExpressionType::COMPARE_EQUAL);
+      rows= std::move(join);
+    }
+    else
+    {
+      rows= duckdb::make_uniq<duckdb::LogicalDistinct>(
+          std::move(keys), duckdb::DistinctType::DISTINCT);
+      rows->children.push_back(std::move(join));
+    }
     auto result= duckdb::make_uniq<duckdb::LogicalProjection>(
         op->Cast<duckdb::LogicalSetOperation>().table_index,
         std::move(columns));
-    result->children.push_back(std::move(distinct));
+    result->children.push_back(std::move(rows));
     result->ResolveOperatorTypes();
     op= std::move(result);
   }

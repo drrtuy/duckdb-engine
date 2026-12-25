@@ -69,6 +69,13 @@ select id, cast(s as binary), hex(cast(b as binary)) from u order by id;
 select id, s, count(*) from u group by id, s order by id;
 select t2.id, s, b, sum(z) from t2 join u on u.id = t2.id group by t2.id, s, b order by t2.id;
 select a.id, u.s, count(*) from t2 a left join u on u.id = a.id and u.n > 5 group by a.id, u.s order by a.id;
+select count(*) from (select s from u intersect all select upper(b) from u) q;
+select count(*) from (select s from u union all select s from u except all select upper(s) from u) q;
+select id, dt + interval 1.5 hour, d - interval 2.5 day from u order by id;
+eval CREATE TABLE f (id INT PRIMARY KEY, x VARCHAR(20), f VARCHAR(20)) ENGINE=$engine;
+INSERT INTO f VALUES (1,'2024-05-06','%Y-%m-%d'), (2,'06.05.24','%d.%m.%y'), (3,'x','%Y-%m-%d'), (4,NULL,NULL);
+select id, str_to_date(x, f) from f order by id;
+DROP TABLE f;
 --echo # Written or grouped in another way than in DuckDB
 select 'a'"b", "a"'b', s"41" from u where id=1;
 select id from u where (id,b) in ((1,'x'),(2,0)) order by id;
