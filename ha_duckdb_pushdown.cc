@@ -733,6 +733,14 @@ static bool has_known_digits(Item *item)
   return true;
 }
 
+/* 5.0000000000 in MariaDB, a DOUBLE in DuckDB */
+static bool is_median(Item *item)
+{
+  return item->type() == Item::WINDOW_FUNC_ITEM &&
+         static_cast<Item_window_func *>(item)->window_func()->sum_func() ==
+             Item_sum::PERCENTILE_CONT_FUNC;
+}
+
 static bool has_hidden_digits(Item *item)
 {
   const bool is_direct= item->type() == Item::FUNC_ITEM;
@@ -740,6 +748,8 @@ static bool has_hidden_digits(Item *item)
   /* DATETIME(6): DuckDB leaves out zeros at the end */
   if (item->cmp_type() == TIME_RESULT)
     return item->decimals > 0;
+  if (is_median(item))
+    return true;
   if (item->result_type() != DECIMAL_RESULT)
     return false;
   /* rewrite_rounded_text() prints these, but not a column of a derived table */
@@ -1008,8 +1018,11 @@ static bool shows_zerofill(THD *thd)
             reads_zerofill(tbl->table, shown);
   if (!reads || shown)
     return shown;
+  bool has_groups= false;
   for (SELECT_LEX *sl : resolved_selects(thd))
   {
+    has_groups|= sl->group_list.elements || sl->master_unit()->item ||
+                 sl->master_unit()->derived;
     List_iterator_fast<Item> items(sl->item_list);
     while (Item *item= items++)
       shown|= is_zerofill_column(item);
@@ -1057,6 +1070,12 @@ static bool shows_zerofill(THD *thd)
       auto *sum= static_cast<Item_sum *>(item);
       switch (sum->sum_func())
       {
+      /* MAX() has zeros only in a temporary table */
+      case Item_sum::MIN_FUNC:
+      case Item_sum::MAX_FUNC:
+        if (has_groups)
+          break;
+        return;
       case Item_sum::COUNT_FUNC:
       case Item_sum::COUNT_DISTINCT_FUNC:
       case Item_sum::SUM_FUNC:
@@ -1562,6 +1581,17 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
   };
   if (is({"format_bytes"}))
     return true;
+  /* The column of the result has 12 characters for a FLOAT and 22 for a DOUBLE */
+  if (function->result_type() == STRING_RESULT && std::any_of(begin, end, [&](Item *item) {
+        item= item->real_item();
+        if (item->type() != Item::FIELD_ITEM || item->result_type() != REAL_RESULT)
+          return false;
+        return may_have(thd, static_cast<Item_field *>(item)->field,
+                        item->field_type() == MYSQL_TYPE_FLOAT
+                            ? "abs(@) >= 1e11 OR (@ <> 0 AND abs(@) < 1e-3)"
+                            : "@ <= -1e15 OR (@ <> 0 AND @ BETWEEN -1e-3 AND 1e-4)");
+      }))
+    return true;
   /* MariaDB says that the number of a character of four bytes is an INT */
   if (is({"ord"}))
     return begin[0]->collation.collation->mbmaxlen > 3;
@@ -1762,6 +1792,28 @@ static bool prints_quotient(Item *item)
          std::any_of(arguments, arguments + count, has_hidden_digits);
 }
 
+/* Makes text of a DOUBLE, which can come from a MEDIAN() in a derived table */
+static bool prints_real_number(Item *item)
+{
+  if (item->result_type() != STRING_RESULT || item->cmp_type() != STRING_RESULT)
+    return false;
+  auto is_real= [](Item *argument) {
+    return argument->result_type() == REAL_RESULT && !argument->const_item();
+  };
+  if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    return std::any_of(function->arguments(),
+                       function->arguments() + function->argument_count(),
+                       is_real);
+  }
+  if (item->type() != Item::SUM_FUNC_ITEM)
+    return false;
+  auto *sum= static_cast<Item_sum *>(item);
+  return std::any_of(sum->arguments(), sum->arguments() + sum->argument_count(),
+                     is_real);
+}
+
 /* INSERT INTO t (text) SELECT a/2 */
 static bool stores_quotient_as_text(THD *thd)
 {
@@ -1799,9 +1851,14 @@ static bool query_prints_quotient(THD *thd)
   bool found= stores_quotient_as_text(thd);
   for (SELECT_LEX *sl : resolved_selects(thd))
     found|= unites_quotient_with_text(sl);
-  auto visitor= [&](Item *item) { found= found || prints_quotient(item); };
+  bool has_median= false, prints_real= false;
+  auto visitor= [&](Item *item) {
+    found= found || prints_quotient(item);
+    has_median|= is_median(item);
+    prints_real|= prints_real_number(item);
+  };
   visit_all_items(thd, visitor);
-  return found;
+  return found || (has_median && prints_real);
 }
 
 /*

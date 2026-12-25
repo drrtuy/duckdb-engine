@@ -1034,7 +1034,13 @@ private:
       if (expression->GetExpressionClass() == ExpressionClass::WINDOW &&
           expression->Cast<duckdb::WindowExpression>().FunctionName() ==
               Identifier("median"))
-        m_refusal= "MEDIAN() has more digits than its argument";
+        /* It has more digits than its argument */
+        for (auto &argument :
+             expression->Cast<duckdb::WindowExpression>().GetArgumentsMutable())
+          argument.GetExpressionMutable()=
+              duckdb::make_uniq<duckdb::CastExpression>(
+                  duckdb::LogicalType::DOUBLE,
+                  std::move(argument.GetExpressionMutable()));
       return;
     }
     replacement->SetAlias(expression->GetAlias());
