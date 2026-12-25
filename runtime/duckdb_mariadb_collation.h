@@ -122,6 +122,11 @@ duckdb::unique_ptr<duckdb::Expression>
 collation_key(duckdb::ClientContext &context, const duckdb::Expression &text,
               const charset_info_st *collation);
 
+/* The same for = only, which is shorter and does not sort as the text */
+duckdb::unique_ptr<duckdb::Expression>
+equal_key(duckdb::ClientContext &context, const duckdb::Expression &text,
+          const charset_info_st *collation);
+
 /* The same for the unique index of a key, see pk_index_exprs() */
 duckdb::unique_ptr<duckdb::Expression>
 text_key(duckdb::ClientContext &context, const duckdb::Expression &text,
@@ -152,6 +157,9 @@ collated_case(duckdb::ClientContext &context, const duckdb::Expression &function
 
 /* A _bin collation of utf8: the bytes of DuckDB's text sort as it says */
 bool compares_bytes(const charset_info_st *collation);
+
+/** Whether the text of DuckDB has the character set of this collation */
+bool is_utf8(const charset_info_st *collation);
 
 /* Whether the collation tells all ASCII characters but the case apart */
 bool compares_ascii_by_case(const charset_info_st *collation);

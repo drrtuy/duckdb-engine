@@ -201,6 +201,12 @@ public:
 
   EnumUse use;
 
+  const EnumColumn *column_of(const Expression &value,
+                              const LogicalOperator &op) const
+  {
+    return find_in_children(without_collation(value), op);
+  }
+
   void find_ctes(LogicalOperator &op)
   {
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
@@ -520,6 +526,20 @@ SortedEnums::SortedEnums(const EnumColumns &columns)
 }
 
 SortedEnums::~SortedEnums() { sorted_enums= nullptr; }
+
+const std::vector<std::string> *
+labels_of_both(duckdb::ClientContext &context, const Expression &left,
+               const Expression &right, const LogicalOperator &op)
+{
+  if (!sorted_enums)
+    return nullptr;
+  const EnumSorter columns(context, *sorted_enums);
+  const EnumColumn *a= columns.column_of(left, op),
+                   *b= columns.column_of(right, op);
+  return a && b && !a->is_set && !b->is_set && a->labels == b->labels
+             ? &a->labels
+             : nullptr;
+}
 
 void sort_used_enums(duckdb::ClientContext &context, LogicalOperator &plan)
 {

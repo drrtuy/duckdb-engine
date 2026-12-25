@@ -1197,7 +1197,8 @@ private:
       return;
     if (!compares_bytes(collation))
     {
-      expression= collation_key(context_, *expression, collation);
+      expression= (sorts ? collation_key : equal_key)(context_, *expression,
+                                                      collation);
       return;
     }
     duckdb::vector<ExprPtr> text;
@@ -1445,8 +1446,39 @@ private:
     if (!collations_ || !is_text(**operands[0]))
       return false;
     Collation collation= collation_of(operands);
+    if (!sorts && operands.size() == 2 &&
+        are_same_enums(**operands[0], **operands[1], collation))
+    {
+      for (auto *operand : operands)
+        *operand= collated_text(**operand).Copy();
+      return true;
+    }
     for (auto *operand : operands)
       use_key(*operand, collation, sorts);
+    return true;
+  }
+
+  /* Two columns that are equal only if their text in DuckDB is the same */
+  bool are_same_enums(const duckdb::Expression &left,
+                      const duckdb::Expression &right, Collation collation)
+  {
+    const auto *labels= labels_of_both(context_, left, right, *op_);
+    if (!labels || labels->size() > 100)
+      return false;
+    /* A value that is no label is an empty text */
+    static const std::string none;
+    std::vector<const std::string *> values{&none};
+    for (const auto &label : *labels)
+      if (!label.empty())
+        values.push_back(&label);
+    for (size_t i= 0; i < values.size(); i++)
+      for (size_t j= 0; j < i; j++)
+        if (!is_utf8(collation) ||
+            !collation->strnncollsp((const uchar *) values[i]->data(),
+                                    values[i]->size(),
+                                    (const uchar *) values[j]->data(),
+                                    values[j]->size()))
+          return false;
     return true;
   }
 

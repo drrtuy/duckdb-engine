@@ -83,6 +83,15 @@ public:
   SortedEnums &operator=(const SortedEnums &)= delete;
 };
 
+/**
+  The labels of an ENUM column that an expression in an operator is, if both
+  expressions have the same ones; otherwise null
+*/
+const std::vector<std::string> *
+labels_of_both(duckdb::ClientContext &context, const duckdb::Expression &left,
+               const duckdb::Expression &right,
+               const duckdb::LogicalOperator &op);
+
 void sort_used_enums(duckdb::ClientContext &context,
                      duckdb::LogicalOperator &plan);
 

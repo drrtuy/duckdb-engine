@@ -54,7 +54,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <unordered_set>
+#include <optional>
+#include <string_view>
 
 namespace myduck
 {
@@ -76,6 +77,7 @@ using Collation= CHARSET_INFO *;
 
 static const char *const WEIGHTS= "mariadb_weights";
 static const char *const TEXT_KEY= "mariadb_text_key";
+static const char *const EQUAL_KEY= "mariadb_equal_key";
 static const char *const LIKE= "mariadb_like";
 static const char *const LOCATE= "mariadb_locate";
 
@@ -83,7 +85,7 @@ static const char *const LOCATE= "mariadb_locate";
    Functions
    ---------------------------------------------------------------- */
 
-static bool is_utf8(Collation collation)
+bool is_utf8(Collation collation)
 {
   return collation->state & MY_CS_UNICODE && collation->mbminlen == 1;
 }
@@ -173,7 +175,28 @@ struct CollationLevels
         ascii.emplace_back(&level);
       has_ascii= has_ascii && !ascii.empty() && ascii.back().is_known;
     }
+    if (levels.size() == 1 && has_ascii)
+      find_characters();
   }
+
+  /** Which character of ASCII a weight belongs to, for EqualKeyMaker */
+  void find_characters()
+  {
+    characters.assign(1U << 16, 0);
+    for (int c= AsciiWeights::LAST - AsciiWeights::FIRST; c >= 0; c--)
+    {
+      if (ascii[0].lengths[c] != 2)
+      {
+        characters.clear();
+        return;
+      }
+      characters[weight_at(ascii[0].weights[c])]=
+          (char) (c + AsciiWeights::FIRST);
+    }
+    for (int c= 0; c <= AsciiWeights::LAST - AsciiWeights::FIRST; c++)
+      same[c]= characters[weight_at(ascii[0].weights[c])];
+  }
+  static uint weight_at(const uchar *weight) { return weight[0] << 8 | weight[1]; }
 
   static const CollationLevels &of(Collation collation)
   {
@@ -191,6 +214,10 @@ struct CollationLevels
   std::vector<std::string> spaces;
   std::vector<AsciiWeights> ascii;
   bool has_ascii= true;
+  /* By weight, or empty: the first ASCII character that has it, or 0 */
+  std::vector<char> characters;
+  /* The first ASCII character with the weight of this one */
+  char same[AsciiWeights::LAST - AsciiWeights::FIRST + 1]= {};
 };
 
 /* The number of a collation is the last argument, always a constant */
@@ -314,7 +341,6 @@ public:
     return result(size);
   }
 
-private:
   static bool is_printable_ascii(const char *text, size_t length)
   {
     bool printable= true;
@@ -324,6 +350,7 @@ private:
     return printable;
   }
 
+private:
   /*
     Without PAD SPACE that counts for the first level only, which 0 ends: it is
     less than all weights. See strnncollsp_nopad_multilevel() in MariaDB.
@@ -363,6 +390,75 @@ std::string weights_of_text(const charset_info_st *collation, const char *text,
 {
   WeightsMaker weights((CollationBindData(collation)));
   return weights.make(duckdb::string_t(text, (uint32_t) length)).GetString();
+}
+
+/*
+  A key for = only, half as long as the weights, which DuckDB copies and compares
+  faster: ASCII characters in place of their weights. Other texts have a 0 and
+  their weights, unless these are all those of ASCII characters, as for 'ü'.
+*/
+class EqualKeyMaker
+{
+public:
+  explicit EqualKeyMaker(const CollationBindData &data)
+      : m_weights(data), m_levels(data.levels),
+        m_pad(!(data.collation->state & MY_CS_NOPAD))
+  {
+  }
+
+  duckdb::string_t make(duckdb::string_t text)
+  {
+    if (m_levels.characters.empty())
+      return m_weights.make(text);
+    size_t size= text.GetSize();
+    if (WeightsMaker::is_printable_ascii(text.GetData(), size))
+    {
+      m_key.resize(size);
+      for (size_t i= 0; i < size; i++)
+        m_key[i]=
+            m_levels.same[(uchar) text.GetData()[i] - AsciiWeights::FIRST];
+    }
+    else
+    {
+      const duckdb::string_t weights= m_weights.make(text);
+      const auto *weight= (const uchar *) weights.GetData();
+      size= weights.GetSize() / 2;
+      bool is_ascii= !(weights.GetSize() % 2);
+      m_key.resize(size);
+      for (size_t i= 0; i < size && is_ascii; i++)
+        is_ascii= (m_key[i]= m_levels.characters[CollationLevels::weight_at(
+                       weight + 2 * i)]);
+      if (!is_ascii)
+      {
+        m_key.assign(1, 0);
+        m_key.append(weights.GetData(), weights.GetSize());
+        return duckdb::string_t(m_key.data(), (uint32_t) m_key.size());
+      }
+    }
+    if (m_pad)
+      while (size && m_key[size - 1] == m_levels.same[0])
+        size--;
+    return duckdb::string_t(m_key.data(), (uint32_t) size);
+  }
+
+private:
+  WeightsMaker m_weights;
+  const CollationLevels &m_levels;
+  const bool m_pad;
+  std::string m_key;
+};
+
+static void equal_key_func(duckdb::DataChunk &args,
+                           duckdb::ExpressionState &state,
+                           duckdb::Vector &result)
+{
+  EqualKeyMaker keys(bound_collation(state));
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::string_t text) {
+        return duckdb::StringVector::AddStringOrBlob(result, keys.make(text));
+      },
+      duckdb::FunctionErrors::CANNOT_ERROR);
 }
 
 static void weights_func(duckdb::DataChunk &args,
@@ -835,6 +931,14 @@ ExprPtr collation_key(duckdb::ClientContext &context, const Expression &text,
   return call(context, WEIGHTS, std::move(arguments), collation);
 }
 
+ExprPtr equal_key(duckdb::ClientContext &context, const Expression &text,
+                  const charset_info_st *collation)
+{
+  duckdb::vector<ExprPtr> arguments;
+  arguments.push_back(collated_text(text).Copy());
+  return call(context, EQUAL_KEY, std::move(arguments), collation);
+}
+
 ExprPtr text_key(duckdb::ClientContext &context, const Expression &text,
                  const charset_info_st *collation)
 {
@@ -1071,6 +1175,8 @@ void register_mariadb_collation_functions(duckdb::DatabaseInstance &db)
   for (auto function :
        {duckdb::ScalarFunction(WEIGHTS, {TEXT, NUMBER}, LogicalType::BLOB,
                                weights_func, bind_collation),
+        duckdb::ScalarFunction(EQUAL_KEY, {TEXT, NUMBER}, LogicalType::BLOB,
+                               equal_key_func, bind_collation),
         duckdb::ScalarFunction(TEXT_KEY, {TEXT, NUMBER}, LogicalType::BLOB,
                                text_key_func, bind_collation),
         duckdb::ScalarFunction(LIKE, {TEXT, TEXT, NUMBER, NUMBER},
