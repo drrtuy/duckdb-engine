@@ -3141,12 +3141,18 @@ static bool has_text_extremes(THD *thd)
       return;
     auto *function= static_cast<Item_func *>(item->real_item());
     found= true;
-    others|= function->argument_count() != 2;
+    others|= function->argument_count() > 4;
     for (uint i= 0; i < function->argument_count(); i++)
     {
       Item *argument= function->arguments()[i]->real_item();
       others|= argument->result_type() != STRING_RESULT ||
-               argument->cmp_type() != STRING_RESULT || is_extreme(argument) ||
+               argument->cmp_type() != STRING_RESULT ||
+               (is_extreme(argument) &&
+                std::any_of(
+                    static_cast<Item_func *>(argument)->arguments(),
+                    static_cast<Item_func *>(argument)->arguments() +
+                        static_cast<Item_func *>(argument)->argument_count(),
+                    is_extreme)) ||
                (argument->type() == Item::FIELD_ITEM &&
                 static_cast<Item_field *>(argument)->field->real_type() !=
                     MYSQL_TYPE_VARCHAR);

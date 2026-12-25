@@ -315,9 +315,20 @@ private:
         .GetExpression();
   }
 
-  /* A column or a constant can be written again without a new meaning */
+  /*
+    A column, a constant or a calculation with them can be written again without
+    a new meaning
+  */
   static bool is_plain(const ParsedExpression &expression)
   {
+    if (is_function(expression, {"+", "-", "*"}))
+    {
+      const auto &arguments= expression.Cast<FunctionExpression>().GetArguments();
+      return std::all_of(arguments.begin(), arguments.end(),
+                         [](const auto &argument) {
+                           return is_plain(argument.GetExpression());
+                         });
+    }
     return expression.GetExpressionClass() == ExpressionClass::COLUMN_REF ||
            expression.GetExpressionClass() == ExpressionClass::CONSTANT;
   }
@@ -608,15 +619,21 @@ private:
     expression= std::move(choice);
   }
 
-  /* GREATEST(a, b): the first one if they are equal, NULL if one is NULL */
+  /*
+    GREATEST(a, b, ...): NULL if one is NULL, else the first one that no later
+    one exceeds
+  */
   static void compare_texts(ParsedPtr &expression)
   {
-    const auto &arguments=
-        expression->Cast<FunctionExpression>().GetArguments();
-    if (arguments.size() != 2)
+    const auto type= is_function(*expression, {"greatest"})
+                         ? duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO
+                         : duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO;
+    std::vector<ParsedPtr> values;
+    for (const auto &argument :
+         expression->Cast<FunctionExpression>().GetArguments())
+      values.push_back(argument.GetExpression().Copy());
+    if (values.size() < 2)
       return;
-    const auto &first= arguments[0].GetExpression(),
-               &second= arguments[1].GetExpression();
     auto choice= duckdb::make_uniq<duckdb::CaseExpression>();
     auto add= [&](ParsedPtr when, ParsedPtr then) {
       duckdb::CaseCheck check;
@@ -624,17 +641,20 @@ private:
       check.then_expr= std::move(then);
       choice->CaseChecksMutable().push_back(std::move(check));
     };
-    for (const auto *value : {&first, &second})
+    for (const auto &value : values)
       add(duckdb::make_uniq<duckdb::OperatorExpression>(
               duckdb::ExpressionType::OPERATOR_IS_NULL, value->Copy()),
           duckdb::ConstantExpression::Null());
-    add(duckdb::make_uniq<duckdb::ComparisonExpression>(
-            is_function(*expression, {"greatest"})
-                ? duckdb::ExpressionType::COMPARE_LESSTHAN
-                : duckdb::ExpressionType::COMPARE_GREATERTHAN,
-            first.Copy(), second.Copy()),
-        second.Copy());
-    choice->ElseMutable()= first.Copy();
+    for (size_t i= 0; i + 1 < values.size(); i++)
+    {
+      duckdb::vector<ParsedPtr> parts;
+      for (size_t k= i + 1; k < values.size(); k++)
+        parts.push_back(duckdb::make_uniq<duckdb::ComparisonExpression>(
+            type, values[i]->Copy(), values[k]->Copy()));
+      add(join_parts(duckdb::ExpressionType::CONJUNCTION_AND, std::move(parts)),
+          values[i]->Copy());
+    }
+    choice->ElseMutable()= std::move(values.back());
     choice->SetAlias(expression->GetAlias());
     choice->SetQueryLocation(expression->GetQueryLocation());
     expression= std::move(choice);
