@@ -1594,12 +1594,17 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
     return true;
   /* MariaDB says that the number of a character of four bytes is an INT */
   if (is({"ord"}))
-    return begin[0]->collation.collation->mbmaxlen > 3;
-  if (is({"to_days", "yearweek"}))
-    return is_text(begin[0]) && !begin[0]->const_item();
+    return begin[0]->collation.collation->mbmaxlen > 3 &&
+           (begin[0]->real_item()->type() != Item::FIELD_ITEM ||
+            may_have(thd, static_cast<Item_field *>(begin[0]->real_item())->field,
+                     "unicode(@) > 65535"));
+  if (is({"strcmp"}))
+    return !std::all_of(begin, end, [&](Item *item) {
+      return is_text(item) || item->result_type() == INT_RESULT;
+    });
   if (is({"format"}))
     return is_text(begin[0]);
-  if (is({"strcmp", "json_quote", "json_normalize", "json_compact",
+  if (is({"json_quote", "json_normalize", "json_compact",
           "json_loose", "json_detailed"}))
     return !std::all_of(begin, end, is_text);
   if (is({"conv"}))

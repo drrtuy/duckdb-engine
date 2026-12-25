@@ -315,10 +315,11 @@ bool DuckdbManager::Initialize()
                "mariadb_substring_index(s, d, c)");
     create_macro(*con, "instr", "(str, substr) AS locate(substr, str)");
     create_macro(*con, "position", "(str, substr) AS locate(substr, str)");
-    /* strcmp(s1, s2) — returns 0, -1 or 1 */
+    /* strcmp(s1, s2) — returns 0, -1 or 1, for numbers as text, too */
     create_macro(*con, "strcmp", "(a, b) AS "
-               "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 WHEN a > b THEN 1 "
-               "END");
+               "CASE WHEN a::VARCHAR = b::VARCHAR THEN 0 "
+               "WHEN a::VARCHAR < b::VARCHAR THEN -1 "
+               "WHEN a::VARCHAR > b::VARCHAR THEN 1 END");
     create_macro(*con, "mid", "(s, p) AS substr(s, p), "
                "(s, p, n) AS substr(s, p, n)");
     /* oct, bin, hex, locate are now registered as native C++ scalar functions
