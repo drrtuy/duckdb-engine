@@ -90,6 +90,7 @@ private:
   myduck::EnumColumns enums;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index;
+  ha_rows returned_rows= 0;
 
   StringBuffer<4096> query_string;
 

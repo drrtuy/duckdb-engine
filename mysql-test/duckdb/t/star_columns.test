@@ -1,0 +1,51 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # SELECT * of a join with USING or NATURAL has the columns in the order of
+--echo # MariaDB: the common ones first
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  --disable_query_log
+  eval set default_storage_engine=$e;
+  --enable_query_log
+  create table orders(id int primary key, customer_id int, total int);
+  create table customers(customer_id int primary key, name varchar(10));
+  create table a(id int primary key, k int, x int);
+  create table b(y int primary key, k int, id int);
+  create table r(customer_id int, id int, total int, name varchar(10)) engine=innodb;
+  insert into orders values(1,7,100),(2,8,200);
+  insert into customers values(7,'Ann'),(8,'Bob');
+  insert into a values(1,10,5),(2,20,6);
+  insert into b values(7,10,1),(8,20,3),(9,30,2);
+  select * from orders join customers using(customer_id) order by orders.id;
+  select * from orders natural join customers order by orders.id;
+  select * from orders left join customers using(customer_id) where total=100;
+  select * from orders right join customers using(customer_id) order by orders.id;
+  insert into r select * from orders join customers using(customer_id);
+  select * from r order by id;
+  select * from a natural right join b order by y;
+  select *,x+1 from a join b using(k) order by 1;
+  select 0,a.*,1 from a join b using(k) order by 2;
+  select * from b join a using(id) order by 2;
+  select distinct * from b join a using(k) order by 1 desc;
+  select * from orders o join a using(id) join b using(k) order by 1;
+  select * from (select b.y,b.k from b) q natural join (select k,x from a) w order by 1;
+  select * from (select total,name,customer_id from orders join customers using(customer_id)) d join a on a.id=d.customer_id-6 order by 1;
+  select name,total from (select * from orders join customers using(customer_id)) d order by 1;
+  select * from (select * from orders join customers using(customer_id)) d order by 1;
+  with d as (select * from orders join customers using(customer_id)) select total from d order by 1;
+  with d as (select * from orders join customers using(customer_id)) select d.*,1 from d order by 1;
+  with d(p,q,r,s) as (select * from orders join customers using(customer_id)) select p,s from d order by 1;
+  select * from orders join customers using(customer_id) where total=100 union all select * from orders join customers using(customer_id) where total=200 order by 1;
+  select id from orders o where exists(select * from orders p join customers using(customer_id) where p.id=o.id) order by 1;
+  drop table orders,customers,a,b,r;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

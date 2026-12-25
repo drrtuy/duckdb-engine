@@ -31,6 +31,7 @@
 class THD;
 
 #include "duckdb_mariadb_enum.h"
+#include "mariadb_names.h"
 
 namespace myduck
 {
@@ -48,7 +49,9 @@ enum class SqlRegionType
 SqlRegionType scan_sql_region(const std::string &sql, size_t start,
                               bool backslash_escapes, size_t &end);
 
-bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query, size_t length);
+bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query,
+                                        size_t length,
+                                        bool standard_strings= false);
 
 /*
   Blocking: runs the query to completion and returns the retained
@@ -71,8 +74,8 @@ duckdb_query(THD *thd, const std::string &query, bool need_config= true);
 
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
-                     const EnumColumns &enums, size_t enum_sort_keys,
-                     std::string &error);
+                     const StatementNames &names, const EnumColumns &enums,
+                     size_t enum_sort_keys, std::string &error);
 
 bool bind_statement_parameters(duckdb::QueryNode &node,
                                duckdb::SQLStatement &statement,

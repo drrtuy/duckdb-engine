@@ -34,8 +34,8 @@ SELECT id, str_to_date(s, '%d/%m/%Y'), str_to_date(s, '%Y-%m-%d %H:%i:%s'), str_
 SELECT id, str_to_date(s, '%d/%m/%Y'), str_to_date(s, '%Y-%m-%d %H:%i:%s'), str_to_date(s, '%H:%i:%s') FROM i ORDER BY id;
 SELECT id, str_to_date(s, f) FROM d WHERE id <> 5 ORDER BY id;
 SELECT id, str_to_date(s, f) FROM i WHERE id <> 5 ORDER BY id;
---error ER_GET_ERRMSG
 SELECT id, str_to_date(s, f) FROM d ORDER BY id;
+SELECT id, str_to_date(s, f) FROM i ORDER BY id;
 SELECT id, str_to_date(s, '%Y-%m-%d %H:%i'), str_to_date(s, '%Y-%m-%d %H'), str_to_date(s, '%Y-%m-%d %T') FROM d ORDER BY id;
 SELECT id, str_to_date(s, '%Y-%m-%d %H:%i'), str_to_date(s, '%Y-%m-%d %H'), str_to_date(s, '%Y-%m-%d %T') FROM i ORDER BY id;
 

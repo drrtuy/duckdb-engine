@@ -69,6 +69,9 @@ eval SELECT $q_head, "SELECT name FROM qs.t WHERE id = 2", "', token => 'alice:p
 eval SELECT $e_head, "SELECT 1", "', token => 'alice:wrong", $e_tail LIKE '%Authentication failed%' AS r;
 eval SELECT $e_head, "SELECT 1", "', token => 'nobody:pw", $e_tail LIKE '%Authentication failed%' AS r;
 
+--echo # A function that the engine gives another name
+eval SELECT $q_head, "SELECT bit_or(id) + bit_and(id) FROM qs.t", "', token => 'alice:pw", $q_tail AS r;
+
 --echo # Locked, expired, REQUIRE X509: refused, and accepted once fixed
 eval SELECT $e_head, "SELECT 1", "', token => 'locked:pw", $e_tail LIKE '%Authentication failed%' AS r;
 --let $quack_log_pattern= Quack login refused for 'locked' from 127.0.0.1: account locked

@@ -118,7 +118,6 @@ retain the existing parity policy.
 ### Other SQL paths are not the SELECT AST handoff
 
 - `ha_duckdb::direct_update_rows_init()` / `direct_delete_rows_init()`
-  `backticks_to_double_quotes()` (`runtime/duckdb_query.cc`).
   (`ha_duckdb.cc`) never give the text of the client to DuckDB. They build their SQL
   from the resolved items of MariaDB with `build_duckdb_condition()` and
   `build_duckdb_assignments()` (`runtime/duckdb_direct_dml.cc`), which quote every

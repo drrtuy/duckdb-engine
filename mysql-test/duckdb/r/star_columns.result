@@ -1,0 +1,192 @@
+#
+# SELECT * of a join with USING or NATURAL has the columns in the order of
+# MariaDB: the common ones first
+#
+# innodb
+create table orders(id int primary key, customer_id int, total int);
+create table customers(customer_id int primary key, name varchar(10));
+create table a(id int primary key, k int, x int);
+create table b(y int primary key, k int, id int);
+create table r(customer_id int, id int, total int, name varchar(10)) engine=innodb;
+insert into orders values(1,7,100),(2,8,200);
+insert into customers values(7,'Ann'),(8,'Bob');
+insert into a values(1,10,5),(2,20,6);
+insert into b values(7,10,1),(8,20,3),(9,30,2);
+select * from orders join customers using(customer_id) order by orders.id;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+select * from orders natural join customers order by orders.id;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+select * from orders left join customers using(customer_id) where total=100;
+customer_id	id	total	name
+7	1	100	Ann
+select * from orders right join customers using(customer_id) order by orders.id;
+customer_id	name	id	total
+7	Ann	1	100
+8	Bob	2	200
+insert into r select * from orders join customers using(customer_id);
+select * from r order by id;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+select * from a natural right join b order by y;
+k	id	y	x
+10	1	7	5
+20	3	8	NULL
+30	2	9	NULL
+select *,x+1 from a join b using(k) order by 1;
+k	id	x	y	id	x+1
+10	1	5	7	1	6
+20	2	6	8	3	7
+select 0,a.*,1 from a join b using(k) order by 2;
+0	id	k	x	1
+0	1	10	5	1
+0	2	20	6	1
+select * from b join a using(id) order by 2;
+id	y	k	k	x
+1	7	10	10	5
+2	9	30	20	6
+select distinct * from b join a using(k) order by 1 desc;
+k	y	id	id	x
+20	8	3	2	6
+10	7	1	1	5
+select * from orders o join a using(id) join b using(k) order by 1;
+k	id	customer_id	total	x	y	id
+10	1	7	100	5	7	1
+20	2	8	200	6	8	3
+select * from (select b.y,b.k from b) q natural join (select k,x from a) w order by 1;
+k	y	x
+10	7	5
+20	8	6
+select * from (select total,name,customer_id from orders join customers using(customer_id)) d join a on a.id=d.customer_id-6 order by 1;
+total	name	customer_id	id	k	x
+100	Ann	7	1	10	5
+200	Bob	8	2	20	6
+select name,total from (select * from orders join customers using(customer_id)) d order by 1;
+name	total
+Ann	100
+Bob	200
+select * from (select * from orders join customers using(customer_id)) d order by 1;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+with d as (select * from orders join customers using(customer_id)) select total from d order by 1;
+total
+100
+200
+with d as (select * from orders join customers using(customer_id)) select d.*,1 from d order by 1;
+customer_id	id	total	name	1
+7	1	100	Ann	1
+8	2	200	Bob	1
+with d(p,q,r,s) as (select * from orders join customers using(customer_id)) select p,s from d order by 1;
+p	s
+7	Ann
+8	Bob
+select * from orders join customers using(customer_id) where total=100 union all select * from orders join customers using(customer_id) where total=200 order by 1;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+select id from orders o where exists(select * from orders p join customers using(customer_id) where p.id=o.id) order by 1;
+id
+1
+2
+drop table orders,customers,a,b,r;
+# duckdb
+create table orders(id int primary key, customer_id int, total int);
+create table customers(customer_id int primary key, name varchar(10));
+create table a(id int primary key, k int, x int);
+create table b(y int primary key, k int, id int);
+create table r(customer_id int, id int, total int, name varchar(10)) engine=innodb;
+insert into orders values(1,7,100),(2,8,200);
+insert into customers values(7,'Ann'),(8,'Bob');
+insert into a values(1,10,5),(2,20,6);
+insert into b values(7,10,1),(8,20,3),(9,30,2);
+select * from orders join customers using(customer_id) order by orders.id;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+select * from orders natural join customers order by orders.id;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+select * from orders left join customers using(customer_id) where total=100;
+customer_id	id	total	name
+7	1	100	Ann
+select * from orders right join customers using(customer_id) order by orders.id;
+customer_id	name	id	total
+7	Ann	1	100
+8	Bob	2	200
+insert into r select * from orders join customers using(customer_id);
+select * from r order by id;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+select * from a natural right join b order by y;
+k	id	y	x
+10	1	7	5
+20	3	8	NULL
+30	2	9	NULL
+select *,x+1 from a join b using(k) order by 1;
+k	id	x	y	id	x+1
+10	1	5	7	1	6
+20	2	6	8	3	7
+select 0,a.*,1 from a join b using(k) order by 2;
+0	id	k	x	1
+0	1	10	5	1
+0	2	20	6	1
+select * from b join a using(id) order by 2;
+id	y	k	k	x
+1	7	10	10	5
+2	9	30	20	6
+select distinct * from b join a using(k) order by 1 desc;
+k	y	id	id	x
+20	8	3	2	6
+10	7	1	1	5
+select * from orders o join a using(id) join b using(k) order by 1;
+k	id	customer_id	total	x	y	id
+10	1	7	100	5	7	1
+20	2	8	200	6	8	3
+select * from (select b.y,b.k from b) q natural join (select k,x from a) w order by 1;
+k	y	x
+10	7	5
+20	8	6
+select * from (select total,name,customer_id from orders join customers using(customer_id)) d join a on a.id=d.customer_id-6 order by 1;
+total	name	customer_id	id	k	x
+100	Ann	7	1	10	5
+200	Bob	8	2	20	6
+select name,total from (select * from orders join customers using(customer_id)) d order by 1;
+name	total
+Ann	100
+Bob	200
+select * from (select * from orders join customers using(customer_id)) d order by 1;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+with d as (select * from orders join customers using(customer_id)) select total from d order by 1;
+total
+100
+200
+with d as (select * from orders join customers using(customer_id)) select d.*,1 from d order by 1;
+customer_id	id	total	name	1
+7	1	100	Ann	1
+8	2	200	Bob	1
+with d(p,q,r,s) as (select * from orders join customers using(customer_id)) select p,s from d order by 1;
+p	s
+7	Ann
+8	Bob
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (* of a join with USING, whose columns DuckDB sorts in another way)
+select * from orders join customers using(customer_id) where total=100 union all select * from orders join customers using(customer_id) where total=200 order by 1;
+customer_id	id	total	name
+7	1	100	Ann
+8	2	200	Bob
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (* of a join with USING, whose columns DuckDB sorts in another way)
+select id from orders o where exists(select * from orders p join customers using(customer_id) where p.id=o.id) order by 1;
+id
+1
+2
+drop table orders,customers,a,b,r;

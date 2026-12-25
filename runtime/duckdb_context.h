@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 class THD;
@@ -158,6 +159,8 @@ enum class BatchState
   IN_MIX_BATCH
 };
 
+struct KeyFilter;
+
 class DuckdbThdContext
 {
 public:
@@ -217,12 +220,8 @@ public:
       pause_after_conflicts();
       m_ended_before= ended_transactions.count();
       const uint64_t replaced_before= replaced_tables();
-      auto result= duckdb_query(*m_con, "BEGIN");
-      if (result->HasError())
-      {
-        error_msg= result->GetError();
+      if (begin_in_duckdb(error_msg))
         return true;
-      }
       m_replaced_before= replaced_before;
       note_seen_transactions();
       return false;

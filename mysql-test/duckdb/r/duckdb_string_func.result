@@ -347,6 +347,8 @@ SELECT ORD('MySQL'), ORD('数据库'), ORD(col1) FROM t_duckdb;
 ORD('MySQL')	ORD('数据库')	ORD(col1)
 77	15111600	77
 77	15111600	15111600
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 --------------------------
 34. POSITION()
 --------------------------

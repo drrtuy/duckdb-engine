@@ -69,6 +69,14 @@ while ($n)
   select extract(week from dt) from t order by id;
   set default_week_format=0;
   select log(f) from t where id=1;
+  set sql_select_limit=2;
+  select id from t order by id;
+  select id from t order by id limit 3;
+  select count(*) from (select id from t) x;
+  select id from t union all select 9 order by 1;
+  select sql_calc_found_rows id from t order by id;
+  select found_rows();
+  set sql_select_limit=default;
   update t set c='x  ' where id=1;
   select id, hex(c), c='x' from t order by id;
   update t set c=concat(s,'  '), s='q ' where id in (1,4);

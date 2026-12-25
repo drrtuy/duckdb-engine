@@ -1,0 +1,911 @@
+#
+# DuckDB runs these queries with the results of MariaDB: no warning about the
+# row-by-row execution
+#
+# InnoDB
+CREATE TABLE u (id INT PRIMARY KEY, s VARCHAR(40), n INT, d DATE, dt DATETIME, tm TIME, y YEAR, b VARCHAR(40) COLLATE utf8mb4_bin, p DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO u VALUES (1,'O\'Brien',5,'2024-01-01','2024-01-01 10:00:00','100:00:00',2024,'a\\b',1.5),
+  (2,'line\nb\tc',6,'2024-02-01','2024-02-01 23:00:00','01:00:00',1999,'10%',2), (3,'50% off',7,NULL,NULL,NULL,NULL,'10\\%',3),
+  (4,'5_x',-1,'2024-01-01','2024-01-01 10:00:00','100:00:00',2001,'x"y',-1.5), (5,'say "hi"',0,'2024-01-01','2024-01-01 00:00:00',NULL,2020,'٣ é Я',0),
+  (6,'c:\\dir',3,NULL,NULL,NULL,2020,' a1',9);
+CREATE TABLE t2 (id INT PRIMARY KEY, z INT(6) ZEROFILL, zu INT UNSIGNED ZEROFILL, js LONGTEXT, d DATE) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1,5,7,'{"a": 1}','2024-01-05'), (2,42,0,'{"a": 2.5}','2024-12-30'), (3,NULL,NULL,NULL,NULL), (4,0,1234567,'{"b": 3}','2023-01-01');
+select id from u where s='O\'Brien';
+id
+1
+select id from u where s="O'Brien";
+id
+1
+select id from u where s="say \"hi\"";
+id
+5
+select id from u where s='say "hi"' or s="say ""hi""";
+id
+5
+select id from u where s='line\nb\tc';
+id
+2
+select id from u where s="c:\\dir";
+id
+6
+select id from u where s like '50\% %';
+id
+3
+select id from u where s like '%\_%';
+id
+4
+select id from u where s like "%\\\\%";
+id
+6
+select id from u where b like '10\\%';
+id
+2
+select id from u where b like '10\%';
+id
+2
+select id from u where b like '%\\\\%';
+id
+1
+3
+select id from u where b like '%\\%';
+id
+2
+3
+select id from u where s not like '%\_x' order by id;
+id
+1
+2
+3
+5
+6
+select id from u where s like concat('5','\_','%');
+id
+4
+select id from u where s like '5|_x' escape '|';
+id
+4
+select "it's" x, 'a\qb', '\%', '\_', 'a''b', "a""b" from u where id=1;
+x	aqb	\%	\_	a'b	a"b
+it's	aqb	\%	\_	a'b	a"b
+select id from u where b="x\"y" and s<>"";
+id
+4
+select count(*) as "n" from u;
+n
+6
+select id, nullif(nullif(nullif(nullif(n,5),6),7),0) from u order by id;
+id	nullif(nullif(nullif(nullif(n,5),6),7),0)
+1	NULL
+2	NULL
+3	NULL
+4	-1
+5	NULL
+6	3
+select id, nullif(nullif(nullif(s,'c:\\dir'),'5_X'),'50% OFF') from u order by id;
+id	nullif(nullif(nullif(s,'c:\\dir'),'5_X'),'50% OFF')
+1	O'Brien
+2	line
+b	c
+3	NULL
+4	NULL
+5	say "hi"
+6	NULL
+select id, nullif(nullif(p,1.5),'2') from u order by id;
+id	nullif(nullif(p,1.5),'2')
+1	NULL
+2	NULL
+3	3.00
+4	-1.50
+5	0.00
+6	9.00
+select id from u where nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(n=round(0),14),13),12),11),10),9),8),7),6),5),4),3),2),1);
+id
+select id, nullif(nullif(d,'2024-02-01'),'2024-03-01'), nullif(nullif(y,2020),1999) from u order by id;
+id	nullif(nullif(d,'2024-02-01'),'2024-03-01')	nullif(nullif(y,2020),1999)
+1	2024-01-01	2024
+2	NULL	NULL
+3	NULL	NULL
+4	2024-01-01	2001
+5	2024-01-01	NULL
+6	NULL	NULL
+select n & ~4, ~n from u order by id;
+n & ~4	~n
+1	18446744073709551610
+2	18446744073709551609
+3	18446744073709551608
+18446744073709551611	0
+0	18446744073709551615
+3	18446744073709551612
+select id from u where ~n = -6;
+id
+select id from u where ~n in (18446744073709551610, 5) or ~n between 1 and 18446744073709551609 order by id;
+id
+1
+2
+3
+select id from u where n & ~4 = 1 order by id;
+id
+1
+select avg(hour(dt)) from u;
+avg(hour(dt))
+10.7500
+select concat('Y',y), ifnull(y,'-') from u order by id;
+concat('Y',y)	ifnull(y,'-')
+Y2024	2024
+Y1999	1999
+NULL	-
+Y2001	2001
+Y2020	2020
+Y2020	2020
+select id from u where b regexp '[[:digit:]]' order by id;
+id
+2
+3
+6
+select id from u where b regexp '\\d' order by id;
+id
+2
+3
+6
+select id from u where b regexp '^\\s' order by id;
+id
+6
+select id from u where b regexp '[[:space:][:digit:]]{2}' order by id;
+id
+2
+3
+select id from u where b regexp '[[:alpha:]] [[:alpha:]]$' order by id;
+id
+select id from u where s regexp '^\\w+$' or s regexp '[^[:alnum:] ]' order by id;
+id
+1
+2
+3
+4
+5
+6
+select id from u where s regexp '[:,;%]' order by id;
+id
+3
+6
+select id, regexp_replace(s,'[[:space:]]+','_'), regexp_substr(b,'\\w+'), regexp_instr(s,'\\W') from u order by id;
+id	regexp_replace(s,'[[:space:]]+','_')	regexp_substr(b,'\\w+')	regexp_instr(s,'\\W')
+1	O'Brien	a	2
+2	line_b_c	10	5
+3	50%_off	10	3
+4	5_x	x	0
+5	say_"hi"	�	4
+6	c:\dir	a1	2
+select id from u where (n,s)=(5,'o\'brien');
+id
+1
+select id from u where (n,d) in ((5,'2024-01-01'),(6,'2024-02-01')) order by id;
+id
+1
+2
+select id from u where (n,s)<>(5,'x') order by id;
+id
+1
+2
+3
+4
+5
+6
+select id from u where (y,id)>(2020,5) order by id;
+id
+1
+6
+select id from u where n <=> null or d <=> null order by id;
+id
+3
+6
+select z+1 a, zu*2 b, z=5, z in (5,42), z>'5' from t2 order by id;
+a	b	z=5	z in (5,42)	z>'5'
+6	14	1	1	0
+43	0	0	1	1
+NULL	NULL	NULL	NULL	NULL
+1	2469134	0	0	0
+select sum(z), count(distinct z), avg(zu) from t2 where z between 5 and 50;
+sum(z)	count(distinct z)	avg(zu)
+47	2	3.5000
+select id from t2 where json_extract(js,'\$.a') in (1,2.5) order by id;
+id
+1
+2
+select date_format(d,'%x-%v'), date_format(d,'%X-%V'), date_format(d,'%u %U') from t2 order by id;
+date_format(d,'%x-%v')	date_format(d,'%X-%V')	date_format(d,'%u %U')
+2024-01	2023-53	01 00
+2025-01	2024-52	53 52
+NULL	NULL	NULL
+2022-52	2023-01	00 01
+select date_format(d,'%Y-%u') w, count(*) from t2 group by w order by w;
+w	count(*)
+NULL	1
+2023-00	1
+2024-01	1
+2024-53	1
+select timestampdiff(day,'2024-01-01',d), timestampdiff(hour,d,'2024-06-01 12:00:00') from t2 order by id;
+timestampdiff(day,'2024-01-01',d)	timestampdiff(hour,d,'2024-06-01 12:00:00')
+4	3564
+364	-5076
+NULL	NULL
+-365	12420
+select id, greatest(s,'O'), least('O\'BRIEN',s) from u order by id;
+id	greatest(s,'O')	least('O\'BRIEN',s)
+1	O'Brien	O'BRIEN
+2	O	line
+b	c
+3	O	50% off
+4	O	5_x
+5	say "hi"	O'BRIEN
+6	O	c:\dir
+select id from u where greatest(s,'C:\\DIR') = 'c:\\dir' or least('A',s) < 'A' order by id;
+id
+3
+4
+6
+select sum(~n & 1), bit_or(~n & 3), sum(n & ~1) from u;
+sum(~n & 1)	bit_or(~n & 3)	sum(n & ~1)
+2	3	18446744073709551632
+select id, ~n | 3, ~n >> 1, ~n & 3 | 1 from u order by id;
+id	~n | 3	~n >> 1	~n & 3 | 1
+1	18446744073709551611	9223372036854775805	3
+2	18446744073709551611	9223372036854775804	1
+3	18446744073709551611	9223372036854775804	1
+4	3	0	1
+5	18446744073709551615	9223372036854775807	3
+6	18446744073709551615	9223372036854775806	1
+select id from u where s in (select s from u where id > 2 except select b from u) order by id;
+id
+3
+4
+5
+6
+select id from u where s not in (select 'O\'BRIEN' from u intersect select s from u) order by id;
+id
+2
+3
+4
+5
+6
+select id from u where b not in (select 'A\\B' from u except select s from u) order by id;
+id
+1
+2
+3
+4
+5
+6
+select extract(hour from cast(dt as time)) h from u where id=1;
+h
+10
+select id, mod(p/7,1), (p/7) % 0.1, p/3 div 1 from u order by id;
+id	mod(p/7,1)	(p/7) % 0.1	p/3 div 1
+1	0.214286	0.014286	0
+2	0.285714	0.085714	0
+3	0.428571	0.028571	1
+4	-0.214286	-0.014286	0
+5	0.000000	0.000000	0
+6	0.285714	0.085714	3
+select id, cast(s as binary), hex(cast(b as binary)) from u order by id;
+id	cast(s as binary)	hex(cast(b as binary))
+1	O'Brien	615C62
+2	line
+b	c	313025
+3	50% off	31305C25
+4	5_x	782279
+5	say "hi"	C399C2A320C383C2A920C390C2AF
+6	c:\dir	206131
+select id, s, count(*) from u group by id, s order by id;
+id	s	count(*)
+1	O'Brien	1
+2	line
+b	c	1
+3	50% off	1
+4	5_x	1
+5	say "hi"	1
+6	c:\dir	1
+select t2.id, s, b, sum(z) from t2 join u on u.id = t2.id group by t2.id, s, b order by t2.id;
+id	s	b	sum(z)
+1	O'Brien	a\b	5
+2	line
+b	c	10%	42
+3	50% off	10\%	NULL
+4	5_x	x"y	0
+select a.id, u.s, count(*) from t2 a left join u on u.id = a.id and u.n > 5 group by a.id, u.s order by a.id;
+id	s	count(*)
+1	NULL	1
+2	line
+b	c	1
+3	50% off	1
+4	NULL	1
+# Written or grouped in another way than in DuckDB
+select 'a'"b", "a"'b', s"41" from u where id=1;
+ab	ab	41
+ab	ab	O'Brien
+select id from u where (id,b) in ((1,'x'),(2,0)) order by id;
+id
+1
+Warnings:
+Warning	1292	Truncated incorrect DECIMAL value: 'x'
+Warning	1292	Truncated incorrect DECIMAL value: 'a\b'
+Warning	1292	Truncated incorrect DECIMAL value: '10%'
+select id from u where (id,b) not in ((1,'x'),(2,0)) order by id;
+id
+2
+3
+4
+5
+6
+Warnings:
+Warning	1292	Truncated incorrect DECIMAL value: 'a\b'
+Warning	1292	Truncated incorrect DECIMAL value: 'x'
+Warning	1292	Truncated incorrect DECIMAL value: '10%'
+Warning	1292	Truncated incorrect DECIMAL value: '10\%'
+Warning	1292	Truncated incorrect DECIMAL value: 'x"y'
+Warning	1292	Truncated incorrect DECIMAL value: '٣ é Я'
+Warning	1292	Truncated incorrect DECIMAL value: ' a1'
+select id from u where b like '%\\' order by id;
+id
+select 3 ^ ~n from u order by id;
+3 ^ ~n
+18446744073709551609
+18446744073709551610
+18446744073709551611
+3
+18446744073709551612
+18446744073709551615
+select id from u where n = 5 <=> 1 order by id;
+id
+1
+select hex(x) from (select max(b'1000001') x from u) q;
+hex(x)
+41
+select b'1000001' x from u where id=1;
+x
+A
+select id from u where s = nullif('5_X ','5_x');
+id
+select id from u where s = nullif('5_X ','5_y');
+id
+4
+# EXTRACT without a TIME longer than a day
+delete from u where hour(tm) > 23;
+select id, extract(hour from tm), extract(hour_minute from tm) from u order by id;
+id	extract(hour from tm)	extract(hour_minute from tm)
+2	1	100
+3	NULL	NULL
+5	NULL	NULL
+6	NULL	NULL
+DROP TABLE u, t2;
+# The date 0000-00-00 and years of two digits
+CREATE TABLE z (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO z VALUES (1,'2001-04-15','2001-04-15 10:00:00','a');
+select week(d), month(dt), weekday(d), last_day(d), date_format(dt,'%m') from z where s="a";
+week(d)	month(dt)	weekday(d)	last_day(d)	date_format(dt,'%m')
+15	4	6	2001-04-30	04
+select id from z where d between "2001-4-15" and "01-4-15";
+id
+1
+select id from z where dt < '1-1-1';
+id
+SET sql_mode= '';
+INSERT INTO z VALUES (2,'0000-00-00','0000-00-00','b');
+SET sql_mode= DEFAULT;
+select id, week(d), month(dt), weekday(d), dayofweek(d), dayofyear(d), last_day(d), quarter(d), to_days(d), yearweek(dt), date_format(dt,'%Y %m') from z order by id;
+id	week(d)	month(dt)	weekday(d)	dayofweek(d)	dayofyear(d)	last_day(d)	quarter(d)	to_days(d)	yearweek(dt)	date_format(dt,'%Y %m')
+1	15	4	6	1	105	2001-04-30	2	730955	200115	2001 04
+2	NULL	0	NULL	NULL	NULL	NULL	0	NULL	NULL	0000 00
+select id, year(d), d, ifnull(d,1) from z where d = '0000-00-00' or month(d) = 0 order by id;
+id	year(d)	d	ifnull(d,1)
+2	0	0000-00-00	0000-00-00
+DROP TABLE z;
+# DuckDB
+CREATE TABLE u (id INT PRIMARY KEY, s VARCHAR(40), n INT, d DATE, dt DATETIME, tm TIME, y YEAR, b VARCHAR(40) COLLATE utf8mb4_bin, p DECIMAL(10,2)) ENGINE=DuckDB;
+INSERT INTO u VALUES (1,'O\'Brien',5,'2024-01-01','2024-01-01 10:00:00','100:00:00',2024,'a\\b',1.5),
+  (2,'line\nb\tc',6,'2024-02-01','2024-02-01 23:00:00','01:00:00',1999,'10%',2), (3,'50% off',7,NULL,NULL,NULL,NULL,'10\\%',3),
+  (4,'5_x',-1,'2024-01-01','2024-01-01 10:00:00','100:00:00',2001,'x"y',-1.5), (5,'say "hi"',0,'2024-01-01','2024-01-01 00:00:00',NULL,2020,'٣ é Я',0),
+  (6,'c:\\dir',3,NULL,NULL,NULL,2020,' a1',9);
+CREATE TABLE t2 (id INT PRIMARY KEY, z INT(6) ZEROFILL, zu INT UNSIGNED ZEROFILL, js LONGTEXT, d DATE) ENGINE=DuckDB;
+INSERT INTO t2 VALUES (1,5,7,'{"a": 1}','2024-01-05'), (2,42,0,'{"a": 2.5}','2024-12-30'), (3,NULL,NULL,NULL,NULL), (4,0,1234567,'{"b": 3}','2023-01-01');
+select id from u where s='O\'Brien';
+id
+1
+select id from u where s="O'Brien";
+id
+1
+select id from u where s="say \"hi\"";
+id
+5
+select id from u where s='say "hi"' or s="say ""hi""";
+id
+5
+select id from u where s='line\nb\tc';
+id
+2
+select id from u where s="c:\\dir";
+id
+6
+select id from u where s like '50\% %';
+id
+3
+select id from u where s like '%\_%';
+id
+4
+select id from u where s like "%\\\\%";
+id
+6
+select id from u where b like '10\\%';
+id
+2
+select id from u where b like '10\%';
+id
+2
+select id from u where b like '%\\\\%';
+id
+1
+3
+select id from u where b like '%\\%';
+id
+2
+3
+select id from u where s not like '%\_x' order by id;
+id
+1
+2
+3
+5
+6
+select id from u where s like concat('5','\_','%');
+id
+4
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a pattern that may end with a backslash)
+select id from u where s like '5|_x' escape '|';
+id
+4
+select "it's" x, 'a\qb', '\%', '\_', 'a''b', "a""b" from u where id=1;
+x	aqb	\%	\_	a'b	a"b
+it's	aqb	\%	\_	a'b	a"b
+select id from u where b="x\"y" and s<>"";
+id
+4
+select count(*) as "n" from u;
+n
+6
+select id, nullif(nullif(nullif(nullif(n,5),6),7),0) from u order by id;
+id	nullif(nullif(nullif(nullif(n,5),6),7),0)
+1	NULL
+2	NULL
+3	NULL
+4	-1
+5	NULL
+6	3
+select id, nullif(nullif(nullif(s,'c:\\dir'),'5_X'),'50% OFF') from u order by id;
+id	nullif(nullif(nullif(s,'c:\\dir'),'5_X'),'50% OFF')
+1	O'Brien
+2	line
+b	c
+3	NULL
+4	NULL
+5	say "hi"
+6	NULL
+select id, nullif(nullif(p,1.5),'2') from u order by id;
+id	nullif(nullif(p,1.5),'2')
+1	NULL
+2	NULL
+3	3.00
+4	-1.50
+5	0.00
+6	9.00
+select id from u where nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(n=round(0),14),13),12),11),10),9),8),7),6),5),4),3),2),1);
+id
+select id, nullif(nullif(d,'2024-02-01'),'2024-03-01'), nullif(nullif(y,2020),1999) from u order by id;
+id	nullif(nullif(d,'2024-02-01'),'2024-03-01')	nullif(nullif(y,2020),1999)
+1	2024-01-01	2024
+2	NULL	NULL
+3	NULL	NULL
+4	2024-01-01	2001
+5	2024-01-01	NULL
+6	NULL	NULL
+select n & ~4, ~n from u order by id;
+n & ~4	~n
+1	18446744073709551610
+2	18446744073709551609
+3	18446744073709551608
+18446744073709551611	0
+0	18446744073709551615
+3	18446744073709551612
+select id from u where ~n = -6;
+id
+select id from u where ~n in (18446744073709551610, 5) or ~n between 1 and 18446744073709551609 order by id;
+id
+1
+2
+3
+select id from u where n & ~4 = 1 order by id;
+id
+1
+select avg(hour(dt)) from u;
+avg(hour(dt))
+10.7500
+select concat('Y',y), ifnull(y,'-') from u order by id;
+concat('Y',y)	ifnull(y,'-')
+Y2024	2024
+Y1999	1999
+NULL	-
+Y2001	2001
+Y2020	2020
+Y2020	2020
+select id from u where b regexp '[[:digit:]]' order by id;
+id
+2
+3
+6
+select id from u where b regexp '\\d' order by id;
+id
+2
+3
+6
+select id from u where b regexp '^\\s' order by id;
+id
+6
+select id from u where b regexp '[[:space:][:digit:]]{2}' order by id;
+id
+2
+3
+select id from u where b regexp '[[:alpha:]] [[:alpha:]]$' order by id;
+id
+select id from u where s regexp '^\\w+$' or s regexp '[^[:alnum:] ]' order by id;
+id
+1
+2
+3
+4
+5
+6
+select id from u where s regexp '[:,;%]' order by id;
+id
+3
+6
+select id, regexp_replace(s,'[[:space:]]+','_'), regexp_substr(b,'\\w+'), regexp_instr(s,'\\W') from u order by id;
+id	regexp_replace(s,'[[:space:]]+','_')	regexp_substr(b,'\\w+')	regexp_instr(s,'\\W')
+1	O'Brien	a	2
+2	line_b_c	10	5
+3	50%_off	10	3
+4	5_x	x	0
+5	say_"hi"	�	4
+6	c:\dir	a1	2
+select id from u where (n,s)=(5,'o\'brien');
+id
+1
+select id from u where (n,d) in ((5,'2024-01-01'),(6,'2024-02-01')) order by id;
+id
+1
+2
+select id from u where (n,s)<>(5,'x') order by id;
+id
+1
+2
+3
+4
+5
+6
+select id from u where (y,id)>(2020,5) order by id;
+id
+1
+6
+select id from u where n <=> null or d <=> null order by id;
+id
+3
+6
+select z+1 a, zu*2 b, z=5, z in (5,42), z>'5' from t2 order by id;
+a	b	z=5	z in (5,42)	z>'5'
+6	14	1	1	0
+43	0	0	1	1
+NULL	NULL	NULL	NULL	NULL
+1	2469134	0	0	0
+select sum(z), count(distinct z), avg(zu) from t2 where z between 5 and 50;
+sum(z)	count(distinct z)	avg(zu)
+47	2	3.5000
+select id from t2 where json_extract(js,'\$.a') in (1,2.5) order by id;
+id
+1
+2
+select date_format(d,'%x-%v'), date_format(d,'%X-%V'), date_format(d,'%u %U') from t2 order by id;
+date_format(d,'%x-%v')	date_format(d,'%X-%V')	date_format(d,'%u %U')
+2024-01	2023-53	01 00
+2025-01	2024-52	53 52
+NULL	NULL	NULL
+2022-52	2023-01	00 01
+select date_format(d,'%Y-%u') w, count(*) from t2 group by w order by w;
+w	count(*)
+NULL	1
+2023-00	1
+2024-01	1
+2024-53	1
+select timestampdiff(day,'2024-01-01',d), timestampdiff(hour,d,'2024-06-01 12:00:00') from t2 order by id;
+timestampdiff(day,'2024-01-01',d)	timestampdiff(hour,d,'2024-06-01 12:00:00')
+4	3564
+364	-5076
+NULL	NULL
+-365	12420
+select id, greatest(s,'O'), least('O\'BRIEN',s) from u order by id;
+id	greatest(s,'O')	least('O\'BRIEN',s)
+1	O'Brien	O'BRIEN
+2	O	line
+b	c
+3	O	50% off
+4	O	5_x
+5	say "hi"	O'BRIEN
+6	O	c:\dir
+select id from u where greatest(s,'C:\\DIR') = 'c:\\dir' or least('A',s) < 'A' order by id;
+id
+3
+4
+6
+select sum(~n & 1), bit_or(~n & 3), sum(n & ~1) from u;
+sum(~n & 1)	bit_or(~n & 3)	sum(n & ~1)
+2	3	18446744073709551632
+select id, ~n | 3, ~n >> 1, ~n & 3 | 1 from u order by id;
+id	~n | 3	~n >> 1	~n & 3 | 1
+1	18446744073709551611	9223372036854775805	3
+2	18446744073709551611	9223372036854775804	1
+3	18446744073709551611	9223372036854775804	1
+4	3	0	1
+5	18446744073709551615	9223372036854775807	3
+6	18446744073709551615	9223372036854775806	1
+select id from u where s in (select s from u where id > 2 except select b from u) order by id;
+id
+3
+4
+5
+6
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id from u where s not in (select 'O\'BRIEN' from u intersect select s from u) order by id;
+id
+2
+3
+4
+5
+6
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id from u where b not in (select 'A\\B' from u except select s from u) order by id;
+id
+1
+2
+3
+4
+5
+6
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select extract(hour from cast(dt as time)) h from u where id=1;
+h
+10
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id, mod(p/7,1), (p/7) % 0.1, p/3 div 1 from u order by id;
+id	mod(p/7,1)	(p/7) % 0.1	p/3 div 1
+1	0.214286	0.014286	0
+2	0.285714	0.085714	0
+3	0.428571	0.028571	1
+4	-0.214286	-0.014286	0
+5	0.000000	0.000000	0
+6	0.285714	0.085714	3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Parser Error: syntax error at or near "1")
+select id, cast(s as binary), hex(cast(b as binary)) from u order by id;
+id	cast(s as binary)	hex(cast(b as binary))
+1	O'Brien	615C62
+2	line
+b	c	313025
+3	50% off	31305C25
+4	5_x	782279
+5	say "hi"	C399C2A320C383C2A920C390C2AF
+6	c:\dir	206131
+select id, s, count(*) from u group by id, s order by id;
+id	s	count(*)
+1	O'Brien	1
+2	line
+b	c	1
+3	50% off	1
+4	5_x	1
+5	say "hi"	1
+6	c:\dir	1
+select t2.id, s, b, sum(z) from t2 join u on u.id = t2.id group by t2.id, s, b order by t2.id;
+id	s	b	sum(z)
+1	O'Brien	a\b	5
+2	line
+b	c	10%	42
+3	50% off	10\%	NULL
+4	5_x	x"y	0
+select a.id, u.s, count(*) from t2 a left join u on u.id = a.id and u.n > 5 group by a.id, u.s order by a.id;
+id	s	count(*)
+1	NULL	1
+2	line
+b	c	1
+3	50% off	1
+4	NULL	1
+# Written or grouped in another way than in DuckDB
+select 'a'"b", "a"'b', s"41" from u where id=1;
+ab	ab	41
+ab	ab	O'Brien
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Parser Error: syntax error at or near "'b'")
+select id from u where (id,b) in ((1,'x'),(2,0)) order by id;
+id
+1
+Warnings:
+Warning	1292	Truncated incorrect DECIMAL value: 'x'
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+Warning	1292	Truncated incorrect DECIMAL value: 'a\b'
+Warning	1292	Truncated incorrect DECIMAL value: '10%'
+Warning	1292	Truncated incorrect DECIMAL value: '10\%'
+Warning	1292	Truncated incorrect DECIMAL value: 'x"y'
+Warning	1292	Truncated incorrect DECIMAL value: '٣ é Я'
+Warning	1292	Truncated incorrect DECIMAL value: ' a1'
+select id from u where (id,b) not in ((1,'x'),(2,0)) order by id;
+id
+2
+3
+4
+5
+6
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+Warning	1292	Truncated incorrect DECIMAL value: 'a\b'
+Warning	1292	Truncated incorrect DECIMAL value: 'x'
+Warning	1292	Truncated incorrect DECIMAL value: '10%'
+Warning	1292	Truncated incorrect DECIMAL value: '10\%'
+Warning	1292	Truncated incorrect DECIMAL value: 'x"y'
+Warning	1292	Truncated incorrect DECIMAL value: '٣ é Я'
+Warning	1292	Truncated incorrect DECIMAL value: ' a1'
+select id from u where b like '%\\' order by id;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a pattern that may end with a backslash)
+select 3 ^ ~n from u order by id;
+3 ^ ~n
+18446744073709551609
+18446744073709551610
+18446744073709551611
+3
+18446744073709551612
+18446744073709551615
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id from u where n = 5 <=> 1 order by id;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select hex(x) from (select max(b'1000001') x from u) q;
+hex(x)
+41
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types 'hex(BIT)'. You might need to add explicit type casts.)
+select b'1000001' x from u where id=1;
+x
+A
+select id from u where s = nullif('5_X ','5_x');
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id from u where s = nullif('5_X ','5_y');
+id
+4
+# EXTRACT without a TIME longer than a day
+delete from u where hour(tm) > 23;
+select id, extract(hour from tm), extract(hour_minute from tm) from u order by id;
+id	extract(hour from tm)	extract(hour_minute from tm)
+2	1	100
+3	NULL	NULL
+5	NULL	NULL
+6	NULL	NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Conversion Error: extract specifier "hour_minute" not recognized)
+DROP TABLE u, t2;
+# The date 0000-00-00 and years of two digits
+CREATE TABLE z (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=DuckDB;
+INSERT INTO z VALUES (1,'2001-04-15','2001-04-15 10:00:00','a');
+select week(d), month(dt), weekday(d), last_day(d), date_format(dt,'%m') from z where s="a";
+week(d)	month(dt)	weekday(d)	last_day(d)	date_format(dt,'%m')
+15	4	6	2001-04-30	04
+select id from z where d between "2001-4-15" and "01-4-15";
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+select id from z where dt < '1-1-1';
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+SET sql_mode= '';
+INSERT INTO z VALUES (2,'0000-00-00','0000-00-00','b');
+SET sql_mode= DEFAULT;
+select id, week(d), month(dt), weekday(d), dayofweek(d), dayofyear(d), last_day(d), quarter(d), to_days(d), yearweek(dt), date_format(dt,'%Y %m') from z order by id;
+id	week(d)	month(dt)	weekday(d)	dayofweek(d)	dayofyear(d)	last_day(d)	quarter(d)	to_days(d)	yearweek(dt)	date_format(dt,'%Y %m')
+1	15	4	6	1	105	2001-04-30	2	730955	200115	2001 04
+2	NULL	0	NULL	NULL	NULL	NULL	0	NULL	NULL	0000 00
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id, year(d), d, ifnull(d,1) from z where d = '0000-00-00' or month(d) = 0 order by id;
+id	year(d)	d	ifnull(d,1)
+2	0	0000-00-00	0000-00-00
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+DROP TABLE z;
+# Many rows in one transaction, with handlers and triggers
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE l (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TRIGGER tr AFTER INSERT ON a FOR EACH ROW INSERT INTO l (v) VALUES (NEW.id);
+CREATE PROCEDURE h(n INT)
+BEGIN
+DECLARE i, e INT DEFAULT 0;
+DECLARE CONTINUE HANDLER FOR 1062 SET e= e + 1;
+START TRANSACTION;
+WHILE i < n DO INSERT INTO a VALUES (i, i); SET i= i + 1; END WHILE;
+INSERT INTO a VALUES (5, 1);
+INSERT INTO a VALUES (n - 1, 1);
+COMMIT;
+INSERT INTO a VALUES (7, 1);
+SELECT e;
+END|
+CREATE PROCEDURE p(n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+START TRANSACTION;
+WHILE i < n DO INSERT INTO a VALUES (1000 + i, i); SET i= i + 1; END WHILE;
+INSERT INTO a VALUES (1000, 1);
+COMMIT;
+END|
+CALL h(300);
+e
+3
+CALL p(10);
+ERROR 23000: Duplicate entry '1000' for key 'PRIMARY'
+ROLLBACK;
+SELECT COUNT(*), SUM(id) FROM a;
+COUNT(*)	SUM(id)
+300	44850
+SELECT COUNT(*), SUM(v) FROM l;
+COUNT(*)	SUM(v)
+300	44850
+DROP PROCEDURE h;
+DROP PROCEDURE p;
+DROP TABLE a, l;
+# The keys that a transaction has given its rows in other ways than INSERT
+CREATE TABLE k (id INT AUTO_INCREMENT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, UNIQUE (a), UNIQUE (g)) ENGINE=DuckDB;
+BEGIN;
+INSERT IGNORE INTO k (id, a) SELECT seq, seq FROM seq_1_to_400;
+INSERT IGNORE INTO k (id, a) SELECT seq, seq FROM seq_1_to_400;
+UPDATE k SET a= 9000 WHERE id = 5;
+UPDATE k SET a= 9100 + SLEEP(0) WHERE id = 6;
+INSERT IGNORE INTO k (id, a) VALUES (500, 9000), (501, 9100), (502, 9200);
+SELECT id, a, g FROM k WHERE a > 400 ORDER BY id;
+id	a	g
+5	9000	9001
+6	9100	9101
+502	9200	9201
+COMMIT;
+# SET insert_id gives an id that can exist
+SET insert_id= 1;
+INSERT INTO k (a) VALUES (77);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+# A CALL within a transaction has its error where it happens
+CREATE PROCEDURE c() INSERT INTO k (id, a) VALUES (1, 7000);
+BEGIN;
+INSERT INTO k (id, a) VALUES (600, 600);
+CALL c();
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO k (id, a) VALUES (601, 601);
+COMMIT;
+SELECT id FROM k WHERE id > 502 ORDER BY id;
+id
+600
+601
+DROP PROCEDURE c;
+DROP TABLE k;

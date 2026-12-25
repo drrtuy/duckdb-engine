@@ -69,7 +69,7 @@ Factory refusal → normal MariaDB row interface (success is not guaranteed)
 Late parse/bind/execute error → error, no fallback
 ```
 
-This is a fixed-profile dialect, not full MariaDB `sql_mode` semantics. Direct UPDATE/DELETE still use guarded, requoted text; generated DDL/DML and `run_in_duckdb()` remain on the base DuckDB dialect. See [`docs/security-model.md`](docs/security-model.md) for the forwarding boundary and remaining external-access gap.
+This is a fixed-profile dialect, not full MariaDB `sql_mode` semantics. Direct UPDATE/DELETE are generated from MariaDB's resolved items; they, other generated DDL/DML and `run_in_duckdb()` remain on the base DuckDB dialect. See [`docs/security-model.md`](docs/security-model.md) for the forwarding boundary and remaining external-access gap.
 
 ### User variables and handler fallback
 

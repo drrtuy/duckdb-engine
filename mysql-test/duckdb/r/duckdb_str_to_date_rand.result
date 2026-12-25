@@ -69,6 +69,9 @@ id	str_to_date(s, f)
 2	2024-02-01 00:00:00.000000
 3	2024-01-05 13:45:10.000000
 4	NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
 SELECT id, str_to_date(s, f) FROM i WHERE id <> 5 ORDER BY id;
 id	str_to_date(s, f)
 1	2023-11-01 00:00:00.000000
@@ -78,7 +81,24 @@ id	str_to_date(s, f)
 Warnings:
 Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
 SELECT id, str_to_date(s, f) FROM d ORDER BY id;
-ERROR HY000: Got error 122 'Invalid Input Error: str_to_date: a time-only format must be a constant' from DuckDB
+id	str_to_date(s, f)
+1	2023-11-01 00:00:00.000000
+2	2024-02-01 00:00:00.000000
+3	2024-01-05 13:45:10.000000
+4	NULL
+5	0000-00-00 15:30:00.000000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
+SELECT id, str_to_date(s, f) FROM i ORDER BY id;
+id	str_to_date(s, f)
+1	2023-11-01 00:00:00.000000
+2	2024-02-01 00:00:00.000000
+3	2024-01-05 13:45:10.000000
+4	NULL
+5	0000-00-00 15:30:00.000000
+Warnings:
+Warning	1411	Incorrect datetime value: 'garbage' for function str_to_date
 SELECT id, str_to_date(s, '%Y-%m-%d %H:%i'), str_to_date(s, '%Y-%m-%d %H'), str_to_date(s, '%Y-%m-%d %T') FROM d ORDER BY id;
 id	str_to_date(s, '%Y-%m-%d %H:%i')	str_to_date(s, '%Y-%m-%d %H')	str_to_date(s, '%Y-%m-%d %T')
 1	2023-11-01 00:00:00	2023-11-01 00:00:00	2023-11-01 00:00:00

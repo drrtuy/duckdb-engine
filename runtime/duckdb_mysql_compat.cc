@@ -159,9 +159,9 @@ static void ord_byte_func(duckdb::DataChunk &args,
                           duckdb::ExpressionState &state,
                           duckdb::Vector &result)
 {
-  duckdb::UnaryExecutor::Execute<duckdb::string_t, int32_t>(
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, int64_t>(
       args.data[0], result, args.size(),
-      [](duckdb::string_t s) -> int32_t {
+      [](duckdb::string_t s) -> int64_t {
         auto data= (const unsigned char *) s.GetData();
         auto size= s.GetSize();
         if (size == 0)
@@ -177,9 +177,9 @@ static void ord_byte_func(duckdb::DataChunk &args,
           char_len= 2;
         /* Single byte — same as ASCII */
         if (char_len == 1)
-          return (int32_t) c;
+          return (int64_t) c;
         /* Multibyte: (b1 * 256 + b2) * 256 + b3 ... */
-        int32_t val= 0;
+        int64_t val= 0;
         for (int i= 0; i < char_len && i < (int) size; i++)
           val= val * 256 + data[i];
         return val;
@@ -1312,6 +1312,32 @@ static uint32_t mc_calc_week(uint32_t l_year, uint32_t l_month, uint32_t l_day,
   return days / 7 + 1;
 }
 
+/*
+  The week of DATE_FORMAT(): %U, %u, %V, %v and the year of %X, %x. The week
+  behaviours are those of make_date_time() in sql/item_timefunc.cc.
+*/
+uint32_t mariadb_format_week(uint32_t year, uint32_t month, uint32_t day,
+                             char specifier, uint32_t *week_year)
+{
+  uint32_t behaviour= 0;
+  switch (specifier)
+  {
+  case 'U':
+    behaviour= MC_WEEK_FIRST_WEEKDAY;
+    break;
+  case 'u':
+    behaviour= MC_WEEK_MONDAY_FIRST;
+    break;
+  case 'V':
+  case 'X':
+    behaviour= MC_WEEK_YEAR | MC_WEEK_FIRST_WEEKDAY;
+    break;
+  default:
+    behaviour= MC_WEEK_YEAR | MC_WEEK_MONDAY_FIRST;
+  }
+  return mc_calc_week(year, month, day, behaviour, week_year);
+}
+
 /* WEEK(DATE, INTEGER) -> BIGINT */
 static void week_2arg_date_func(duckdb::DataChunk &args,
                                 duckdb::ExpressionState &,
@@ -2363,11 +2389,11 @@ static void register_length_functions(duckdb::Catalog &catalog,
     catalog.CreateFunction(transaction, info);
   }
 
-  /* ord(VARCHAR) -> INTEGER (multibyte byte-value, replaces DuckDB codepoint) */
+  /* ord(VARCHAR) -> BIGINT (multibyte byte-value, replaces DuckDB codepoint) */
   {
     duckdb::ScalarFunctionSet set("ord");
     set.AddFunction(duckdb::ScalarFunction(
-        {duckdb::LogicalType::VARCHAR}, duckdb::LogicalType::INTEGER,
+        {duckdb::LogicalType::VARCHAR}, duckdb::LogicalType::BIGINT,
         ord_byte_func));
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;

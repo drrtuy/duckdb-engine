@@ -1,4 +1,5 @@
 #include "mariadb_dialect.h"
+#include "mariadb_statement.h"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"

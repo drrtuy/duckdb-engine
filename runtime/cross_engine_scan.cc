@@ -425,18 +425,19 @@ static bool read_rows_by_session(THD *thd, ExternalTable &external)
   for (Field **field= table->field; *field; field++)
   {
     const uint index= (*field)->field_index;
-    /* DuckDB asks for the first column when it only counts rows. */
-    bool used= index == 0;
+    bool used= false;
     for (const TABLE *handler : external.handlers)
       used|= bitmap_is_set(handler->read_set, index);
-    if (!used)
+    /* DuckDB asks for the first column when it only counts rows. */
+    if (!used && index)
       continue;
     session_rows->places[index]= types.size();
     types.push_back(field_to_logical_type(*field));
-    fields.push_back(*field);
+    fields.push_back(used ? *field : nullptr);
   }
   for (Field *field : fields)
-    field->register_field_in_read_map();
+    if (field)
+      field->register_field_in_read_map();
   if (table->versioned())
     bitmap_set_bit(table->read_set, table->vers_end_field()->field_index);
   types.push_back(duckdb::LogicalType::BOOLEAN);
@@ -491,7 +492,10 @@ static bool read_rows_by_session(THD *thd, ExternalTable &external)
     if (is_old_row(table))
       continue;
     for (size_t i= 0; i < fields.size(); i++)
-      write_field_to_vector(fields[i], chunk.data[i], count);
+      if (fields[i])
+        write_field_to_vector(fields[i], chunk.data[i], count);
+      else
+        duckdb::FlatVector::SetNull(chunk.data[i], count, true);
     if (++count == STANDARD_VECTOR_SIZE)
       flush();
   }

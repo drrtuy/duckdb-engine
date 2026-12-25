@@ -236,7 +236,6 @@ static bool query_references_invisible_fields(THD *thd)
     return enumerator.found();
   };
 
-       sl= sl->next_select_in_list())
   for (SELECT_LEX *sl : resolved_selects(thd))
   {
     List_iterator_fast<Item> items(sl->item_list);
@@ -286,6 +285,29 @@ static bool is_opaque_column(Item *item)
   Item *real= item->real_item();
   return real->type() == Item::FIELD_ITEM &&
          is_opaque_type(real->type_handler());
+}
+
+class Long_decimal_enumerator : public Field_enumerator
+{
+public:
+  void visit_field(Item_field *item) override
+  {
+    found|= item->field && is_long_decimal(item->field);
+  }
+  bool found= false;
+};
+
+/* DuckDB has 38 digits for a product, and all of its scale count */
+static bool is_long_product(Item *a, Item *b)
+{
+  if (a->decimals + b->decimals <= 18)
+    return false;
+  Long_decimal_enumerator enumerator;
+  for (Item *factor : {a, b})
+    myduck::walk_with_subqueries(
+        factor, &Item::enumerate_field_refs_processor,
+        static_cast<Field_enumerator *>(&enumerator));
+  return enumerator.found;
 }
 
 static bool computes_with_opaque(Item *item)
@@ -1777,7 +1799,16 @@ static bool query_has_explicit_system_time(THD *thd)
   return false;
 }
 
+static bool has_session_row_limit(THD *thd)
+{
+  return thd->lex->sql_command == SQLCOM_SELECT &&
+         thd->variables.select_limit != HA_POS_ERROR &&
+         !thd->lex->unit.global_parameters()->limit_params.explicit_limit;
+}
+
 /* SQL_CALC_FOUND_ROWS: DuckDB stops at the limit, and has to count then */
+static bool counts_all_rows(THD *thd)
+{
   if (!(thd->lex->first_select_lex()->options & OPTION_FOUND_ROWS))
     return false;
   if (has_session_row_limit(thd))
@@ -1785,6 +1816,15 @@ static bool query_has_explicit_system_time(THD *thd)
   const SELECT_LEX *last= thd->lex->unit.global_parameters();
   return thd->lex->first_select_lex()->limit_params.explicit_limit ||
          (last && last->limit_params.explicit_limit);
+}
+
+static bool counts_in_mariadb(THD *thd, bool has_external_tables)
+{
+  return counts_all_rows(thd) &&
+         (has_external_tables || has_session_row_limit(thd) ||
+          thd->lex->first_select_lex()->next_select());
+}
+
 static myduck::TextCollations read_collations(THD *thd)
 {
   myduck::TextCollations collations;
@@ -2036,9 +2076,7 @@ static bool extract_source_query(THD *thd, std::string &source)
   std::string sql;
   if (!standard_statement(thd, sql))
     return false;
-  const std::string sql(thd->query(), thd->query_length());
   const bool strip_prefix= thd->lex->sql_command == SQLCOM_INSERT_SELECT;
-  const bool backslash_escapes= thd->backslash_escapes();
   size_t i= 0;
   int depth= 0;
 
@@ -2051,11 +2089,7 @@ static bool extract_source_query(THD *thd, std::string &source)
       continue;
     }
     size_t end;
-    myduck::SqlRegionType region= myduck::scan_sql_region(
-        sql, i, backslash_escapes &&
-                    (c == '\'' ||
-                     (c == '"' && !(thd->variables.sql_mode & MODE_ANSI_QUOTES))),
-        end);
+    myduck::SqlRegionType region= myduck::scan_sql_region(sql, i, false, end);
     if (region == myduck::SqlRegionType::UNTERMINATED)
       return false;
     if (region == myduck::SqlRegionType::COMMENT)
@@ -2594,8 +2628,7 @@ static bool prepare_user_variable_statement(
   try
   {
     User_variable_items variables;
-    for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
-         sl= sl->next_select_in_list())
+    for (SELECT_LEX *sl : resolved_selects(thd))
     {
       List_iterator_fast<Item> items(sl->item_list);
       while (Item *item= items++)
@@ -2950,6 +2983,19 @@ static bool has_text_extremes(THD *thd)
   return found && !others;
 }
 
+static myduck::StatementNames read_names(THD *thd)
+{
+  myduck::StatementNames names;
+  List_iterator_fast<Item> items(thd->lex->first_select_lex()->item_list);
+  while (Item *item= items++)
+  {
+    names.columns.emplace_back();
+    const auto *column= dynamic_cast<const Item_ident *>(item);
+    if (column && column->table_name.str && column->field_name.str)
+      names.columns.back()= {
+          std::string(column->table_name.str, column->table_name.length),
+          std::string(column->field_name.str, column->field_name.length)};
+  }
   auto account= [](const char *user, const char *host) {
     return user ? std::make_unique<std::string>(std::string(user) + "@" + host)
                 : nullptr;
@@ -2970,6 +3016,9 @@ static bool has_text_extremes(THD *thd)
                            : nullptr;
   values["version"]= std::make_unique<std::string>(server_version);
   names.has_text_extremes= has_text_extremes(thd);
+  return names;
+}
+
 static bool reads_rows(THD *thd)
 {
   return (!thd->lex->describe || thd->lex->analyze_stmt) &&
@@ -2985,9 +3034,8 @@ duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
   enums= read_enum_columns(thd);
   if (has_external_tables)
     register_external_tables(thd);
-  const bool result= myduck::duckdb_can_bind(thd, query, statement, enums,
-                                             enum_sort_keys, error);
   bool result= myduck::duckdb_can_bind(
+      thd, query, statement, read_names(thd), enums, enum_sort_keys, error);
   if (result && has_external_tables && reads_rows(thd) &&
       myduck::external_tables_have_incomplete_dates(thd))
   {
@@ -3041,6 +3089,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "sql_mode");
     if (query_has_views(thd))
       return reject_select_pushdown(thd, "query references a view");
+    if (counts_in_mariadb(thd, false))
+      return reject_select_pushdown(thd, "SQL_CALC_FOUND_ROWS with a row limit");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
     if (query_computes_with_opaque_fields(thd))
@@ -3144,6 +3194,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       return reject_select_pushdown(thd, "sql_mode");
     if (query_has_views(thd))
       return reject_select_pushdown(thd, "query references a view");
+    if (counts_in_mariadb(thd, false))
+      return reject_select_pushdown(thd, "SQL_CALC_FOUND_ROWS with a row limit");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
     if (query_computes_with_opaque_fields(thd))
@@ -3487,6 +3539,7 @@ int ha_duckdb_select_handler::init_scan()
 
   current_chunk.reset();
   current_row_index= 0;
+  returned_rows= 0;
 
   DBUG_RETURN(0);
 }
@@ -3497,6 +3550,9 @@ int ha_duckdb_select_handler::next_row()
 
   if (!query_stream)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+
+  if (has_session_row_limit(thd) && returned_rows >= thd->variables.select_limit)
+    DBUG_RETURN(HA_ERR_END_OF_FILE);
 
   /* Fetch a new chunk when the current one is exhausted */
   if (!current_chunk || current_row_index >= current_chunk->size())
@@ -3536,6 +3592,7 @@ int ha_duckdb_select_handler::next_row()
       DBUG_RETURN(HA_ERR_END_OF_FILE);
     }
 
+    current_chunk->Flatten();
     current_row_index= 0;
   }
 
@@ -3562,9 +3619,9 @@ int ha_duckdb_select_handler::next_row()
   {
     for (size_t col_idx= 0; col_idx < col_count; col_idx++)
     {
-      duckdb::Value value= current_chunk->GetValue(col_idx, current_row_index);
-      Field *field= table->field[col_idx];
-      store_duckdb_field_in_mysql_format(field, value, thd);
+      store_duckdb_vector_in_mysql_format(table->field[col_idx],
+                                          current_chunk->data[col_idx],
+                                          current_row_index, thd);
     }
   }
   catch (std::exception &e)
@@ -3579,6 +3636,7 @@ int ha_duckdb_select_handler::next_row()
   }
 
   current_row_index++;
+  returned_rows++;
   DBUG_RETURN(0);
 }
 
@@ -3603,5 +3661,5 @@ int ha_duckdb_select_handler::end_scan()
   free_tmp_table(thd, table);
   table= 0;
 
-  DBUG_RETURN(0);
+  DBUG_RETURN(failed ? HA_ERR_INTERNAL_ERROR : 0);
 }

@@ -47,6 +47,33 @@ SELECT * FROM duckdb_table, tmp;
 id	col1	n
 1	1	1
 1	1	2
+
+(3) A CTE that nothing uses, inside of a CTE that is used twice
+
+CREATE TABLE t (a INT PRIMARY KEY, s VARCHAR(9), n ENUM('z','b')) ENGINE=DuckDB;
+INSERT INTO t VALUES (4, 'x', 'b'), (5, 'y', 'z');
+WITH e AS (WITH u AS (SELECT a + 1 FROM t) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+1
+WITH e AS (WITH u AS (SELECT a / 3, CONCAT(s, a / 3) FROM t GROUP BY a + 1 HAVING MAX(a) > 1 ORDER BY n) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (digits that DuckDB does not know are part of a text)
+WITH e AS (WITH u AS (SELECT 1 FROM t WHERE a + 1 = 5) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+1
+WITH e AS (WITH u AS (SELECT t.a FROM t JOIN duckdb_table d ON t.a + 1 = d.id) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+1
+WITH e AS (WITH u AS (SELECT DISTINCT s, SUM(a) OVER w1 FROM t WINDOW w2 AS (PARTITION BY s), w1 AS (w2 ORDER BY a) ORDER BY n) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+WITH e AS (WITH u AS (SELECT a + 1 FROM t UNION SELECT id / 2 FROM innodb_table) SELECT id FROM innodb_table) SELECT x.id FROM e x, e y, duckdb_table;
+id
+1
 WITH e AS (WITH u AS (SELECT 1 UNION SELECT a FROM t) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
 id
 1
@@ -55,6 +82,30 @@ id
 1
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (digits that DuckDB does not know are part of a text)
+SET @v= 2;
+WITH e AS (WITH u AS (SELECT a + @v FROM t) SELECT id + @v AS id FROM duckdb_table) SELECT x.id FROM e x, e y;
+id
+3
+PREPARE p FROM 'WITH e AS (WITH u AS (SELECT a + 1 FROM t) SELECT id FROM duckdb_table WHERE id < ?) SELECT x.id FROM e x, e y';
+EXECUTE p USING @v;
+id
+1
+EXECUTE p USING @v;
+id
+1
+DROP PREPARE p;
+CREATE VIEW v AS WITH e AS (WITH u AS (SELECT a + 1 FROM t ORDER BY a + 1) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+SELECT * FROM v;
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references a view)
+SELECT * FROM v WHERE id > 1;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references a view)
+DROP VIEW v;
+DROP TABLE t;
 DROP TABLE duckdb_table;
 DROP TABLE innodb_table;
 DROP DATABASE duckdb_cte;

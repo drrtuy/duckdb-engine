@@ -125,7 +125,8 @@ SqlRegionType scan_sql_region(const std::string &sql, size_t start,
   return SqlRegionType::UNTERMINATED;
 }
 
-bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query, size_t length)
+bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query,
+                                        size_t length, bool standard_strings)
 {
   const std::string_view sql(query, length);
   const CHARSET_INFO *charset= thd->charset();
@@ -141,7 +142,7 @@ bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query, size_t leng
   bool reject_bitwise_xor= command == SQLCOM_UPDATE || command == SQLCOM_UPDATE_MULTI ||
                            command == SQLCOM_DELETE || command == SQLCOM_DELETE_MULTI;
   return mariadb_query_has_lexical_mismatch(
-      sql, thd->backslash_escapes(),
+      sql, !standard_strings && thd->backslash_escapes(),
       thd->variables.sql_mode & MODE_ANSI_QUOTES, reject_bitwise_xor);
 }
 
@@ -356,6 +357,10 @@ static duckdb::Connection &prepare_thd_connection(THD *thd, bool need_config)
   auto *ctx= get_thd_context(thd);
   if (!ctx || !ctx->has_connection())
     throw duckdb::InvalidInputException("DuckDB connection is not available");
+  /* The schema cannot be set then, and tables would not be found */
+  if (ctx->duckdb_trans_invalidated())
+    throw duckdb::TransactionException(
+        "Current transaction is aborted (please ROLLBACK)");
 
   if (need_config)
   {
@@ -385,7 +390,7 @@ duckdb_query(THD *thd, const std::string &query, bool need_config)
   }
   catch (std::exception &e)
   {
-    return duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(e.what()));
+    return duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(e));
   }
   catch (...)
   {
@@ -932,8 +937,8 @@ static bool converts_text(duckdb::LogicalOperator &plan)
 */
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
-                     const EnumColumns &enums, size_t enum_sort_keys,
-                     std::string &error)
+                     const StatementNames &names, const EnumColumns &enums,
+                     size_t enum_sort_keys, std::string &error)
 {
   last_bound.statement= nullptr;
   try
@@ -942,6 +947,10 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
         get_thd_context(thd)->bind_connection(get_thd_schema(thd));
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
+    error= resolve_mariadb_names(statement->Cast<duckdb::SelectStatement>(),
+                                 names);
+    if (!error.empty())
+      return false;
     error= adapt_mariadb_statement(
         statement->Cast<duckdb::SelectStatement>(),
         thd->variables.div_precincrement,

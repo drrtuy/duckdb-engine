@@ -4,15 +4,11 @@ SELECT id, v FROM peg_t WHERE v = "a" ORDER BY id;
 id	v
 1	a
 3	a
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
 SELECT id, v FROM peg_t WHERE v = "a" ORDER BY id;
 id	v
 1	a
 3	a
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SET SESSION sql_mode = '';
 SELECT CONVERT('a,b', CHAR) AS converted FROM peg_t ORDER BY id LIMIT 1;
 converted
@@ -125,8 +121,6 @@ literal
 v
 v
 v
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT REPEAT('a',5) AS $$ FROM peg_t # $$ WHERE 0 UNION ALL SELECT v FROM peg_t
 ;
 $$

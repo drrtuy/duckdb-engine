@@ -344,6 +344,12 @@ private:
   size_t current_row_index= 0;
   MY_BITMAP m_blob_map;
   bool m_first_write{true};
+  /** An error of this statement can have a handler in a stored program */
+  bool m_may_handle_errors= false;
+  query_id_t m_errors_checked= 0;
+  Duckdb_share::Autoinc_range m_generated_ids{0, 0};
+  bool has_generated_key() const;
+  void add_to_key_filter(THD *thd);
 };
 
 #endif // HA_DUCKDB_H

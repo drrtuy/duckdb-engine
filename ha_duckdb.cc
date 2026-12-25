@@ -3037,6 +3037,7 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
       {
         *first_value= cur.next;
         *nb_reserved_values= nb_desired_values;
+        m_generated_ids= {cur.next, cur.next + need};
         DBUG_VOID_RETURN;
       }
       /* CAS failure reloaded cur. */
@@ -3074,6 +3075,10 @@ void ha_duckdb::get_auto_increment(ulonglong offset, ulonglong increment,
       two blocks may already belong to a DuckDB-side writer. The unused ids
       become gaps, which AUTO_INCREMENT permits.
     */
+    nb_desired_values=
+        std::min(nb_desired_values, (block.end - first) / increment);
+    need= nb_desired_values * increment;
+    m_generated_ids= {first, first + need};
     share->autoinc_range.store({first + need, block.end});
     share->sequence_next.store(block.end);
     /* An id given meanwhile may lie in the new block. */
@@ -4837,6 +4842,11 @@ static bool is_locking_select(THD *thd, const TABLE *table)
 int ha_duckdb::start_stmt(THD *thd, thr_lock_type lock_type)
 {
   DBUG_ENTER("ha_duckdb::start_stmt");
+  if (is_locking_select(thd, table))
+  {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "locking SELECT");
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  }
   /* DuckDB does not support XA transactions. Reject DML early. */
   if (myduck::reject_xa_if_active(thd))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
@@ -4848,6 +4858,12 @@ int ha_duckdb::external_lock(THD *thd, int lock_type)
   DBUG_ENTER("ha_duckdb::external_lock");
   if (lock_type != F_UNLCK)
   {
+    if (is_locking_select(thd, table))
+    {
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0), "locking SELECT");
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+    }
+
     /* DuckDB does not support XA transactions. Reject DML early. */
     if (myduck::reject_xa_if_active(thd))
       DBUG_RETURN(HA_ERR_WRONG_COMMAND);

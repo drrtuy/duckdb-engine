@@ -29,6 +29,7 @@
 #include "duckdb_config.h"
 #include "duckdb_types.h"
 #include "duckdb_handler_errors.h"
+#include "duckdb_log.h"
 #include "duckdb_timezone.h"
 #include "duckdb_mariadb_tz.h"
 #include <thread>

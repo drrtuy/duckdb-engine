@@ -1,0 +1,188 @@
+#
+# OVER (ORDER BY name) takes a name of the select list before a column,
+# PARTITION BY takes the column first
+#
+# innodb
+create table t(id int primary key, price decimal(10,2), qty int, d datetime);
+insert into t values(1,10.5,2,'2024-01-01 10:00:00'),(2,20,1,'2024-01-01 11:00:00'),(3,5,9,'2024-01-02');
+select -price as price, rank() over(order by price) r from t order by r;
+price	r
+-20.00	1
+-10.50	2
+-5.00	3
+select id, date(d) as d, row_number() over(partition by date(d) order by d desc,id) r from t order by id;
+id	d	r
+1	2024-01-01	1
+2	2024-01-01	2
+3	2024-01-02	1
+select -price as price, rank() over w r from t window w as (order by price) order by r;
+price	r
+-20.00	1
+-10.50	2
+-5.00	3
+select -price as price, sum(qty) over(order by price rows unbounded preceding) r from t order by id;
+price	r
+-10.50	3
+-20.00	1
+-5.00	12
+select -price as Price, rank() over(order by `pRICE` desc) r from t order by r;
+Price	r
+-5.00	1
+-10.50	2
+-20.00	3
+select -price as price, rank() over(order by t.price) r from t order by r;
+price	r
+-5.00	1
+-10.50	2
+-20.00	3
+select -price as price, rank() over(order by price+0) r from t order by r;
+price	r
+-5.00	1
+-10.50	2
+-20.00	3
+select t.price as qty, t.qty as price, rank() over(order by price) r, rank() over(order by qty) r2 from t order by id;
+qty	price	r	r2
+10.50	2	2	2
+20.00	1	1	3
+5.00	9	3	1
+select *, -price as price, rank() over(order by price) r from t order by id;
+id	price	qty	d	price	r
+1	10.50	2	2024-01-01 10:00:00	-10.50	2
+2	20.00	1	2024-01-01 11:00:00	-20.00	1
+3	5.00	9	2024-01-02 00:00:00	-5.00	3
+select price, -price as price, rank() over(order by price) r from t order by id;
+price	price	r
+10.50	-10.50	2
+20.00	-20.00	1
+5.00	-5.00	3
+select -price/3 as price, 1+rank() over(order by price) r from t order by id;
+price	r
+-3.500000	3
+-6.666667	2
+-1.666667	4
+select sum(price) as qty, rank() over(order by qty) r from t group by id order by r;
+qty	r
+5.00	1
+10.50	2
+20.00	3
+select id%2 as id, rank() over(partition by id order by price) r from t order by price;
+id	r
+1	1
+1	1
+0	1
+Warnings:
+Warning	1052	Column 'id' in GROUP BY is ambiguous
+select id%2 as x, rank() over(partition by x order by price) r from t order by price;
+x	r
+1	1
+1	2
+0	1
+select id, -price as price from t order by rank() over(order by price);
+id	price
+2	-20.00
+1	-10.50
+3	-5.00
+select * from (select -price as price, rank() over(order by price) r from t) q order by r;
+price	r
+-20.00	1
+-10.50	2
+-5.00	3
+select -price as price, 0 as r from t where id=1 union all select -price as price, rank() over(order by price) r from t order by r;
+price	r
+-10.50	0
+-20.00	1
+-10.50	2
+-5.00	3
+drop table t;
+# duckdb
+create table t(id int primary key, price decimal(10,2), qty int, d datetime);
+insert into t values(1,10.5,2,'2024-01-01 10:00:00'),(2,20,1,'2024-01-01 11:00:00'),(3,5,9,'2024-01-02');
+select -price as price, rank() over(order by price) r from t order by r;
+price	r
+-20.00	1
+-10.50	2
+-5.00	3
+select id, date(d) as d, row_number() over(partition by date(d) order by d desc,id) r from t order by id;
+id	d	r
+1	2024-01-01	1
+2	2024-01-01	2
+3	2024-01-02	1
+select -price as price, rank() over w r from t window w as (order by price) order by r;
+price	r
+-20.00	1
+-10.50	2
+-5.00	3
+select -price as price, sum(qty) over(order by price rows unbounded preceding) r from t order by id;
+price	r
+-10.50	3
+-20.00	1
+-5.00	12
+select -price as Price, rank() over(order by `pRICE` desc) r from t order by r;
+Price	r
+-5.00	1
+-10.50	2
+-20.00	3
+select -price as price, rank() over(order by t.price) r from t order by r;
+price	r
+-5.00	1
+-10.50	2
+-20.00	3
+select -price as price, rank() over(order by price+0) r from t order by r;
+price	r
+-5.00	1
+-10.50	2
+-20.00	3
+select t.price as qty, t.qty as price, rank() over(order by price) r, rank() over(order by qty) r2 from t order by id;
+qty	price	r	r2
+10.50	2	2	2
+20.00	1	1	3
+5.00	9	3	1
+select *, -price as price, rank() over(order by price) r from t order by id;
+id	price	qty	d	price	r
+1	10.50	2	2024-01-01 10:00:00	-10.50	2
+2	20.00	1	2024-01-01 11:00:00	-20.00	1
+3	5.00	9	2024-01-02 00:00:00	-5.00	3
+select price, -price as price, rank() over(order by price) r from t order by id;
+price	price	r
+10.50	-10.50	2
+20.00	-20.00	1
+5.00	-5.00	3
+select -price/3 as price, 1+rank() over(order by price) r from t order by id;
+price	r
+-3.500000	3
+-6.666667	2
+-1.666667	4
+select sum(price) as qty, rank() over(order by qty) r from t group by id order by r;
+qty	r
+5.00	1
+10.50	2
+20.00	3
+select id%2 as id, rank() over(partition by id order by price) r from t order by price;
+id	r
+1	1
+1	1
+0	1
+Warnings:
+Warning	1052	Column 'id' in GROUP BY is ambiguous
+select id%2 as x, rank() over(partition by x order by price) r from t order by price;
+x	r
+1	1
+1	2
+0	1
+select id, -price as price from t order by rank() over(order by price);
+id	price
+2	-20.00
+1	-10.50
+3	-5.00
+select * from (select -price as price, rank() over(order by price) r from t) q order by r;
+price	r
+-20.00	1
+-10.50	2
+-5.00	3
+select -price as price, 0 as r from t where id=1 union all select -price as price, rank() over(order by price) r from t order by r;
+price	r
+-10.50	0
+-20.00	1
+-10.50	2
+-5.00	3
+drop table t;

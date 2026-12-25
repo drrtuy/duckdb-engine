@@ -39,8 +39,33 @@ WITH RECURSIVE tmp AS (
 )
 SELECT * FROM duckdb_table, tmp;
 
+--echo
+--echo (3) A CTE that nothing uses, inside of a CTE that is used twice
+--echo
+
+CREATE TABLE t (a INT PRIMARY KEY, s VARCHAR(9), n ENUM('z','b')) ENGINE=DuckDB;
+INSERT INTO t VALUES (4, 'x', 'b'), (5, 'y', 'z');
+let $q= SELECT x.id FROM e x, e y;
+eval WITH e AS (WITH u AS (SELECT a + 1 FROM t) SELECT id FROM duckdb_table) $q;
+eval WITH e AS (WITH u AS (SELECT a / 3, CONCAT(s, a / 3) FROM t GROUP BY a + 1 HAVING MAX(a) > 1 ORDER BY n) SELECT id FROM duckdb_table) $q;
+eval WITH e AS (WITH u AS (SELECT 1 FROM t WHERE a + 1 = 5) SELECT id FROM duckdb_table) $q;
+eval WITH e AS (WITH u AS (SELECT t.a FROM t JOIN duckdb_table d ON t.a + 1 = d.id) SELECT id FROM duckdb_table) $q;
+eval WITH e AS (WITH u AS (SELECT DISTINCT s, SUM(a) OVER w1 FROM t WINDOW w2 AS (PARTITION BY s), w1 AS (w2 ORDER BY a) ORDER BY n) SELECT id FROM duckdb_table) $q;
+eval WITH e AS (WITH u AS (SELECT a + 1 FROM t UNION SELECT id / 2 FROM innodb_table) SELECT id FROM innodb_table) $q, duckdb_table;
 eval WITH e AS (WITH u AS (SELECT 1 UNION SELECT a FROM t) SELECT id FROM duckdb_table) $q;
 eval WITH e AS (WITH u AS (SELECT 'x' UNION SELECT a / 3 FROM t) SELECT id FROM duckdb_table) $q;
+SET @v= 2;
+eval WITH e AS (WITH u AS (SELECT a + @v FROM t) SELECT id + @v AS id FROM duckdb_table) $q;
+PREPARE p FROM 'WITH e AS (WITH u AS (SELECT a + 1 FROM t) SELECT id FROM duckdb_table WHERE id < ?) SELECT x.id FROM e x, e y';
+EXECUTE p USING @v;
+EXECUTE p USING @v;
+DROP PREPARE p;
+CREATE VIEW v AS WITH e AS (WITH u AS (SELECT a + 1 FROM t ORDER BY a + 1) SELECT id FROM duckdb_table) SELECT x.id FROM e x, e y;
+SELECT * FROM v;
+SELECT * FROM v WHERE id > 1;
+DROP VIEW v;
+DROP TABLE t;
+
 DROP TABLE duckdb_table;
 DROP TABLE innodb_table;
 DROP DATABASE duckdb_cte;

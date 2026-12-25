@@ -1,0 +1,44 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # WITH ROLLUP by an alias, an ENUM or a SET runs in DuckDB, in the order of MariaDB
+--echo #
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval create table t(id int primary key, d datetime, st enum('z','b','a') collate utf8mb4_uca1400_ai_ci, sb enum('new','Paid','done') collate utf8mb4_bin, se set('y','x','c'), s varchar(9), q int) engine=$e;
+  insert into t values(1,'2026-03-05 10:00:00','z','done','x,y','Bob',1),(2,'2026-01-07 10:00:00','a','new','c','ann',2),
+    (3,'2025-12-31 10:00:00','b','Paid','y','bob',4),(4,'2026-01-01 00:00:00',null,null,null,null,8),(5,'2025-12-30 10:00:00','a','done','x','Ann',16);
+  select date_format(d,'%Y-%m') d,sum(q) from t group by d with rollup;
+  select year(d) d,sum(q) from t group by d,st with rollup;
+  select upper(s) s,sum(q),count(*) from t group by s with rollup;
+  select -q q,count(*) from t group by q with rollup;
+  select st,sum(q) from t group by st with rollup;
+  select sb,sum(q) from t group by sb with rollup;
+  select se,sum(q) from t group by se with rollup;
+  select st,sb,sum(q) from t group by st,sb with rollup;
+  select sb,st,s,sum(q) from t group by sb,st,s with rollup;
+  select st,sum(q) from t group by st with rollup having sum(q)>1;
+  select sb,sum(q) from t group by sb with rollup limit 2;
+  select st x,sum(q) from t group by x with rollup;
+  select concat(st,'!') st,sum(q) from t group by st with rollup;
+  select st,s from t group by st,s order by st,s;
+  select * from (select sb,sum(q) n from t group by sb with rollup) r order by n;
+  select * from (select if(sb is null,'total',sb) x,sum(q) n from t group by sb with rollup) r order by x,n;
+  select x,n,row_number() over (order by x,n) w from (select case when sum(q)>0 then sb end x,sum(q) n from t group by sb with rollup) r order by w;
+  with r as (select coalesce(st) x,sum(q) n from t group by st with rollup) select * from r order by x,n;
+  select s x,sum(q) s from t group by 1 with rollup;
+  select 2 x,q,count(*) from t group by 1,2 with rollup;
+  create table n(id int, e2 enum('q','c')) engine=innodb;
+  insert into n values(1,'q'),(2,'c'),(3,'c'),(4,'q');
+  select case when q>3 then 'b' else max(st) end k,q from t join n on n.id=t.id group by q order by k,max(e2),q;
+  select case when z.i is null then 'b' else max(z.st) end k from (select nullif(id,5) i,st,id from t) z join n on n.id<=z.id group by z.i order by k,max(e2);
+  select distinct st,max(r) m from t join (select k,row_number() over (order by k) r from (select case when i is null then 'b' else max(st) end k from (select nullif(id,5) i,st from t) v group by i) x) y on k=st group by st with rollup;
+  drop table n;
+  drop table t;
+  dec $n;
+}
+--source ../include/restore_test_db.inc
