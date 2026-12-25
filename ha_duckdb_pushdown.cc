@@ -315,6 +315,33 @@ static bool is_long_product(Item *a, Item *b)
   return enumerator.found;
 }
 
+/* bit_column = b'101', where both have the same number of bytes in DuckDB */
+static bool compares_bits_only(const Item_func *function)
+{
+  Item **begin= function->arguments(), **end= begin + function->argument_count();
+  switch (function->functype())
+  {
+  case Item_func::EQ_FUNC:
+  case Item_func::NE_FUNC:
+  case Item_func::IN_FUNC:
+    break;
+  default:
+    return false;
+  }
+  if (!is_opaque_column(*begin) || (*begin)->type_handler() != &type_handler_bit)
+    return false;
+  const uint32 bytes=
+      static_cast<Item_field *>((*begin)->real_item())->field->pack_length();
+  return std::all_of(begin + 1, end, [&](Item *item) {
+    item= item->real_item();
+    StringBuffer<64> buffer;
+    const String *text= dynamic_cast<Item_hex_hybrid *>(item)
+                            ? item->val_str(&buffer)
+                            : nullptr;
+    return text && text->length() == bytes;
+  });
+}
+
 static bool computes_with_opaque(Item *item)
 {
   if (!item)
@@ -345,6 +372,8 @@ static bool computes_with_opaque(Item *item)
         is_opaque_column(arguments[0]) && is_opaque_column(arguments[1]) &&
         arguments[0]->type_handler() == arguments[1]->type_handler() &&
         arguments[0]->max_length == arguments[1]->max_length)
+      return false;
+    if (compares_bits_only(function))
       return false;
     for (uint i= 0; i < own_argument_count(function); i++)
       if (computes_with_opaque(arguments[i]))
@@ -394,8 +423,11 @@ static bool query_computes_with_opaque_fields(THD *thd)
     for (ORDER *order= sl->group_list.first; order; order= order->next)
       if (!is_opaque_column(*order->item) && computes_with_opaque(*order->item))
         return true;
+    /* The bytes of a BIT have the order of its numbers */
     for (ORDER *order= sl->order_list.first; order; order= order->next)
-      if (computes_with_opaque(*order->item))
+      if (!(is_opaque_column(*order->item) &&
+            (*order->item)->type_handler() == &type_handler_bit) &&
+          computes_with_opaque(*order->item))
         return true;
     if (any_window_key(sl, computes_with_opaque) ||
         any_join_condition(sl, computes_with_opaque))
@@ -1253,7 +1285,7 @@ static bool groups_in_another_way(THD *thd, const Item_func *function)
 static bool compares_with_bits(const Item_func *function)
 {
   Item **begin= function->arguments(), **end= begin + function->argument_count();
-  return compares_values(function) &&
+  return compares_values(function) && !compares_bits_only(function) &&
          std::any_of(begin, end,
                      [](Item *item) {
                        return dynamic_cast<Item_hex_hybrid *>(item->real_item());
