@@ -188,11 +188,12 @@ static duckdb::ScalarFunctionSet binary_operator(const char *name)
 {
   duckdb::ScalarFunctionSet set{duckdb::Identifier(name)};
   for_each_integer([&](LogicalType type, auto value) {
-    set.AddFunction(
-        duckdb::ScalarFunction({type, type}, LogicalType::UBIGINT,
-                               binary_func<decltype(value), OPERATOR>));
+    duckdb::ScalarFunction function({type, type}, LogicalType::UBIGINT,
+                                    binary_func<decltype(value), OPERATOR>);
+    if (type.id() == duckdb::LogicalTypeId::HUGEINT)
+      function.SetFallible();
+    set.AddFunction(std::move(function));
   });
-  set.SetFallible();
   return set;
 }
 
@@ -201,11 +202,12 @@ static duckdb::ScalarFunctionSet unary_operator(const char *name)
 {
   duckdb::ScalarFunctionSet set{duckdb::Identifier(name)};
   for_each_integer([&](LogicalType type, auto value) {
-    set.AddFunction(
-        duckdb::ScalarFunction({type}, LogicalType::UBIGINT,
-                               unary_func<decltype(value), OPERATOR>));
+    duckdb::ScalarFunction function({type}, LogicalType::UBIGINT,
+                                    unary_func<decltype(value), OPERATOR>);
+    if (type.id() == duckdb::LogicalTypeId::HUGEINT)
+      function.SetFallible();
+    set.AddFunction(std::move(function));
   });
-  set.SetFallible();
   return set;
 }
 

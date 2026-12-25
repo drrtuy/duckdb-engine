@@ -2557,7 +2557,6 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
   auto add= [&](duckdb::ScalarFunction function) {
     duckdb::ScalarFunctionSet set(function.GetName());
     set.AddFunction(std::move(function));
-    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2585,7 +2584,6 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
          duckdb::LogicalType::VARCHAR},
         duckdb::LogicalType::VARCHAR, regexp_replace_global_func,
         regexp_replace_bind, nullptr, duckdb::RegexInitLocalState));
-    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2853,7 +2851,6 @@ static void register_week_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP, duckdb::LogicalType::INTEGER},
         duckdb::LogicalType::BIGINT, week_2arg_ts_func));
-    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2868,7 +2865,6 @@ static void register_week_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP, duckdb::LogicalType::INTEGER},
         duckdb::LogicalType::BIGINT, yearweek_2arg_ts_func));
-    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2883,7 +2879,6 @@ static void register_week_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::VARCHAR}, duckdb::LogicalType::BIGINT,
         to_days_varchar_func));
-    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2902,7 +2897,6 @@ static void register_dow_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP}, duckdb::LogicalType::BIGINT,
         dayofweek_ts_func));
-    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2917,7 +2911,6 @@ static void register_dow_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::TIMESTAMP}, duckdb::LogicalType::BIGINT,
         weekday_ts_func));
-    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
