@@ -51,6 +51,8 @@ struct Bound
   int width= 38;
 };
 
+} // namespace
+
 /* How large the numbers of an expression can be, by the statistics of tables */
 class PlanBounds : public PlanColumns<Bound>
 {
@@ -259,6 +261,9 @@ private:
   duckdb::ClientContext &m_context;
 };
 
+namespace
+{
+
 class DecimalVisitor : public duckdb::LogicalOperatorVisitor
 {
 public:
@@ -331,6 +336,20 @@ DecimalPlan plan_decimals(duckdb::ClientContext &context,
   DecimalVisitor visitor(context, plan);
   visitor.VisitOperator(plan);
   return visitor.result();
+}
+
+LargestNumbers::LargestNumbers(duckdb::ClientContext &context,
+                               duckdb::LogicalOperator &plan)
+    : m_bounds(std::make_unique<PlanBounds>(context, plan))
+{
+}
+
+LargestNumbers::~LargestNumbers()= default;
+
+double LargestNumbers::of(const duckdb::Expression &expression,
+                          const duckdb::LogicalOperator &op) const
+{
+  return m_bounds->of(expression, op).most;
 }
 
 static thread_local DecimalPlan bound_with;

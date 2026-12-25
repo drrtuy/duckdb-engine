@@ -19,9 +19,12 @@
 
 #pragma once
 
+#include <memory>
+
 namespace duckdb
 {
 class ClientContext;
+class Expression;
 class LogicalOperator;
 }
 
@@ -41,10 +44,27 @@ struct DecimalPlan
   bool short_products= false;
   /** Some number would need more than 38 digits if quotients were exact */
   bool double_quotients= false;
+  /** The statistics have all rows that the statement sees */
+  bool knows_rows= false;
 };
 
 DecimalPlan plan_decimals(duckdb::ClientContext &context,
                           duckdb::LogicalOperator &plan);
+
+class PlanBounds;
+
+/** How large the numbers of an expression in a plan can be, without a sign */
+class LargestNumbers
+{
+public:
+  LargestNumbers(duckdb::ClientContext &context, duckdb::LogicalOperator &plan);
+  ~LargestNumbers();
+  double of(const duckdb::Expression &expression,
+            const duckdb::LogicalOperator &op) const;
+
+private:
+  std::unique_ptr<PlanBounds> m_bounds;
+};
 
 /* For the types that a statement gets while it is bound */
 class UseDecimalPlan

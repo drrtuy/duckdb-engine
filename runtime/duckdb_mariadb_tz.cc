@@ -1087,6 +1087,8 @@ public:
       reals_.emplace(op);
       digits_.emplace(op);
       unsigneds_.emplace(op);
+      if (UseDecimalPlan::current().knows_rows)
+        largest_.emplace(context_, op);
       if (const auto *used= used_collations())
       {
         collations_.emplace(*used, op);
@@ -1120,6 +1122,7 @@ public:
         {
           compare_as_local({&cond.LeftReference(), &cond.RightReference()});
           compare_as_double({&cond.LeftReference(), &cond.RightReference()});
+          compare_as_int(cond.LeftReference(), cond.RightReference());
           if (cond.GetComparisonType() !=
               duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM)
             compare_shown({&cond.LeftReference(), &cond.RightReference()});
@@ -3192,6 +3195,68 @@ public:
   }
 
 private:
+  /*
+    a.id = b.id + 1: a sum of INT columns is a BIGINT, and then DuckDB does not see
+    that a.id < 100 is a condition for b, too. If no sum in the tables is that
+    large, both are an INT.
+  */
+  void compare_as_int(ExprPtr &left, ExprPtr &right)
+  {
+    if (!largest_ || (!is_sum(*left) && !is_sum(*right)))
+      return;
+    auto a= as_int(*left), b= as_int(*right);
+    if (!a || !b)
+      return;
+    left= std::move(a);
+    right= std::move(b);
+  }
+
+  static bool is_sum(const duckdb::Expression &expression)
+  {
+    if (expression.GetReturnType().id() != duckdb::LogicalTypeId::BIGINT ||
+        expression.GetExpressionClass() !=
+            duckdb::ExpressionClass::BOUND_FUNCTION)
+      return false;
+    const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
+    return function.GetChildren().size() == 2 &&
+           (function.Function().GetName() == duckdb::Identifier("+") ||
+            function.Function().GetName() == duckdb::Identifier("-"));
+  }
+
+  ExprPtr as_int(const duckdb::Expression &expression)
+  {
+    const auto INT= duckdb::LogicalTypeId::INTEGER;
+    if (expression.GetExpressionClass() ==
+        duckdb::ExpressionClass::BOUND_CONSTANT)
+    {
+      const auto number=
+          expression.Cast<duckdb::BoundConstantExpression>().GetValue();
+      auto value= number.DefaultTryCastAs(LogicalType::INTEGER);
+      return !number.IsNull() && number.type().IsIntegral() && value
+                 ? duckdb::make_uniq<duckdb::BoundConstantExpression>(*value)
+                 : nullptr;
+    }
+    if (duckdb::BoundCastExpression::IsCast(expression))
+    {
+      const auto &child= cast_child(expression);
+      return child.GetReturnType().id() == INT ? child.Copy() : as_int(child);
+    }
+    if (!is_sum(expression) || !(largest_->of(expression, *op_) < 2147483647.0))
+      return nullptr;
+    const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
+    duckdb::vector<ExprPtr> parts;
+    for (const auto &child : function.GetChildren())
+    {
+      parts.push_back(as_int(*child));
+      if (!parts.back())
+        return nullptr;
+    }
+    return call(function.Function().GetName() == duckdb::Identifier("+")
+                    ? "duckdb_native_add"
+                    : "duckdb_native_subtract",
+                std::move(parts));
+  }
+
   void rewrite_shown_comparison(ExprPtr &expression)
   {
     const auto type= expression->GetExpressionType();
@@ -3407,6 +3472,7 @@ private:
   std::optional<PlanCollations> collations_;
   std::optional<PlanReals> reals_;
   std::optional<PlanDigits> digits_;
+  std::optional<LargestNumbers> largest_;
   std::optional<PlanUnsigned> unsigneds_;
   /* Inside a condition or a part of one */
   bool in_condition_= false;

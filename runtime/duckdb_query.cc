@@ -1133,6 +1133,8 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
       if (ctx->has_buffered_rows() ||
           (ctx->has_transaction() && ctx->changes_data()))
         last_bound.decimals.short_products= false;
+      else
+        last_bound.decimals.knows_rows= true;
       if (changed_rows)
         *changed_rows= {bound.types, last_bound.decimals};
       if (loses_text(context, *bound.plan) ||
