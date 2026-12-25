@@ -1,0 +1,244 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # UPDATE and DELETE with functions that DuckDB calculates in a SELECT run there
+--echo # as one statement, with the rows, counts and errors of InnoDB
+--echo #
+
+SET NAMES utf8mb4;
+SET timestamp= 1712000000;
+let $engine= InnoDB;
+while ($engine)
+{
+  --echo # $engine
+  eval CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(12), b VARCHAR(8) COLLATE utf8mb4_bin, c CHAR(6), x TEXT, st ENUM('new','paid','sent'),
+    n INT, k TINYINT, u INT UNSIGNED, p DECIMAL(10,2), f DOUBLE, g FLOAT, d DATE, dt DATETIME, ts TIMESTAMP NULL, nn INT NOT NULL DEFAULT 7) COLLATE utf8mb4_general_ci ENGINE=$engine;
+  INSERT INTO t VALUES (1,'Abc','abc','a','one','new',1,1,5,1.25,0.5,1.5,'2024-03-01','2024-03-01 10:20:30','2024-03-01 10:20:30',1),
+    (2,'abc ','ABC','b ','two','paid',NULL,-7,0,-2.55,NULL,NULL,NULL,NULL,NULL,2), (3,NULL,NULL,NULL,NULL,NULL,-5,NULL,NULL,NULL,1e10,-1,'2024-02-29','2023-12-31 23:59:59','2023-12-31 23:59:59',3),
+    (4,'é1','12','x_y','four','sent',0,0,1,0,0,0,'9999-12-31','9999-12-31 00:00:00','2037-01-01 00:00:00',0), (5,'','paid','paid','','new',99,127,4000000000,99999999.99,-7.25,0.1,'2001-01-01','2001-01-01 00:00:00','2001-01-01 00:00:00',-7);
+  let $update= `SELECT variable_value FROM information_schema.global_status WHERE variable_name = 'Handler_update'`;
+  let $delete= `SELECT variable_value FROM information_schema.global_status WHERE variable_name = 'Handler_delete'`;
+  --enable_info
+  --echo # Conditions
+  UPDATE t SET n = 10 WHERE LENGTH(s) > 3;
+  UPDATE t SET n = 11 WHERE DATE(dt) = '2024-03-01' OR 1 = 0;
+  UPDATE t SET n = n + 1 WHERE LOWER(s) = 'abc';
+  UPDATE t SET n = n + 1 WHERE s = c;
+  UPDATE t SET n = n + 1 WHERE NOT (s = x) AND k IS TRUE;
+  UPDATE t SET n = n + 1 WHERE LEFT(s, 1) IN ('A', 'É');
+  UPDATE t SET n = n + 1 WHERE id = '4';
+  UPDATE t SET n = n + 1 WHERE ts < NOW() - INTERVAL 30 DAY;
+  UPDATE t SET n = n + 1 WHERE ts <> '2024-03-01 10:20:30' AND ts BETWEEN '2001-01-01' AND '2024-12-31';
+  UPDATE t SET n = n + 1 WHERE LENGTH(s) = 0 OR 1 = 1;
+  UPDATE t SET n = 5 / n + 1 WHERE n <> 0 AND 5 / n > 1;
+  UPDATE t SET n = n + 1 WHERE LENGTH(s) > 50;
+  --echo # Values
+  UPDATE t SET s = CONCAT(TRIM(s), '-x') WHERE id < 5;
+  UPDATE t SET b = LEFT(s, 2), s = UPPER(s), c = CONCAT(c, ' ') WHERE id < 3;
+  UPDATE t SET x = p, s = n, c = d WHERE id = 6;
+  UPDATE t SET x = p, s = n WHERE id > 1;
+  UPDATE t SET st = IF(n > 5, 'paid', 'new') WHERE p < 20;
+  UPDATE t SET d = DATE(dt), dt = dt + INTERVAL 1 DAY WHERE id <> 4;
+  UPDATE t SET ts = ts + INTERVAL 1 HOUR, k = s IS NULL WHERE id <> 4;
+  UPDATE t SET p = TRUNCATE(p, 1), nn = LENGTH(x) WHERE x IS NOT NULL;
+  UPDATE t SET f = f * 1.1, g = g / 3, u = SQRT(u) WHERE id > 0;
+  UPDATE t SET n = DEFAULT, nn = DEFAULT, x = REVERSE(x) WHERE id = 5;
+  UPDATE t SET p = p * 2 WHERE x LIKE '%o%' ORDER BY id;
+  DELETE FROM t WHERE YEAR(d) = 2023 AND LENGTH(x) < 9 ORDER BY id;
+  DELETE FROM t WHERE LOWER(s) = 'nothing';
+  --disable_info
+  SELECT * FROM t ORDER BY id;
+  let $update_after= `SELECT variable_value FROM information_schema.global_status WHERE variable_name = 'Handler_update'`;
+  let $delete_after= `SELECT variable_value FROM information_schema.global_status WHERE variable_name = 'Handler_delete'`;
+  if ($engine == DuckDB)
+  {
+    let $rows= `SELECT $update_after - $update + $delete_after - $delete`;
+    --echo # Rows that MariaDB changed one by one: $rows
+  }
+
+  --echo # A row that would be stored in another way, or not at all
+  --error ER_DATA_TOO_LONG
+  UPDATE t SET s = CONCAT(s, 'abcdefghijkl') WHERE LENGTH(s) > 1;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET k = LENGTH(CONCAT(s, x)) * 100;
+  --error ER_BAD_NULL_ERROR
+  UPDATE t SET nn = LENGTH(b) WHERE id > 0;
+  --error WARN_DATA_TRUNCATED
+  UPDATE t SET st = LOWER(s) WHERE id = 1;
+  UPDATE t SET st = UPPER(st) WHERE st IS NOT NULL;
+  --error ER_DIVISION_BY_ZERO
+  UPDATE t SET f = 1 / LENGTH(IFNULL(NULLIF(s, 'ABC-X'), ''));
+  --error ER_TRUNCATED_WRONG_VALUE
+  UPDATE t SET n = 1 WHERE s > 5;
+  --error ER_DATETIME_FUNCTION_OVERFLOW
+  UPDATE t SET d = d + INTERVAL 9000 YEAR WHERE LENGTH(x) > 0;
+  SET sql_mode= '';
+  UPDATE t SET s = CONCAT(s, 'abcdefghijkl'), nn = LENGTH(b) WHERE id < 3;
+  SHOW WARNINGS;
+  SET sql_mode= DEFAULT;
+  SELECT id, s, st, n, k, f, nn FROM t ORDER BY id;
+
+  --echo # Prepared statements and programs
+  PREPARE q FROM 'UPDATE t SET x = CONCAT(x, ?), n = ? WHERE LENGTH(x) > ?';
+  SET @a= 'q', @b= 8, @c= 1;
+  --enable_info
+  EXECUTE q USING @a, @b, @c;
+  EXECUTE q USING @a, @b, @b;
+  --disable_info
+  DROP PREPARE q;
+  delimiter |;
+  CREATE PROCEDURE r(n INT) BEGIN UPDATE t SET t.n = LENGTH(x) + n WHERE t.n <> n AND LENGTH(x) > n; DELETE FROM t WHERE LENGTH(x) = n; END|
+  CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW SET @sum= @sum + NEW.id|
+  delimiter ;|
+  CALL r(3);
+  SET @sum= 0;
+  UPDATE t SET n = n + 1 WHERE LENGTH(x) > 1;
+  SELECT @sum;
+  SELECT id, x, n FROM t ORDER BY id;
+  DROP PROCEDURE r;
+  DROP TABLE t;
+
+  --echo # Transactions and savepoints
+  eval CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), n INT) ENGINE=$engine;
+  INSERT INTO t SELECT seq, CONCAT('Name', seq % 7), seq % 100 FROM seq_1_to_3000;
+  BEGIN;
+  UPDATE t SET s = UPPER(s) WHERE LENGTH(s) > 2 AND id < 2500;
+  SAVEPOINT a;
+  UPDATE t SET s = CONCAT(s, '-', n) WHERE n % 2 = 1 AND LENGTH(s) > 0;
+  DELETE FROM t WHERE LENGTH(s) > 6;
+  UPDATE t SET s = LOWER(s) WHERE UPPER(s) = 'NAME4' AND id < 100;
+  SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+  ROLLBACK TO SAVEPOINT a;
+  SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+  --error ER_DATA_TOO_LONG
+  UPDATE t SET s = REPEAT(s, 5) WHERE LENGTH(s) > 3;
+  UPDATE t SET s = REVERSE(s) WHERE LOWER(s) = 'name3';
+  COMMIT;
+  SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+  DROP TABLE t;
+
+  --echo # CHECK and generated columns
+  eval CREATE TABLE t (id INT PRIMARY KEY, q INT, s VARCHAR(9), v INT AS (q * 2) VIRTUAL, w VARCHAR(12) AS (CONCAT(s, 'w')) STORED, z INT, CHECK (q >= 0), CHECK (q < z)) ENGINE=$engine;
+  INSERT INTO t (id, q, s, z) VALUES (1,5,'a',10), (2,0,'bb',10), (3,1,'ccc',2), (4,NULL,NULL,NULL);
+  UPDATE t SET z = z + LENGTH(s);
+  UPDATE t SET q = q - 1 WHERE id <> 2;
+  --error ER_CONSTRAINT_FAILED
+  UPDATE t SET q = q - 1;
+  --error ER_CONSTRAINT_FAILED
+  UPDATE t SET q = LENGTH(s) + 9 WHERE LOWER(s) <> 'x';
+  UPDATE t SET s = UPPER(s), q = LENGTH(s) WHERE v < 100;
+  DELETE FROM t WHERE w = 'BBw';
+  SELECT * FROM t ORDER BY id;
+  DROP TABLE t;
+
+  --echo # Values that stay the same as stored, ON UPDATE CURRENT_TIMESTAMP
+  eval CREATE TABLE t (id INT PRIMARY KEY, k TINYINT, p DECIMAL(8,2), s VARCHAR(9), q DECIMAL(8,1), f FLOAT, up TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP) ENGINE=$engine;
+  INSERT INTO t VALUES (1,1,1.5,'a',0.5,0.1,NULL), (2,3,9,'b',3,3,NULL), (3,33,99.99,'c',33.3,0.3,NULL);
+  SET sql_notes= 0;
+  --enable_info
+  UPDATE t SET k = p / 3 WHERE LENGTH(s) > 0;
+  UPDATE t SET q = p / 3 WHERE LENGTH(s) > 0;
+  UPDATE t SET q = p * 0.333, k = p * 0.34 WHERE LENGTH(s) > 0;
+  UPDATE t SET f = f * 1, s = LOWER(s);
+  UPDATE t SET s = UPPER(s) WHERE id > 1;
+  --disable_info
+  SET sql_notes= DEFAULT;
+  SELECT * FROM t ORDER BY id;
+  --echo # Text that is no number, and a date that no DATETIME can be
+  --error ER_TRUNCATED_WRONG_VALUE
+  UPDATE t SET k = 9 WHERE LENGTH(s) = '1x';
+  --error ER_TRUNCATED_WRONG_VALUE
+  UPDATE t SET k = 9 WHERE (k, s) > ('a', 2);
+  --error ER_TRUNCATED_WRONG_VALUE
+  UPDATE t SET k = 9 WHERE IF('a', 1, 0) + LENGTH(s) > 5;
+  eval CREATE TABLE a (id INT PRIMARY KEY, d DATE) ENGINE=$engine;
+  INSERT INTO a VALUES (1,'9999-12-31'), (2,'2024-01-01');
+  --error ER_DATETIME_FUNCTION_OVERFLOW
+  UPDATE a SET d = '2000-01-01' WHERE d + INTERVAL 5 DAY = '2020-01-01 10:00:00';
+  SELECT * FROM a ORDER BY id;
+  SELECT id, k, s FROM t ORDER BY id;
+  --echo # The numbers of rows if DuckDB knows the new value beforehand
+  eval CREATE TABLE n (id INT PRIMARY KEY, a INT, b INT) ENGINE=$engine;
+  INSERT INTO n VALUES (1,5,5), (2,7,5), (3,7,5);
+  --enable_info
+  UPDATE n SET a = a + 100 WHERE a = 5;
+  UPDATE n SET b = NULL WHERE b = 5;
+  UPDATE n SET a = IFNULL(a,0) + 100 WHERE (id, a) = (1, 105);
+  UPDATE n SET a = 7 WHERE LENGTH(a) = 1;
+  --disable_info
+  SELECT * FROM n ORDER BY id;
+  --echo # One row at a time in a transaction
+  eval CREATE TABLE r (k VARCHAR(9), n INT, i INT NOT NULL, d DECIMAL(4,1), u TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (k, n)) ENGINE=$engine;
+  INSERT INTO r VALUES ('a',1,5,1.5,NULL), ('a',2,2147483647,99.9,NULL), ('b',1,0,NULL,NULL);
+  BEGIN;
+  INSERT INTO r VALUES ('c',1,1,1,NULL);
+  --enable_info
+  UPDATE r SET i = i + 1 WHERE k = 'A' AND n = 1;
+  UPDATE r SET i = i + 1, d = d + 0.5 WHERE n = 1 AND k = 'a' AND i > 5;
+  UPDATE r SET i = 7 WHERE k = 'a' AND n = 1;
+  UPDATE r SET i = i + 1 WHERE k = 'a' AND n = 3;
+  UPDATE r SET i = i * 2 - 1, d = NULL WHERE k = 'c' AND n = 1;
+  UPDATE r SET d = 2.25 WHERE k = 'c' AND n = 1;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE r SET i = i + 1 WHERE k = 'a' AND n = 2;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE r SET i = 1, d = d * 11 WHERE k = 'a' AND n = 2;
+  UPDATE r SET d = d - 0.25 WHERE k = 'a' AND n = 1;
+  UPDATE r SET i = 9 WHERE k = 'a' AND n = 1 AND d = 2;
+  --disable_info
+  COMMIT;
+  SELECT k, n, i, d, u IS NOT NULL FROM r ORDER BY k, n;
+  DROP TABLE t, a, n, r;
+
+  --echo # A subquery and names
+  eval CREATE TABLE o (id INT PRIMARY KEY, k VARCHAR(9), v INT) ENGINE=$engine;
+  eval CREATE TABLE `r s` (id INT PRIMARY KEY, `select` VARCHAR(9), `a``b` INT) ENGINE=$engine;
+  INSERT INTO o VALUES (1,'x',10), (2,'YY',20), (3,'q',NULL);
+  INSERT INTO `r s` VALUES (1,'X',1), (2,'yy',2), (3,'zzz',3);
+  UPDATE `r s` t SET `a``b` = (SELECT MAX(v) FROM o WHERE k = t.`select`) WHERE LENGTH(t.`select`) < 3;
+  UPDATE test.`r s` SET `select` = "it's", `a``b` = `a``b` + LENGTH(`select`) WHERE UPPER(`select`) = "ZZZ";
+  SELECT * FROM `r s` ORDER BY id;
+  DROP TABLE o, `r s`;
+  --echo # Zero dates, and an error later in a transaction
+  eval CREATE TABLE z (id INT PRIMARY KEY, x VARCHAR(4), d DATE, nn DATE NOT NULL, b BIGINT NOT NULL) ENGINE=$engine;
+  INSERT INTO z VALUES (1,'a','2024-01-31','2024-01-31',-9223372036854775808), (2,'bb',NULL,'2024-01-31',5);
+  SET sql_mode= '';
+  UPDATE z SET d = '0000-00-00' WHERE LENGTH(x) = 1;
+  BEGIN;
+  UPDATE z SET b = 6 WHERE id = 2;
+  UPDATE z SET nn = '0000-00-00' WHERE id = 1 AND LENGTH(x) = 1;
+  --error ER_DATA_OUT_OF_RANGE
+  UPDATE z SET b = b - LENGTH(x) WHERE id = 1;
+  --error ER_DATA_OUT_OF_RANGE
+  DELETE FROM z WHERE b - LENGTH(x) < 5;
+  COMMIT;
+  SET sql_mode= DEFAULT;
+  --error ER_DATA_TOO_LONG
+  UPDATE z SET x = CONCAT(x, 'éüä');
+  UPDATE z SET x = CONCAT(x, 'éü') WHERE id = 2;
+  SELECT * FROM z ORDER BY id;
+  SELECT MONTH(q), WEEK(q) FROM (SELECT DISTINCT id, d q FROM z) t ORDER BY id;
+  DROP TABLE z;
+  --echo # ROWNUM counts the changed rows
+  SET sql_mode= ORACLE;
+  eval CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=$engine;
+  INSERT INTO w VALUES (3,3), (4,4), (5,5);
+  DELETE FROM w WHERE n = ROWNUM;
+  UPDATE w SET n = 9 WHERE ROWNUM < 2;
+  SELECT * FROM w ORDER BY id;
+  DROP TABLE w;
+  SET sql_mode= DEFAULT;
+
+  if ($engine == DuckDB)
+  {
+    let $engine= ;
+  }
+  if ($engine == InnoDB)
+  {
+    let $engine= DuckDB;
+  }
+}
+--source ../include/restore_test_db.inc

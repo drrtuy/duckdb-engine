@@ -216,7 +216,7 @@ SELECT duckdb_checkpoint(1);
 DELETE FROM moved WHERE id < 100000 OR id BETWEEN 150000 AND 199999 OR id BETWEEN 250000 AND 299999;
 connection writer;
 BEGIN;
-UPDATE moved SET n = n + 1 WHERE id % 1000 = 7 AND CONCAT(id) <> '';
+UPDATE moved SET n = n + 1 WHERE id % 1000 = 7 AND SLEEP(id * 0) = 0;
 connection ckpt;
 --disable_result_log
 SELECT duckdb_checkpoint();

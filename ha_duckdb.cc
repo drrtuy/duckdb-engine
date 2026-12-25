@@ -68,6 +68,7 @@
 #include "duckdb_direct_dml.h"
 #include "duckdb_change_log.h"
 #include "duckdb_checkpoint.h"
+#include "mariadb_checks.h"
 #include "duckdb_commit_order.h"
 #include "log.h"
 #include "duckdb_types.h"
@@ -85,6 +86,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/constraint.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
@@ -3593,6 +3595,11 @@ int ha_duckdb::reset()
 {
   DBUG_ENTER("ha_duckdb::reset");
   m_direct_statement.clear();
+  m_direct_update.reset();
+  m_direct_query.reset();
+  m_direct_change.reset();
+  m_is_changed_directly= m_is_direct= false;
+  m_queried_rows.reset();
   m_row_id= -1;
   m_looked_for_key= false;
   m_in_bulk_insert= false;
@@ -3726,6 +3733,15 @@ static bool changes_keys_one_by_one(THD *thd, const TABLE *table)
   return false;
 }
 
+static void append_row_ids(duckdb::DataChunk &chunk, std::vector<int64_t> &ids)
+{
+  duckdb::UnifiedVectorFormat format;
+  chunk.data[0].ToUnifiedFormat(format);
+  const auto *values= duckdb::UnifiedVectorFormat::GetData<int64_t>(format);
+  for (size_t i= 0; i < chunk.size(); i++)
+    ids.push_back(values[format.sel->get_index(i)]);
+}
+
 /** Let the scan read the rows that can match in the order of the primary key */
 void ha_duckdb::read_in_key_order(NativeScan &scan)
 {
@@ -3742,8 +3758,7 @@ void ha_duckdb::read_in_key_order(NativeScan &scan)
   {
     if (!part->size())
       break;
-    for (size_t i= 0; i < part->size(); i++)
-      scan.row_ids.push_back(part->GetValue(0, i).GetValue<int64_t>());
+    append_row_ids(*part, scan.row_ids);
   }
   scan.rows_at_a_time= rows_in_slice(table);
   scan.filtered= true;
@@ -3763,6 +3778,13 @@ void ha_duckdb::find_matching_rows(NativeScan &scan)
     read_in_key_order(scan);
     return;
   }
+  if (m_queried_rows)
+  {
+    scan.row_ids= std::move(*m_queried_rows);
+    m_queried_rows.reset();
+    use_row_ids(scan);
+    return;
+  }
   const std::string where= matching_rows();
   if (where.empty())
     return;
@@ -3779,16 +3801,20 @@ void ha_duckdb::find_matching_rows(NativeScan &scan)
 void ha_duckdb::read_by_row_ids(NativeScan &scan, uint64_t count,
                                 const std::string &query)
 {
-  static const uint64_t FEW_ROWS= 100000;
   auto ids= query_rows(ha_thd(), query);
   scan.row_ids.reserve(count);
   while (auto part= ids->Fetch())
   {
     if (!part->size())
       break;
-    for (size_t i= 0; i < part->size(); i++)
-      scan.row_ids.push_back(part->GetValue(0, i).GetValue<int64_t>());
+    append_row_ids(*part, scan.row_ids);
   }
+  use_row_ids(scan);
+}
+
+void ha_duckdb::use_row_ids(NativeScan &scan)
+{
+  static const uint64_t FEW_ROWS= 100000;
   if (scan.row_ids.size() <= FEW_ROWS &&
       scan.row_ids.size() * 20 <= scan.storage->GetTotalRows())
     scan.rows_at_a_time= rows_in_slice(table);
@@ -3872,6 +3898,34 @@ static bool may_lose_changes(THD *thd, Item *condition, List<Item> &values)
 }
 
 /**
+  The same for a condition that has no exact counterpart in DuckDB, if a SELECT
+  with it could run there
+*/
+int ha_duckdb::query_matching_rows()
+{
+  THD *thd= ha_thd();
+  Item *condition= own_condition(thd, table);
+  if (m_queried_rows || !condition || !condition->fixed() ||
+      hides_row_id(table) || changes_keys_one_by_one(thd, table))
+    return 0;
+  const auto built= myduck::build_duckdb_condition(thd, table, condition,
+                                                   key_has_weights(thd));
+  DmlQuery query;
+  List<Item> values;
+  if ((built.exact && !built.sql.empty()) ||
+      may_lose_changes(thd, condition, values) ||
+      prepare_dml_query(thd, table, condition, values, {}, query))
+    return 0;
+  auto rows= std::make_unique<std::vector<int64_t>>();
+  const int ret= run_dml_query(
+      query, query.rows->row_ids(),
+      [&](duckdb::DataChunk &chunk) { append_row_ids(chunk, *rows); }, nullptr);
+  if (!ret)
+    m_queried_rows= std::move(rows);
+  return ret == HA_ERR_WRONG_COMMAND ? 0 : ret;
+}
+
+/**
   Let DuckDB look for the row that an event changes in a table without a primary
   key. The server compares all its columns then.
 */
@@ -3909,6 +3963,12 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
 
   int ret= duckdb_register_trx(thd);
+  if (!ret && !lookup_parts && !m_is_direct &&
+      !finds_row_of_event(thd, table))
+    ret= query_matching_rows();
+  /* That may have ended the transaction */
+  if (!ret)
+    ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -3965,7 +4025,7 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
     });
     if (!lookup_parts && finds_row_of_event(thd, table))
       find_row_of_event(*scan_state);
-    else if (!lookup_parts)
+    else if (!lookup_parts && !m_is_direct)
       find_matching_rows(*scan_state);
   }
   catch (std::exception &e)
@@ -4456,21 +4516,18 @@ int ha_duckdb::info_push(uint info_type, void *info)
   return 0;
 }
 
-/**
-  Prepare a statement on all rows that satisfy the condition of an UPDATE or
-  DELETE. @return true if MariaDB has to do it row by row.
-*/
-bool ha_duckdb::prepare_direct_dml(std::string &where)
+/** Whether MariaDB has to do an UPDATE or DELETE row by row in any case */
+static bool needs_row_by_row(THD *thd, const TABLE *table)
 {
-  THD *thd= ha_thd();
   const SELECT_LEX *select= thd->lex->first_select_lex();
-  Item *condition= m_pushed_condition;
-  m_pushed_condition= nullptr;
   if (thd->lex->ignore || thd->lex->has_returning() ||
-      select->order_list.elements ||
       select->limit_params.explicit_limit || select->with_rownum ||
       table->versioned())
     return true;
+  /* Without LIMIT the order has no meaning, but it can have side effects */
+  for (const ORDER *order= select->order_list.first; order; order= order->next)
+    if ((*order->item)->real_item()->type() != Item::FIELD_ITEM)
+      return true;
 #if MYSQL_VERSION_ID >= 110200
   /* An ALTER that copies the table now learns of changes row by row */
   if (table->s->online_alter_binlog)
@@ -4480,10 +4537,16 @@ bool ha_duckdb::prepare_direct_dml(std::string &where)
        used= used->next_global)
     if (used->effective_with_check || used->has_period())
       return true;
+  return false;
+}
+
+/** @return true if DuckDB cannot check the condition as an expression */
+bool ha_duckdb::build_direct_condition(Item *condition, std::string &where)
+{
   if (!condition)
     return false;
-  const auto built= myduck::build_duckdb_condition(thd, table, condition,
-                                                    key_has_weights(thd));
+  const auto built= myduck::build_duckdb_condition(ha_thd(), table, condition,
+                                                   key_has_weights(ha_thd()));
   if (built.sql.empty() || !built.exact)
     return true;
   where= " WHERE " + built.sql;
@@ -4629,66 +4692,567 @@ static int save_direct_rows(THD *thd, const TABLE *table,
   return HA_DUCKDB_DML_ERROR;
 }
 
+/**
+  Run a statement on the rows that a query of an UPDATE or DELETE finds.
+  @return HA_ERR_WRONG_COMMAND if MariaDB would give a warning or an error. Then
+          it has to read the rows itself.
+*/
+int ha_duckdb::run_dml_query(
+    const DmlQuery &query, duckdb::unique_ptr<duckdb::SQLStatement> statement,
+    const std::function<void(duckdb::DataChunk &)> &use_chunk,
+    std::string *conflict)
+{
+  THD *thd= ha_thd();
+  if (int ret= duckdb_register_trx(thd))
+    return ret;
+  auto *ctx= get_duckdb_context(thd);
+  const bool only_reads=
+      statement->type == duckdb::StatementType::SELECT_STATEMENT;
+  std::string error, undo_error;
+  bool has_warnings;
+  const bool failed= run_dml_statement(thd, query, std::move(statement),
+                                       use_chunk, has_warnings, error);
+  if ((failed || has_warnings) &&
+      myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+    sql_print_information("DuckDB: MariaDB reads the rows (%s)",
+                          failed ? error.c_str() : "it would give a warning");
+  if (!failed)
+    return only_reads && has_warnings ? HA_ERR_WRONG_COMMAND : 0;
+  if (conflict && error.find("Error: Conflict on ") != std::string::npos)
+  {
+    *conflict= error;
+    return HA_DUCKDB_DML_ERROR;
+  }
+  if (only_reads && !thd->killed &&
+      (!ctx->duckdb_trans_invalidated() ||
+       (!ctx->undo_statement(undo_error) && !ctx->duckdb_trans_invalidated())))
+    return HA_ERR_WRONG_COMMAND;
+  report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
+  return HA_DUCKDB_DML_ERROR;
+}
+
+static std::string list_row_ids(const duckdb::Value &ids, size_t &count)
+{
+  std::string list;
+  count= 0;
+  if (!ids.IsNull())
+    for (const auto &id : duckdb::ListValue::GetChildren(ids))
+    {
+      count++;
+      list+= (list.empty() ? "" : ",") + id.ToString();
+    }
+  return list;
+}
+
+/* A few rows are changed by row id, so that DuckDB looks for them only once */
+static const size_t FEW_CHANGES= 1000;
+
+/**
+  Look for the rows of a direct UPDATE or DELETE as a SELECT does, and make the
+  statement that changes them
+*/
+int ha_duckdb::find_queried_rows(std::string *conflict)
+{
+  DBUG_ENTER("ha_duckdb::find_queried_rows");
+  THD *thd= ha_thd();
+  const auto *update= m_direct_update.get();
+  auto call= [](const std::string &filter) {
+    return filter.empty() ? "" : " FILTER (WHERE " + filter + ")";
+  };
+  const std::string misfits= update ? update->misfits : "";
+  std::string sql= "SELECT count(*), count(*)" +
+                   call(misfits.empty() ? "false" : misfits) + ", count(*)" +
+                   call(update ? update->changed : "") + ", min(rowid, " + std::to_string(FEW_CHANGES + 1) + ")" +
+                   call(update ? update->changed : "");
+  /* DuckDB has to calculate every value, for its errors and warnings */
+  for (size_t i= 0; update && i < update->is_asked.size(); i++)
+    if (update->is_asked[i])
+      sql+= ", bit_xor(hash(\"" + myduck::dml_value_name(i) + "\"))";
+  ha_rows misfit_rows= 0, all_changes= 0;
+  size_t changed_rows= 0;
+  std::string changed_ids;
+  if (int ret= duckdb_register_trx(thd))
+    DBUG_RETURN(ret);
+  try
+  {
+    get_duckdb_context(thd)->keep_row_ids();
+    if (int ret= run_dml_query(
+            *m_direct_query, m_direct_query->rows->query(sql + " FROM rows"),
+            [&](duckdb::DataChunk &chunk) {
+              m_direct_found_rows= chunk.GetValue(0, 0).GetValue<uint64_t>();
+              misfit_rows= chunk.GetValue(1, 0).GetValue<uint64_t>();
+              all_changes= chunk.GetValue(2, 0).GetValue<uint64_t>();
+              changed_ids= list_row_ids(chunk.GetValue(3, 0), changed_rows);
+            },
+            conflict))
+      DBUG_RETURN(ret);
+    if (!misfit_rows && update && !update->violations.empty())
+      if (int ret= run_dml_query(
+              *m_direct_query,
+              m_direct_query->rows->query(
+                  "SELECT count(*) FROM (SELECT * REPLACE (" +
+                  update->replaced + ") FROM rows) WHERE " +
+                  update->violations),
+              [&](duckdb::DataChunk &chunk) {
+                misfit_rows= chunk.GetValue(0, 0).GetValue<uint64_t>();
+              },
+              conflict))
+        DBUG_RETURN(ret);
+    if (misfit_rows)
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+    m_direct_change.reset();
+    if (!changed_rows)
+      DBUG_RETURN(0);
+    const bool by_row_id= changed_rows <= FEW_CHANGES;
+    m_direct_where= by_row_id ? " WHERE rowid IN (" + changed_ids + ")" : "";
+    const std::string condition=
+        by_row_id ? m_direct_where
+        : update && all_changes < m_direct_found_rows
+            ? " WHERE " + update->changed
+            : "";
+    m_direct_change= m_direct_query->rows->change(
+        (update ? "UPDATE t SET " + update->set : "DELETE FROM t") + condition,
+        !by_row_id);
+    if (!myduck::duckdb_can_bind(thd, *m_direct_change))
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  }
+  catch (const std::exception &e)
+  {
+    report_duckdb_error(thd, duckdb::ErrorData(e).Message(),
+                        HA_DUCKDB_DML_ERROR);
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
+  DBUG_RETURN(0);
+}
+
+/** For ROLLBACK TO SAVEPOINT, which can only use SQL for these rows */
+int ha_duckdb::save_queried_rows()
+{
+  THD *thd= ha_thd();
+  static const std::string ROWS= "temp.main.\"#mdb_rows\"";
+  if (int error= begin_undoable_statement(thd))
+    return error;
+  if (!get_duckdb_context(thd)->savepoints().are_set())
+    return 0;
+  if (!m_direct_where.empty())
+    return save_direct_rows(thd, table, m_direct_where);
+  try
+  {
+    if (int ret= run_dml_query(
+            *m_direct_query,
+            m_direct_query->rows->row_ids_into(
+                "CREATE OR REPLACE TEMPORARY TABLE " + ROWS),
+            [](duckdb::DataChunk &) {}, nullptr))
+      return ret;
+  }
+  catch (const std::exception &e)
+  {
+    report_duckdb_error(thd, duckdb::ErrorData(e).Message(),
+                        HA_DUCKDB_DML_ERROR);
+    return HA_DUCKDB_DML_ERROR;
+  }
+  const int ret= save_direct_rows(
+      thd, table, " WHERE rowid IN (SELECT rowid FROM " + ROWS + ")");
+  myduck::duckdb_query(get_duckdb_context(thd)->get_connection(),
+                       "DROP TABLE IF EXISTS " + ROWS);
+  return ret;
+}
+
+/** DuckDB would count this as a change and write its log at COMMIT */
+static int undo_without_changes(THD *thd)
+{
+  std::string error;
+  if (thd->in_sub_stmt ||
+      thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN) ||
+      !get_duckdb_context(thd)->undo_statement(error))
+    return 0;
+  report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
+  return HA_DUCKDB_DML_ERROR;
+}
+
+/** What other statements of the transaction have to know */
+void ha_duckdb::note_direct_change()
+{
+  auto *ctx= get_duckdb_context(ha_thd());
+  const bool deletes= !m_direct_update;
+  if (deletes || changes_unique_key(table, [&](const Field *field) {
+        return field->vcol_info ||
+               bitmap_is_set(table->write_set, field->field_index);
+      }))
+  {
+    ctx->key_use()= {true, true, false};
+    if (!deletes)
+      ctx->key_filters().erase(table->s->normalized_path.str);
+  }
+  ctx->inserted_keys().may_have_lost_rows();
+}
+
+static bool has_foreign_key(THD *thd, const TABLE *table)
+{
+  const DatabaseTableNames names(table->s->normalized_path.str);
+  auto &context= *get_duckdb_context(thd)->get_connection().context;
+  bool found= true;
+  context.RunFunctionInTransaction([&]() {
+    const auto &constraints=
+        duckdb::Catalog::GetEntry<duckdb::TableCatalogEntry>(
+            context, duckdb::QualifiedName(
+                         duckdb::Identifier::InvalidCatalog(),
+                         duckdb::Identifier(names.db_name),
+                         duckdb::Identifier(names.table_name)))
+            .GetConstraints();
+    found= std::any_of(constraints.begin(), constraints.end(),
+                       [](const auto &constraint) {
+                         return constraint->type ==
+                                duckdb::ConstraintType::FOREIGN_KEY;
+                       });
+  });
+  return found;
+}
+
+/**
+  Whether an UPDATE or DELETE can run before it is known if MariaDB would give a
+  warning or an error: only a statement that DuckDB can undo alone. An UPDATE
+  writes the rows that do not change, too, which a FOREIGN KEY could refuse.
+*/
+bool ha_duckdb::can_change_in_one_pass()
+{
+  THD *thd= ha_thd();
+  return !thd->lex->describe && !thd->in_sub_stmt && !has_savepoint(thd) &&
+         get_duckdb_context(thd)->is_first_statement() &&
+         (!m_direct_update || (m_direct_update->violations.empty() &&
+                               !has_foreign_key(thd, table)));
+}
+
+/**
+  Change the rows at once.
+  @return HA_ERR_WRONG_COMMAND if that is undone, for MariaDB has to do it row by
+          row
+*/
+int ha_duckdb::change_in_one_pass()
+{
+  DBUG_ENTER("ha_duckdb::change_in_one_pass");
+  THD *thd= ha_thd();
+  auto *ctx= get_duckdb_context(thd);
+  auto &context= *ctx->get_connection().context;
+  const std::string sql= m_direct_update
+                             ? "SET " + m_direct_update->counting_set
+                             : "";
+  bool has_warnings= false;
+  const int ret= repeat_after_conflicts(
+      thd, [&](bool, std::string *conflict) {
+        if (int ret= duckdb_register_trx(thd))
+          return ret;
+        note_direct_change();
+        myduck::take_counted_changes(context);
+        myduck::take_noted_warning(context);
+        std::string error;
+        auto use_chunk= [&](duckdb::DataChunk &chunk) {
+          m_direct_found_rows= chunk.GetValue(0, 0).GetValue<uint64_t>();
+        };
+        bool failed;
+        if (m_direct_query)
+          failed= run_dml_statement(
+              thd, *m_direct_query,
+              m_direct_query->rows->change(
+                  m_direct_update ? "UPDATE t " + sql : "DELETE FROM t", true),
+              use_chunk, has_warnings, error);
+        else
+        {
+          const AsWritten as_written(thd);
+          failed= ctx->flush_appenders(error);
+          auto result= myduck::duckdb_query(
+              ctx->get_connection(), "UPDATE " + qualified_name(table) + " " +
+                                         sql + m_direct_condition);
+          if (result->HasError())
+            error= result->GetError();
+          else if (auto chunk= result->Fetch())
+            use_chunk(*chunk);
+          failed= !error.empty();
+          has_warnings= myduck::take_noted_warning(context);
+        }
+        m_direct_changed_rows= myduck::take_counted_changes(context);
+        if (!failed && !has_warnings)
+          return 0;
+        if (error.find("Error: Conflict on ") != std::string::npos)
+        {
+          *conflict= error;
+          return HA_DUCKDB_DML_ERROR;
+        }
+        ctx->statement_wrote();
+        if (thd->killed)
+        {
+          report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
+          return HA_DUCKDB_DML_ERROR;
+        }
+        if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+          sql_print_information("DuckDB: MariaDB reads the rows (%s)",
+                                failed ? error.c_str()
+                                       : "it would give a warning");
+        if (!ctx->undo_statement(error))
+          return HA_ERR_WRONG_COMMAND;
+        report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
+        return HA_DUCKDB_DML_ERROR;
+      });
+  if (ret)
+    DBUG_RETURN(ret);
+  if (!m_direct_update)
+    m_direct_changed_rows= m_direct_found_rows;
+  m_is_changed_directly= true;
+  ctx->statement_wrote();
+  DBUG_RETURN(m_direct_changed_rows ? 0 : undo_without_changes(thd));
+}
+
+/** Whether an UPDATE has WHERE key = constant for the whole primary key */
+bool ha_duckdb::can_change_one_row(Item *condition)
+{
+  THD *thd= ha_thd();
+  if (m_direct_query || !m_direct_update->violations.empty() || !condition ||
+      thd->lex->describe || thd->in_sub_stmt || has_savepoint(thd) ||
+      !has_checked_primary_key(thd))
+    return false;
+  const KEY &key= table->key_info[table->s->primary_key];
+  std::set<const Field *> found;
+  auto look_at= [&](Item *item) {
+    if (item->type() != Item::FUNC_ITEM ||
+        static_cast<Item_func *>(item)->functype() != Item_func::EQ_FUNC)
+      return;
+    Item **arguments= static_cast<Item_func *>(item)->arguments();
+    for (uint i= 0; i < 2; i++)
+    {
+      Item *column= arguments[i]->real_item();
+      if (column->type() == Item::FIELD_ITEM && arguments[1 - i]->const_item())
+        found.insert(static_cast<Item_field *>(column)->field);
+    }
+  };
+  if (condition->type() == Item::COND_ITEM &&
+      static_cast<Item_cond *>(condition)->functype() ==
+          Item_func::COND_AND_FUNC)
+  {
+    List_iterator_fast<Item> items(
+        *static_cast<Item_cond *>(condition)->argument_list());
+    while (Item *item= items++)
+      look_at(item);
+  }
+  else
+    look_at(condition);
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+    if (!found.count(key.key_part[i].field))
+      return false;
+  return true;
+}
+
+/**
+  Change one row later in a transaction, where DuckDB cannot undo a statement: a
+  row whose new value does not fit stays as it is, and MariaDB changes it.
+*/
+int ha_duckdb::change_one_row()
+{
+  DBUG_ENTER("ha_duckdb::change_one_row");
+  THD *thd= ha_thd();
+  auto *ctx= get_duckdb_context(thd);
+  auto &context= *ctx->get_connection().context;
+  const std::string condition= m_direct_condition.substr(strlen(" WHERE ")),
+                    misfits= m_direct_update->misfits;
+  /*
+    A FOREIGN KEY could refuse a row that does not change. CASE: DuckDB can
+    calculate the parts of AND in any order.
+  */
+  const std::string update= "UPDATE " + qualified_name(table) + " SET ";
+  const bool stores=
+      !m_direct_update->storing_set.empty() && !has_foreign_key(thd, table);
+  const std::string sql=
+      stores ? update + m_direct_update->storing_set + m_direct_condition
+             : update + m_direct_update->set +
+      " WHERE " + condition + " AND CASE WHEN " + condition +
+      " THEN " MARIADB_TAKES "(" + m_direct_update->changed + ", " +
+      (misfits.empty() ? "false" : misfits) + ") ELSE false END";
+  note_direct_change();
+  myduck::take_counted_changes(context);
+  myduck::take_counted_rows(context);
+  myduck::take_noted_warning(context);
+  ha_rows count= 0;
+  if (int ret= run_direct_dml(thd, sql, count, nullptr))
+    DBUG_RETURN(ret);
+  m_direct_changed_rows= myduck::take_counted_changes(context);
+  m_direct_found_rows= myduck::take_counted_rows(context);
+  if (count)
+    ctx->statement_wrote();
+  if (myduck::take_noted_warning(context))
+  {
+    if (!m_direct_changed_rows)
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+    /* Several rows with one key, of the time of duckdb_ignore_pk */
+    thd->mark_transaction_to_rollback(true);
+    report_duckdb_error(thd, "several rows have the same primary key",
+                        HA_DUCKDB_DML_ERROR);
+    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
+  }
+  m_is_changed_directly= true;
+  DBUG_RETURN(0);
+}
+
 int ha_duckdb::direct_delete_rows_init()
 {
-  DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
-  std::string where;
-  if (prepare_direct_dml(where))
+  const int ret= prepare_direct_delete();
+  m_is_direct= !ret;
+  return ret;
+}
+
+int ha_duckdb::prepare_direct_delete()
+{
+  DBUG_ENTER("ha_duckdb::prepare_direct_delete");
+  THD *thd= ha_thd();
+  Item *condition= m_pushed_condition;
+  m_pushed_condition= nullptr;
+  if (needs_row_by_row(thd, table))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
-  m_direct_statement= "DELETE FROM " + qualified_name(table) + where;
-  m_direct_where= where;
-  DBUG_RETURN(0);
+  m_direct_query.reset();
+  m_direct_update.reset();
+  std::string where;
+  if (!build_direct_condition(condition, where))
+  {
+    m_direct_statement= "DELETE FROM " + qualified_name(table) + where;
+    m_direct_where= where;
+    DBUG_RETURN(0);
+  }
+  auto query= std::make_unique<DmlQuery>();
+  List<Item> values;
+  if (hides_row_id(table) || may_lose_changes(thd, condition, values) ||
+      prepare_dml_query(thd, table, condition, values, {}, *query))
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  m_direct_query= std::move(query);
+  if (int ret= duckdb_register_trx(thd))
+    DBUG_RETURN(ret);
+  DBUG_RETURN(can_change_in_one_pass() ? change_in_one_pass()
+                                       : find_queried_rows(nullptr));
+}
+
+/** One attempt of repeat_after_conflicts() to change or delete the rows */
+int ha_duckdb::change_directly(bool again, ha_rows &count, std::string *conflict)
+{
+  THD *thd= ha_thd();
+  const std::string last_conflict= m_direct_conflict;
+  int ret= 0;
+  if (again && (m_direct_query || m_direct_update))
+  {
+    ret= m_direct_update ? find_updated_rows(conflict)
+                         : find_queried_rows(conflict);
+    /* MariaDB would have to go on row by row now */
+    if (ret == HA_ERR_WRONG_COMMAND)
+      report_duckdb_error(thd, last_conflict, HA_DUCKDB_DML_ERROR);
+    if (ret)
+      return ret;
+  }
+  count= 0;
+  if (m_direct_change)
+  {
+    auto change= m_direct_change->Copy();
+    ret= run_dml_query(
+        *m_direct_query, std::move(change),
+        [&](duckdb::DataChunk &chunk) {
+          count= chunk.GetValue(0, 0).GetValue<uint64_t>();
+        },
+        conflict);
+  }
+  else if (!m_direct_statement.empty())
+    ret= run_direct_dml(thd, m_direct_statement, count, conflict);
+  m_direct_conflict= *conflict;
+  return ret;
 }
 
 int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows");
   THD *thd= ha_thd();
-  get_duckdb_context(thd)->key_use()= {true, true, false};
-  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
+  if (m_is_changed_directly)
+  {
+    *delete_rows= m_direct_changed_rows;
+    srv_duckdb_status.duckdb_rows_delete+= *delete_rows;
+    DBUG_RETURN(0);
+  }
+  note_direct_change();
   *delete_rows= 0;
   if (int ret= duckdb_register_trx(thd))
     DBUG_RETURN(ret);
-  if (int ret= save_direct_rows(thd, table, m_direct_where))
+  if (m_direct_query && !m_direct_change)
+    DBUG_RETURN(0);
+  if (int ret= m_direct_query ? save_queried_rows()
+                              : save_direct_rows(thd, table, m_direct_where))
     DBUG_RETURN(ret);
   if (int ret= repeat_after_conflicts(
-          thd, [&](bool, std::string *conflict) {
-            return run_direct_dml(thd, m_direct_statement, *delete_rows,
-                                  conflict);
+          thd, [&](bool again, std::string *conflict) {
+            return change_directly(again, *delete_rows, conflict);
           }))
     DBUG_RETURN(ret);
-  auto *ctx= get_duckdb_context(thd);
-  ctx->statement_wrote();
-  /* DuckDB would count this as a change and write its log at COMMIT */
-  std::string error;
-  if (!*delete_rows && !thd->in_sub_stmt &&
-      !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN) &&
-      ctx->undo_statement(error))
-  {
-    report_duckdb_error(thd, error, HA_DUCKDB_DML_ERROR);
-    DBUG_RETURN(HA_DUCKDB_DML_ERROR);
-  }
+  get_duckdb_context(thd)->statement_wrote();
+  if (!*delete_rows)
+    if (int ret= undo_without_changes(thd))
+      DBUG_RETURN(ret);
   srv_duckdb_status.duckdb_rows_delete+= *delete_rows;
   DBUG_RETURN(0);
 }
 
 int ha_duckdb::direct_update_rows_init(List<Item> *update_fields)
 {
-  DBUG_ENTER("ha_duckdb::direct_update_rows_init");
+  const int ret= prepare_direct_update(update_fields);
+  m_is_direct= !ret;
+  return ret;
+}
+
+int ha_duckdb::prepare_direct_update(List<Item> *update_fields)
+{
+  DBUG_ENTER("ha_duckdb::prepare_direct_update");
   THD *thd= ha_thd();
   List<Item> *values= m_update_values;
+  Item *condition= m_pushed_condition;
   m_update_values= nullptr;
-  std::string where;
-  myduck::DuckdbAssignments assignments;
-  if (prepare_direct_dml(where) || !values ||
-      myduck::build_duckdb_assignments(thd, table, *update_fields, *values,
-                                       assignments))
+  m_pushed_condition= nullptr;
+  m_direct_query.reset();
+  if (!values || needs_row_by_row(thd, table))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
-
-  m_direct_update= {assignments.set, assignments.changed,
-                    assignments.misfits.empty() ? "false" : assignments.misfits,
-                    where};
-  DBUG_RETURN(find_updated_rows(nullptr));
+  auto update= std::make_unique<myduck::DuckdbAssignments>();
+  const bool can_ask= !hides_row_id(table);
+  std::string where;
+  bool needs_query= build_direct_condition(condition, where);
+  if ((needs_query && !can_ask) ||
+      myduck::build_duckdb_assignments(thd, table, *update_fields, *values,
+                                       can_ask, nullptr, *update))
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  List<Item> asked;
+  List_iterator_fast<Item> items(*values);
+  for (const bool is_asked : update->is_asked)
+  {
+    Item *value= items++;
+    if (is_asked && asked.push_back(value, thd->mem_root))
+      DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+  }
+  needs_query|= asked.elements > 0;
+  if (needs_query)
+  {
+    auto query= std::make_unique<DmlQuery>();
+    if (may_lose_changes(thd, condition, asked) ||
+        prepare_dml_query(thd, table, condition, asked, update->is_asked,
+                          *query))
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+    /* DuckDB calculates such quotients as DOUBLE */
+    if (update->reads_row && query->bound.decimals.double_quotients)
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+    if (asked.elements)
+    {
+      *update= {};
+      if (myduck::build_duckdb_assignments(thd, table, *update_fields, *values,
+                                           true, &query->bound.types, *update))
+        DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+    }
+    m_direct_query= std::move(query);
+  }
+  m_direct_update= std::move(update);
+  m_direct_condition= where;
+  if (int ret= duckdb_register_trx(thd))
+    DBUG_RETURN(ret);
+  DBUG_RETURN(can_change_in_one_pass()        ? change_in_one_pass()
+              : can_change_one_row(condition) ? change_one_row()
+                                              : find_updated_rows(nullptr));
 }
 
 /** Count the rows of an UPDATE and write the statement that changes them */
@@ -4696,15 +5260,17 @@ int ha_duckdb::find_updated_rows(std::string *conflict)
 {
   DBUG_ENTER("ha_duckdb::find_updated_rows");
   THD *thd= ha_thd();
-  const auto &[set, changed, misfits, where]= m_direct_update;
+  const auto &update= *m_direct_update;
+  if (m_direct_query)
+    DBUG_RETURN(find_queried_rows(conflict));
+  const std::string &where= m_direct_condition,
+                    misfits= update.misfits.empty() ? "false" : update.misfits,
+                    &changed= update.changed;
   const std::string from= " FROM " + qualified_name(table) + where;
-  const std::string update= "UPDATE " + qualified_name(table) + " SET " + set;
+  const std::string statement=
+      "UPDATE " + qualified_name(table) + " SET " + update.set;
 
-  /*
-    MariaDB reports the matching rows as well as the changed ones. A few rows
-    are updated by row id, so that DuckDB looks for them only once.
-  */
-  static const size_t FEW_ROWS= 1000;
+  /* MariaDB reports the matching rows as well as the changed ones */
   const bool by_row_id= !hides_row_id(table);
   if (int ret= duckdb_register_trx(thd))
     DBUG_RETURN(ret);
@@ -4721,43 +5287,51 @@ int ha_duckdb::find_updated_rows(std::string *conflict)
       DBUG_RETURN(HA_DUCKDB_DML_ERROR);
     }
   }
-  ha_rows misfit_rows= 0;
+  ha_rows misfit_rows= 0, all_changes= 0;
   size_t changed_rows= 0;
   std::string changed_ids;
   const std::string row_ids=
-      by_row_id ? "min(rowid, " + std::to_string(FEW_ROWS + 1) +
+      by_row_id ? "min(rowid, " + std::to_string(FEW_CHANGES + 1) +
                       ") FILTER (WHERE " + changed + ")"
                 : "NULL";
   if (int ret= run_direct_dml(
           thd,
-          "SELECT count(*), count(*) FILTER (WHERE " + misfits + "), " +
-              row_ids + from,
+          "SELECT count(*), count(*) FILTER (WHERE " + misfits +
+              "), count(*) FILTER (WHERE " + changed + "), " + row_ids + from,
           [&](duckdb::DataChunk &chunk) {
             m_direct_found_rows= chunk.GetValue(0, 0).GetValue<uint64_t>();
             misfit_rows= chunk.GetValue(1, 0).GetValue<uint64_t>();
-            const auto ids= chunk.GetValue(2, 0);
-            if (ids.IsNull())
-              return;
-            for (const auto &id : duckdb::ListValue::GetChildren(ids))
-            {
-              changed_rows++;
-              changed_ids+= (changed_ids.empty() ? "" : ",") + id.ToString();
-            }
+            all_changes= chunk.GetValue(2, 0).GetValue<uint64_t>();
+            changed_ids= list_row_ids(chunk.GetValue(3, 0), changed_rows);
           },
           conflict))
     DBUG_RETURN(ret);
   if (misfit_rows)
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  if (!update.violations.empty())
+  {
+    if (int ret= run_direct_dml(
+            thd,
+            "SELECT count(*) FROM (SELECT * REPLACE (" + update.replaced + ")" +
+                (by_row_id ? ", rowid" : "") + from + ") WHERE " +
+                update.violations,
+            misfit_rows, conflict))
+      DBUG_RETURN(ret);
+    if (misfit_rows)
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  }
   m_direct_statement.clear();
-  if (by_row_id && !changed_rows)
+  if (!all_changes)
     DBUG_RETURN(0);
-  if (by_row_id && changed_rows <= FEW_ROWS)
+  if (by_row_id && changed_rows <= FEW_CHANGES)
     m_direct_where= (changed_rows == 1 ? " WHERE rowid = ("
                                        : " WHERE rowid IN (") +
                     changed_ids + ")";
+  else if (all_changes == m_direct_found_rows)
+    m_direct_where= where;
   else
     m_direct_where= (where.empty() ? " WHERE " : where + " AND ") + changed;
-  m_direct_statement= update + m_direct_where;
+  m_direct_statement= statement + m_direct_where;
   DBUG_RETURN(0);
 }
 
@@ -4765,42 +5339,30 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows");
   THD *thd= ha_thd();
-  if (changes_unique_key(table, [&](const Field *field) {
-        return field->vcol_info ||
-               bitmap_is_set(table->write_set, field->field_index);
-      }))
+  if (m_is_changed_directly)
   {
-    get_duckdb_context(thd)->key_use()= {true, true, false};
-    get_duckdb_context(thd)->key_filters().erase(table->s->normalized_path.str);
+    *update_rows= m_direct_changed_rows;
+    *found_rows= m_direct_found_rows;
+    srv_duckdb_status.duckdb_rows_update+= *update_rows;
+    DBUG_RETURN(0);
   }
-  get_duckdb_context(thd)->inserted_keys().may_have_lost_rows();
+  note_direct_change();
   *update_rows= 0;
-  if (!m_direct_statement.empty())
-    if (int ret= save_direct_rows(thd, table, m_direct_where))
+  if (m_direct_change || !m_direct_statement.empty())
+    if (int ret= m_direct_change ? save_queried_rows()
+                                 : save_direct_rows(thd, table, m_direct_where))
       DBUG_RETURN(ret);
   const int ret= repeat_after_conflicts(
       thd, [&](bool again, std::string *conflict) {
-        const std::string last_conflict= m_direct_conflict;
-        if (again)
-        {
-          const int ret= find_updated_rows(conflict);
-          /* MariaDB would have to update row by row now */
-          if (ret == HA_ERR_WRONG_COMMAND)
-            report_duckdb_error(thd, last_conflict, HA_DUCKDB_DML_ERROR);
-          if (ret)
-            return ret;
-        }
-        const int ret=
-            m_direct_statement.empty()
-                ? 0
-                : run_direct_dml(thd, m_direct_statement, *update_rows, conflict);
-        m_direct_conflict= *conflict;
-        return ret;
+        return change_directly(again, *update_rows, conflict);
       });
   *found_rows= m_direct_found_rows;
-  if (ret || m_direct_statement.empty())
+  if (ret || (!m_direct_change && m_direct_statement.empty()))
     DBUG_RETURN(ret);
   get_duckdb_context(thd)->statement_wrote();
+  if (!*update_rows)
+    if (const int undo_ret= undo_without_changes(thd))
+      DBUG_RETURN(undo_ret);
   srv_duckdb_status.duckdb_rows_update+= *update_rows;
   DBUG_RETURN(0);
 }

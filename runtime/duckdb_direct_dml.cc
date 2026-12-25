@@ -38,6 +38,7 @@
 #include "dml_convertor.h"
 #include "duckdb_foreign_key.h"
 #include "duckdb_mariadb_round.h"
+#include "mariadb_checks.h"
 #include "duckdb_types.h"
 
 namespace myduck
@@ -117,6 +118,8 @@ static std::string column_name(const Field *field)
       std::string(field->field_name.str, field->field_name.length));
 }
 
+static std::string column_type(const Field *field);
+
 static bool is_integer(const Field *field)
 {
   switch (field->real_type())
@@ -144,6 +147,7 @@ static bool is_float(const Field *field)
          field->real_type() == MYSQL_TYPE_DOUBLE;
 }
 
+/** A TEXT column has the type handler of a BLOB, but a character set */
 static bool is_text(const Field *field)
 {
   if (!field->has_charset())
@@ -152,12 +156,19 @@ static bool is_text(const Field *field)
       {STRING_WITH_LEN("char")},       {STRING_WITH_LEN("varchar")},
       {STRING_WITH_LEN("tinytext")},   {STRING_WITH_LEN("text")},
       {STRING_WITH_LEN("mediumtext")}, {STRING_WITH_LEN("longtext")},
+      {STRING_WITH_LEN("tinyblob")},   {STRING_WITH_LEN("blob")},
+      {STRING_WITH_LEN("mediumblob")}, {STRING_WITH_LEN("longblob")},
       {STRING_WITH_LEN("enum")},       {STRING_WITH_LEN("set")}};
   const Name type= field->type_handler()->name();
   return std::any_of(std::begin(names), std::end(names),
                      [&](const LEX_CSTRING &name) {
                        return type.eq(name);
                      });
+}
+
+static std::string column_type(const Field *field)
+{
+  return is_text(field) ? "VARCHAR" : FieldConvertor::convert_type(field);
 }
 
 /** MariaDB reads a CHAR with its trailing spaces, DuckDB has none */
@@ -762,8 +773,7 @@ DuckdbCondition build_duckdb_condition(THD *thd, TABLE *table,
 
 /* ----- Assignments ----- */
 
-static bool depends_on(TABLE *table, Virtual_column_info *check,
-                       const MY_BITMAP *fields)
+static bool depends_on(TABLE *table, Item *item, const MY_BITMAP *fields)
 {
   MY_BITMAP *read_set= table->read_set, used;
   std::vector<my_bitmap_map> buffer(bitmap_buffer_size(table->s->fields) /
@@ -771,18 +781,36 @@ static bool depends_on(TABLE *table, Virtual_column_info *check,
                                     1);
   my_bitmap_init(&used, buffer.data(), table->s->fields);
   table->read_set= &used;
-  walk_with_subqueries(check->expr, &Item::register_field_in_read_map, table);
+  walk_with_subqueries(item, &Item::register_field_in_read_map, table);
   table->read_set= read_set;
   return bitmap_is_overlapping(&used, fields);
 }
 
-static bool has_check_on(TABLE *table, const MY_BITMAP *fields)
+/** @return true if DuckDB cannot tell the rows that violate a CHECK */
+static bool find_violations(THD *thd, TABLE *table, const MY_BITMAP *fields,
+                            std::string &violations)
 {
   if (table->check_constraints)
     for (Virtual_column_info **check= table->check_constraints; *check;
          check++)
-      if (depends_on(table, *check, fields))
+    {
+      if (!depends_on(table, (*check)->expr, fields))
+        continue;
+      const DuckdbCondition condition=
+          ConditionBuilder{thd, table, false}.build((*check)->expr);
+      if (condition.sql.empty() || !condition.exact)
         return true;
+      violations+=
+          (violations.empty() ? "NOT " : " OR NOT ") + condition.sql;
+    }
+  return false;
+}
+
+static bool has_generated_column_on(TABLE *table, const MY_BITMAP *fields)
+{
+  for (Field **field= table->vfield; field && *field; field++)
+    if (depends_on(table, (*field)->vcol_info->expr, fields))
+      return true;
   return false;
 }
 
@@ -793,6 +821,20 @@ static bool store_silently(THD *thd, Item *value, Field *field)
   return value->save_in_field(field, false) || watch.raised;
 }
 
+/** SET column = DEFAULT, if that is a constant */
+static bool is_plain_default(const Field *field, Item *value)
+{
+  if (value->type() != Item::DEFAULT_VALUE_ITEM)
+    return false;
+  Item *source= static_cast<Item_default_value *>(value)->arg;
+  if (source && (source->real_item()->type() != Item::FIELD_ITEM ||
+                 static_cast<Item_field *>(source->real_item())
+                         ->field->field_index != field->field_index))
+    return false;
+  return !field->default_value && !(field->flags & NO_DEFAULT_VALUE_FLAG) &&
+         !field->has_default_now_unireg_check();
+}
+
 static std::string value_literal(Field *field)
 {
   String literal;
@@ -800,8 +842,12 @@ static std::string value_literal(Field *field)
   return std::string(literal.ptr(), literal.length());
 }
 
-/** Whether a number with the scale of the column is out of its range */
-static std::string misfits_in(const Field *field, const std::string &number)
+/**
+  Whether a number with the scale of the column is out of its range
+  @param integer_digits  no number has more digits before the point
+*/
+static std::string misfits_in(const Field *field, const std::string &number,
+                              uint integer_digits, bool is_bigint= false)
 {
   if (is_integer(field))
   {
@@ -811,14 +857,21 @@ static std::string misfits_in(const Field *field, const std::string &number)
                                      field->is_unsigned() ? bits : bits - 1);
     const std::string low=
         field->is_unsigned() ? "0" : "-" + top.ToString();
-    return number + " NOT BETWEEN (" + low + ")::HUGEINT AND " +
-           (top - one).ToString() + "::HUGEINT";
+    const std::string type=
+        bits == 64 || integer_digits > 18 ? "HUGEINT"
+        : is_bigint                       ? "BIGINT"
+                                          : "DECIMAL(10,0)";
+    return number + " NOT BETWEEN (" + low + ")::" + type + " AND " +
+           (top - one).ToString() + "::" + type;
   }
   const auto *decimal= static_cast<const Field_new_decimal *>(field);
+  const uint kept= decimal->precision - field->decimals();
   const std::string misfits=
-      "abs(" + number + ") >= ('1' || repeat('0', " +
-      std::to_string(decimal->precision - field->decimals()) +
-      "))::DECIMAL(38," + std::to_string(field->decimals()) + ")";
+      integer_digits <= kept
+          ? "false"
+          : "abs(" + number + ") >= '1" + std::string(kept, '0') +
+                "'::DECIMAL(" + std::to_string(decimal->precision + 1) + "," +
+                std::to_string(field->decimals()) + ")";
   return field->is_unsigned() ? "(" + misfits + " OR " + number + " < 0)"
                               : misfits;
 }
@@ -837,20 +890,24 @@ struct ExactNumber
   bool is_bigint= false;
   bool is_nullable= true;
 
-  /** The number as a DECIMAL with more digits after the point, or fewer */
-  std::string as_decimal(uint digits) const
+  /** How many digits it has before the point with so many after it */
+  uint integer_digits_with(uint digits) const
   {
-    return sql + "::DECIMAL(38," + std::to_string(digits) + ")";
+    return integer_digits + (digits < scale);
   }
-  /** The smallest type that holds it */
-  std::string as_decimal() const
+  /**
+    The number as a DECIMAL with more digits after the point, or fewer. DuckDB is
+    slow with more than 18 digits, so this is the smallest type that holds it.
+  */
+  std::string as_decimal(uint digits) const
   {
     if (is_bigint && !digits)
       return sql;
-    return sql + "::DECIMAL(" +
-           std::to_string(std::max(integer_digits + scale, 1U)) + "," +
-           std::to_string(scale) + ")";
+    const uint width= integer_digits_with(digits) + digits;
+    return sql + "::DECIMAL(" + std::to_string(std::min(std::max(width, 1U), 38U)) +
+           "," + std::to_string(digits) + ")";
   }
+  std::string as_decimal() const { return as_decimal(scale); }
 };
 
 /**
@@ -963,7 +1020,8 @@ bool NumberBuilder::build_quotient(const ExactNumber &a, const ExactNumber &b,
   number.integer_digits= a.integer_digits + b.scale;
   number.scale= digits;
   number.sql= "(" MARIADB_QUOTIENT "(" + a.as_decimal() + "," + b.as_decimal() +
-              "," + std::to_string(increment) + ")::DECIMAL(38," +
+              "," + std::to_string(increment) + ")::DECIMAL(" +
+              std::to_string(number.integer_digits + digits) + "," +
               std::to_string(digits) + "))";
   return true;
 }
@@ -1045,7 +1103,10 @@ bool NumberBuilder::build_integer(Item_func *function, ExactNumber &number)
         !build(args[1], b) || !a.is_integer || !b.is_integer ||
         !is_constant(table, args[1]) || !args[1]->val_int())
       return false;
-    number.sql= "(" + a.sql + "::HUGEINT % " + b.sql + "::HUGEINT)";
+    const std::string type=
+        std::max(a.integer_digits, b.integer_digits) <= 18 ? "::BIGINT"
+                                                           : "::HUGEINT";
+    number.sql= "(" + a.sql + type + " % " + b.sql + type + ")";
     number.integer_digits= std::min(a.integer_digits, b.integer_digits);
     number.largest= std::min(a.largest, b.largest);
     return true;
@@ -1217,13 +1278,11 @@ static bool build_number(THD *thd, TABLE *table, const MY_BITMAP *assigned,
     return false;
   value= number.as_decimal(kept);
   const auto *decimal= static_cast<const Field_new_decimal *>(field);
-  if (!is_integer(field) && number.integer_digits + (kept < number.scale) <=
-                                decimal->precision - kept)
-    misfits= "false";
-  else if (!is_integer(field) && decimal->precision > 37)
+  const uint integer_digits= number.integer_digits_with(kept);
+  if (!is_integer(field) && integer_digits > decimal->precision - kept &&
+      decimal->precision > 37)
     return false;
-  else
-    misfits= misfits_in(field, value);
+  misfits= misfits_in(field, value, integer_digits, number.is_bigint);
   /* -0.4 is out of range, too */
   if (field->is_unsigned())
     misfits+= " OR " + number.sql + " < 0";
@@ -1284,12 +1343,305 @@ static bool in_primary_key(const Field *field)
   return false;
 }
 
-static std::string differs(const Field *field, const std::string &value)
+/**
+  Whether the column gets another value.
+  @param cast  CAST, or TRY_CAST for rows whose value can be a misfit
+*/
+static std::string differs(const Field *field, const std::string &value,
+                           const char *cast)
 {
-  const std::string column= column_name(field);
-  return is_text(field)
-             ? "encode(" + column + ") IS DISTINCT FROM encode(" + value + ")"
-             : column + " IS DISTINCT FROM " + value;
+  return MARIADB_DIFFERS "(" + column_name(field) + ", " + cast + "(" + value +
+         " AS " + column_type(field) + "))";
+}
+
+/** A value that a query calculates, as it is stored in the column */
+struct AskedValue
+{
+  std::string sql, misfits;
+  /** The limit of MARIADB_STORE, if it finds all misfits */
+  longlong limit= 0;
+  /** What the query returns, if that is known already */
+  const duckdb::LogicalType *type= nullptr;
+
+  bool is_other(duckdb::LogicalTypeId id) const
+  {
+    return type && (type->id() != id || type->IsJSONType());
+  }
+};
+
+static bool ask_for_real(const Field *field, const std::string &value,
+                         AskedValue &asked)
+{
+  if (asked.is_other(duckdb::LogicalTypeId::DOUBLE))
+    return false;
+  const auto within= [&](const char *limit) {
+    return "abs(" + value + ") < " + limit;
+  };
+  if (field->real_type() == MYSQL_TYPE_DOUBLE)
+  {
+    asked.sql= value;
+    asked.misfits= "NOT isfinite(" + value + ")";
+    return true;
+  }
+  if (field->real_type() == MYSQL_TYPE_FLOAT)
+  {
+    asked.sql= "CASE WHEN " + within("3.4e38") + " THEN " + value +
+               "::FLOAT END";
+    asked.misfits= "NOT (" + within("3.4e38") + ")";
+    return true;
+  }
+  if (!is_integer(field))
+  {
+    /* MariaDB takes the shortest number that is this DOUBLE, as its text is */
+    const auto *decimal= static_cast<const Field_new_decimal *>(field);
+    const uint kept= field->decimals();
+    if (decimal->precision > 37 || 16 + kept > 38)
+      return false;
+    asked.sql= "CASE WHEN " + within("1e15") + " THEN " + value +
+               "::VARCHAR::DECIMAL(" + std::to_string(16 + kept) + "," +
+               std::to_string(kept) + ") END";
+    asked.misfits= "NOT (" + within("1e15") + ") OR " +
+                   misfits_in(field, asked.sql, 16);
+    return true;
+  }
+  if (field->pack_length() > 4)
+    return false;
+  /* MariaDB rounds halves to even here */
+  asked.sql= "CASE WHEN " + within("1e15") + " THEN round_even(" + value +
+             ", 0)::HUGEINT END";
+  asked.misfits= "NOT (" + within("1e15") + ") OR " +
+                 misfits_in(field, asked.sql, 16);
+  return true;
+}
+
+/** Only the text of a number that the column holds as it is */
+static bool ask_for_written_number(const Field *field, const std::string &value,
+                                   AskedValue &asked)
+{
+  if (is_float(field) || asked.is_other(duckdb::LogicalTypeId::VARCHAR))
+    return false;
+  const uint kept= is_integer(field) ? 0 : field->decimals();
+  if (15 + kept > 38 || (!is_integer(field) &&
+                         static_cast<const Field_new_decimal *>(field)
+                                 ->precision > 37))
+    return false;
+  const std::string is_number=
+      "regexp_full_match(" + value + ", '-?[0-9]{1,15}" +
+      (kept ? "(\\.[0-9]{1," + std::to_string(kept) + "})?" : "") + "')";
+  asked.sql= "CASE WHEN " + is_number + " THEN " + value + "::DECIMAL(" +
+             std::to_string(15 + kept) + "," + std::to_string(kept) + ") END";
+  asked.misfits=
+      "NOT " + is_number + " OR " + misfits_in(field, asked.sql, 15);
+  return true;
+}
+
+static bool ask_for_number(const Field *field, Item *item, std::string value,
+                           AskedValue &asked)
+{
+  const Item_result type= item->result_type();
+  if (type == STRING_RESULT && item->cmp_type() == STRING_RESULT &&
+      item->collation.collation != &my_charset_bin)
+    return ask_for_written_number(field, value, asked);
+  if (item->cmp_type() != type || (is_float(field) &&
+                                   field->decimals() < NOT_FIXED_DEC))
+    return false;
+  if (type == REAL_RESULT)
+    return ask_for_real(field, value, asked);
+  if (type != INT_RESULT && type != DECIMAL_RESULT)
+    return false;
+  uint width= 38, scale= 0;
+  if (asked.type)
+  {
+    duckdb::LogicalType number= *asked.type;
+    if (number.id() == duckdb::LogicalTypeId::BOOLEAN)
+    {
+      number= duckdb::LogicalType::TINYINT;
+      value+= "::TINYINT";
+    }
+    uint8_t digits, decimals;
+    if (!number.GetDecimalProperties(digits, decimals) ||
+        (!number.IsIntegral() && number.id() != duckdb::LogicalTypeId::DECIMAL))
+      return false;
+    width= digits;
+    scale= decimals;
+  }
+  if (is_float(field))
+  {
+    asked.sql= value + "::VARCHAR::DOUBLE";
+    if (field->real_type() == MYSQL_TYPE_FLOAT)
+      asked.sql+= "::FLOAT";
+    return true;
+  }
+  const uint kept= is_integer(field) ? 0 : field->decimals(),
+             integer_digits= width - scale + (kept < scale);
+  if (asked.type && integer_digits + kept > 38)
+    return false;
+  asked.sql= value + "::DECIMAL(" +
+             std::to_string(std::max(std::min(integer_digits + kept, 38U), 1U)) +
+             "," + std::to_string(kept) + ")";
+  if (!is_integer(field) &&
+      static_cast<const Field_new_decimal *>(field)->precision > 37)
+    return false;
+  asked.misfits= misfits_in(field, asked.sql, integer_digits);
+  if (field->is_unsigned())
+    asked.misfits+= " OR " + value + " < 0";
+  else if (field->real_type() != MYSQL_TYPE_INT24)
+    asked.limit= 1;
+  return true;
+}
+
+/** The text of a number or date, which is the same in both */
+static bool ask_for_printed(Item *item, const std::string &value,
+                            AskedValue &asked)
+{
+  const enum_field_types type= item->field_type();
+  asked.sql= value + "::VARCHAR";
+  if (type == MYSQL_TYPE_DATE || type == MYSQL_TYPE_NEWDATE)
+    return !asked.is_other(duckdb::LogicalTypeId::DATE);
+  if (item->cmp_type() == INT_RESULT && type != MYSQL_TYPE_YEAR &&
+      type != MYSQL_TYPE_BIT)
+  {
+    if (asked.type && asked.type->id() == duckdb::LogicalTypeId::BOOLEAN)
+      asked.sql= value + "::TINYINT::VARCHAR";
+    else if (asked.type && !asked.type->IsIntegral())
+      return false;
+    return true;
+  }
+  return item->cmp_type() == DECIMAL_RESULT && item->decimals &&
+         item->real_item()->type() == Item::FIELD_ITEM &&
+         !asked.is_other(duckdb::LogicalTypeId::DECIMAL) &&
+         (!asked.type ||
+          duckdb::DecimalType::GetScale(*asked.type) == item->decimals);
+}
+
+static bool ask_for_label(const Field *field, const std::string &value,
+                          AskedValue &asked)
+{
+  const TYPELIB *labels= labels_of(static_cast<const Field_enum *>(field));
+  asked.sql= value;
+  for (uint i= 0; i < labels->count; i++)
+  {
+    String label;
+    uint errors;
+    label.copy(labels->type_names[i], labels->type_lengths[i], field->charset(),
+               &my_charset_utf8mb4_bin, &errors);
+    asked.misfits+=
+        (i ? ", encode(" : "encode(" + value + ") NOT IN (encode(") +
+        duckdb_string_literal(label.ptr(), label.length()) + ")";
+  }
+  asked.misfits+= ")";
+  return labels->count > 0;
+}
+
+static bool ask_for_text(const Field *field, Item *item,
+                         const std::string &value, AskedValue &asked)
+{
+  const bool is_text= item->result_type() == STRING_RESULT &&
+                      item->cmp_type() == STRING_RESULT;
+  if (is_text && (item->collation.collation == &my_charset_bin ||
+                  asked.is_other(duckdb::LogicalTypeId::VARCHAR)))
+    return false;
+  if (field->real_type() == MYSQL_TYPE_ENUM ||
+      field->real_type() == MYSQL_TYPE_SET)
+    return is_text && ask_for_label(field, value, asked);
+  asked.sql= value;
+  if (!is_text && !ask_for_printed(item, value, asked))
+    return false;
+
+  asked.misfits=
+      field->flags & BLOB_FLAG
+          ? "strlen(" + asked.sql + ") > " +
+                std::to_string(
+                    static_cast<const Field_blob *>(field)->max_data_length())
+          : "char_length(" + asked.sql + ") > " +
+                std::to_string(field->char_length());
+  if (!(field->flags & BLOB_FLAG) && field->charset()->mbmaxlen == 4 &&
+      field->real_type() != MYSQL_TYPE_STRING)
+    asked.limit= field->char_length();
+  if (field->charset()->mbmaxlen < 4)
+    asked.misfits+=
+        " OR regexp_matches(" + asked.sql + ", '[^\\x{0}-\\x{" +
+        (field->charset()->mbmaxlen == 1 ? "7F" : "FFFF") + "}]')";
+  if (field->real_type() == MYSQL_TYPE_STRING)
+    asked.sql= "rtrim(" + asked.sql + ", ' ')";
+  return true;
+}
+
+static bool ask_for_time(const Field *field, Item *item,
+                         const std::string &value, AskedValue &asked)
+{
+  const enum_field_types from= item->field_type(), to= field->type();
+  const bool from_date= from == MYSQL_TYPE_DATE || from == MYSQL_TYPE_NEWDATE,
+             from_instant= from == MYSQL_TYPE_TIMESTAMP;
+  if (item->cmp_type() != TIME_RESULT ||
+      (!from_date && !from_instant && from != MYSQL_TYPE_DATETIME) ||
+      asked.is_other(from_date      ? duckdb::LogicalTypeId::DATE
+                     : from_instant ? duckdb::LogicalTypeId::TIMESTAMP_TZ
+                                    : duckdb::LogicalTypeId::TIMESTAMP))
+    return false;
+  asked.sql= value;
+  if (to == MYSQL_TYPE_DATE)
+  {
+    if (from_date)
+      return true;
+    asked.sql= value + "::DATE";
+    asked.misfits= asked.sql + "::TIMESTAMP <> " + value;
+    return !from_instant;
+  }
+  if (!from_date)
+  {
+    if (item->decimals > field->decimals())
+      return false;
+    if (field->decimals() < TIME_SECOND_PART_DIGITS && to == MYSQL_TYPE_DATETIME &&
+        !from_instant)
+      asked.limit= (longlong) log_10_int[TIME_SECOND_PART_DIGITS -
+                                         field->decimals()];
+    if (field->decimals() < TIME_SECOND_PART_DIGITS)
+      asked.misfits=
+          "epoch_us(" + value + ") % " +
+          std::to_string((longlong) log_10_int[TIME_SECOND_PART_DIGITS -
+                                               field->decimals()]) +
+          " <> 0";
+  }
+  const std::string local= from_date || from_instant ? value + "::TIMESTAMP"
+                                                     : value;
+  if (to == MYSQL_TYPE_DATETIME)
+  {
+    asked.sql= local;
+    return true;
+  }
+  if (to != MYSQL_TYPE_TIMESTAMP || from_instant)
+    return to == MYSQL_TYPE_TIMESTAMP;
+  /* A time that the clocks skip gives a warning, one before 1970 an error */
+  asked.sql= "mariadb_to_timestamptz(" + local + ")";
+  asked.misfits+= (asked.misfits.empty() ? "" : " OR ") + local +
+                  " NOT BETWEEN TIMESTAMP '1970-01-02' AND "
+                  "TIMESTAMP '2038-01-18' OR " +
+                  asked.sql + "::TIMESTAMP <> " + local;
+  return true;
+}
+
+/** column = a value that a query calculates. All that would change it misfits. */
+static bool ask_for_value(const Field *field, Item *item, size_t number,
+                          AskedValue &asked)
+{
+  if (item->cols() != 1 || !item->fixed() ||
+      item->type() == Item::DEFAULT_VALUE_ITEM ||
+      item->type() == Item::CONTEXTUALLY_TYPED_VALUE_ITEM)
+    return false;
+  const std::string value= "\"" + dml_value_name(number) + "\"";
+  if (!(is_text(field)
+            ? ask_for_text(field, item, value, asked)
+        : is_integer(field) || is_short_decimal(field) || is_float(field)
+            ? ask_for_number(field, item, value, asked)
+            : ask_for_time(field, item, value, asked)))
+    return false;
+  if (!field->real_maybe_null())
+    asked.misfits+=
+        (asked.misfits.empty() ? "" : " OR ") + value + " IS NULL";
+  if (!asked.misfits.empty())
+    asked.misfits= "(" + asked.misfits + ")";
+  return true;
 }
 
 static bool can_assign_directly(const Field *field)
@@ -1309,7 +1661,9 @@ static bool can_assign_directly(const Field *field)
 }
 
 bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
-                              List<Item> &values, DuckdbAssignments &result)
+                              List<Item> &values, bool can_ask,
+                              const std::vector<duckdb::LogicalType> *types,
+                              DuckdbAssignments &result)
 {
   std::vector<my_bitmap_map> buffer(bitmap_buffer_size(table->s->fields) /
                                         sizeof(my_bitmap_map) +
@@ -1321,13 +1675,16 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
   dbug_tmp_use_all_columns(table, old_maps, &table->read_set,
                            &table->write_set);
   bool by_row= false;
+  size_t next_type= 0;
+  std::vector<std::pair<std::string, std::string>> casts;
+  std::string counted, stored;
   auto add= [&](Field *field, const std::string &value) {
-    const std::string column= column_name(field);
-    result.set+= (result.set.empty() ? "" : ", ") + column + " = CAST(" +
-                 value + " AS " +
-                 (is_text(field) ? "VARCHAR"
-                                 : FieldConvertor::convert_type(field)) +
-                 ")";
+    const std::string column= column_name(field),
+                      cast= "CAST(" + value + " AS " + column_type(field) + ")",
+                      comma= result.set.empty() ? "" : ", ";
+    result.set+= comma + column + " = " + cast;
+    casts.emplace_back(column, cast);
+    result.replaced+= comma + cast + " AS " + column;
   };
 
   List_iterator_fast<Item> field_it(fields), value_it(values);
@@ -1339,17 +1696,26 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
         is_padded(thd, field) ||
         in_primary_key(field) || field->vcol_info ||
         (field->flags & AUTO_INCREMENT_FLAG) ||
-        bitmap_test_and_set(&assigned, field->field_index))
+        bitmap_is_set(&assigned, field->field_index))
     {
       by_row= true;
       break;
     }
+    /* MariaDB takes the new value of a column that was assigned before */
+    const bool can_ask_for_it= can_ask && !depends_on(table, value, &assigned);
+    bitmap_set_bit(&assigned, field->field_index);
     std::string sql, misfits;
     bool only_range= false;
-    if (is_constant(table, value))
+    AskedValue asked;
+    bool is_asked= false;
+    if (types && next_type < types->size())
+      asked.type= &(*types)[next_type];
+    const bool is_default= is_plain_default(field, value);
+    if (is_default || is_constant(table, value))
     {
-      if (value->type() == Item::DEFAULT_VALUE_ITEM ||
-          value->type() == Item::CONTEXTUALLY_TYPED_VALUE_ITEM ||
+      if ((!is_default && (value->type() == Item::DEFAULT_VALUE_ITEM ||
+                           value->type() ==
+                               Item::CONTEXTUALLY_TYPED_VALUE_ITEM)) ||
           store_silently(thd, value, field))
       {
         by_row= true;
@@ -1360,16 +1726,43 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
     else if (!build_number(thd, table, &assigned, field, value, sql, misfits,
                            only_range))
     {
-      by_row= true;
-      break;
+      if (!can_ask_for_it ||
+          !ask_for_value(field, value, result.is_asked.size(), asked))
+      {
+        by_row= true;
+        break;
+      }
+      is_asked= true;
+      sql= asked.sql;
+      misfits= asked.misfits;
+      next_type++;
     }
+    else
+      result.reads_row= true;
+    result.is_asked.push_back(is_asked);
+    if (misfits.empty() || only_range || asked.limit)
+      stored= column_name(field) + " = " MARIADB_STORE "(" +
+              column_name(field) + ", " +
+              (only_range || (asked.limit && !is_text(field))
+                   ? sql
+                   : "CAST(" + sql + " AS " + column_type(field) + ")") +
+              (asked.limit ? ", " + std::to_string(field->real_maybe_null()
+                                                       ? asked.limit
+                                                       : -asked.limit)
+                           : "") +
+              ")";
+    else
+      stored.clear();
     add(field, sql);
     result.changed+= (result.changed.empty() ? "(" : " OR ") +
-                     differs(field, sql);
+                     differs(field, sql, "TRY_CAST");
+    counted+= (counted.empty() ? "(" : " OR ") + differs(field, sql, "CAST");
     if (!misfits.empty())
       result.misfits+= (result.misfits.empty() ? "" : " OR ") + misfits;
   }
   result.changed+= ")";
+  counted+= ")";
+  const size_t assignments= casts.size();
 
   for (Field **field= table->field; !by_row && *field; field++)
   {
@@ -1380,7 +1773,20 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
     bitmap_set_bit(&assigned, (*field)->field_index);
     add(*field, value_literal(*field));
   }
-  by_row= by_row || table->vfield || has_check_on(table, &assigned);
+  for (size_t i= 0; i < casts.size(); i++)
+    result.counting_set+=
+        (i ? ", " : "") + casts[i].first + " = " +
+        (i >= assignments ? "CASE WHEN " + counted + " THEN " +
+                                casts[i].second + " ELSE " + casts[i].first +
+                                " END"
+         : i ? casts[i].second
+             : MARIADB_CHANGE "(" + casts[i].second + ", " + counted +
+                   ", " + (result.misfits.empty() ? "false" : result.misfits) +
+                   ")");
+  if (casts.size() == 1 && !stored.empty())
+    result.counting_set= result.storing_set= stored;
+  by_row= by_row || has_generated_column_on(table, &assigned) ||
+          find_violations(thd, table, &assigned, result.violations);
   dbug_tmp_restore_column_maps(&table->read_set, &table->write_set, old_maps);
   return by_row;
 }

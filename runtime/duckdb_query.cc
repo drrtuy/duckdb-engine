@@ -910,6 +910,60 @@ static bool converts_text(const duckdb::Expression &expression)
   return found;
 }
 
+/*
+  Text that MariaDB would warn of when it takes it for a number. The rewriter of
+  the plan compares text with a number as DOUBLE, and its function for that notes
+  such texts itself.
+*/
+static bool converts_text_unnoted(duckdb::ClientContext &context,
+                                  const duckdb::Expression &expression,
+                                  bool is_compared= false)
+{
+  bool found= false;
+  if (is_cast(expression))
+  {
+    const auto &cast= expression.Cast<duckdb::BoundFunctionExpression>();
+    const auto &type= duckdb::BoundCastExpression::TargetType(cast);
+    const auto &child= duckdb::BoundCastExpression::Child(cast);
+    duckdb::Value text;
+    if (duckdb::BoundCastExpression::SourceType(cast).id() ==
+            duckdb::LogicalTypeId::VARCHAR &&
+        (type.IsNumeric() || type.id() == duckdb::LogicalTypeId::BOOLEAN))
+      found= child.IsFoldable()
+                 ? !duckdb::ExpressionExecutor::TryEvaluateScalar(
+                       context, child, text) ||
+                       (!text.IsNull() && !is_number_text(text.ToString()))
+                 : !is_compared;
+  }
+  const auto type= expression.GetExpressionType();
+  const bool compares=
+      duckdb::BoundComparisonExpression::IsComparison(expression) &&
+      type != duckdb::ExpressionType::COMPARE_DISTINCT_FROM &&
+      type != duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+  duckdb::ExpressionIterator::EnumerateChildren(
+      expression, [&](const duckdb::Expression &child) {
+        found= found || converts_text_unnoted(context, child, compares);
+      });
+  return found;
+}
+
+static bool converts_text(duckdb::LogicalOperator &plan);
+
+static bool converts_text_unnoted(duckdb::ClientContext &context,
+                                  duckdb::LogicalOperator &plan)
+{
+  bool found= (plan.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+               plan.type == duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+              converts_text(plan);
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+      plan, [&](duckdb::unique_ptr<duckdb::Expression> *expression) {
+        found= found || converts_text_unnoted(context, **expression);
+      });
+  for (auto &child : plan.children)
+    found= found || converts_text_unnoted(context, *child);
+  return found;
+}
+
 static bool converts_text(duckdb::LogicalOperator &plan)
 {
   bool found= false;
@@ -930,9 +984,10 @@ static bool converts_text(duckdb::LogicalOperator &plan)
   return found;
 }
 
-static StatementChecks statement_checks(THD *thd)
+static StatementChecks statement_checks(THD *thd, bool changes_rows)
 {
   StatementChecks checks;
+  checks.notes= changes_rows;
   checks.recursive_steps= thd->variables.max_recursive_iterations;
   checks.dates= thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
                 thd->is_strict_mode() && !thd->lex->ignore;
@@ -943,9 +998,34 @@ static StatementChecks statement_checks(THD *thd)
       (thd->in_multi_stmt_transaction_mode() &&
        (ctx->has_buffered_rows() ||
         (ctx->has_transaction() && ctx->changes_data())));
-  checks.division= checks.dates && (thd->variables.sql_mode &
-                                    MODE_ERROR_FOR_DIVISION_BY_ZERO);
+  checks.division=
+      (checks.dates || changes_rows) &&
+      (thd->variables.sql_mode & MODE_ERROR_FOR_DIVISION_BY_ZERO);
   return checks;
+}
+
+void use_decimals(const duckdb::SQLStatement &statement,
+                  const DecimalPlan &decimals)
+{
+  last_bound= {&statement, decimals};
+}
+
+bool duckdb_can_bind(THD *thd, const duckdb::SQLStatement &statement)
+{
+  try
+  {
+    auto &context=
+        *get_thd_context(thd)->bind_connection(get_thd_schema(thd)).context;
+    auto copy= statement.Copy();
+    context.RunFunctionInTransaction(
+        [&]() { duckdb::Binder::CreateBinder(context)->Bind(*copy); });
+    return true;
+  }
+  catch (const std::exception &e)
+  {
+    log_error(duckdb::ErrorData(e).Message());
+  }
+  return false;
 }
 
 /*
@@ -956,7 +1036,8 @@ static StatementChecks statement_checks(THD *thd)
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      const StatementNames &names, const EnumColumns &enums,
-                     size_t enum_sort_keys, std::string &error)
+                     size_t enum_sort_keys, std::string &error,
+                     BoundQuery *changed_rows)
 {
   last_bound.statement= nullptr;
   try
@@ -978,7 +1059,7 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
     if (!error.empty())
       return false;
     error= check_mariadb_statement(statement->Cast<duckdb::SelectStatement>(),
-                                   statement_checks(thd));
+                                   statement_checks(thd, changed_rows != nullptr));
     if (!error.empty())
       return false;
     auto copy= statement->Copy();
@@ -992,11 +1073,14 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
       if (ctx->has_buffered_rows() ||
           (ctx->has_transaction() && ctx->changes_data()))
         last_bound.decimals.short_products= false;
+      if (changed_rows)
+        *changed_rows= {bound.types, last_bound.decimals};
       if (loses_text(context, *bound.plan))
         error= "a string or operator has another meaning in DuckDB";
-      else if (thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
-               thd->is_strict_mode() && !thd->lex->ignore &&
-               converts_text(*bound.plan))
+      else if (changed_rows ? converts_text_unnoted(context, *bound.plan)
+                            : thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
+                                  thd->is_strict_mode() && !thd->lex->ignore &&
+                                  converts_text(*bound.plan))
         error= "a strict sql_mode may refuse the text";
       else if (enum_sort_keys || !enums.empty())
       {

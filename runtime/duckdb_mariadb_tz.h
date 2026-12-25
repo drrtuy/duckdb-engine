@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <string>
+
 namespace duckdb
 {
 class ClientContext;
@@ -50,5 +52,8 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db);
 */
 bool is_compared_as_double(duckdb::ClientContext &context,
                            const duckdb::Expression &operand, double *number);
+
+/** Whether MariaDB takes the text for a number without a warning */
+bool is_number_text(const std::string &text);
 
 } // namespace myduck

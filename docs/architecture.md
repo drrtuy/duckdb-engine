@@ -754,14 +754,15 @@ ha_duckdb::cond_push(), info_push()              // remember condition and value
 ha_duckdb::direct_update_rows_init() / direct_delete_rows_init()
   → build_duckdb_condition(), build_duckdb_assignments()
                                                  (runtime/duckdb_direct_dml.cc)
-  → UPDATE: count the matching rows
+  → what they cannot translate: prepare_dml_query()  (ha_duckdb_pushdown.cc)
+  → UPDATE, or with such a query: count the matching rows
 ha_duckdb::direct_update_rows() / direct_delete_rows()
   → run one statement in DuckDB, return its row count
 ```
 
 The server offers this path for a single-table statement that is not logged row
-by row. The statement is built from MariaDB's items, never from the text of the
-query, and only from parts that give the same result in both:
+by row. At first it is built from MariaDB's items, from parts that give the same
+result in both:
 
 - **Condition:** a column compared with a constant (`=`, `<=>`, `<>`, `<`, `>`,
   `IN`, `BETWEEN`, `LIKE`, `IS NULL`), or two of the calculations below
@@ -780,14 +781,50 @@ query, and only from parts that give the same result in both:
 - `ON UPDATE CURRENT_TIMESTAMP` is added. Only rows that change are updated and
   counted.
 
-Everything else goes row by row (path 3): other expressions, primary key and
-AUTO_INCREMENT columns, a CHECK on a changed column, views with CHECK OPTION,
-conditions on TIMESTAMP and `FLOAT(M,D)` columns, conditions with a subquery or a
-function of text or dates (`LENGTH(name) > 3`, `DATE(moment) = '2020-01-01'`), text
-compared with another column, `IN` lists with more than 100,000 numbers or 1000 other
-values, ORDER BY, LIMIT and IGNORE. A
-row that already violates a CHECK (written with `check_constraint_checks=0`) is
-not refused when the statement changes other columns only.
+If a part has no such translation, the text of the statement is parsed with the
+dialect, and `rows_to_change()` (`runtime/mariadb_statement.cc`) makes the SELECT of
+the new values out of it, with the same WHERE. It has to pass all checks of a
+pushed-down SELECT: `ReadAsSelect` shows them the new values as the select list and
+the condition as WHERE. `ChangeOfRows` then makes the statements from this one syntax
+tree. All of them run with the plan rules of MariaDB, others of the engine do not
+(`AsWritten`).
+
+The first statement of a transaction, so each one with autocommit, runs in one pass
+(`change_in_one_pass()`), whether its parts were translated or parsed: an UPDATE of all
+matching rows. The function `mariadb_store()`, or `mariadb_change()` if there are
+several new values, around the first one counts the
+rows that change and notes a value that would be stored in another way or not at all
+(`ask_for_value()`): too long, out of range, no label of the ENUM, a time that the
+clocks skip, NULL. If there is one, or an error, the transaction starts again and
+MariaDB updates row by row, with its error or warning. DuckDB could not undo the
+statement alone later in a transaction, and a FOREIGN KEY could refuse the rows that do
+not change. An UPDATE of one row by its whole primary key still needs only one statement
+then (`change_one_row()`): `mariadb_store()`, or for several values `mariadb_takes()` in its
+WHERE, counts the row and leaves it as it is if a value does not fit. If the
+transaction has changes and an integer calculation could overflow, MariaDB reads the
+rows, because an error in DuckDB would end the transaction. Others, and those with a CHECK, take several steps:
+
+1. a query that counts the matching and changed rows and the values that do not fit;
+2. for a CHECK, a query of the rows that violate it with the new values;
+3. the UPDATE or DELETE, for up to 1000 rows by their row ids.
+
+A warning that MariaDB would give while it calculates is an error in a strict
+`sql_mode`. `WarningNotes` (`runtime/mariadb_checks.cc`) puts functions around
+divisors, sums of dates, logarithms and JSON documents that note it, but not where
+MariaDB does not calculate them: `b` in `IF(a, b, c)`, or what follows a false
+condition with AND. Then, too, MariaDB reads the rows.
+
+Row by row (path 3) go: what a SELECT cannot do in DuckDB either, primary key and
+AUTO_INCREMENT columns, a value that reads a column assigned before it (unless it is a
+calculation with constants), generated columns and CHECKs on a changed column that are
+no simple comparison, views, `RAND()`, `UUID()`, user variables next to functions,
+casts that can lose something, comparisons of `FLOAT(M,D)`, tables of other engines in
+a subquery, `IN` lists with more than 100,000 numbers or 1000 other values, ORDER BY
+with LIMIT, LIMIT and IGNORE. For these, and if the changes are logged row by row or
+the table has a trigger, `query_matching_rows()` uses the same query to read only the
+rows that match. A row that already violates a CHECK (written with
+`check_constraint_checks=0`) is not refused when the statement changes other columns
+only.
 
 ### Path 5: Table Scan Fallback (rnd_*)
 

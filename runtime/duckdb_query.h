@@ -31,6 +31,7 @@
 class THD;
 
 #include "duckdb_mariadb_enum.h"
+#include "duckdb_plan_bounds.h"
 #include "mariadb_names.h"
 
 namespace myduck
@@ -72,10 +73,29 @@ duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &q
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(THD *thd, const std::string &query, bool need_config= true);
 
+/** What is known of a query after it was bound */
+struct BoundQuery
+{
+  duckdb::vector<duckdb::LogicalType> types;
+  DecimalPlan decimals;
+};
+
+/**
+  @param changed_rows  set if the query finds the rows of an UPDATE or DELETE,
+                       where no warning of MariaDB may be lost
+*/
 bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      const StatementNames &names, const EnumColumns &enums,
-                     size_t enum_sort_keys, std::string &error);
+                     size_t enum_sort_keys, std::string &error,
+                     BoundQuery *changed_rows= nullptr);
+
+/** Whether DuckDB can bind another statement made of the parts of such a query */
+bool duckdb_can_bind(THD *thd, const duckdb::SQLStatement &statement);
+
+/** The next statement to run is this one and has these DECIMALs */
+void use_decimals(const duckdb::SQLStatement &statement,
+                  const DecimalPlan &decimals);
 
 bool bind_statement_parameters(duckdb::QueryNode &node,
                                duckdb::SQLStatement &statement,

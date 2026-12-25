@@ -22,7 +22,10 @@
 
 #include <sys/types.h>
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "my_global.h"
 #include "my_base.h"
@@ -45,6 +48,12 @@ class DuckTransaction;
 class RowGroupSegmentTree;
 struct StorageIndex;
 } // namespace duckdb
+
+namespace myduck
+{
+struct DuckdbAssignments;
+}
+struct DmlQuery;
 
 extern handlerton *duckdb_hton;
 
@@ -290,14 +299,37 @@ private:
   List<Item> *m_update_values= nullptr;
   std::string m_direct_statement;
   std::string m_direct_conflict;
-  struct
-  {
-    std::string set, changed, misfits, where;
-  } m_direct_update;
-  int find_updated_rows(std::string *conflict);
-  std::string m_direct_where;
+  std::string m_direct_where, m_direct_condition;
+  std::unique_ptr<myduck::DuckdbAssignments> m_direct_update;
+  /** If the direct UPDATE or DELETE finds its rows as a SELECT does */
+  std::unique_ptr<DmlQuery> m_direct_query;
+  duckdb::unique_ptr<duckdb::SQLStatement> m_direct_change;
   ha_rows m_direct_found_rows= 0;
-  bool prepare_direct_dml(std::string &where);
+  /** The init function has changed the rows already, and how many */
+  bool m_is_changed_directly= false;
+  /** The server starts a scan also for a direct UPDATE or DELETE, and reads none */
+  bool m_is_direct= false;
+  ha_rows m_direct_changed_rows= 0;
+  int prepare_direct_delete();
+  int prepare_direct_update(List<Item> *update_fields);
+  bool can_change_in_one_pass();
+  int change_in_one_pass();
+  bool can_change_one_row(Item *condition);
+  int change_one_row();
+  void note_direct_change();
+  bool build_direct_condition(Item *condition, std::string &where);
+  int run_dml_query(
+      const DmlQuery &query,
+      duckdb::unique_ptr<duckdb::SQLStatement> statement,
+      const std::function<void(duckdb::DataChunk &)> &use_chunk,
+      std::string *conflict);
+  int find_queried_rows(std::string *conflict);
+  int save_queried_rows();
+  int find_updated_rows(std::string *conflict);
+  int change_directly(bool again, ha_rows &count, std::string *conflict);
+  /** For a statement that goes on row by row */
+  std::unique_ptr<std::vector<int64_t>> m_queried_rows;
+  int query_matching_rows();
   /** DuckDB row id of the row in record[0], -1 if not known */
   longlong m_row_id= -1;
   bool m_looked_for_key= false;
@@ -310,6 +342,7 @@ private:
   void find_row_of_event(NativeScan &scan);
   void read_by_row_ids(NativeScan &scan, uint64_t count,
                        const std::string &query);
+  void use_row_ids(NativeScan &scan);
   bool fetch_chunk();
   bool fetch_matching_rows(NativeScan &scan);
   struct DuplicateRow;

@@ -24,6 +24,7 @@
 #include "m_ctype.h"
 
 #include "duckdb_mariadb_tz.h"
+#include "mariadb_checks.h"
 #include "duckdb_mariadb_collation.h"
 #include "duckdb_mariadb_date.h"
 #include "duckdb_mariadb_enum.h"
@@ -33,6 +34,7 @@
 #include "mariadb_dialect.h"
 #include "mariadb_statement.h"
 
+#include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -636,7 +638,8 @@ static void convert_tz_instant_func(duckdb::DataChunk &args,
    Optimizer extension: casts to TIMESTAMPTZ with MariaDB rules
    ---------------------------------------------------------------- */
 
-static double text_to_double(duckdb::string_t text)
+/** @param is_number  set to false if MariaDB would warn of the text */
+static double text_to_double(duckdb::string_t text, bool *is_number= nullptr)
 {
   const char *begin= text.GetData();
   const char *end= begin + text.GetSize();
@@ -644,7 +647,19 @@ static double text_to_double(duckdb::string_t text)
     begin++;
   char *stop= const_cast<char *>(end);
   int error;
-  return my_strtod(begin, &stop, &error);
+  const double number= my_strtod(begin, &stop, &error);
+  if (is_number)
+    *is_number&= !error && stop != begin &&
+                 std::all_of(static_cast<const char *>(stop), end,
+                             [](char c) { return c == ' '; });
+  return number;
+}
+
+bool is_number_text(const std::string &text)
+{
+  bool is_number= true;
+  text_to_double(duckdb::string_t(text), &is_number);
+  return is_number;
 }
 
 bool is_compared_as_double(duckdb::ClientContext &context,
@@ -681,11 +696,16 @@ static const char *const TEXT_TO_DOUBLE= "mariadb_text_to_double";
 
 /* The number that the text starts with, else 0 */
 static void text_to_double_func(duckdb::DataChunk &args,
-                                duckdb::ExpressionState &,
+                                duckdb::ExpressionState &state,
                                 duckdb::Vector &result)
 {
+  bool are_numbers= true;
   duckdb::UnaryExecutor::Execute<duckdb::string_t, double>(
-      args.data[0], result, args.size(), text_to_double);
+      args.data[0], result, args.size(), [&](duckdb::string_t text) {
+        return text_to_double(text, &are_numbers);
+      });
+  if (!are_numbers)
+    note_warning(state.GetContext());
 }
 
 static const char *const WITHOUT_TRAILING_SPACES=
@@ -1072,10 +1092,14 @@ public:
       }
     }
     op_= &op;
-    /* A strict sql_mode refuses such text when it writes */
-    if (op.type == duckdb::LogicalOperatorType::LOGICAL_UPDATE ||
-        op.type == duckdb::LogicalOperatorType::LOGICAL_DELETE ||
-        op.type == duckdb::LogicalOperatorType::LOGICAL_INSERT)
+    /*
+      A strict sql_mode refuses such text when it writes. A statement with
+      collations has none, see duckdb_can_bind().
+    */
+    if (!used_collations() &&
+        (op.type == duckdb::LogicalOperatorType::LOGICAL_UPDATE ||
+         op.type == duckdb::LogicalOperatorType::LOGICAL_DELETE ||
+         op.type == duckdb::LogicalOperatorType::LOGICAL_INSERT))
       text_as_number_= false;
     use_keys(op);
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_UNION ||
@@ -1129,6 +1153,7 @@ public:
         });
     in_condition_= in_condition;
     rewrite_cast(*expression);
+    rewrite_noted_date(*expression);
     rewrite_time_text(*expression);
     rewrite_condition(*expression);
     rewrite_text_cast(*expression);
@@ -1935,6 +1960,28 @@ private:
                                                    type, true));
     whole->GetChildrenMutable().push_back(std::move(number));
     expression= std::move(whole);
+  }
+
+  /*
+    DuckDB does not calculate a date that it compares with 10:00, for no date has
+    this time. Its warning would be lost then, see WarningNotes.
+  */
+  void rewrite_noted_date(ExprPtr &expression)
+  {
+    if (expression->GetReturnType().id() != duckdb::LogicalTypeId::TIMESTAMP ||
+        expression->GetExpressionClass() !=
+            duckdb::ExpressionClass::BOUND_FUNCTION ||
+        !duckdb::BoundCastExpression::IsCast(*expression))
+      return;
+    auto &noted= duckdb::BoundCastExpression::ChildMutable(
+        expression->Cast<duckdb::BoundFunctionExpression>());
+    if (!is_function(noted, MARIADB_NOTED_NULL) ||
+        noted->GetReturnType().id() != duckdb::LogicalTypeId::DATE)
+      return;
+    duckdb::vector<ExprPtr> arguments= std::move(arguments_of(noted));
+    arguments[0]= duckdb::BoundCastExpression::AddCastToType(
+        context_, std::move(arguments[0]), LogicalType::TIMESTAMP);
+    expression= call(MARIADB_NOTED_NULL, std::move(arguments));
   }
 
   /* CONCAT(NOW()): the text of a time in DuckDB has the offset of its zone */

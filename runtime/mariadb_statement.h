@@ -74,6 +74,42 @@ std::string adapt_mariadb_statement(duckdb::SelectStatement &statement,
                                     bool pipes_as_concat= false,
                                     bool has_text_extremes= false);
 
+/**
+  The SELECT of the new values, or of the row ids, that an UPDATE or DELETE
+  needs. The statement loses its parts. Throws if it has others than SET and WHERE,
+  or a condition without columns: MariaDB has calculated that already.
+*/
+duckdb::unique_ptr<duckdb::SelectStatement>
+rows_to_change(duckdb::SQLStatement &statement);
+
+/**
+  Statements made of such a SELECT and of SQL in the dialect of DuckDB, in which a
+  column with the alias of a value stands for this value.
+*/
+class ChangeOfRows
+{
+public:
+  explicit ChangeOfRows(const duckdb::SelectStatement &rows);
+  ~ChangeOfRows();
+
+  duckdb::unique_ptr<duckdb::SQLStatement> row_ids() const;
+  /** A query of the row ids that fills a temporary table */
+  duckdb::unique_ptr<duckdb::SQLStatement>
+  row_ids_into(const std::string &create) const;
+  /** The query reads from #mdb_rows: the columns, rowid and the values */
+  duckdb::unique_ptr<duckdb::SQLStatement>
+  query(const std::string &sql) const;
+  /**
+    @param sql  UPDATE t SET ... WHERE condition or DELETE FROM t [WHERE condition]
+    @param all  only the rows of the SELECT, else the condition is all there is
+  */
+  duckdb::unique_ptr<duckdb::SQLStatement> change(const std::string &sql,
+                                                  bool all) const;
+
+private:
+  duckdb::unique_ptr<duckdb::SelectStatement> m_rows;
+};
+
 /*
   SELECT COUNT(*) of the rows that a SELECT has without its LIMIT and OFFSET,
   or nullptr if it is another statement

@@ -537,6 +537,13 @@ public:
            !m_savepoints.are_set();
   }
 
+  /** Whether the statement can be undone without a trace: it is the first one */
+  bool is_first_statement() const
+  {
+    return !m_earlier_statements && !m_earlier_changes && !m_statement_wrote &&
+           !has_buffered_rows() && !m_savepoints.are_set();
+  }
+
   /** The statement changed a table in DuckDB, not only the buffer */
   void statement_wrote() { m_statement_wrote= true; }
 

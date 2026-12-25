@@ -243,7 +243,7 @@ Rows that MariaDB updated: 0
 UPDATE t SET total = price * qty;
 Rows that MariaDB updated: 0
 UPDATE t SET price = price * 1.05e0;
-Rows that MariaDB updated: 2
+Rows that MariaDB updated: 0
 DROP TABLE t;
 SET sql_notes= @saved_notes;
 Warnings:

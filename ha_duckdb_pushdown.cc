@@ -32,6 +32,7 @@
 #include "duckdb_select.h"
 #include "duckdb_query.h"
 #include "duckdb_context.h"
+#include "duckdb_direct_dml.h"
 #include "mariadb_statement.h"
 #include "mariadb_checks.h"
 #include "mariadb_compat.h"
@@ -49,7 +50,9 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 
 #include <cmath>
 
@@ -3039,14 +3042,18 @@ static bool reads_rows(THD *thd)
 static bool
 duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
                 duckdb::unique_ptr<duckdb::SQLStatement> &statement,
-                myduck::EnumColumns &enums, std::string &error)
+                myduck::EnumColumns &enums, std::string &error,
+                myduck::BoundQuery *changed_rows= nullptr)
 {
+  /* For a statement in the binary log: MariaDB does not see a TIMESTAMP read */
+  thd->used|= THD::TIME_ZONE_USED;
   const size_t enum_sort_keys= count_enum_sort_keys(thd);
   enums= read_enum_columns(thd);
   if (has_external_tables)
     register_external_tables(thd);
   bool result= myduck::duckdb_can_bind(
-      thd, query, statement, read_names(thd), enums, enum_sort_keys, error);
+      thd, query, statement, read_names(thd), enums, enum_sort_keys, error,
+      changed_rows);
   if (result && has_external_tables && reads_rows(thd) &&
       myduck::external_tables_have_incomplete_dates(thd))
   {
@@ -3068,6 +3075,38 @@ static bool has_invisible_column(THD *thd)
         if ((*field)->invisible == INVISIBLE_USER)
           return true;
   return false;
+}
+
+/* Why the items of a statement are not for DuckDB, or nullptr */
+static const char *reason_for_mariadb(THD *thd)
+{
+  if (has_invisible_column(thd))
+    return "a table has an INVISIBLE column";
+  if (query_has_explicit_system_time(thd))
+    return "explicit system-time clause";
+  if (thd->variables.sql_mode & (MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL))
+    return "sql_mode";
+  if (query_has_views(thd))
+    return "query references a view";
+  if (counts_in_mariadb(thd, false))
+    return "SQL_CALC_FOUND_ROWS with a row limit";
+  if (query_references_invisible_fields(thd))
+    return "query references invisible fields";
+  if (query_computes_with_opaque_fields(thd))
+    return "DuckDB has INET4, INET6 and BIT columns in another form";
+  if (query_prints_quotient(thd))
+    return "digits that DuckDB does not know are part of a text";
+  if (query_has_other_group_concat(thd))
+    return "group_concat_max_len or several DISTINCT values in GROUP_CONCAT";
+  if (query_has_other_functions(thd))
+    return "a function that DuckDB calculates in another way";
+  if (query_names_days(thd))
+    return "names of lc_time_names";
+  if (query_shows_padding(thd))
+    return "PAD_CHAR_TO_FULL_LENGTH and a CHAR column";
+  if (query_takes_enum_as_number(thd))
+    return "the query compares an ENUM or SET with a number";
+  return nullptr;
 }
 
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
@@ -3092,38 +3131,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (has_unsupported_insert_select_clauses(thd))
       return reject_select_pushdown(
           thd, "INSERT ... SELECT clauses are not supported for pushdown");
-    if (has_invisible_column(thd))
-      return reject_select_pushdown(thd, "a table has an INVISIBLE column");
-    if (query_has_explicit_system_time(thd))
-      return reject_select_pushdown(thd, "explicit system-time clause");
-    if (thd->variables.sql_mode & (MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL))
-      return reject_select_pushdown(thd, "sql_mode");
-    if (query_has_views(thd))
-      return reject_select_pushdown(thd, "query references a view");
-    if (counts_in_mariadb(thd, false))
-      return reject_select_pushdown(thd, "SQL_CALC_FOUND_ROWS with a row limit");
-    if (query_references_invisible_fields(thd))
-      return reject_select_pushdown(thd, "query references invisible fields");
-    if (query_computes_with_opaque_fields(thd))
-      return reject_select_pushdown(
-          thd, "DuckDB has INET4, INET6 and BIT columns in another form");
-    if (query_prints_quotient(thd))
-      return reject_select_pushdown(
-          thd, "digits that DuckDB does not know are part of a text");
-    if (query_has_other_group_concat(thd))
-      return reject_select_pushdown(
-          thd, "group_concat_max_len or several DISTINCT values in GROUP_CONCAT");
-    if (query_has_other_functions(thd))
-      return reject_select_pushdown(
-          thd, "a function that DuckDB calculates in another way");
-    if (query_names_days(thd))
-      return reject_select_pushdown(thd, "names of lc_time_names");
-    if (query_shows_padding(thd))
-      return reject_select_pushdown(
-          thd, "PAD_CHAR_TO_FULL_LENGTH and a CHAR column");
-    if (query_takes_enum_as_number(thd))
-      return reject_select_pushdown(
-          thd, "the query compares an ENUM or SET with a number");
+    if (const char *reason= reason_for_mariadb(thd))
+      return reject_select_pushdown(thd, reason);
 
     std::string query;
     if (!extract_source_query(thd, query))
@@ -3197,38 +3206,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     if (has_unsupported_insert_select_clauses(thd))
       return reject_select_pushdown(
           thd, "INSERT ... SELECT clauses are not supported for pushdown");
-    if (has_invisible_column(thd))
-      return reject_select_pushdown(thd, "a table has an INVISIBLE column");
-    if (query_has_explicit_system_time(thd))
-      return reject_select_pushdown(thd, "explicit system-time clause");
-    if (thd->variables.sql_mode & (MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL))
-      return reject_select_pushdown(thd, "sql_mode");
-    if (query_has_views(thd))
-      return reject_select_pushdown(thd, "query references a view");
-    if (counts_in_mariadb(thd, false))
-      return reject_select_pushdown(thd, "SQL_CALC_FOUND_ROWS with a row limit");
-    if (query_references_invisible_fields(thd))
-      return reject_select_pushdown(thd, "query references invisible fields");
-    if (query_computes_with_opaque_fields(thd))
-      return reject_select_pushdown(
-          thd, "DuckDB has INET4, INET6 and BIT columns in another form");
-    if (query_prints_quotient(thd))
-      return reject_select_pushdown(
-          thd, "digits that DuckDB does not know are part of a text");
-    if (query_has_other_group_concat(thd))
-      return reject_select_pushdown(
-          thd, "group_concat_max_len or several DISTINCT values in GROUP_CONCAT");
-    if (query_has_other_functions(thd))
-      return reject_select_pushdown(
-          thd, "a function that DuckDB calculates in another way");
-    if (query_names_days(thd))
-      return reject_select_pushdown(thd, "names of lc_time_names");
-    if (query_shows_padding(thd))
-      return reject_select_pushdown(
-          thd, "PAD_CHAR_TO_FULL_LENGTH and a CHAR column");
-    if (query_takes_enum_as_number(thd))
-      return reject_select_pushdown(
-          thd, "the query compares an ENUM or SET with a number");
+    if (const char *reason= reason_for_mariadb(thd))
+      return reject_select_pushdown(thd, reason);
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
       return reject_select_pushdown(thd, "query unit is being prepared");
@@ -3290,6 +3269,232 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
   {
     return reject_select_pushdown(thd, "internal error");
   }
+}
+
+/* ----- UPDATE and DELETE ----- */
+
+/* Lets the functions above take the statement for the SELECT of its rows */
+class ReadAsSelect
+{
+public:
+  ReadAsSelect(THD *thd, Item *condition, List<Item> &values)
+      : m_lex(*thd->lex), m_select(*thd->lex->first_select_lex()),
+        m_command(thd->lex->sql_command), m_where(m_select.where),
+        m_values(values)
+  {
+    m_lex.sql_command= SQLCOM_SELECT;
+    m_select.where= condition;
+    m_select.item_list.swap(m_values);
+  }
+  ~ReadAsSelect()
+  {
+    m_select.item_list.swap(m_values);
+    m_select.where= m_where;
+    m_lex.sql_command= m_command;
+  }
+  ReadAsSelect(const ReadAsSelect &)= delete;
+
+private:
+  LEX &m_lex;
+  SELECT_LEX &m_select;
+  const enum_sql_command m_command;
+  COND *const m_where;
+  List<Item> &m_values;
+};
+
+/* Nobody would hear of the warning, and a strict sql_mode has an error */
+static bool may_warn(const Item_func *function)
+{
+  const char *name= function->func_name();
+  auto is= [&](std::initializer_list<const char *> names) {
+    return std::any_of(names.begin(), names.end(), [&](const char *other) {
+      return !strcasecmp(name, other);
+    });
+  };
+  if (!function->argument_count())
+    return false;
+  /* In a condition DuckDB does not notice that it is out of range */
+  if (is({"+", "-", "*"}) && function->unsigned_flag &&
+      function->result_type() == INT_RESULT)
+    return true;
+  Item *value= function->arguments()[0]->real_item();
+  if (is({"cast_as_char"}))
+    return value->max_char_length() > function->max_char_length() ||
+           value->result_type() == REAL_RESULT;
+  /* MariaDB has -0.0 for MOD(-5, 2.5), which is not equal to 0 */
+  if (is({"%", "mod"}) && function->result_type() == DECIMAL_RESULT)
+    return true;
+  if (is({"cast_as_signed"}))
+    return value->result_type() != INT_RESULT ||
+           (value->unsigned_flag &&
+            value->max_length > MY_INT64_NUM_DECIMAL_DIGITS - 3);
+  if (is({"cast_as_unsigned"}))
+    return value->result_type() != INT_RESULT || !value->unsigned_flag;
+  if (is({"decimal_typecast"}))
+    return (value->result_type() != INT_RESULT &&
+            value->result_type() != DECIMAL_RESULT) ||
+           value->decimal_int_part() > function->decimal_int_part();
+  return is({"float_typecast", "convert", "char", "from_days", "sec_to_time",
+             "maketime", "makedate", "addtime", "subtime", "timediff",
+             "get_lock", "release_lock", "sleep", "benchmark", "nextval",
+             "lastval", "setval", "last_insert_id", "row_count", "found_rows",
+             "master_pos_wait", "uuid_short", "json_valid"});
+}
+
+/* FLOAT(M,D) is compared with a tolerance */
+static bool is_fixed_float(Item *item)
+{
+  return item->type() == Item::FIELD_ITEM &&
+         item->result_type() == REAL_RESULT && item->decimals < NOT_FIXED_DEC;
+}
+
+/* What an UPDATE or DELETE has to have in addition to a SELECT */
+static bool can_find_rows(THD *thd, const TABLE *table)
+{
+  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
+    if (sl->uncacheable & (UNCACHEABLE_SIDEEFFECT | UNCACHEABLE_RAND))
+      return false;
+  uint own= 0;
+  for (const TABLE_LIST *used= thd->lex->query_tables; used;
+       used= used->next_global)
+  {
+    if (used->prelocking_placeholder)
+      continue;
+    if (!used->table || used->is_view_or_derived() ||
+        used->table->file->ht != duckdb_hton)
+      return false;
+    own+= used->table->s == table->s;
+  }
+  if (own != 1)
+    return false;
+  bool found= false;
+  auto visitor= [&](Item *item) {
+    found|= (item->type() == Item::FUNC_ITEM &&
+             may_warn(static_cast<Item_func *>(item))) ||
+            (item->used_tables() & RAND_TABLE_BIT) || is_fixed_float(item);
+  };
+  visit_all_items(thd, visitor);
+  return !found;
+}
+
+/* A value with more digits than DuckDB shows of it is stored in another way */
+static bool shows_all_digits(List<Item> &values)
+{
+  List_iterator_fast<Item> items(values);
+  while (Item *value= items++)
+    if (value->result_type() == DECIMAL_RESULT && has_hidden_digits(value))
+      return false;
+  return true;
+}
+
+/** @return why MariaDB has to run the statement, or an empty text */
+static std::string make_dml_query(THD *thd, const TABLE *table, Item *condition,
+                                  List<Item> &values,
+                                  const std::vector<bool> &is_asked,
+                                  DmlQuery &query)
+{
+  if (!shows_all_digits(values))
+    return "a new value with more digits than it shows";
+  const ReadAsSelect as_select(thd, condition, values);
+  try
+  {
+    if (const char *reason= reason_for_mariadb(thd))
+      return reason;
+    if (!can_find_rows(thd, table) || reads_changing_column(thd, table) ||
+        reads_long_decimal(table))
+      return "a value, function or table that only a SELECT can have";
+    std::string text;
+    if (!standard_statement(thd, text))
+      return "the source is not eligible";
+    auto change= myduck::parse_mariadb_change(
+        myduck::get_thd_context(thd)->parse_connection(), text);
+    auto statement= myduck::rows_to_change(*change);
+    std::vector<duckdb::Value> parameters;
+    if (thd->lex->param_list.elements &&
+        (!get_statement_parameters(thd, parameters) ||
+         !myduck::bind_statement_parameters(*statement->node, *statement,
+                                            parameters)))
+      return "prepared statement parameters";
+    auto &list= statement->node->Cast<duckdb::SelectNode>().select_list;
+    if (!is_asked.empty() && list.size() != is_asked.size())
+      return "another number of values";
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> asked;
+    for (size_t i= 0; i < is_asked.size(); i++)
+      if (is_asked[i])
+      {
+        asked.push_back(std::move(list[i]));
+        asked.back()->SetAlias(
+            duckdb::Identifier(myduck::dml_value_name(i)));
+      }
+    if (!asked.empty())
+      list= std::move(asked);
+    else
+      statement= duckdb::unique_ptr_cast<duckdb::SQLStatement,
+                                         duckdb::SelectStatement>(
+          myduck::ChangeOfRows(*statement).row_ids());
+    duckdb::unique_ptr<duckdb::SQLStatement> checked= std::move(statement);
+    std::string error;
+    if (!duckdb_can_bind(thd, text, false, checked, query.enums, error,
+                         &query.bound))
+      return error;
+    query.rows= std::make_unique<myduck::ChangeOfRows>(
+        checked->Cast<duckdb::SelectStatement>());
+    return {};
+  }
+  catch (const std::exception &e)
+  {
+    return duckdb::ErrorData(e).Message();
+  }
+}
+
+bool prepare_dml_query(THD *thd, const TABLE *table, Item *condition,
+                       List<Item> &values, const std::vector<bool> &is_asked,
+                       DmlQuery &query)
+{
+  const std::string reason=
+      make_dml_query(thd, table, condition, values, is_asked, query);
+  if (!reason.empty() && myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+    sql_print_information("DuckDB: MariaDB looks for the rows to change (%s)",
+                          reason.c_str());
+  return !reason.empty();
+}
+
+bool run_dml_statement(
+    THD *thd, const DmlQuery &query,
+    duckdb::unique_ptr<duckdb::SQLStatement> statement,
+    const std::function<void(duckdb::DataChunk &)> &use_chunk,
+    bool &has_warnings, std::string &error)
+{
+  auto *ctx= myduck::get_thd_context(thd);
+  if (ctx->flush_appenders(error))
+    return true;
+  auto &context= *ctx->get_connection().context;
+  myduck::take_noted_warning(context);
+  {
+    const myduck::SortedEnums sorted(query.enums);
+    const myduck::TextCollations collations= read_collations(thd);
+    const myduck::UsedCollations used(collations);
+    myduck::use_decimals(*statement, query.bound.decimals);
+    const std::string text=
+        myduck::duckdb_log_options & LOG_DUCKDB_QUERY ? statement->ToString() : "";
+    auto stream= myduck::duckdb_stream_mariadb_query(thd, text, error, true,
+                                                     std::move(statement));
+    try
+    {
+      while (auto chunk= stream ? stream->Fetch() : nullptr)
+        use_chunk(*chunk);
+      if (stream && stream->HasError())
+        error= stream->GetError();
+    }
+    catch (const std::exception &e)
+    {
+      error= duckdb::ErrorData(e).Message();
+    }
+  }
+  ctx->end_interruptible();
+  has_warnings= myduck::take_noted_warning(context);
+  return !error.empty();
 }
 
 /* ----- ha_duckdb_select_handler implementation ----- */

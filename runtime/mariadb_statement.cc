@@ -30,17 +30,27 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/result_modifier.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 
 namespace myduck
 {
@@ -1224,6 +1234,199 @@ std::string adapt_mariadb_statement(duckdb::SelectStatement &statement,
   adapter.adapt_result(*statement.node);
   adapter.sort_rollup(*statement.node);
   return adapter.refusal();
+}
+
+/* A part without columns, unless it means the same in both */
+static bool is_other_constant(const ParsedExpression &condition)
+{
+  auto is_number= [](const ParsedExpression &expression) {
+    return expression.GetExpressionClass() == ExpressionClass::CONSTANT &&
+           expression.ToString().find('\'') == std::string::npos;
+  };
+  if (condition.GetExpressionClass() == ExpressionClass::CONJUNCTION)
+  {
+    bool found= false;
+    ParsedExpressionIterator::EnumerateChildren(
+        condition, [&](const ParsedExpression &child) {
+          found= found || is_other_constant(child);
+        });
+    return found;
+  }
+  if (is_number(condition))
+    return false;
+  bool numbers= condition.GetExpressionClass() == ExpressionClass::COMPARISON;
+  ParsedExpressionIterator::EnumerateChildren(
+      condition,
+      [&](const ParsedExpression &child) { numbers&= is_number(child); });
+  if (numbers)
+    return false;
+  std::function<bool(const ParsedExpression &)> reads=
+      [&](const ParsedExpression &expression) {
+        bool found=
+            expression.GetExpressionClass() == ExpressionClass::COLUMN_REF ||
+            expression.GetExpressionClass() == ExpressionClass::SUBQUERY;
+        ParsedExpressionIterator::EnumerateChildren(
+            expression, [&](const ParsedExpression &child) {
+              found= found || reads(child);
+            });
+        return found;
+      };
+  return !reads(condition);
+}
+
+static ParsedPtr row_id_of(const duckdb::SelectNode &select)
+{
+  const auto &table= select.from_table->Cast<duckdb::BaseTableRef>();
+  return duckdb::make_uniq<duckdb::ColumnRefExpression>(
+      Identifier("rowid"),
+      table.alias.empty() ? table.GetQualifiedName().Name() : table.alias);
+}
+
+duckdb::unique_ptr<duckdb::SelectStatement>
+rows_to_change(duckdb::SQLStatement &statement)
+{
+  auto select= duckdb::make_uniq<duckdb::SelectNode>();
+  auto take= [&](auto &node) {
+    if (!node.returning_list.empty() || !node.cte_map.map.empty() ||
+        !node.table ||
+        node.table->type != duckdb::TableReferenceType::BASE_TABLE)
+      throw duckdb::InvalidInputException("an UPDATE or DELETE of another form");
+    select->from_table= std::move(node.table);
+  };
+  if (statement.type == duckdb::StatementType::UPDATE_STATEMENT)
+  {
+    auto &node= *statement.Cast<duckdb::UpdateStatement>().node;
+    if (node.from_table)
+      throw duckdb::InvalidInputException("an UPDATE of another form");
+    take(node);
+    select->where_clause= std::move(node.set_info->condition);
+    for (auto &value : node.set_info->expressions)
+      select->select_list.push_back(std::move(value));
+  }
+  else
+  {
+    auto &node= *statement.Cast<duckdb::DeleteStatement>().node;
+    if (!node.using_clauses.empty())
+      throw duckdb::InvalidInputException("a DELETE of another form");
+    take(node);
+    select->where_clause= std::move(node.condition);
+  }
+  if (select->where_clause && is_other_constant(*select->where_clause))
+    throw duckdb::InvalidInputException("a constant as a condition");
+  if (select->select_list.empty())
+    select->select_list.push_back(row_id_of(*select));
+  auto result= duckdb::make_uniq<duckdb::SelectStatement>();
+  result->node= std::move(select);
+  result->query= statement.query;
+  result->stmt_location= statement.stmt_location;
+  result->named_param_map= statement.named_param_map;
+  return result;
+}
+
+ChangeOfRows::ChangeOfRows(const duckdb::SelectStatement &rows)
+    : m_rows(duckdb::unique_ptr_cast<duckdb::SQLStatement,
+                                     duckdb::SelectStatement>(rows.Copy()))
+{
+}
+
+ChangeOfRows::~ChangeOfRows()= default;
+
+static duckdb::unique_ptr<duckdb::SQLStatement> parse_one(const std::string &sql)
+{
+  auto parser= duckdb::Parser::GetBuiltinParser();
+  parser.ParseQuery(sql);
+  if (parser.statements.size() != 1)
+    throw duckdb::InvalidInputException("one statement is expected");
+  return std::move(parser.statements[0]);
+}
+
+duckdb::unique_ptr<duckdb::SQLStatement> ChangeOfRows::row_ids() const
+{
+  auto statement= m_rows->Copy();
+  auto &select= statement->Cast<duckdb::SelectStatement>()
+                    .node->Cast<duckdb::SelectNode>();
+  select.select_list.clear();
+  select.select_list.push_back(row_id_of(select));
+  return statement;
+}
+
+duckdb::unique_ptr<duckdb::SQLStatement>
+ChangeOfRows::row_ids_into(const std::string &create) const
+{
+  auto statement= parse_one(create + " AS SELECT 1");
+  auto &info= statement->Cast<duckdb::CreateStatement>()
+                  .info->Cast<duckdb::CreateTableInfo>();
+  info.query= duckdb::unique_ptr_cast<duckdb::SQLStatement,
+                                      duckdb::SelectStatement>(row_ids());
+  return statement;
+}
+
+duckdb::unique_ptr<duckdb::SQLStatement>
+ChangeOfRows::query(const std::string &sql) const
+{
+  auto rows= duckdb::unique_ptr_cast<duckdb::SQLStatement,
+                                     duckdb::SelectStatement>(m_rows->Copy());
+  auto &select= rows->node->Cast<duckdb::SelectNode>();
+  auto &list= select.select_list;
+  list.insert(list.begin(), row_id_of(select));
+  list.insert(list.begin(), duckdb::make_uniq<duckdb::StarExpression>());
+  auto statement= parse_one(sql);
+  std::function<void(duckdb::unique_ptr<duckdb::TableRef> &)> read_rows=
+      [&](duckdb::unique_ptr<duckdb::TableRef> &table) {
+        if (table->type == duckdb::TableReferenceType::SUBQUERY)
+          read_rows(table->Cast<duckdb::SubqueryRef>()
+                        .subquery->node->Cast<duckdb::SelectNode>()
+                        .from_table);
+        else
+          table= duckdb::make_uniq<duckdb::SubqueryRef>(std::move(rows));
+      };
+  read_rows(statement->Cast<duckdb::SelectStatement>()
+                .node->Cast<duckdb::SelectNode>()
+                .from_table);
+  return statement;
+}
+
+duckdb::unique_ptr<duckdb::SQLStatement>
+ChangeOfRows::change(const std::string &sql, bool all) const
+{
+  const auto &rows= m_rows->node->Cast<duckdb::SelectNode>();
+  std::function<void(ParsedPtr &)> put_values= [&](ParsedPtr &expression) {
+    if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF)
+      for (const auto &value : rows.select_list)
+        if (value->HasAlias() && value->GetAlias() == expression->GetName())
+        {
+          expression= value->Copy();
+          expression->ClearAlias();
+          return;
+        }
+    ParsedExpressionIterator::EnumerateChildren(*expression, put_values);
+  };
+  auto use= [&](duckdb::unique_ptr<duckdb::TableRef> &table,
+                ParsedPtr &condition) {
+    table= rows.from_table->Copy();
+    if (condition)
+      put_values(condition);
+    if (!all || !rows.where_clause)
+      return;
+    if (condition)
+      condition= duckdb::make_uniq<duckdb::ConjunctionExpression>(
+          duckdb::ExpressionType::CONJUNCTION_AND, rows.where_clause->Copy(),
+          std::move(condition));
+    else
+      condition= rows.where_clause->Copy();
+  };
+  auto statement= parse_one(sql);
+  if (statement->type == duckdb::StatementType::DELETE_STATEMENT)
+  {
+    auto &node= *statement->Cast<duckdb::DeleteStatement>().node;
+    use(node.table, node.condition);
+    return statement;
+  }
+  auto &node= *statement->Cast<duckdb::UpdateStatement>().node;
+  for (auto &value : node.set_info->expressions)
+    put_values(value);
+  use(node.table, node.set_info->condition);
+  return statement;
 }
 
 duckdb::unique_ptr<duckdb::SQLStatement>

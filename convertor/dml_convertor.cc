@@ -130,8 +130,7 @@ void append_field_value_to_sql(String &target_str, Field *field)
     if (days <= -myduck::days_at_timestart)
     {
       char buf[64];
-      int len= snprintf(buf, sizeof(buf),
-                        "duckdb_native_add(DATE '1970-01-01', %ld)", days);
+      int len= snprintf(buf, sizeof(buf), "make_date(%ld)", days);
       target_str.append(buf, len);
       break;
     }

@@ -37,4 +37,8 @@ parse_mariadb_statement(duckdb::Connection &connection, const std::string &query
 duckdb::unique_ptr<duckdb::SQLStatement>
 parse_mariadb_statement(duckdb::Connection &connection, const std::string &query);
 
+/** The same for one UPDATE or DELETE */
+duckdb::unique_ptr<duckdb::SQLStatement>
+parse_mariadb_change(duckdb::Connection &connection, const std::string &query);
+
 }

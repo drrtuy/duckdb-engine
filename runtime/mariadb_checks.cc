@@ -19,15 +19,18 @@
 
 #include "mariadb_checks.h"
 #include "mariadb_query_nodes.h"
+#include "duckdb_mariadb_json.h"
 #include "duckdb_mariadb_round.h"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
@@ -54,6 +57,8 @@ namespace
 
 const char *const CHECKED_DIVISOR= "mariadb_checked_divisor";
 const char *const CHECKED_DATE= "mariadb_checked_date";
+const char *const NOTED= "mariadb_noted";
+const char *const NOTED_NULL= MARIADB_NOTED_NULL;
 const char *const NEXT_STEP= "mariadb_next_step";
 const char *const STEP_COLUMN= "mariadb recursion step";
 
@@ -320,6 +325,301 @@ private:
   std::string m_refusal;
 };
 
+/**
+  Puts a function that notes what MariaDB would warn of around divisors, sums
+  of dates and other arguments. It passes what MariaDB does not calculate, such
+  as b in IF(a, b, c) if a is false.
+*/
+class WarningNotes
+{
+public:
+  explicit WarningNotes(const StatementChecks &checks) : m_checks(checks) {}
+
+  const std::string &refusal() const { return m_refusal; }
+
+  void add(SelectNode &select)
+  {
+    Conditions skips;
+    visit_expressions(select,
+                      [&](ParsedPtr &expression) { note(expression, skips); });
+  }
+
+private:
+  using Conditions= std::vector<ParsedPtr>;
+
+  static ParsedPtr constant(duckdb::Value value)
+  {
+    return duckdb::ConstantExpression::FromValue(std::move(value));
+  }
+
+  static ParsedPtr is_null(const ParsedExpression &value, bool negated= false)
+  {
+    return duckdb::make_uniq<duckdb::OperatorExpression>(
+        negated ? duckdb::ExpressionType::OPERATOR_IS_NOT_NULL
+                : duckdb::ExpressionType::OPERATOR_IS_NULL,
+        value.Copy());
+  }
+
+  /* A number that is too large for an INTERVAL gives NULL, too */
+  static const ParsedExpression &amount_of(const ParsedExpression &value)
+  {
+    return value.GetExpressionClass() == ExpressionClass::FUNCTION &&
+                   is_interval(value)
+               ? amount_of(value.Cast<FunctionExpression>()
+                               .GetArguments()[0]
+                               .GetExpression())
+           : value.GetExpressionClass() == ExpressionClass::CAST
+               ? amount_of(value.Cast<duckdb::CastExpression>().Child())
+               : value;
+  }
+
+  static ParsedPtr compare_with_zero(duckdb::ExpressionType type,
+                                     const ParsedExpression &value)
+  {
+    return duckdb::make_uniq<duckdb::ComparisonExpression>(
+        type, value.Copy(), constant(duckdb::Value::INTEGER(0)));
+  }
+
+  /* The condition, or its opposite, and what to take for NULL */
+  static ParsedPtr known(const ParsedExpression &condition, bool negated,
+                         bool if_null)
+  {
+    ParsedPtr value= duckdb::make_uniq<duckdb::CastExpression>(
+        LogicalType::BOOLEAN, condition.Copy());
+    if (negated)
+      value= duckdb::make_uniq<duckdb::OperatorExpression>(
+          duckdb::ExpressionType::OPERATOR_NOT, std::move(value));
+    return duckdb::make_uniq<duckdb::OperatorExpression>(
+        duckdb::ExpressionType::OPERATOR_COALESCE, std::move(value),
+        constant(duckdb::Value::BOOLEAN(if_null)));
+  }
+
+  static ParsedPtr any(ParsedPtr first, const Conditions &others)
+  {
+    for (const auto &other : others)
+      first= duckdb::make_uniq<duckdb::ConjunctionExpression>(
+          duckdb::ExpressionType::CONJUNCTION_OR, std::move(first),
+          other->Copy());
+    return first;
+  }
+
+  static ParsedPtr call(const char *name, ParsedPtr value, ParsedPtr passes)
+  {
+    duckdb::vector<ParsedPtr> arguments;
+    arguments.push_back(std::move(value));
+    arguments.push_back(std::move(passes));
+    return duckdb::make_uniq<FunctionExpression>(Identifier(name),
+                                                 std::move(arguments));
+  }
+
+  static bool is_json_function(const ParsedExpression &expression)
+  {
+    if (expression.GetExpressionClass() != ExpressionClass::FUNCTION)
+      return false;
+    const std::string name= duckdb::StringUtil::Lower(
+        expression.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+    return (duckdb::StringUtil::StartsWith(name, "json_") ||
+            duckdb::StringUtil::StartsWith(name, "mariadb_json_")) &&
+           name != MARIADB_JSON_VALID;
+  }
+
+  bool is_division(const ParsedExpression &expression) const
+  {
+    if (!m_checks.division ||
+        !is_function(expression,
+                     {"/", "%", "//", "mod", "divide", "fmod", MARIADB_QUOTIENT,
+                      MARIADB_FULL_QUOTIENT, MARIADB_EXACT_QUOTIENT}))
+      return false;
+    const auto &arguments= expression.Cast<FunctionExpression>().GetArguments();
+    if (arguments.size() < 2)
+      return false;
+    const auto &divisor= arguments[1].GetExpression();
+    return divisor.GetExpressionClass() != ExpressionClass::CONSTANT ||
+           std::strtod(divisor.ToString().c_str(), nullptr) == 0;
+  }
+
+  static bool is_date_sum(const ParsedExpression &expression)
+  {
+    if (!is_function(expression, {"+", "-", "date_add", "date_sub", "adddate",
+                                  "subdate"}))
+      return false;
+    const auto &arguments= expression.Cast<FunctionExpression>().GetArguments();
+    return arguments.size() == 2 &&
+           (is_function(expression, {"adddate", "subdate"}) ||
+            is_interval(arguments[0].GetExpression()) ||
+            is_interval(arguments[1].GetExpression()));
+  }
+
+  static bool is_logarithm(const ParsedExpression &expression)
+  {
+    return is_function(expression, {"ln", "log", "log2", "log10"});
+  }
+
+  static bool is_noted_if_null(const ParsedExpression &expression)
+  {
+    return is_date_sum(expression) || is_function(expression, {"str_to_date"});
+  }
+
+  bool needs_note(const ParsedExpression &expression) const
+  {
+    bool found= is_division(expression) || is_noted_if_null(expression) ||
+                is_logarithm(expression) || is_json_function(expression);
+    if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY)
+      ParsedExpressionIterator::EnumerateQueryNodeChildren(
+          *expression.Copy()->Cast<duckdb::SubqueryExpression>()
+               .SubqueryMutable()
+               ->node,
+          [&](ParsedPtr &child) { found= found || needs_note(*child); });
+    ParsedExpressionIterator::EnumerateChildren(
+        expression, [&](const ParsedExpression &child) {
+          found= found || needs_note(child);
+        });
+    return found;
+  }
+
+  /* Every operand is calculated only if none of those before it ends it */
+  template <typename SKIP>
+  void note_in_turn(ParsedExpression &expression, Conditions &skips, SKIP skip)
+  {
+    const size_t known_skips= skips.size();
+    ParsedExpressionIterator::EnumerateChildren(
+        expression, [&](ParsedPtr &child) {
+          ParsedPtr next= skip(*child);
+          note(child, skips);
+          skips.push_back(std::move(next));
+        });
+    skips.resize(known_skips);
+  }
+
+  void note_choice(duckdb::CaseExpression &choice, Conditions &skips)
+  {
+    const size_t known_skips= skips.size();
+    for (auto &check : choice.CaseChecksMutable())
+    {
+      ParsedPtr is_other= known(*check.when_expr, true, true),
+                is_this= known(*check.when_expr, false, false);
+      note(check.when_expr, skips);
+      skips.push_back(std::move(is_other));
+      note(check.then_expr, skips);
+      skips.back()= std::move(is_this);
+    }
+    if (choice.ElseMutable())
+      note(choice.ElseMutable(), skips);
+    skips.resize(known_skips);
+  }
+
+  void note_if(FunctionExpression &function, Conditions &skips)
+  {
+    auto &arguments= function.GetArgumentsMutable();
+    auto &condition= arguments[0].GetExpressionMutable();
+    ParsedPtr is_other= known(*condition, true, true),
+              is_this= known(*condition, false, false);
+    note(condition, skips);
+    skips.push_back(std::move(is_other));
+    note(arguments[1].GetExpressionMutable(), skips);
+    skips.back()= std::move(is_this);
+    note(arguments[2].GetExpressionMutable(), skips);
+    skips.pop_back();
+  }
+
+  void note_children(ParsedPtr &expression, Conditions &skips)
+  {
+    const auto type= expression->GetExpressionType();
+    if (type == duckdb::ExpressionType::CONJUNCTION_AND)
+      note_in_turn(*expression, skips, [](const ParsedExpression &child) {
+        return known(child, true, false);
+      });
+    else if (type == duckdb::ExpressionType::CONJUNCTION_OR)
+      note_in_turn(*expression, skips, [](const ParsedExpression &child) {
+        return known(child, false, false);
+      });
+    else if (type == duckdb::ExpressionType::OPERATOR_COALESCE ||
+             is_function(*expression, {"ifnull", "coalesce"}))
+      note_in_turn(*expression, skips, [](const ParsedExpression &child) {
+        return is_null(child, true);
+      });
+    else if (expression->GetExpressionClass() == ExpressionClass::CASE)
+      note_choice(expression->Cast<duckdb::CaseExpression>(), skips);
+    else if (is_function(*expression, {"if"}) &&
+             expression->Cast<FunctionExpression>().GetArguments().size() == 3)
+      note_if(expression->Cast<FunctionExpression>(), skips);
+    else
+      ParsedExpressionIterator::EnumerateChildren(
+          *expression, [&](ParsedPtr &child) { note(child, skips); });
+  }
+
+  void note(ParsedPtr &expression, Conditions &skips)
+  {
+    if (!needs_note(*expression))
+      return;
+    if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY)
+      m_refusal= "a warning in a subquery";
+    const ParsedPtr original= expression->Copy();
+    note_children(expression, skips);
+    if (is_noted_if_null(*original))
+    {
+      const auto &arguments=
+          original->Cast<FunctionExpression>().GetArguments();
+      ParsedPtr passes= constant(duckdb::Value::BOOLEAN(false));
+      for (const auto &argument : arguments)
+        if (reads_rows(argument.GetExpression()))
+          passes= duckdb::make_uniq<duckdb::ConjunctionExpression>(
+              duckdb::ExpressionType::CONJUNCTION_OR, std::move(passes),
+              is_null(amount_of(argument.GetExpression())));
+      const auto name= original->GetName();
+      expression= call(NOTED_NULL, std::move(expression),
+                       any(std::move(passes), skips));
+      expression->SetAlias(name);
+      return;
+    }
+    if (original->GetExpressionClass() != ExpressionClass::FUNCTION)
+      return;
+    auto &arguments=
+        expression->Cast<FunctionExpression>().GetArgumentsMutable();
+    const auto &originals= original->Cast<FunctionExpression>().GetArguments();
+    if (is_division(*original))
+    {
+      Conditions passes;
+      passes.push_back(is_null(originals[0].GetExpression()));
+      for (const auto &skip : skips)
+        passes.push_back(skip->Copy());
+      auto &divisor= arguments[1].GetExpressionMutable();
+      divisor= call(NOTED, std::move(divisor),
+                    any(compare_with_zero(
+                            duckdb::ExpressionType::COMPARE_NOTEQUAL,
+                            originals[1].GetExpression()),
+                        passes));
+    }
+    else if (is_logarithm(*original))
+    {
+      if (arguments.size() != 1)
+        m_refusal= "LOG() of two arguments";
+      auto &number= arguments[0].GetExpressionMutable();
+      number= call(NOTED, std::move(number),
+                   any(compare_with_zero(
+                           duckdb::ExpressionType::COMPARE_GREATERTHAN,
+                           originals[0].GetExpression()),
+                       skips));
+    }
+    else if (is_json_function(*original) && !arguments.empty())
+    {
+      duckdb::vector<ParsedPtr> document;
+      document.push_back(originals[0].GetExpression().Copy());
+      auto &json= arguments[0].GetExpressionMutable();
+      json= call(NOTED, std::move(json),
+                 any(duckdb::make_uniq<duckdb::CastExpression>(
+                         LogicalType::BOOLEAN,
+                         duckdb::make_uniq<FunctionExpression>(
+                             Identifier(MARIADB_JSON_VALID),
+                             std::move(document))),
+                     skips));
+    }
+  }
+
+  const StatementChecks &m_checks;
+  std::string m_refusal;
+};
+
 class RecursionLimit
 {
 public:
@@ -520,6 +820,14 @@ struct RecursionState : public duckdb::ClientContextState
 
 const char *const RECURSION_STATE= "mariadb_recursion";
 
+struct NotedWarning : public duckdb::ClientContextState
+{
+  std::atomic<bool> noted{false};
+  std::atomic<uint64_t> changes{0}, rows{0};
+};
+
+const char *const NOTED_WARNING= "mariadb_noted_warning";
+
 void next_step(duckdb::DataChunk &args, duckdb::ExpressionState &state,
                duckdb::Vector &result)
 {
@@ -586,13 +894,311 @@ void checked_date(duckdb::DataChunk &args, duckdb::ExpressionState &,
   result.Reference(args.data[0]);
 }
 
+template <bool OF_NULL>
+void noted(duckdb::DataChunk &args, duckdb::ExpressionState &state,
+           duckdb::Vector &result)
+{
+  duckdb::UnifiedVectorFormat values, passes;
+  args.data[0].ToUnifiedFormat(values);
+  args.data[1].ToUnifiedFormat(passes);
+  const auto *is_passed= duckdb::UnifiedVectorFormat::GetData<bool>(passes);
+  bool found= false;
+  for (duckdb::idx_t row= 0; row < args.size(); row++)
+  {
+    const auto place= passes.sel->get_index(row);
+    found|= passes.validity.RowIsValid(place) && !is_passed[place] &&
+            (!OF_NULL ||
+             !values.validity.RowIsValid(values.sel->get_index(row)));
+  }
+  if (found)
+    note_warning(state.GetContext());
+  result.Reference(args.data[0]);
+}
+
+void resolve_differs(duckdb::ResolveScalarFunctionTypesInput &input)
+{
+  auto &arguments= input.GetBoundFunction().GetArguments();
+  arguments[0]= arguments[1]= input.GetArgumentType(0);
+}
+
+void differs(duckdb::DataChunk &args, duckdb::ExpressionState &,
+             duckdb::Vector &result)
+{
+  duckdb::VectorOperations::DistinctFrom(args.data[0], args.data[1], result,
+                                         args.size());
+}
+
+void takes(duckdb::DataChunk &args, duckdb::ExpressionState &state,
+           duckdb::Vector &result)
+{
+  auto &context= state.GetContext();
+  duckdb::UnifiedVectorFormat changes, misfits;
+  args.data[0].ToUnifiedFormat(changes);
+  args.data[1].ToUnifiedFormat(misfits);
+  auto is_true= [](const duckdb::UnifiedVectorFormat &format,
+                   duckdb::idx_t row) {
+    const auto place= format.sel->get_index(row);
+    return format.validity.RowIsValid(place) &&
+           duckdb::UnifiedVectorFormat::GetData<bool>(format)[place];
+  };
+  result.SetVectorType(duckdb::VectorType::FLAT_VECTOR);
+  auto *taken= duckdb::FlatVector::GetDataMutable<bool>(result);
+  uint64_t taken_rows= 0;
+  bool misfit= false;
+  for (duckdb::idx_t row= 0; row < args.size(); row++)
+  {
+    const bool is_misfit= is_true(misfits, row);
+    misfit|= is_misfit;
+    taken[row]= !is_misfit && is_true(changes, row);
+    taken_rows+= taken[row];
+  }
+  auto counts= context.registered_state->GetOrCreate<NotedWarning>(NOTED_WARNING);
+  counts->rows+= args.size();
+  counts->changes+= taken_rows;
+  if (misfit)
+    note_warning(context);
+}
+
+bool is_exact(const LogicalType &type)
+{
+  return type.IsIntegral() || type.id() == duckdb::LogicalTypeId::DECIMAL;
+}
+
+uint8_t scale_of(const LogicalType &type)
+{
+  return type.id() == duckdb::LogicalTypeId::DECIMAL
+             ? duckdb::DecimalType::GetScale(type)
+             : 0;
+}
+
+void resolve_store(duckdb::ResolveScalarFunctionTypesInput &input)
+{
+  auto &function= input.GetBoundFunction();
+  const auto column= input.GetArgumentType(0), value= input.GetArgumentType(1);
+  const bool is_number= is_exact(column) && is_exact(value) && column != value;
+  if (is_number && scale_of(column) != scale_of(value))
+    throw duckdb::BinderException("a number with another scale");
+  function.GetArguments()[0]= column;
+  function.GetArguments()[1]= is_number ? value : column;
+  function.SetReturnType(column);
+}
+
+struct StoredCounts
+{
+  uint64_t changes= 0;
+  bool misfit= false;
+};
+
+template <typename T>
+bool take_hugeint(duckdb::hugeint_t number, T &result)
+{
+  if constexpr (std::is_same_v<T, duckdb::hugeint_t>)
+    result= number;
+  else
+    return duckdb::Hugeint::TryCast(number, result);
+  return true;
+}
+
+template <typename COLUMN, typename VALUE>
+void store_numbers(duckdb::DataChunk &args, duckdb::Vector &result,
+                   StoredCounts &counts)
+{
+  const auto &type= result.GetType();
+  duckdb::hugeint_t low, high;
+  if (type.id() == duckdb::LogicalTypeId::DECIMAL)
+  {
+    high= duckdb::Hugeint::POWERS_OF_TEN[duckdb::DecimalType::GetWidth(type)] -
+          duckdb::hugeint_t(1);
+    low= -high;
+  }
+  else if constexpr (!std::is_same_v<COLUMN, duckdb::hugeint_t>)
+  {
+    low= duckdb::Hugeint::Convert(duckdb::NumericLimits<COLUMN>::Minimum());
+    high= duckdb::Hugeint::Convert(duckdb::NumericLimits<COLUMN>::Maximum());
+  }
+  /* All values fit if the wider limits do not fit into the type of the value */
+  VALUE least= duckdb::NumericLimits<VALUE>::Minimum(),
+        most= duckdb::NumericLimits<VALUE>::Maximum(), limit;
+  if (take_hugeint(low, limit))
+    least= limit;
+  if (take_hugeint(high, limit))
+    most= limit;
+
+  duckdb::UnifiedVectorFormat olds, news;
+  args.data[0].ToUnifiedFormat(olds);
+  args.data[1].ToUnifiedFormat(news);
+  const auto *old_values= duckdb::UnifiedVectorFormat::GetData<COLUMN>(olds);
+  const auto *new_values= duckdb::UnifiedVectorFormat::GetData<VALUE>(news);
+  result.SetVectorType(duckdb::VectorType::FLAT_VECTOR);
+  auto *stored= duckdb::FlatVector::GetDataMutable<COLUMN>(result);
+  auto &validity= duckdb::FlatVector::ValidityMutable(result);
+  for (duckdb::idx_t row= 0; row < args.size(); row++)
+  {
+    const auto from= olds.sel->get_index(row), to= news.sel->get_index(row);
+    const bool was_null= !olds.validity.RowIsValid(from);
+    if (!news.validity.RowIsValid(to))
+    {
+      validity.SetInvalid(row);
+      counts.changes+= !was_null;
+      continue;
+    }
+    if (new_values[to] < least || new_values[to] > most)
+    {
+      counts.misfit= true;
+      if (was_null)
+        validity.SetInvalid(row);
+      else
+        stored[row]= old_values[from];
+      continue;
+    }
+    if constexpr (std::is_same_v<VALUE, duckdb::hugeint_t>)
+      take_hugeint(new_values[to], stored[row]);
+    else
+      stored[row]= (COLUMN) new_values[to];
+    counts.changes+= was_null || stored[row] != old_values[from];
+  }
+}
+
+template <typename COLUMN>
+void store_numbers(duckdb::DataChunk &args, duckdb::Vector &result,
+                   StoredCounts &counts)
+{
+  switch (args.data[1].GetType().InternalType())
+  {
+  case duckdb::PhysicalType::INT16:
+    return store_numbers<COLUMN, int16_t>(args, result, counts);
+  case duckdb::PhysicalType::INT32:
+    return store_numbers<COLUMN, int32_t>(args, result, counts);
+  case duckdb::PhysicalType::INT64:
+    return store_numbers<COLUMN, int64_t>(args, result, counts);
+  case duckdb::PhysicalType::INT128:
+    return store_numbers<COLUMN, duckdb::hugeint_t>(args, result, counts);
+  default:
+    throw duckdb::InternalException("mariadb_store() of another type");
+  }
+}
+
+/** Whether a text is too long, a time has too many digits or a NULL is new */
+bool passes_limit(duckdb::Vector &values, size_t count, int64_t limit)
+{
+  duckdb::UnifiedVectorFormat format;
+  values.ToUnifiedFormat(format);
+  const bool allows_null= limit >= 0;
+  limit= std::abs(limit);
+  const auto &type= values.GetType();
+  const bool is_text= type.InternalType() == duckdb::PhysicalType::VARCHAR,
+             is_time= type.InternalType() == duckdb::PhysicalType::INT64 &&
+                      type.IsTemporal();
+  for (size_t row= 0; row < count; row++)
+  {
+    const auto place= format.sel->get_index(row);
+    if (!format.validity.RowIsValid(place))
+    {
+      if (!allows_null)
+        return true;
+      continue;
+    }
+    if (is_text)
+    {
+      const auto &text=
+          duckdb::UnifiedVectorFormat::GetData<duckdb::string_t>(format)[place];
+      if (text.GetSize() > (uint64_t) limit &&
+          std::count_if(text.GetData(), text.GetData() + text.GetSize(),
+                        [](char c) { return (c & 0xC0) != 0x80; }) > limit)
+        return true;
+    }
+    else if (is_time &&
+             duckdb::UnifiedVectorFormat::GetData<int64_t>(format)[place] %
+                     limit)
+      return true;
+  }
+  return false;
+}
+
+void store(duckdb::DataChunk &args, duckdb::ExpressionState &state,
+           duckdb::Vector &result)
+{
+  auto &context= state.GetContext();
+  StoredCounts stored;
+  if (args.ColumnCount() > 2)
+    stored.misfit= passes_limit(args.data[1], args.size(),
+                                args.data[2].GetValue(0).GetValue<int64_t>());
+  if (args.data[0].GetType() == args.data[1].GetType())
+  {
+    duckdb::Vector differences(LogicalType::BOOLEAN, args.size());
+    duckdb::VectorOperations::DistinctFrom(args.data[0], args.data[1],
+                                           differences, args.size());
+    duckdb::UnifiedVectorFormat format;
+    differences.ToUnifiedFormat(format);
+    const auto *differs= duckdb::UnifiedVectorFormat::GetData<bool>(format);
+    for (duckdb::idx_t row= 0; row < args.size(); row++)
+      stored.changes+= differs[format.sel->get_index(row)];
+    result.Reference(args.data[1]);
+  }
+  else
+    switch (result.GetType().InternalType())
+    {
+#define STORE_AS(PHYSICAL, TYPE)                                               \
+  case duckdb::PhysicalType::PHYSICAL:                                         \
+    store_numbers<TYPE>(args, result, stored);                                 \
+    break
+      STORE_AS(INT8, int8_t);
+      STORE_AS(UINT8, uint8_t);
+      STORE_AS(INT16, int16_t);
+      STORE_AS(UINT16, uint16_t);
+      STORE_AS(INT32, int32_t);
+      STORE_AS(UINT32, uint32_t);
+      STORE_AS(INT64, int64_t);
+      STORE_AS(UINT64, uint64_t);
+      STORE_AS(INT128, duckdb::hugeint_t);
+#undef STORE_AS
+    default:
+      throw duckdb::InternalException("mariadb_store() of another type");
+    }
+  auto counts= context.registered_state->GetOrCreate<NotedWarning>(NOTED_WARNING);
+  counts->rows+= args.size();
+  counts->changes+= stored.changes;
+  if (stored.misfit)
+    note_warning(context);
+}
+
+void change(duckdb::DataChunk &args, duckdb::ExpressionState &state,
+            duckdb::Vector &result)
+{
+  auto count= [&](duckdb::Vector &conditions) {
+    duckdb::UnifiedVectorFormat format;
+    conditions.ToUnifiedFormat(format);
+    const auto *values= duckdb::UnifiedVectorFormat::GetData<bool>(format);
+    uint64_t found= 0;
+    for (duckdb::idx_t row= 0; row < args.size(); row++)
+    {
+      const auto place= format.sel->get_index(row);
+      found+= format.validity.RowIsValid(place) && values[place];
+    }
+    return found;
+  };
+  auto &context= state.GetContext();
+  context.registered_state->GetOrCreate<NotedWarning>(NOTED_WARNING)->changes+=
+      count(args.data[1]);
+  if (count(args.data[2]))
+    note_warning(context);
+  result.Reference(args.data[0]);
+}
+
 } // namespace
 
 std::string check_mariadb_statement(duckdb::SelectStatement &statement,
                                     const StatementChecks &checks)
 {
+  if (checks.notes)
+  {
+    WarningNotes notes(checks);
+    notes.add(statement.node->Cast<SelectNode>());
+    if (!notes.refusal().empty())
+      return notes.refusal();
+  }
   StrictChecks strict(checks);
-  if (checks.division || checks.dates)
+  if (!checks.notes && (checks.division || checks.dates))
     strict.add(*statement.node);
   if (!strict.refusal().empty())
     return strict.refusal();
@@ -607,13 +1213,40 @@ bool take_recursion_limit_reached(duckdb::ClientContext &context)
   return state && state->limit_reached.exchange(false);
 }
 
+void note_warning(duckdb::ClientContext &context)
+{
+  context.registered_state->GetOrCreate<NotedWarning>(NOTED_WARNING)->noted=
+      true;
+}
+
+bool take_noted_warning(duckdb::ClientContext &context)
+{
+  auto state= context.registered_state->Get<NotedWarning>(NOTED_WARNING);
+  return state && state->noted.exchange(false);
+}
+
+uint64_t take_counted_rows(duckdb::ClientContext &context)
+{
+  auto state= context.registered_state->Get<NotedWarning>(NOTED_WARNING);
+  return state ? state->rows.exchange(0) : 0;
+}
+
+uint64_t take_counted_changes(duckdb::ClientContext &context)
+{
+  auto state= context.registered_state->Get<NotedWarning>(NOTED_WARNING);
+  return state ? state->changes.exchange(0) : 0;
+}
+
 void register_mariadb_checks(duckdb::DatabaseInstance &db)
 {
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
   auto transaction= duckdb::CatalogTransaction::GetSystemTransaction(db);
-  auto add= [&](const char *name, duckdb::scalar_function_t function) {
-    duckdb::ScalarFunction checked({LogicalType::ANY, LogicalType::BOOLEAN},
-                                   LogicalType::ANY, std::move(function));
+  auto add= [&](const char *name, duckdb::scalar_function_t function,
+                size_t conditions= 1, bool function_counts= false) {
+    duckdb::vector<LogicalType> arguments(conditions + 1, LogicalType::BOOLEAN);
+    arguments[0]= LogicalType::ANY;
+    duckdb::ScalarFunction checked(std::move(arguments), LogicalType::ANY,
+                                   std::move(function));
     checked.SetResolveTypesCallback(resolve_checked);
     checked.SetNullHandling(duckdb::FunctionNullHandling::SPECIAL_HANDLING);
     checked.SetFallible();
@@ -628,6 +1261,60 @@ void register_mariadb_checks(duckdb::DatabaseInstance &db)
   };
   add(CHECKED_DIVISOR, checked_divisor);
   add(CHECKED_DATE, checked_date);
+  add(NOTED, noted<false>);
+  add(NOTED_NULL, noted<true>);
+  add(MARIADB_CHANGE, change, 2, true);
+  {
+    duckdb::ScalarFunctionSet set{Identifier(MARIADB_BYTES)};
+    for (const auto &type : {LogicalType::VARCHAR, LogicalType::BLOB})
+      set.AddFunction(duckdb::ScalarFunction(
+          {type}, LogicalType::BLOB,
+          [](duckdb::DataChunk &args, duckdb::ExpressionState &,
+             duckdb::Vector &result) { result.Reinterpret(args.data[0]); }));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+  {
+    duckdb::ScalarFunctionSet set{Identifier(MARIADB_STORE)};
+    for (const bool has_limit : {false, true})
+    {
+      duckdb::vector<LogicalType> arguments(2, LogicalType::ANY);
+      if (has_limit)
+        arguments.push_back(LogicalType::BIGINT);
+      duckdb::ScalarFunction storing(std::move(arguments), LogicalType::ANY,
+                                     store);
+      storing.SetResolveTypesCallback(resolve_store);
+      storing.SetNullHandling(duckdb::FunctionNullHandling::SPECIAL_HANDLING);
+      storing.SetVolatile();
+      set.AddFunction(std::move(storing));
+    }
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+  {
+    duckdb::ScalarFunction taking({LogicalType::BOOLEAN, LogicalType::BOOLEAN},
+                                  LogicalType::BOOLEAN, takes);
+    taking.SetNullHandling(duckdb::FunctionNullHandling::SPECIAL_HANDLING);
+    taking.SetVolatile();
+    duckdb::ScalarFunctionSet set{Identifier(MARIADB_TAKES)};
+    set.AddFunction(std::move(taking));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+  {
+    duckdb::ScalarFunction compared({LogicalType::ANY, LogicalType::ANY},
+                                    LogicalType::BOOLEAN, differs);
+    compared.SetResolveTypesCallback(resolve_differs);
+    compared.SetNullHandling(duckdb::FunctionNullHandling::SPECIAL_HANDLING);
+    duckdb::ScalarFunctionSet set{Identifier(MARIADB_DIFFERS)};
+    set.AddFunction(std::move(compared));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
   duckdb::ScalarFunctionSet steps{Identifier(NEXT_STEP)};
   steps.AddFunction(
       duckdb::ScalarFunction({LogicalType::BIGINT, LogicalType::BIGINT},

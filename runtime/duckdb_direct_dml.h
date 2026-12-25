@@ -25,6 +25,7 @@
 #define DUCKDB_DIRECT_DML_H
 
 #include <string>
+#include <vector>
 
 class Item;
 class THD;
@@ -34,6 +35,7 @@ template <class T> class List;
 namespace duckdb
 {
 class DatabaseInstance;
+struct LogicalType;
 }
 
 namespace myduck
@@ -51,18 +53,49 @@ struct DuckdbCondition
 DuckdbCondition build_duckdb_condition(THD *thd, TABLE *table,
                                        Item *condition, bool key_has_weights);
 
+/** The column of the query that has the new value of this number */
+inline std::string dml_value_name(size_t number)
+{
+  return "#mdb_v" + std::to_string(number);
+}
+
 struct DuckdbAssignments
 {
   std::string set;
+  /**
+    The same for an UPDATE of all matching rows, which counts the changes and
+    notes misfits itself, see MARIADB_CHANGE
+  */
+  std::string counting_set;
+  /** The same if MARIADB_STORE can do all of it: one column, or empty */
+  std::string storing_set;
   /** Rows that the statement changes */
   std::string changed;
   /** Rows whose new value does not fit into its column; may be empty */
   std::string misfits;
+  /** Whether some value is calculated from the columns of the row */
+  bool reads_row= false;
+  /** For * REPLACE (): the new values in place of the old ones */
+  std::string replaced;
+  /** Rows, with the new values, that violate a CHECK; may be empty */
+  std::string violations;
+  /**
+    For each value whether a query of the rows has to calculate it, see
+    prepare_dml_query(). It is in the column with this number.
+  */
+  std::vector<bool> is_asked;
 };
 
-/** @return true if MariaDB has to update the rows one by one */
+/**
+  @param can_ask  whether a query can calculate the values that have no
+                  counterpart in DuckDB
+  @param types    those of the values that it calculates, once they are known
+  @return true if MariaDB has to update the rows one by one
+*/
 bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
-                              List<Item> &values, DuckdbAssignments &result);
+                              List<Item> &values, bool can_ask,
+                              const std::vector<duckdb::LogicalType> *types,
+                              DuckdbAssignments &result);
 
 void register_text_comparison(duckdb::DatabaseInstance &db);
 
