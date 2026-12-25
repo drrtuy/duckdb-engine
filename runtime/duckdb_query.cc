@@ -726,7 +726,8 @@ static bool is_text_cast(const duckdb::Expression &expression)
 }
 
 /* Patterns that RE2 does not know or reads in another way than PCRE */
-static bool is_other_regexp(const duckdb::BoundFunctionExpression &function)
+static bool is_other_regexp(duckdb::ClientContext &context,
+                            const duckdb::BoundFunctionExpression &function)
 {
   const auto &name= function.Function().GetName();
   bool finds= false;
@@ -736,10 +737,10 @@ static bool is_other_regexp(const duckdb::BoundFunctionExpression &function)
       name != duckdb::Identifier("regexp_full_match"))
     return false;
   const auto &pattern= *function.GetChildren()[1];
-  if (pattern.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT)
+  duckdb::Value value;
+  if (!pattern.IsFoldable() ||
+      !duckdb::ExpressionExecutor::TryEvaluateScalar(context, pattern, value))
     return true;
-  const auto &value=
-      pattern.Cast<duckdb::BoundConstantExpression>().GetValue();
   if (value.IsNull())
     return false;
   const std::string text= value.ToString();
@@ -761,7 +762,8 @@ static bool is_other_regexp(const duckdb::BoundFunctionExpression &function)
   a || b is OR in MariaDB, unless sql_mode has PIPES_AS_CONCAT.
   DATE_FORMAT() is only there for constant formats.
 */
-static bool is_not_the_same(const duckdb::Expression &expression)
+static bool is_not_the_same(duckdb::ClientContext &context,
+                            const duckdb::Expression &expression)
 {
   if (duckdb::BoundComparisonExpression::IsComparison(expression))
   {
@@ -783,7 +785,7 @@ static bool is_not_the_same(const duckdb::Expression &expression)
     return false;
   const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
   const auto &name= function.Function().GetName();
-  if (is_other_regexp(function))
+  if (is_other_regexp(context, function))
     return true;
   if (name == duckdb::Identifier("mariadb_date_format"))
     return !function.BindInfo();
@@ -837,7 +839,7 @@ static bool loses_text_below(duckdb::ClientContext &context,
 {
   bool found= loses_text(context, expression, use) ||
               compares_rows(context, expression, filter) ||
-              is_not_the_same(expression);
+              is_not_the_same(context, expression);
   const TextUse arguments= use_of_arguments(expression);
   filter= filter && expression.GetExpressionType() ==
                         duckdb::ExpressionType::CONJUNCTION_AND;

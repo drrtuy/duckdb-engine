@@ -691,11 +691,23 @@ private:
         {"[:digit:]", DIGITS},
         {"[:alpha:]", LETTERS},
         {"[:alnum:]", "\\p{L}\\p{N}"},
+        {"[:punct:]", "\\p{P}$+<=>^`|~"},
+        {"[:xdigit:]", "0-9A-Fa-f"},
+        {"[:cntrl:]", "\\p{Cc}"},
+        {"[:blank:]", "\\t\\p{Zs}"},
         {"[:space:]", SPACES}};
     std::string changed;
     bool in_class= false;
     for (size_t i= 0; i < pattern.size(); i++)
     {
+      /* Also a search without case makes a difference here */
+      if (!in_class && (!pattern.compare(i, 11, "[[:upper:]]") ||
+                        !pattern.compare(i, 11, "[[:lower:]]")))
+      {
+        changed+= pattern[i + 3] == 'u' ? "(?-i:\\p{Lu})" : "(?-i:\\p{Ll})";
+        i+= 10;
+        continue;
+      }
       if (pattern[i] == '\\' && i + 1 < pattern.size())
       {
         const char letter= pattern[++i];
