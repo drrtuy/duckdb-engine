@@ -959,7 +959,18 @@ private:
                                        "adddate", "subdate"}))
       add_to_local_time(*expression);
     ParsedPtr replacement= split_rows(*expression);
-    if (!replacement &&
+    if (m_concat_bytes &&
+        is_function(*expression,
+                    {"group_concat", "string_agg", MARIADB_CONCAT_DISTINCT}))
+    {
+      duckdb::vector<ParsedPtr> children;
+      children.push_back(expression->Copy());
+      children.push_back(duckdb::ConstantExpression::FromValue(
+          duckdb::Value::UBIGINT(m_concat_bytes)));
+      replacement= duckdb::make_uniq<FunctionExpression>(
+          Identifier(MARIADB_CUT), std::move(children));
+    }
+    else if (!replacement &&
         is_function(*expression, {"lower", "lcase", "upper", "ucase"}))
       expression->Cast<FunctionExpression>().SetFunctionName(
           is_function(*expression, {"lower", "lcase"}) ? MARIADB_LOWER

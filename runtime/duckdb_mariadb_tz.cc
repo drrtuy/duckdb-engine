@@ -1872,8 +1872,75 @@ private:
               for (auto &order : aggregate.GetOrderBysMutable()->orders)
                 if (!aggregate.IsDistinct())
                   use(order.expression, true);
+            sort_distinct_texts(*expression);
           }
         });
+  }
+
+  static bool prints_as_duckdb(const LogicalType &type)
+  {
+    return type.IsIntegral() || type.id() == duckdb::LogicalTypeId::DECIMAL ||
+           type.id() == duckdb::LogicalTypeId::DATE;
+  }
+
+  /*
+    GROUP_CONCAT(DISTINCT a ORDER BY a): DuckDB would sort all rows, also equal
+    ones, before the function sees them
+  */
+  void sort_distinct_texts(ExprPtr &expression)
+  {
+    auto &aggregate= expression->Cast<duckdb::BoundAggregateExpression>();
+    if (aggregate.Function().GetName() !=
+            duckdb::Identifier(MARIADB_CONCAT_DISTINCT) ||
+        !aggregate.GetOrderBys() || aggregate.GetOrderBys()->orders.empty())
+      return;
+    /* All of them are the same, see finalize_group_concat() */
+    auto &order= aggregate.GetOrderBysMutable()->orders[0];
+    /* Of texts that are equal by their collation the first one counts */
+    const auto type= order.expression->GetReturnType().id();
+    const bool is_text= type == duckdb::LogicalTypeId::VARCHAR ||
+                        type == duckdb::LogicalTypeId::BLOB;
+    duckdb::vector<duckdb::pair<duckdb::Identifier, ExprPtr>> arguments;
+    /* Equal numbers have the same sort key */
+    for (size_t i= 0; i < (is_text ? 3 : 2); i++)
+    {
+      const duckdb::Expression *child= aggregate.GetChildren()[i].get();
+      if (!is_text && !i && duckdb::BoundCastExpression::IsCast(*child) &&
+          prints_as_duckdb(cast_child(*child).GetReturnType()))
+        child= &cast_child(*child);
+      arguments.emplace_back(duckdb::Identifier(), child->Copy());
+    }
+    const auto &number= arguments[0].second->GetReturnType();
+    if (order.type == duckdb::OrderType::DESCENDING ||
+        !number.IsIntegral() || number.id() == duckdb::LogicalTypeId::UBIGINT ||
+        number.InternalType() == duckdb::PhysicalType::INT128 ||
+        number.InternalType() == duckdb::PhysicalType::UINT128)
+    {
+      duckdb::vector<ExprPtr> key;
+      key.push_back(order.expression->Copy());
+      key.push_back(duckdb::make_uniq<duckdb::BoundConstantExpression>(
+          duckdb::Value(order.type == duckdb::OrderType::DESCENDING
+                            ? "DESC NULLS LAST"
+                            : "ASC NULLS LAST")));
+      arguments.emplace_back(duckdb::Identifier(),
+                             call("create_sort_key", std::move(key)));
+    }
+    const auto &function=
+        duckdb::Catalog::GetSystemCatalog(context_)
+            .GetEntry<duckdb::AggregateFunctionCatalogEntry>(
+                context_,
+                duckdb::QualifiedName(
+                    duckdb::Identifier(SYSTEM_CATALOG),
+                    duckdb::Identifier(DEFAULT_SCHEMA),
+                    duckdb::Identifier(MARIADB_CONCAT_SORTED)));
+    duckdb::ErrorData error;
+    auto bound= duckdb::FunctionBinder(context_).BindAggregateFunction(
+        function, std::move(arguments), error,
+        std::move(aggregate.GetFilterMutable()));
+    if (error.HasError())
+      error.Throw();
+    bound->SetAlias(expression->GetAlias());
+    expression= std::move(bound);
   }
 
   /* Text of a column that DuckDB converts to a number or a condition */

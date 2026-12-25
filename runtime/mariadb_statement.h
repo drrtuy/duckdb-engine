@@ -49,6 +49,8 @@ namespace myduck
   text again, which becomes its sort key in the plan
 */
 #define MARIADB_CONCAT_DISTINCT "mariadb_concat_distinct"
+/* The same, sorted by a fourth argument */
+#define MARIADB_CONCAT_SORTED "mariadb_concat_sorted"
 
 /**
   Changes a parsed statement where DuckDB would calculate in another way and

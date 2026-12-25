@@ -1810,7 +1810,6 @@ static bool query_prints_quotient(THD *thd)
 */
 static bool query_has_other_group_concat(THD *thd)
 {
-  const bool is_cut= thd->variables.group_concat_max_len < 1024 * 1024;
   bool found= false;
   auto visitor= [&](Item *item) {
     if (item->type() != Item::SUM_FUNC_ITEM ||
@@ -1818,7 +1817,6 @@ static bool query_has_other_group_concat(THD *thd)
             Item_sum::GROUP_CONCAT_FUNC)
       return;
     auto *concat= static_cast<Item_func_group_concat *>(item);
-    found|= is_cut;
     found|= concat->get_distinct() && concat->get_count_field() > 1;
   };
   visit_all_items(thd, visitor);
@@ -3269,7 +3267,7 @@ static const char *reason_for_mariadb(THD *thd)
   if (query_prints_quotient(thd))
     return "digits that DuckDB does not know are part of a text";
   if (query_has_other_group_concat(thd))
-    return "group_concat_max_len or several DISTINCT values in GROUP_CONCAT";
+    return "several DISTINCT values in GROUP_CONCAT";
   if (query_has_other_functions(thd))
     return "a function that DuckDB calculates in another way";
   if (query_names_days(thd))

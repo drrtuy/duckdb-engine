@@ -78,9 +78,21 @@ insert into t select seq, concat('v', seq%2000) from seq_1_to_100000;
 select md5(group_concat(distinct s order by s)) from t;
 md5(group_concat(distinct s order by s))
 e0a17d03478643853644df2c7d30047d
+select sum(length(v)),md5(group_concat(v order by g)) from (select id%51 g,group_concat(distinct id%537-211 order by id%537-211 separator ' | long delimiter | ') v from t group by g) q;
+sum(length(v))	md5(group_concat(v order by g))
+208828	a77988d6ebe5e566e815861af37c4347
 select sum(length(c)),sum(n) from (select id%50 k,group_concat(distinct s order by s) c,count(distinct s) n from t group by k) q;
 sum(length(c))	sum(n)
 10840	2000
+drop table t;
+create table t(id int primary key,g int,n bigint) engine=innodb;
+insert into t values(1,0,0),(2,0,0),(3,0,7),(4,1,null),(5,0,-3),(6,0,-31),(7,0,41),(8,0,-31),(9,0,77),(10,0,12),(11,0,10),(12,0,11),
+(13,0,-9223372036854775808),(14,0,9223372036854775807),(15,0,null);
+select g,group_concat(distinct n order by n desc separator ''),group_concat(distinct n order by n),
+group_concat(distinct n order by n separator ' | ') from t group by g order by g;
+g	group_concat(distinct n order by n desc separator '')	group_concat(distinct n order by n)	group_concat(distinct n order by n separator ' | ')
+0	9223372036854775807774112111070-3-31-9223372036854775808	-9223372036854775808,-31,-3,0,7,10,11,12,41,77,9223372036854775807	-9223372036854775808 | -31 | -3 | 0 | 7 | 10 | 11 | 12 | 41 | 77 | 9223372036854775807
+1	NULL	NULL	NULL
 drop table t;
 create table t(id int primary key, g int, ci varchar(20), b varchar(20) collate utf8mb4_bin, np varchar(20) collate utf8mb4_uca1400_nopad_ai_ci,
 cs varchar(20) collate utf8mb4_uca1400_as_cs, st enum('z','b','a'), d decimal(10,2), i int, dt date, x text) engine=duckdb;
@@ -156,14 +168,26 @@ select group_concat(distinct i,g order by i,g) from t;
 group_concat(distinct i,g order by i,g)
 03,11,31,103
 Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (group_concat_max_len or several DISTINCT values in GROUP_CONCAT)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (several DISTINCT values in GROUP_CONCAT)
 drop table t;
 create table t(id int primary key, s varchar(20)) engine=duckdb;
 insert into t select seq, concat('v', seq%2000) from seq_1_to_100000;
 select md5(group_concat(distinct s order by s)) from t;
 md5(group_concat(distinct s order by s))
 e0a17d03478643853644df2c7d30047d
+select sum(length(v)),md5(group_concat(v order by g)) from (select id%51 g,group_concat(distinct id%537-211 order by id%537-211 separator ' | long delimiter | ') v from t group by g) q;
+sum(length(v))	md5(group_concat(v order by g))
+208828	a77988d6ebe5e566e815861af37c4347
 select sum(length(c)),sum(n) from (select id%50 k,group_concat(distinct s order by s) c,count(distinct s) n from t group by k) q;
 sum(length(c))	sum(n)
 10840	2000
+drop table t;
+create table t(id int primary key,g int,n bigint) engine=duckdb;
+insert into t values(1,0,0),(2,0,0),(3,0,7),(4,1,null),(5,0,-3),(6,0,-31),(7,0,41),(8,0,-31),(9,0,77),(10,0,12),(11,0,10),(12,0,11),
+(13,0,-9223372036854775808),(14,0,9223372036854775807),(15,0,null);
+select g,group_concat(distinct n order by n desc separator ''),group_concat(distinct n order by n),
+group_concat(distinct n order by n separator ' | ') from t group by g order by g;
+g	group_concat(distinct n order by n desc separator '')	group_concat(distinct n order by n)	group_concat(distinct n order by n separator ' | ')
+0	9223372036854775807774112111070-3-31-9223372036854775808	-9223372036854775808,-31,-3,0,7,10,11,12,41,77,9223372036854775807	-9223372036854775808 | -31 | -3 | 0 | 7 | 10 | 11 | 12 | 41 | 77 | 9223372036854775807
+1	NULL	NULL	NULL
 drop table t;

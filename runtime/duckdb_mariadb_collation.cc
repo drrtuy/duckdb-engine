@@ -43,6 +43,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -52,6 +53,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <map>
 #include <memory>
 #include <atomic>
@@ -1090,119 +1092,405 @@ static void strip_accents_func(duckdb::DataChunk &args,
                                                               result);
 }
 
-/* The first text of each sort key, in the order of the rows */
-struct DistinctTexts
-{
-  std::unordered_set<std::string> keys;
-  std::vector<std::pair<std::string, std::string>> texts;
-  std::string separator;
-
-  void add(std::string key, std::string text)
-  {
-    if (keys.insert(key).second)
-      texts.emplace_back(std::move(key), std::move(text));
-  }
-};
-
+/**
+  The first text of each key, in the order of the rows. Everything is in the
+  arena of the aggregate: threads that free the memory of each other wait for one
+  another.
+*/
 struct DistinctState
 {
-  DistinctTexts *found;
+  struct Text
+  {
+    Text *next;
+    uint32_t key_size, text_size, order_size;
+    /* The text sorts by its key, which is not there twice */
+    bool sorts_by_key;
+
+    std::string_view key() const { return {bytes(), key_size}; }
+    std::string_view text() const { return {bytes() + key_size, text_size}; }
+    std::string_view order() const
+    {
+      return sorts_by_key ? key()
+                          : std::string_view(bytes() + key_size + text_size,
+                                             order_size);
+    }
+
+  private:
+    const char *bytes() const { return reinterpret_cast<const char *>(this + 1); }
+  };
+  /* Most groups have few texts, which need no table of hashes */
+  static constexpr size_t FEW= 8;
+
+  Text *first, *last;
+  Text **slots;
+  size_t count, slot_count;
+  const char *separator;
+  size_t separator_size;
+
+  bool is_new(std::string_view key) const
+  {
+    if (slots)
+      return !*slot_of(key);
+    for (const Text *text= first; text; text= text->next)
+      if (text->key() == key)
+        return false;
+    return true;
+  }
+
+  static Text *make(std::string_view key, std::string_view text,
+                    std::string_view order, bool sorts_by_key,
+                    duckdb::ArenaAllocator &arena)
+  {
+    auto *made= reinterpret_cast<Text *>(arena.AllocateAligned(
+        sizeof(Text) + key.size() + text.size() + order.size()));
+    *made= {nullptr, (uint32_t) key.size(), (uint32_t) text.size(),
+            (uint32_t) order.size(), sorts_by_key};
+    char *to= reinterpret_cast<char *>(made + 1);
+    for (const auto &part : {key, text, order})
+    {
+      if (!part.empty())
+        memcpy(to, part.data(), part.size());
+      to+= part.size();
+    }
+    return made;
+  }
+
+  void set_separator(std::string_view text, duckdb::ArenaAllocator &arena)
+  {
+    char *copy= reinterpret_cast<char *>(arena.AllocateAligned(text.size() + 1));
+    memcpy(copy, text.data(), text.size());
+    separator= copy;
+    separator_size= text.size();
+  }
+
+  void add(Text *added, duckdb::ArenaAllocator &arena)
+  {
+    added->next= nullptr;
+    (last ? last->next : first)= added;
+    last= added;
+    count++;
+    if (count <= FEW)
+      return;
+    if (count * 2 <= slot_count)
+    {
+      *slot_of(added->key())= added;
+      return;
+    }
+    slot_count= count * 4;
+    slots= reinterpret_cast<Text **>(
+        arena.AllocateAligned(slot_count * sizeof(Text *)));
+    memset(slots, 0, slot_count * sizeof(Text *));
+    for (Text *known= first; known; known= known->next)
+      *slot_of(known->key())= known;
+  }
+
+private:
+  /** Where a text with this key is, or a free place for it */
+  Text **slot_of(std::string_view key) const
+  {
+    size_t slot= std::hash<std::string_view>()(key) % slot_count;
+    while (slots[slot] && slots[slot]->key() != key)
+      slot= (slot + 1) % slot_count;
+    return slots + slot;
+  }
 };
 
 struct DistinctFunction
 {
-  template <typename STATE> static void Initialize(STATE &state) { state.found= nullptr; }
-  static bool IgnoreNull() { return true; }
-  template <typename STATE>
-  static void Destroy(STATE &state, duckdb::AggregateInputData &)
+  template <typename STATE> static void Initialize(STATE &state)
   {
-    delete state.found;
-    state.found= nullptr;
+    state= STATE{};
   }
+  static bool IgnoreNull() { return true; }
   template <typename STATE, typename OP>
   static void Combine(const STATE &source, STATE &target,
-                      duckdb::AggregateInputData &)
+                      duckdb::AggregateInputData &input)
   {
-    if (!source.found)
+    if (!source.count)
       return;
-    if (!target.found)
+    const bool keeps_source=
+        input.combine_type == duckdb::AggregateCombineType::PRESERVE_INPUT;
+    if (!target.count && !keeps_source)
     {
-      target.found= new DistinctTexts(*source.found);
+      target= source;
       return;
     }
-    for (const auto &[key, text] : source.found->texts)
-      target.found->add(key, text);
+    if (!target.count)
+      target.set_separator({source.separator, source.separator_size},
+                           input.allocator);
+    typename STATE::Text *next;
+    for (auto *text= source.first; text; text= next)
+    {
+      next= text->next;
+      if (target.is_new(text->key()))
+        target.add(keeps_source
+                       ? STATE::make(text->key(), text->text(),
+                                     text->sorts_by_key ? std::string_view()
+                                                        : text->order(),
+                                     text->sorts_by_key, input.allocator)
+                       : text,
+                   input.allocator);
+    }
   }
   template <typename T, typename STATE>
   static void Finalize(STATE &state, T &target,
                        duckdb::AggregateFinalizeData &data)
   {
-    if (!state.found)
+    if (!state.count)
     {
       data.ReturnNull();
       return;
     }
-    std::string joined;
-    for (const auto &[key, text] : state.found->texts)
-      joined+= (&text == &state.found->texts[0].second
-                    ? std::string()
-                    : state.found->separator) +
-               text;
-    target= duckdb::StringVector::AddString(data.result, joined);
+    if (state.count == 1)
+    {
+      const auto text= state.first->text();
+      target= duckdb::StringVector::AddString(data.result, text.data(), text.size());
+      return;
+    }
+    std::vector<const typename STATE::Text *> texts;
+    texts.reserve(state.count);
+    size_t size= (state.count - 1) * state.separator_size;
+    for (const auto *text= state.first; text; text= text->next)
+    {
+      texts.push_back(text);
+      size+= text->text_size;
+    }
+    std::stable_sort(texts.begin(), texts.end(), [](const auto *a, const auto *b) {
+      return a->order() < b->order();
+    });
+    target= duckdb::StringVector::EmptyString(data.result, size);
+    char *to= target.GetDataWriteable();
+    for (const auto *text : texts)
+    {
+      if (text != texts[0])
+      {
+        memcpy(to, state.separator, state.separator_size);
+        to+= state.separator_size;
+      }
+      memcpy(to, text->text().data(), text->text_size);
+      to+= text->text_size;
+    }
+    target.Finalize();
   }
 };
 
+/** The bytes of create_sort_key(), which is a BIGINT if it is short */
+static std::string_view sort_bytes(const duckdb::UnifiedVectorFormat &column,
+                                   duckdb::idx_t row, bool is_number,
+                                   char (&buffer)[8])
+{
+  row= column.sel->get_index(row);
+  if (!is_number)
+  {
+    const auto &bytes=
+        duckdb::UnifiedVectorFormat::GetData<duckdb::string_t>(column)[row];
+    return {bytes.GetData(), bytes.GetSize()};
+  }
+  const uint64_t number=
+      (uint64_t) duckdb::UnifiedVectorFormat::GetData<int64_t>(column)[row] ^
+      (1ULL << 63);
+  for (int i= 0; i < 8; i++)
+    buffer[i]= (char) (number >> (56 - 8 * i));
+  return {buffer, sizeof(buffer)};
+}
+
+/** @tparam SORTS_BY_KEY  the third argument is a sort key and not a text */
+template <bool SORTS_BY_KEY>
 static void add_distinct_texts(duckdb::Vector inputs[],
-                               duckdb::AggregateInputData &, duckdb::idx_t,
+                               duckdb::AggregateInputData &input,
+                               duckdb::idx_t input_count,
                                duckdb::Vector &states, duckdb::idx_t count)
 {
-  duckdb::UnifiedVectorFormat texts, separators, keys, targets;
+  duckdb::UnifiedVectorFormat texts, separators, keys, orders, targets;
+  auto is_number= [](const duckdb::Vector &column) {
+    return column.GetType().id() == duckdb::LogicalTypeId::BIGINT;
+  };
+  const bool is_sorted= input_count > 3;
+  const bool by_number= is_sorted && is_number(inputs[3]),
+             number_as_key= is_number(inputs[2]);
+  if (is_sorted)
+    inputs[3].ToUnifiedFormat(orders);
+  /* Numbers become text only in a chunk that has a new one */
+  const bool is_text=
+      inputs[0].GetType().id() == duckdb::LogicalTypeId::VARCHAR;
+  std::optional<duckdb::Vector> converted;
   inputs[0].ToUnifiedFormat(texts);
   inputs[1].ToUnifiedFormat(separators);
   inputs[2].ToUnifiedFormat(keys);
   states.ToUnifiedFormat(targets);
-  auto value= [](const duckdb::UnifiedVectorFormat &column, duckdb::idx_t row) {
-    return duckdb::UnifiedVectorFormat::GetData<duckdb::string_t>(
-               column)[column.sel->get_index(row)]
-        .GetString();
-  };
   for (duckdb::idx_t row= 0; row < count; row++)
   {
     if (!texts.validity.RowIsValid(texts.sel->get_index(row)))
       continue;
-    auto &found= duckdb::UnifiedVectorFormat::GetData<DistinctState *>(
-                     targets)[targets.sel->get_index(row)]
-                     ->found;
-    if (!found)
+    auto &state= *duckdb::UnifiedVectorFormat::GetData<DistinctState *>(
+        targets)[targets.sel->get_index(row)];
+    char key_buffer[8], order_buffer[8];
+    if (!state.count)
+      state.set_separator(sort_bytes(separators, row, false, key_buffer),
+                          input.allocator);
+    const auto key= sort_bytes(keys, row, number_as_key, key_buffer);
+    if (!state.is_new(key))
+      continue;
+    if (!is_text && !converted)
     {
-      found= new DistinctTexts;
-      found->separator= value(separators, row);
+      converted.emplace(LogicalType::VARCHAR, count);
+      duckdb::VectorOperations::DefaultCast(inputs[0], *converted, count);
+      converted->ToUnifiedFormat(texts);
     }
-    found->add(value(keys, row), value(texts, row));
+    state.add(DistinctState::make(
+                  key, sort_bytes(texts, row, false, order_buffer),
+                  is_sorted ? sort_bytes(orders, row, by_number, order_buffer)
+                            : std::string_view(),
+                  SORTS_BY_KEY, input.allocator),
+              input.allocator);
   }
 }
+
+struct IntegerGroup
+{
+  int64_t first;
+  int64_t *slots;
+  size_t count, capacity;
+  duckdb::string_t separator;
+
+  int64_t &place(int64_t value)
+  {
+    size_t i= duckdb::Hash(value) & (capacity - 1);
+    while (slots[i] != first && slots[i] != value)
+      i= (i + 1) & (capacity - 1);
+    return slots[i];
+  }
+
+  void add(int64_t value, duckdb::string_t sep, duckdb::ArenaAllocator &arena)
+  {
+    if (!count)
+    {
+      first= value;
+      separator= sep;
+      if (!sep.IsInlined())
+      {
+        char *copy= reinterpret_cast<char *>(arena.Allocate(sep.GetSize()));
+        memcpy(copy, sep.GetData(), sep.GetSize());
+        separator= duckdb::string_t(copy, sep.GetSize());
+      }
+      count= 1;
+      return;
+    }
+    if (value == first || (capacity && place(value) == value))
+      return;
+    if (count * 2 > capacity)
+    {
+      const auto previous= slots;
+      const size_t used= capacity;
+      capacity= used ? 2 * used : 8;
+      slots= reinterpret_cast<int64_t *>(
+          arena.AllocateAligned(capacity * sizeof(int64_t)));
+      std::fill_n(slots, capacity, first);
+      for (size_t i= 0; i < used; i++)
+        if (previous[i] != first)
+          place(previous[i])= previous[i];
+    }
+    place(value)= value;
+    count++;
+  }
+
+  static bool IgnoreNull() { return true; }
+
+  template <class A, class B, class STATE, class OP>
+  static void Operation(STATE &state, A value, B sep,
+                        duckdb::AggregateBinaryInput &input)
+  {
+    state.add(value, sep, input.input.allocator);
+  }
+
+  template <class STATE, class OP>
+  static void Combine(const STATE &source, STATE &target,
+                      duckdb::AggregateInputData &input)
+  {
+    if (source.count)
+      target.add(source.first, source.separator, input.allocator);
+    for (size_t i= 0; i < source.capacity; i++)
+      if (source.slots[i] != source.first)
+        target.add(source.slots[i], source.separator, input.allocator);
+  }
+
+  template <class T, class STATE>
+  static void Finalize(STATE &state, T &target,
+                       duckdb::AggregateFinalizeData &data)
+  {
+    if (!state.count)
+    {
+      data.ReturnNull();
+      return;
+    }
+    char buffer[21];
+    auto print= [&](int64_t value) {
+      return std::to_chars(buffer, buffer + sizeof(buffer), value).ptr - buffer;
+    };
+    if (state.count == 1)
+    {
+      target= duckdb::StringVector::AddString(data.result, buffer, print(state.first));
+      return;
+    }
+    std::vector<int64_t> numbers;
+    numbers.reserve(state.count);
+    numbers.push_back(state.first);
+    for (size_t i= 0; i < state.capacity; i++)
+      if (state.slots[i] != state.first)
+        numbers.push_back(state.slots[i]);
+    std::sort(numbers.begin(), numbers.end());
+    std::string text;
+    for (auto value : numbers)
+    {
+      if (!text.empty())
+        text.append(state.separator.GetData(), state.separator.GetSize());
+      text.append(buffer, print(value));
+    }
+    target= duckdb::StringVector::AddString(data.result, text);
+  }
+};
 
 void register_mariadb_collation_functions(duckdb::DatabaseInstance &db)
 {
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
   auto transaction= duckdb::CatalogTransaction::GetSystemTransaction(db);
+  duckdb::AggregateFunctionSet sorted_sets{
+      duckdb::Identifier(MARIADB_CONCAT_SORTED)};
+  auto integers= duckdb::AggregateFunction::BinaryAggregate<
+      IntegerGroup, int64_t, duckdb::string_t, duckdb::string_t, IntegerGroup>(
+      LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR);
+  sorted_sets.AddFunction(std::move(integers));
+  for (const int kind : {0, 1, 2})
   {
     using duckdb::AggregateFunction;
     const auto TEXT= LogicalType::VARCHAR;
+    const bool sorts_by_key= kind == 2;
+    duckdb::vector<LogicalType> arguments{
+        sorts_by_key ? LogicalType::ANY : LogicalType::ANY_PARAMS(TEXT), TEXT};
+    arguments.push_back(sorts_by_key ? LogicalType::ANY
+                                     : LogicalType::ANY_PARAMS(TEXT));
+    if (kind == 1)
+      arguments.push_back(LogicalType::ANY);
     AggregateFunction distinct(
-        duckdb::Identifier(MARIADB_CONCAT_DISTINCT),
-        {LogicalType::ANY_PARAMS(TEXT), TEXT, LogicalType::ANY_PARAMS(TEXT)},
-        TEXT,
+        duckdb::Identifier(kind ? MARIADB_CONCAT_SORTED
+                                : MARIADB_CONCAT_DISTINCT),
+        std::move(arguments), TEXT,
         AggregateFunction::StateSize<DistinctState>,
         AggregateFunction::StateInitialize<DistinctState, DistinctFunction>,
-        add_distinct_texts,
+        sorts_by_key ? add_distinct_texts<true> : add_distinct_texts<false>,
         AggregateFunction::StateCombine<DistinctState, DistinctFunction>,
         AggregateFunction::StateFinalize<DistinctState, duckdb::string_t,
                                          DistinctFunction>,
         duckdb::FunctionNullHandling::DEFAULT_NULL_HANDLING);
-    distinct.SetStateDestructorCallback(
-        AggregateFunction::StateDestroy<DistinctState, DistinctFunction>);
-    duckdb::CreateAggregateFunctionInfo info(distinct);
+    if (kind)
+    {
+      sorted_sets.AddFunction(std::move(distinct));
+      if (kind == 1)
+        continue;
+    }
+    duckdb::CreateAggregateFunctionInfo info=
+        kind ? duckdb::CreateAggregateFunctionInfo(std::move(sorted_sets))
+             : duckdb::CreateAggregateFunctionInfo(distinct);
     info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   }
