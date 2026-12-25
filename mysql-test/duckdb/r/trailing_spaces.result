@@ -507,6 +507,21 @@ NULL	1
 A	2
 C 	1
 KÖLN	1
+select count(*) n from bn group by upper(left(c,3)) order by n;
+n
+1
+1
+1
+1
+2
+select lower(left(s,3)),upper(left(c,3)),lower(c),upper(c),id from bn order by id;
+lower(left(s,3))	upper(left(c,3))	lower(c)	upper(c)	id
+c 	C 	c 	C 	1
+a	A	a	A	2
+a 	A 	a 	A 	3
+NULL	NULL	NULL	NULL	4
+köl	KÖL	köln	KÖLN	5
+				6
 select count(*) from (select s from bn group by s) x;
 count(*)
 5
@@ -1339,6 +1354,21 @@ NULL	1
 A	2
 C 	1
 KÖLN	1
+select count(*) n from bn group by upper(left(c,3)) order by n;
+n
+1
+1
+1
+1
+2
+select lower(left(s,3)),upper(left(c,3)),lower(c),upper(c),id from bn order by id;
+lower(left(s,3))	upper(left(c,3))	lower(c)	upper(c)	id
+c 	C 	c 	C 	1
+a	A	a	A	2
+a 	A 	a 	A 	3
+NULL	NULL	NULL	NULL	4
+köl	KÖL	köln	KÖLN	5
+				6
 select count(*) from (select s from bn group by s) x;
 count(*)
 5

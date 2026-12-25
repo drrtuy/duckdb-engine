@@ -31,6 +31,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/crypto/md5.hpp"
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/vector_operations/generic_executor.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
@@ -53,6 +54,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -194,7 +196,7 @@ struct CollationLevels
           (char) (c + AsciiWeights::FIRST);
     }
     for (int c= 0; c <= AsciiWeights::LAST - AsciiWeights::FIRST; c++)
-      same[c]= characters[weight_at(ascii[0].weights[c])];
+      same[c + AsciiWeights::FIRST]= characters[weight_at(ascii[0].weights[c])];
   }
   static uint weight_at(const uchar *weight) { return weight[0] << 8 | weight[1]; }
 
@@ -217,7 +219,7 @@ struct CollationLevels
   /* By weight, or empty: the first ASCII character that has it, or 0 */
   std::vector<char> characters;
   /* The first ASCII character with the weight of this one */
-  char same[AsciiWeights::LAST - AsciiWeights::FIRST + 1]= {};
+  char same[256]= {};
 };
 
 /* The number of a collation is the last argument, always a constant */
@@ -411,14 +413,16 @@ public:
     if (m_levels.characters.empty())
       return m_weights.make(text);
     size_t size= text.GetSize();
-    if (WeightsMaker::is_printable_ascii(text.GetData(), size))
-    {
+    if (m_key.size() < size)
       m_key.resize(size);
-      for (size_t i= 0; i < size; i++)
-        m_key[i]=
-            m_levels.same[(uchar) text.GetData()[i] - AsciiWeights::FIRST];
+    size_t i= 0;
+    for (; i < size; i++)
+    {
+      m_key[i]= m_levels.same[(uchar) text.GetData()[i]];
+      if (!m_key[i])
+        break;
     }
-    else
+    if (i != size)
     {
       const duckdb::string_t weights= m_weights.make(text);
       const auto *weight= (const uchar *) weights.GetData();
@@ -436,7 +440,7 @@ public:
       }
     }
     if (m_pad)
-      while (size && m_key[size - 1] == m_levels.same[0])
+      while (size && m_key[size - 1] == m_levels.same[' '])
         size--;
     return duckdb::string_t(m_key.data(), (uint32_t) size);
   }
@@ -448,17 +452,40 @@ private:
   std::string m_key;
 };
 
+template <class Convert>
+static void convert_short_text(duckdb::DataChunk &args, duckdb::Vector &result,
+                               Convert convert)
+{
+  struct Entry
+  {
+    duckdb::string_t text, value;
+  };
+  Entry cache[64]{};
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::string_t text) {
+        if (!text.GetSize() || !text.IsInlined())
+          return convert(text);
+        const uint64_t key= (uint64_t(text.GetSize()) << 32) |
+                            text.GetPrefixIntegerComparable();
+        auto &entry= cache[duckdb::Hash(key) % std::size(cache)];
+        if (entry.text != text)
+          entry= {text, convert(text)};
+        return entry.value;
+      },
+      duckdb::FunctionErrors::CANNOT_ERROR);
+}
+
 static void equal_key_func(duckdb::DataChunk &args,
                            duckdb::ExpressionState &state,
                            duckdb::Vector &result)
 {
   EqualKeyMaker keys(bound_collation(state));
-  duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
-      args.data[0], result, args.size(),
-      [&](duckdb::string_t text) {
-        return duckdb::StringVector::AddStringOrBlob(result, keys.make(text));
-      },
-      duckdb::FunctionErrors::CANNOT_ERROR);
+  convert_short_text(args, result, [&](duckdb::string_t text) {
+    auto key= keys.make(text);
+    return key.IsInlined() ? key
+                           : duckdb::StringVector::AddStringOrBlob(result, key);
+  });
 }
 
 static void weights_func(duckdb::DataChunk &args,
@@ -633,13 +660,13 @@ static void case_func(duckdb::DataChunk &args, duckdb::ExpressionState &state,
   Collation collation= args.ColumnCount() > 1
                            ? bound_collation(state).collation
                            : &my_charset_utf8mb4_general_ci;
+  const bool by_case= is_utf8(collation) && compares_ascii_by_case(collation);
   std::string converted, buffer, back;
   uint errors;
-  duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
-      args.data[0], result, args.size(),
+  convert_short_text(
+      args, result,
       [&](duckdb::string_t text) {
-        if (is_ascii(text) && is_utf8(collation) &&
-            compares_ascii_by_case(collation))
+        if (by_case && is_ascii(text))
         {
           auto target= duckdb::StringVector::EmptyString(result, text.GetSize());
           char *to= target.GetDataWriteable();
@@ -666,8 +693,7 @@ static void case_func(duckdb::DataChunk &args, duckdb::ExpressionState &state,
         size= my_convert(&back[0], back.size(), &my_charset_utf8mb4_bin,
                          buffer.data(), size, collation, &errors);
         return duckdb::StringVector::AddString(result, back.data(), size);
-      },
-      duckdb::FunctionErrors::CANNOT_ERROR);
+      });
 }
 
 static int64_t characters_of(duckdb::string_t text)
@@ -736,14 +762,8 @@ static void right_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
       });
 }
 
-bool compares_ascii_by_case(const charset_info_st *collation)
+static bool find_ascii_by_case(const charset_info_st *collation)
 {
-  static std::mutex mutex;
-  static std::map<uint, bool> known;
-  std::lock_guard<std::mutex> guard(mutex);
-  const auto entry= known.find(collation->number);
-  if (entry != known.end())
-    return entry->second;
   bool same= true;
   for (uchar a= ' '; a < 0x7f; a++)
     for (uchar b= a; b < 0x7f; b++)
@@ -762,7 +782,22 @@ bool compares_ascii_by_case(const charset_info_st *collation)
       const uchar text[]= {a, b};
       same&= weights(text, 2) == weights(&a, 1) + weights(&b, 1);
     }
-  return known[collation->number]= same;
+  return same;
+}
+
+/* Functions ask this in all threads, where a lock would make them wait */
+bool compares_ascii_by_case(const charset_info_st *collation)
+{
+  enum { UNKNOWN_YET, NO, YES };
+  static std::atomic<char> answers[4096];
+  if (collation->number >= array_elements(answers))
+    return find_ascii_by_case(collation);
+  auto &answer= answers[collation->number];
+  char known= answer.load(std::memory_order_relaxed);
+  if (known == UNKNOWN_YET)
+    answer.store(known= find_ascii_by_case(collation) ? YES : NO,
+                 std::memory_order_relaxed);
+  return known == YES;
 }
 
 bool compares_bytes(const charset_info_st *collation)

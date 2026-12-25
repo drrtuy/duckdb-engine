@@ -118,6 +118,8 @@ while ($n)
   --sorted_result
   select s,sum(q) from bn group by s with rollup;
   select upper(s) u,count(*) from bn group by u order by u;
+  select count(*) n from bn group by upper(left(c,3)) order by n;
+  select lower(left(s,3)),upper(left(c,3)),lower(c),upper(c),id from bn order by id;
   select count(*) from (select s from bn group by s) x;
   select id,(select count(*) from bn b where b.s=bn.s group by b.s) x from bn order by id;
   select id,(select concat('[',b.s,']') from bn b where b.id=bn.id group by b.s) x from bn order by id;
