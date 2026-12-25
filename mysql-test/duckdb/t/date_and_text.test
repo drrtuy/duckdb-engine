@@ -54,6 +54,10 @@ while ($n)
   select date_format(ts,'%M'), monthname(ts) from n where id=1;
   set lc_time_names=default;
   drop table n;
+  eval create table n(id int primary key,d double) engine=$e;
+  insert into n values(1,1),(2,0),(3,0.000041639009156859494),(4,-0.00012345678901234567),(5,null);
+  select id,cast(d as char),cast(d as char(22)),length(cast(d as char)) from n order by id;
+  drop table n;
   set sql_mode=default;
   --enable_warnings
   dec $n;

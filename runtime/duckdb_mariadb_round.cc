@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <functional>
 
@@ -1086,8 +1087,16 @@ static bool number_to_text(duckdb::Vector &source, duckdb::Vector &result,
   duckdb::UnaryExecutor::Execute<T, duckdb::string_t>(
       source, result, count, [&](T value) {
         char text[FLOATING_POINT_BUFFER];
-        const size_t length=
-            my_gcvt(value, TYPE, sizeof(text) - 1, text, nullptr);
+        size_t length;
+        const double magnitude= std::fabs((double) value);
+        /* The same digits, several times faster. Others may have an exponent. */
+        if (TYPE == MY_GCVT_ARG_DOUBLE && magnitude >= 1e-4 && magnitude < 1e15)
+          length= std::to_chars(text, text + sizeof(text), value,
+                                std::chars_format::fixed)
+                      .ptr -
+                  text;
+        else
+          length= my_gcvt(value, TYPE, sizeof(text) - 1, text, nullptr);
         return duckdb::StringVector::AddString(result, text, length);
       });
   return true;

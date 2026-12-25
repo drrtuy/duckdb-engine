@@ -213,6 +213,16 @@ date_format(ts,'%M')	monthname(ts)
 Dezember	Dezember
 set lc_time_names=default;
 drop table n;
+create table n(id int primary key,d double) engine=innodb;
+insert into n values(1,1),(2,0),(3,0.000041639009156859494),(4,-0.00012345678901234567),(5,null);
+select id,cast(d as char),cast(d as char(22)),length(cast(d as char)) from n order by id;
+id	cast(d as char)	cast(d as char(22))	length(cast(d as char))
+1	1	1	1
+2	0	0	1
+3	0.000041639009156859494	0.00004163900915685949	23
+4	-0.00012345678901234567	-0.0001234567890123456	23
+5	NULL	NULL	NULL
+drop table n;
 set sql_mode=default;
 set sql_mode='';
 create table n(id int primary key, dt date, ts datetime(6), tz timestamp null, f double, fl float, i int, b bigint, s varchar(20), p decimal(10,2), u int) engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
@@ -424,5 +434,15 @@ select date_format(ts,'%M'), monthname(ts) from n where id=1;
 date_format(ts,'%M')	monthname(ts)
 Dezember	Dezember
 set lc_time_names=default;
+drop table n;
+create table n(id int primary key,d double) engine=duckdb;
+insert into n values(1,1),(2,0),(3,0.000041639009156859494),(4,-0.00012345678901234567),(5,null);
+select id,cast(d as char),cast(d as char(22)),length(cast(d as char)) from n order by id;
+id	cast(d as char)	cast(d as char(22))	length(cast(d as char))
+1	1	1	1
+2	0	0	1
+3	0.000041639009156859494	0.00004163900915685949	23
+4	-0.00012345678901234567	-0.0001234567890123456	23
+5	NULL	NULL	NULL
 drop table n;
 set sql_mode=default;
