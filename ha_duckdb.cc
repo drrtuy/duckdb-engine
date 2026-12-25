@@ -1376,6 +1376,9 @@ static int register_table(THD *thd, const TABLE *table, bool writes)
       ctx->has_transaction() && !ctx->duckdb_trans_invalidated();
   if (int ret= duckdb_register_trx(thd))
     return ret;
+  if (may_be_old && ctx->has_unchanged_table(table->s->table_map_id, writes) &&
+      myduck::replaced_tables() == ctx->replaced_before())
+    return 0;
   if (writes)
     ctx->note_written_table(std::string(table->s->db.str, table->s->db.length) +
                             "." +
@@ -1383,18 +1386,24 @@ static int register_table(THD *thd, const TABLE *table, bool writes)
                                         table->s->table_name.length));
   if (!may_be_old || table->s->tmp_table != NO_TMP_TABLE)
     return 0;
+  const std::string db(table->s->db.str, table->s->db.length);
+  const std::string name(table->s->table_name.str, table->s->table_name.length);
+  if (ctx->has_unchanged_table(table->s->table_map_id, writes) &&
+      !myduck::replaced_since(db, name, ctx->replaced_before()))
+    return 0;
   if (!myduck::has_snapshot(ctx->get_connection()))
   {
     ctx->snapshot_begins();
     return 0;
   }
-  const std::string db(table->s->db.str, table->s->db.length);
-  const std::string name(table->s->table_name.str, table->s->table_name.length);
   try
   {
     if (!myduck::changed_by_others(ctx->get_connection(), db, name, writes,
                                    ctx->replaced_before()))
+    {
+      ctx->note_unchanged_table(table->s->table_map_id, writes);
       return 0;
+    }
     report_duckdb_error(thd,
                         "TransactionContext Error: Conflict on table \"" + db +
                             "." + name +
@@ -6008,14 +6017,15 @@ static bool duckdb_fk_count(THD *thd, const std::string &db,
 /* See the forward declaration above get_batch_state(). */
 static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk)
 {
-  auto *ctx= get_duckdb_context(thd);
-  const std::string db(table->s->db.str, table->s->db.length);
-  const std::string name(table->s->table_name.str, table->s->table_name.length);
-  std::string key= db + "." + name;
-  for (auto &c : key)
-    c= my_tolower(system_charset_info, c);
-
-  auto &cache= ctx->fk_tables();
+  auto &cache= get_duckdb_context(thd)->fk_tables();
+  /* The number of a table is cheap to compare, and this runs for every row */
+  std::pair<ulonglong, std::string> key;
+  if (table->s->tmp_table == NO_TMP_TABLE && table->s->table_map_id)
+    key.first= table->s->table_map_id;
+  else
+    key.second= std::string(table->s->db.str, table->s->db.length) + "." +
+                std::string(table->s->table_name.str,
+                            table->s->table_name.length);
   auto it= cache.find(key);
   if (it != cache.end())
   {
@@ -6023,6 +6033,8 @@ static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk)
     return false;
   }
 
+  const std::string db(table->s->db.str, table->s->db.length);
+  const std::string name(table->s->table_name.str, table->s->table_name.length);
   std::vector<int64_t> counts(1);
   if (duckdb_query_counts(thd, duckdb_foreign_key_count_query(db, name),
                           &counts))

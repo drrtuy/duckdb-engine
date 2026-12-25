@@ -706,6 +706,7 @@ bool DuckdbThdContext::rollback_to_savepoint(unsigned number,
                                              std::string &error_msg)
 {
   m_inserted_keys.may_have_lost_rows();
+  m_unchanged_tables.clear();
   /* DuckDB was not in the transaction yet when the server set it */
   if (!number)
   {

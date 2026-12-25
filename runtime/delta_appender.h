@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <vector>
 #include "duckdb_manager.h"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/main/appender.hpp"
@@ -135,6 +136,8 @@ private:
   std::string m_tmp_table_name;
 
   MY_BITMAP m_pk_bitmap{};
+  /* Whether a column is a BLOB, once a row has needed it */
+  std::vector<signed char> m_is_blob;
   std::string m_pk_list{""};
   std::vector<std::string> m_pk_names;
   std::vector<myduck::KeyColumn> m_pk_columns;

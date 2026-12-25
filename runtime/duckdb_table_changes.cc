@@ -12,6 +12,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/transaction/transaction.hpp"
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -54,13 +55,12 @@ bool has_snapshot(duckdb::Connection &con)
 }
 
 static std::mutex replaced_mutex;
-static uint64_t replaced_count= 0;
+static std::atomic<uint64_t> replaced_count{0};
 static std::map<std::pair<std::string, std::string>, uint64_t> replaced;
 
 uint64_t replaced_tables()
 {
-  std::lock_guard<std::mutex> guard(replaced_mutex);
-  return replaced_count;
+  return replaced_count.load();
 }
 
 void note_replaced_table(const std::string &db, const std::string &table)
@@ -69,8 +69,8 @@ void note_replaced_table(const std::string &db, const std::string &table)
   replaced[{db, table}]= ++replaced_count;
 }
 
-static bool replaced_since(const std::string &db, const std::string &table,
-                           uint64_t count)
+bool replaced_since(const std::string &db, const std::string &table,
+                    uint64_t count)
 {
   std::lock_guard<std::mutex> guard(replaced_mutex);
   const auto last= replaced.find({db, table});

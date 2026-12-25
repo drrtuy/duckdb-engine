@@ -236,6 +236,7 @@ public:
         return true;
       register_applier(applies);
       m_replaced_before= replaced_before;
+      m_unchanged_tables.clear();
       note_seen_transactions();
       return false;
     }
@@ -382,7 +383,10 @@ public:
     until the next transaction, and its rows stay buffered meanwhile.
     Key: "db.table", lower case.
   */
-  std::map<std::string, bool> &fk_tables() { return m_fk_tables; }
+  std::map<std::pair<ulonglong, std::string>, bool> &fk_tables()
+  {
+    return m_fk_tables;
+  }
 
   duckdb::Connection &get_connection() { return *m_con; }
 
@@ -543,6 +547,18 @@ public:
     return m_repeats_duplicates && ended_transactions.count() != m_ended_before;
   }
 
+  /**
+    Tables that the transaction has found unchanged. They stay so, because it
+    has a lock on them until its end or until ROLLBACK TO SAVEPOINT.
+  */
+  void note_unchanged_table(ulonglong table, bool writes)
+  {
+    m_unchanged_tables.insert({table, writes});
+  }
+  bool has_unchanged_table(ulonglong table, bool writes) const
+  {
+    return m_unchanged_tables.count({table, writes}) > 0;
+  }
   void note_written_table(const std::string &name)
   {
     m_written_tables.insert(name);
@@ -700,6 +716,7 @@ private:
   bool m_statement_wrote= false;
   uint64_t m_replaced_before= 0;
   bool begin_in_duckdb(std::string &error_msg);
+  std::set<std::pair<ulonglong, bool>> m_unchanged_tables;
   bool m_began_in_program= false;
   bool m_earlier_changes= false;
   bool m_earlier_statements= false;
@@ -724,7 +741,7 @@ private:
   std::string m_select_rejection_reason;
   ulonglong m_select_fallback_warning_query_id= 0;
   bool m_select_fallback_warned= false;
-  std::map<std::string, bool> m_fk_tables;
+  std::map<std::pair<ulonglong, std::string>, bool> m_fk_tables;
   DdlStatement m_ddl_statement;
   Savepoints m_savepoints;
   /** The one of the running statement, or 0 */

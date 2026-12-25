@@ -657,7 +657,13 @@ int DeltaAppender::append_mysql_field(const Field *field_arg,
     if (blob_type_map != nullptr)
       is_blob= bitmap_is_set(blob_type_map, field->field_index);
     else
-      is_blob= (FieldConvertor::convert_type(field) == "BLOB");
+    {
+      m_is_blob.resize(field->table->s->fields, -1);
+      signed char &known= m_is_blob[field->field_index];
+      if (known < 0)
+        known= FieldConvertor::convert_type(field) == "BLOB";
+      is_blob= known;
+    }
 
     if (is_blob)
     {
