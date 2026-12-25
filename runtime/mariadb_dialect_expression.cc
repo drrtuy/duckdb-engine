@@ -494,6 +494,10 @@ duckdb::arena_ptr<duckdb::TransformResultValue> finalize_interval(
     return duckdb::make_uniq<duckdb::FunctionExpression>(
         duckdb::Identifier(function), std::move(children));
   };
+  /* INTERVAL 1.5 HOUR are two hours, but INTERVAL '1.5' HOUR is one */
+  const bool is_number=
+      amount->GetExpressionClass() == duckdb::ExpressionClass::CONSTANT &&
+      amount->ToString().find('\'') == std::string::npos;
   duckdb::unique_ptr<duckdb::ParsedExpression> result=
       duckdb::make_uniq<duckdb::CastExpression>(LogicalType::DOUBLE,
                                                 std::move(amount));
@@ -504,7 +508,7 @@ duckdb::arena_ptr<duckdb::TransformResultValue> finalize_interval(
                 unit == duckdb::DatePartSpecifier::MICROSECONDS
             ? LogicalType::BIGINT
             : LogicalType::INTEGER,
-        call("trunc", std::move(result)));
+        call(is_number ? "round" : "trunc", std::move(result)));
   return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
       call(name, std::move(result)));
 }

@@ -760,7 +760,8 @@ static bool is_other_interval(const Item_date_add_interval *add)
   Item *amount= add->arguments()[1];
   if (add->int_type > INTERVAL_MICROSECOND ||
       amount->result_type() == REAL_RESULT ||
-      (amount->result_type() == DECIMAL_RESULT && amount->decimals))
+      (amount->result_type() == DECIMAL_RESULT && amount->decimals &&
+       !amount->basic_const_item()))
     return true;
   return amount->result_type() == STRING_RESULT &&
          (!amount->const_item() || has_fraction(amount));
@@ -1406,6 +1407,9 @@ static bool calculates_with_date(const Item_func *function)
   return std::any_of(
       function->arguments(), function->arguments() + function->argument_count(),
       [](Item *item) {
+        /* INTERVAL(a, b, c) has a row, and a row no type */
+        if (item->cmp_type() == ROW_RESULT)
+          return false;
         const auto type= item->field_type();
         return !item->const_item() &&
                (type == MYSQL_TYPE_DATE || type == MYSQL_TYPE_NEWDATE ||
