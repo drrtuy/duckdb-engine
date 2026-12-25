@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include "mariadb_names.h"
+
 #include "duckdb/common/unique_ptr.hpp"
 
 #include <string>
@@ -37,6 +39,9 @@ namespace myduck
 
 /* Function names that MARIADB_LOWER etc. get in a parsed statement */
 #define MARIADB_LOWER "mariadb_lower"
+/* The first bytes of a text, only whole characters */
+#define MARIADB_CUT "mariadb_cut"
+#define MARIADB_FROM_BASE64 "mariadb_from_base64"
 #define MARIADB_UPPER "mariadb_upper"
 
 /*
@@ -61,18 +66,20 @@ namespace myduck
     PIPES_AS_CONCAT is set;
   - (a, b) = (x, y), <>, <, IN and NOT IN with rows of columns and constants
     become comparisons of the parts, with the same result for NULL;
-  - GREATEST() and LEAST() of texts become comparisons, which know collations.
+  - GREATEST() and LEAST() of texts become comparisons, which know collations;
+  - IFNULL(date, '') is a text, and SUM(text) adds the numbers that the texts
+    start with.
 
   @param merges_derived  derived_merge of optimizer_switch
   @param pipes_as_concat  sql_mode has PIPES_AS_CONCAT
-  @param has_text_extremes  every GREATEST() and LEAST() compares only texts
   @return why MariaDB has to run the statement, or an empty text
 */
 std::string adapt_mariadb_statement(duckdb::SelectStatement &statement,
                                     unsigned div_precision_increment,
                                     bool merges_derived,
                                     bool pipes_as_concat= false,
-                                    bool has_text_extremes= false);
+                                    const StatementNames &names= {},
+                                    uint64_t concat_bytes= 0);
 
 /**
   The SELECT of the new values, or of the row ids, that an UPDATE or DELETE

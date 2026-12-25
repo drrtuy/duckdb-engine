@@ -1295,8 +1295,32 @@ static bool compares_with_bits(const Item_func *function)
          });
 }
 
+/**
+  Whether a column has a value that is not suitable, or that is not known
+  @param condition  with @ for the name of the column
+*/
+static bool may_have(THD *thd, const Field *field, const std::string &condition)
+{
+  const TABLE *table= field->table;
+  auto *ctx= myduck::get_thd_context(thd);
+  if (!table || !table->file || table->file->ht != duckdb_hton ||
+      ctx->has_buffered_rows())
+    return true;
+  auto found= myduck::duckdb_query(
+      ctx->get_connection(),
+      "SELECT 1 FROM " + quote_duckdb_identifier(table->s->db.str) + "." +
+          quote_duckdb_identifier(table->s->table_name.str) + " WHERE " +
+          duckdb::StringUtil::Replace(
+              condition, "@", quote_duckdb_identifier(field->field_name.str)) +
+          " LIMIT 1");
+  if (found->HasError())
+    return true;
+  auto rows= found->Fetch();
+  return rows && rows->size();
+}
+
 /* An average has the digits of its argument, and these say too few of them */
-static bool averages_long_numbers(const Item_sum *sum)
+static bool averages_long_numbers(THD *thd, const Item_sum *sum)
 {
   if (sum->sum_func() != Item_sum::AVG_FUNC &&
       sum->sum_func() != Item_sum::AVG_DISTINCT_FUNC)
@@ -1306,14 +1330,28 @@ static bool averages_long_numbers(const Item_sum *sum)
     if (item->type() != Item::FUNC_ITEM)
       return;
     auto *function= static_cast<Item_func *>(item);
-    for (const char *name : {"yearweek", "bit_count", "ord"})
-      found|= !strcmp(function->func_name(), name);
+    found|= !strcmp(function->func_name(), "yearweek");
+    for (const auto &[name, condition] :
+         {std::pair("bit_count", "bit_count(@) > 9"),
+          std::pair("ord", "unicode(@) > 2047")})
+      if (!strcmp(function->func_name(), name))
+      {
+        Item *argument= function->arguments()[0]->real_item();
+        found|= sum->get_arg(0)->real_item() != item ||
+                argument->type() != Item::FIELD_ITEM ||
+                may_have(thd, static_cast<Item_field *>(argument)->field,
+                         condition);
+      }
     /* 838:00:00 */
     if (!strcmp(function->func_name(), "hour"))
     {
-      const auto type= function->arguments()[0]->field_type();
+      Item *time= function->arguments()[0]->real_item();
+      const auto type= time->field_type();
       found|= type != MYSQL_TYPE_DATE && type != MYSQL_TYPE_NEWDATE &&
-              type != MYSQL_TYPE_DATETIME && type != MYSQL_TYPE_TIMESTAMP;
+              type != MYSQL_TYPE_DATETIME && type != MYSQL_TYPE_TIMESTAMP &&
+              (type != MYSQL_TYPE_TIME || time->type() != Item::FIELD_ITEM ||
+               may_have(thd, static_cast<Item_field *>(time)->field,
+                        "@ > TIME '23:59:59.999999'"));
     }
   };
   visit_item(const_cast<Item_sum *>(sum)->get_arg(0), visitor);
@@ -1346,26 +1384,6 @@ static bool compares_with_no_uuid(const Item_func *function)
                   value.find_first_not_of("0123456789abcdefABCDEF-") !=
                       std::string::npos;
          });
-}
-
-/** Whether a column has a value that is not suitable, or that is not known */
-static bool may_have(THD *thd, const Field *field, const std::string &condition)
-{
-  const TABLE *table= field->table;
-  auto *ctx= myduck::get_thd_context(thd);
-  if (!table || !table->file || table->file->ht != duckdb_hton ||
-      ctx->has_buffered_rows())
-    return true;
-  auto found= myduck::duckdb_query(
-      ctx->get_connection(),
-      "SELECT 1 FROM " + quote_duckdb_identifier(table->s->db.str) + "." +
-          quote_duckdb_identifier(table->s->table_name.str) + " WHERE " +
-          quote_duckdb_identifier(field->field_name.str) + condition +
-          " LIMIT 1");
-  if (found->HasError())
-    return true;
-  auto rows= found->Fetch();
-  return rows && rows->size();
 }
 
 /*
@@ -1459,7 +1477,7 @@ static bool prints_year(THD *thd, Item **begin, Item **end)
     const Field *field= item->type() == Item::FIELD_ITEM
                             ? static_cast<Item_field *>(item)->field
                             : nullptr;
-    return !field || may_have(thd, field, " = 0");
+    return !field || may_have(thd, field, "@ = 0");
   });
 }
 
@@ -1502,8 +1520,13 @@ static bool mixes_sets_of_text(SELECT_LEX *first)
 }
 
 /* DuckDB fills in what the format does not say, MariaDB has a 0 there */
-static bool names_whole_date(Item *format)
+static bool names_whole_date(THD *thd, Item *format)
 {
+  if (format->real_item()->type() == Item::FIELD_ITEM)
+    return !may_have(thd, static_cast<Item_field *>(format->real_item())->field,
+                     "contains(@, '%%') OR NOT (regexp_matches(@, '%[Yy]') AND "
+                     "regexp_matches(@, '%[mcbM]') AND "
+                     "regexp_matches(@, '%[deD]'))");
   StringBuffer<64> buffer;
   const String *text= format->const_item() ? format->val_str(&buffer) : nullptr;
   if (!text)
@@ -1537,8 +1560,6 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
     return item->result_type() == STRING_RESULT &&
            item->cmp_type() == STRING_RESULT;
   };
-  if (is({"unhex", "from_base64", "acos", "asin"}))
-    return !begin[0]->const_item();
   if (is({"format_bytes"}))
     return true;
   /* MariaDB says that the number of a character of four bytes is an INT */
@@ -1574,19 +1595,42 @@ static bool takes_unsuitable_value(THD *thd, const Item_func *function)
       return time->val_int() < 0 || time->val_int() >= 240000;
     return time->type() != Item::FIELD_ITEM ||
            may_have(thd, static_cast<Item_field *>(time)->field,
-                    " NOT BETWEEN TIME '00:00:00' AND TIME '23:59:59.999999'");
+                    "@ NOT BETWEEN TIME '00:00:00' AND TIME '23:59:59.999999'");
   }
   if (is({"str_to_date"}))
-    return !names_whole_date(begin[1]);
-  /* 130 is no TINYINT */
-  if (is({"round"}))
-    return begin[0]->result_type() == INT_RESULT &&
-           (!begin[1]->const_item() || begin[1]->val_int() < 0);
+    return !names_whole_date(thd, begin[1]);
+  /* 130 is no TINYINT, and 2147483650 no INT */
+  if (is({"round"}) && begin[0]->result_type() == INT_RESULT)
+  {
+    if (!begin[1]->const_item())
+      return true;
+    const longlong digits= begin[1]->val_int();
+    Item *number= begin[0]->real_item();
+    return digits < -9 ||
+           (digits < 0 &&
+            (number->type() != Item::FIELD_ITEM ||
+             (number->field_type() == MYSQL_TYPE_LONGLONG
+                  ? may_have(thd, static_cast<Item_field *>(number)->field,
+                             "@ NOT BETWEEN -1000000000000000000 AND "
+                             "1000000000000000000")
+                  : number->unsigned_flag ||
+                        (number->field_type() != MYSQL_TYPE_INT24 &&
+                         (number->field_type() != MYSQL_TYPE_LONG ||
+                          may_have(thd, static_cast<Item_field *>(number)->field,
+                                   "@ NOT BETWEEN -1000000000 AND "
+                                   "1000000000"))))));
+  }
   if (is({"%", "mod"}))
     return begin[0]->field_type() == MYSQL_TYPE_FLOAT ||
            begin[1]->field_type() == MYSQL_TYPE_FLOAT;
   /* DuckDB has only whole seconds here */
-  return is({"unix_timestamp", "time_to_sec"}) && function->decimals;
+  if (!is({"unix_timestamp", "time_to_sec"}) || !function->decimals)
+    return false;
+  Item *time= begin[0]->real_item();
+  return time->type() != Item::FIELD_ITEM ||
+         may_have(thd, static_cast<Item_field *>(time)->field,
+                  is_text(time) ? "contains(@, '.')"
+                                : "date_part('microseconds', @) % 1000000 <> 0");
 }
 
 static bool query_has_other_functions(THD *thd)
@@ -1615,7 +1659,7 @@ static bool query_has_other_functions(THD *thd)
     if (item->type() == Item::SUM_FUNC_ITEM)
     {
       auto *sum= static_cast<Item_sum *>(item);
-      found|= averages_long_numbers(sum) ||
+      found|= averages_long_numbers(thd, sum) ||
               (sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC &&
                prints_year(thd, sum->arguments(),
                            sum->arguments() + sum->get_arg_count()));
@@ -1687,7 +1731,9 @@ static bool query_has_other_functions(THD *thd)
     /* The microseconds stay in DuckDB */
     else if (!strcmp(name, "cast_as_datetime") || !strcmp(name, "cast_as_time"))
       found= function->decimals < arguments[0]->decimals &&
-             (!arguments[0]->const_item() || has_fraction(arguments[0]));
+             (arguments[0]->const_item()
+                  ? has_fraction(arguments[0])
+                  : arguments[0]->cmp_type() != STRING_RESULT);
   };
   visit_all_items(thd, visitor);
   return found || (calculates && reads_zero_date(thd));
@@ -2997,7 +3043,89 @@ static void register_external_tables(THD *thd)
     }
 }
 
-/* Two texts each, and not one GREATEST() in another: each copies its arguments */
+/* Texts, and one GREATEST() in another only once: each copies its arguments */
+static bool is_text_item(Item *item)
+{
+  return item->result_type() == STRING_RESULT &&
+         item->cmp_type() == STRING_RESULT;
+}
+
+/* An ENUM or SET adds its number, also in IFNULL(enum, 'x') */
+static bool reads_enum(Item *item)
+{
+  bool found= false;
+  auto visitor= [&](Item *part) {
+    const auto type= part->real_type_handler()->real_field_type();
+    found|= type == MYSQL_TYPE_ENUM || type == MYSQL_TYPE_SET ||
+            is_enum_column(part);
+  };
+  visit_item(item, visitor);
+  return found;
+}
+
+/* Every SUM() and AVG() of the statement adds texts */
+static bool sums_only_texts(THD *thd)
+{
+  bool found= false, others= false;
+  auto visitor= [&](Item *item) {
+    if (item->type() != Item::SUM_FUNC_ITEM)
+      return;
+    auto *sum= static_cast<Item_sum *>(item);
+    switch (sum->sum_func())
+    {
+    case Item_sum::SUM_FUNC:
+    case Item_sum::SUM_DISTINCT_FUNC:
+    case Item_sum::AVG_FUNC:
+    case Item_sum::AVG_DISTINCT_FUNC:
+      found= true;
+      others|= !is_text_item(sum->get_arg(0)) || reads_enum(sum->get_arg(0));
+      break;
+    default:
+      break;
+    }
+  };
+  visit_all_items(thd, visitor);
+  return found && !others;
+}
+
+/*
+  IFNULL(date, ''): the result is a text. True if the statement has such a
+  function, and only dates and texts in all that have a text constant.
+*/
+static bool shows_dates_or_texts(THD *thd)
+{
+  bool found= false, others= false;
+  auto visitor= [&](Item *item) {
+    if (item->type() != Item::FUNC_ITEM || !is_text_item(item))
+      return;
+    auto *function= static_cast<Item_func *>(item);
+    std::vector<Item *> results;
+    const char *name= function->func_name();
+    const uint count= function->argument_count();
+    if (!strcmp(name, "ifnull") || !strcmp(name, "coalesce"))
+      results.assign(function->arguments(), function->arguments() + count);
+    else if (!strcmp(name, "if"))
+      results.assign(function->arguments() + 1, function->arguments() + count);
+    bool has_constant= false, has_date= false, has_others= false;
+    for (Item *result : results)
+    {
+      const auto type= result->field_type();
+      const bool is_date=
+          type == MYSQL_TYPE_DATE || type == MYSQL_TYPE_NEWDATE ||
+          ((type == MYSQL_TYPE_DATETIME || type == MYSQL_TYPE_TIMESTAMP) &&
+           !result->decimals);
+      const bool is_text= is_text_item(result);
+      has_constant|= is_text && result->const_item();
+      has_date|= is_date;
+      has_others|= !is_date && !is_text;
+    }
+    found|= has_constant && has_date;
+    others|= has_constant && has_others;
+  };
+  visit_all_items(thd, visitor);
+  return found && !others && !reads_zero_date(thd);
+}
+
 static bool has_text_extremes(THD *thd)
 {
   auto is_extreme= [](Item *item) {
@@ -3066,6 +3194,8 @@ static myduck::StatementNames read_names(THD *thd)
                            : nullptr;
   values["version"]= std::make_unique<std::string>(server_version);
   names.has_text_extremes= has_text_extremes(thd);
+  names.sums_only_texts= sums_only_texts(thd);
+  names.shows_dates_or_texts= shows_dates_or_texts(thd);
   return names;
 }
 

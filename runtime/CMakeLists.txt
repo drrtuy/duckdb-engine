@@ -32,6 +32,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   cross_engine_scan.cc
   duckdb_mysql_compat.cc
   duckdb_mariadb_date.cc
+  duckdb_unsuitable_text.cc
   duckdb_mariadb_collation.cc
   mariadb_checks.cc
   mariadb_names.cc

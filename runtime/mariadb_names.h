@@ -39,6 +39,10 @@ struct StatementNames
   std::map<std::string, std::unique_ptr<std::string>> session_values;
   /** Every GREATEST() and LEAST() of the statement compares only texts */
   bool has_text_extremes= false;
+  /** Every SUM() and AVG() adds texts */
+  bool sums_only_texts= false;
+  /** IFNULL(), COALESCE() and IF() with a text constant choose dates or texts */
+  bool shows_dates_or_texts= false;
 };
 
 std::string resolve_mariadb_names(duckdb::SelectStatement &statement,

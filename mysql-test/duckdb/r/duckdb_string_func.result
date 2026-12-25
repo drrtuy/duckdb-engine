@@ -698,8 +698,6 @@ SELECT UNHEX('4D7953514C'), UNHEX('E695B0E68DAEE5BA93'), UNHEX(HEX(col1)) FROM t
 UNHEX('4D7953514C')	UNHEX('E695B0E68DAEE5BA93')	UNHEX(HEX(col1))
 MySQL	数据库	MySQL
 MySQL	数据库	数据库
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 --------------------------
 58. UPPER()
 --------------------------
@@ -736,8 +734,6 @@ SELECT FROM_BASE64(TO_BASE64('MySQL')), FROM_BASE64(TO_BASE64('数据库')), FRO
 FROM_BASE64(TO_BASE64('MySQL'))	FROM_BASE64(TO_BASE64('数据库'))	FROM_BASE64(TO_BASE64(col1))
 MySQL	数据库	MySQL
 MySQL	数据库	数据库
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 DROP TABLE t_innodb;
 DROP TABLE t_duckdb;
 DROP DATABASE test_duckdb;

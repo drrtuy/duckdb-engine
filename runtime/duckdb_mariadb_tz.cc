@@ -24,6 +24,8 @@
 #include "m_ctype.h"
 
 #include "duckdb_mariadb_tz.h"
+#include "duckdb_plan_bounds.h"
+#include "duckdb_unsuitable_text.h"
 #include "mariadb_checks.h"
 #include "duckdb_mariadb_collation.h"
 #include "duckdb_mariadb_date.h"
@@ -1157,6 +1159,7 @@ public:
     rewrite_time_text(*expression);
     rewrite_condition(*expression);
     rewrite_text_cast(*expression);
+    rewrite_time_cast(*expression);
     rewrite_regexp(*expression);
     rewrite_rounded_text(*expression);
     rewrite_collated_comparison(*expression);
@@ -1992,6 +1995,21 @@ private:
                                                    type, true));
     whole->GetChildrenMutable().push_back(std::move(number));
     expression= std::move(whole);
+  }
+
+  /* A row that the statement drops may have text that is no date */
+  void rewrite_time_cast(ExprPtr &expression)
+  {
+    if (!is_text_as_time(*expression) ||
+        expression->GetReturnType().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ ||
+        duckdb::BoundCastExpression::IsTryCast(
+            expression->Cast<duckdb::BoundFunctionExpression>()))
+      return;
+    auto text= duckdb::BoundCastExpression::ChildMutable(
+                   expression->Cast<duckdb::BoundFunctionExpression>())
+                   ->Copy();
+    expression= duckdb::BoundCastExpression::AddCastToType(
+        context_, std::move(text), expression->GetReturnType(), true);
   }
 
   /*

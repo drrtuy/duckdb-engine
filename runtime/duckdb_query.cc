@@ -36,6 +36,7 @@
 #include "duckdb_mariadb_collation.h"
 #include "duckdb_mariadb_tz.h"
 #include "duckdb_plan_bounds.h"
+#include "duckdb_unsuitable_text.h"
 #include "mariadb_statement.h"
 #include "mariadb_checks.h"
 #include "mariadb_dialect.h"
@@ -569,6 +570,20 @@ static bool loses_text(duckdb::ClientContext &context,
   if (duckdb::BoundCastExpression::GetBoundCast(cast).IsNullCast() &&
       source.id() != duckdb::LogicalTypeId::SQLNULL)
     return true;
+  /* 'abc' next to bytes. DuckDB reads \x41 as one byte, and no other alphabet. */
+  if (type.id() == duckdb::LogicalTypeId::BLOB && child.IsFoldable() &&
+      source.id() == duckdb::LogicalTypeId::VARCHAR && !source.IsJSONType())
+  {
+    duckdb::Value value;
+    if (duckdb::ExpressionExecutor::TryEvaluateScalar(context, child, value) &&
+        !value.IsNull())
+    {
+      const std::string text= value.ToString();
+      return std::any_of(text.begin(), text.end(), [](unsigned char c) {
+        return c == '\\' || c >= 0x80;
+      });
+    }
+  }
   if (type.IsJSONType() || type.id() == duckdb::LogicalTypeId::BLOB)
     return source.id() == duckdb::LogicalTypeId::VARCHAR &&
            !source.IsJSONType();
@@ -586,6 +601,9 @@ static bool loses_text(duckdb::ClientContext &context,
   /* MariaDB has NULL for text that is no date, DuckDB an error */
   if (!child.IsFoldable())
     return type.IsTemporal() &&
+           (use == TextUse::RETURNED || !is_text_as_time(expression) ||
+            (type.id() == duckdb::LogicalTypeId::TIMESTAMP_TZ &&
+             use != TextUse::COMPARED)) &&
            (source.id() == duckdb::LogicalTypeId::VARCHAR ||
             source.id() == duckdb::LogicalTypeId::ENUM);
   const bool boolean= type.id() == duckdb::LogicalTypeId::BOOLEAN;
@@ -808,7 +826,7 @@ static bool is_not_the_same(duckdb::ClientContext &context,
       function.GetChildren()[0]->GetReturnType().id() ==
           duckdb::LogicalTypeId::BLOB)
     return true;
-  /* Bytes that DuckDB prints as '\\x00' */
+  /* Bytes that DuckDB prints as '\\x00', see find_unsuitable_text() */
   if ((name == duckdb::Identifier("concat") ||
        name == duckdb::Identifier("concat_ws") ||
        (duckdb::BoundCastExpression::IsCast(expression) &&
@@ -816,7 +834,8 @@ static bool is_not_the_same(duckdb::ClientContext &context,
       std::any_of(function.GetChildren().begin(), function.GetChildren().end(),
                   [](const auto &child) {
                     return child->GetReturnType().id() ==
-                           duckdb::LogicalTypeId::BLOB;
+                               duckdb::LogicalTypeId::BLOB &&
+                           child->IsFoldable();
                   }))
     return true;
   /* By the bytes, not by the collation */
@@ -1051,6 +1070,20 @@ bool duckdb_can_bind(THD *thd, const duckdb::SQLStatement &statement)
   return false;
 }
 
+static bool finds_row(THD *thd, const std::vector<std::string> &queries)
+{
+  for (const auto &query : queries)
+  {
+    auto result= duckdb_query(get_thd_context(thd)->get_connection(), query);
+    if (result->HasError())
+      return true;
+    const auto rows= result->Fetch();
+    if (rows && rows->size())
+      return true;
+  }
+  return false;
+}
+
 /*
   Finds out if DuckDB knows all functions and types of a query, on a
   connection of its own: a failure can abort the session's transaction.
@@ -1078,7 +1111,10 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
         thd->variables.div_precincrement,
         thd->variables.optimizer_switch & OPTIMIZER_SWITCH_DERIVED_MERGE,
         thd->variables.sql_mode & MODE_PIPES_AS_CONCAT,
-        names.has_text_extremes);
+        names,
+        thd->variables.group_concat_max_len < 1024 * 1024
+            ? thd->variables.group_concat_max_len
+            : 0);
     if (!error.empty())
       return false;
     error= check_mariadb_statement(statement->Cast<duckdb::SelectStatement>(),
@@ -1087,6 +1123,7 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
       return false;
     auto copy= statement->Copy();
     auto &context= *connection.context;
+    std::vector<std::string> unsuitable;
     context.RunFunctionInTransaction([&]() {
       auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
       bound.plan->ResolveOperatorTypes();
@@ -1098,7 +1135,9 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
         last_bound.decimals.short_products= false;
       if (changed_rows)
         *changed_rows= {bound.types, last_bound.decimals};
-      if (loses_text(context, *bound.plan))
+      if (loses_text(context, *bound.plan) ||
+          !find_unsuitable_text(*bound.plan, unsuitable) ||
+          (!unsuitable.empty() && ctx->has_buffered_rows()))
         error= "a string or operator has another meaning in DuckDB";
       else if (changed_rows ? converts_text_unnoted(context, *bound.plan)
                             : thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
@@ -1114,6 +1153,8 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
           error= "the query uses the number of an ENUM or SET";
       }
     });
+    if (error.empty() && finds_row(thd, unsuitable))
+      error= "a text that DuckDB reads in another way";
     return error.empty();
   }
   catch (std::exception &e)

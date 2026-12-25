@@ -66,7 +66,7 @@ id	HEX(CONCAT(b))	HEX(CONCAT(id, b, 'x'))	HEX(CONCAT_WS('-', b, c))
 2	71	327178	712D71
 3	NULL	NULL	
 Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a text that DuckDB reads in another way)
 SELECT id FROM t WHERE CONCAT(b, '') = 'a\0b';
 id
 1
@@ -78,7 +78,7 @@ k	COUNT(*)
 7178	1
 78	1
 Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a text that DuckDB reads in another way)
 # Integers above 2^53
 SELECT id, FLOOR(n), CEIL(n), CEILING(u), FLOOR(u) FROM t ORDER BY id;
 id	FLOOR(n)	CEIL(n)	CEILING(u)	FLOOR(u)

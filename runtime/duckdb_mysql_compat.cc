@@ -1436,10 +1436,18 @@ static void to_days_varchar_func(duckdb::DataChunk &args,
 {
   duckdb::UnaryExecutor::Execute<duckdb::string_t, int64_t>(
       args.data[0], result, args.size(),
-      [](duckdb::string_t s) -> int64_t {
-        duckdb::date_t d=
-            duckdb::Date::FromCString(s.GetData(), s.GetSize());
-        return (int64_t) duckdb::Date::EpochDays(d) + MC_TO_DAYS_EPOCH_OFFSET;
+      [](duckdb::string_t s) -> duckdb::optional<int64_t> {
+        MYSQL_TIME time;
+        MYSQL_TIME_STATUS status;
+        my_time_status_init(&status);
+        duckdb::date_t date;
+        if (str_to_datetime_or_date(s.GetData(), s.GetSize(), &time, 0,
+                                    &status) ||
+            !duckdb::Date::TryFromDate((int32_t) time.year, (int32_t) time.month,
+                                       (int32_t) time.day, date))
+          return {};
+        return (int64_t) duckdb::Date::EpochDays(date) +
+               MC_TO_DAYS_EPOCH_OFFSET;
       });
 }
 

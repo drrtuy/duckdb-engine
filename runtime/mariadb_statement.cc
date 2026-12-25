@@ -69,10 +69,14 @@ class StatementAdapter
 {
 public:
   StatementAdapter(unsigned div_precision_increment, bool merges_derived,
-                   bool pipes_as_concat, bool has_text_extremes)
+                   bool pipes_as_concat, const StatementNames &names,
+                   uint64_t concat_bytes)
       : m_increment(div_precision_increment), m_merges_derived(merges_derived),
         m_pipes_as_concat(pipes_as_concat),
-        m_has_text_extremes(has_text_extremes)
+        m_has_text_extremes(names.has_text_extremes),
+        m_sums_only_texts(names.sums_only_texts),
+        m_shows_dates_or_texts(names.shows_dates_or_texts),
+        m_concat_bytes(concat_bytes)
   {
   }
 
@@ -636,6 +640,16 @@ private:
     expression= std::move(choice);
   }
 
+  /* NULL for what is no hexadecimal number or no cosine, not an error */
+  static void allow_errors(ParsedPtr &expression)
+  {
+    auto attempt= duckdb::make_uniq<duckdb::OperatorExpression>(
+        duckdb::ExpressionType::OPERATOR_TRY, expression->Copy());
+    attempt->SetAlias(expression->GetAlias());
+    attempt->SetQueryLocation(expression->GetQueryLocation());
+    expression= std::move(attempt);
+  }
+
   static bool may_escape(const ParsedExpression &pattern)
   {
     bool found= pattern.GetExpressionClass() == ExpressionClass::CONSTANT &&
@@ -829,6 +843,50 @@ private:
     expression= std::move(bytes);
   }
 
+  static ParsedPtr as_text(ParsedPtr value)
+  {
+    return duckdb::make_uniq<duckdb::CastExpression>(
+        duckdb::LogicalType::VARCHAR, std::move(value));
+  }
+
+  /* IFNULL(date, ''): DuckDB would make a date of the text */
+  static void choose_texts(ParsedExpression &expression)
+  {
+    std::vector<ParsedPtr *> results;
+    if (is_function(expression, {"ifnull", "coalesce", "if"}))
+      for (auto &argument :
+           expression.Cast<FunctionExpression>().GetArgumentsMutable())
+        results.push_back(&argument.GetExpressionMutable());
+    else if (expression.GetExpressionType() ==
+             duckdb::ExpressionType::OPERATOR_COALESCE)
+      for (auto &child :
+           expression.Cast<duckdb::OperatorExpression>().GetChildrenMutable())
+        results.push_back(&child);
+    if (is_function(expression, {"if"}))
+      results.erase(results.begin());
+    const bool has_text=
+        std::any_of(results.begin(), results.end(), [](const ParsedPtr *value) {
+          return (*value)->GetExpressionClass() == ExpressionClass::CONSTANT &&
+                 (*value)->ToString()[0] == '\'';
+        });
+    if (has_text)
+      for (auto *value : results)
+        *value= as_text(std::move(*value));
+  }
+
+  static void add_texts(ParsedPtr &expression)
+  {
+    if (!is_function(*expression, {"sum", "avg"}))
+      return;
+    auto &argument= expression->Cast<FunctionExpression>()
+                        .GetArgumentsMutable()[0]
+                        .GetExpressionMutable();
+    duckdb::vector<ParsedPtr> children;
+    children.push_back(as_text(std::move(argument)));
+    argument= duckdb::make_uniq<FunctionExpression>(
+        Identifier("mariadb_text_to_double"), std::move(children));
+  }
+
   void adapt(ParsedPtr &expression)
   {
     split_json_list(expression);
@@ -843,6 +901,12 @@ private:
     ParsedExpressionIterator::EnumerateChildren(
         *expression, [&](ParsedPtr &child) { adapt(child); });
     use_bytes(expression);
+    if (m_shows_dates_or_texts)
+      choose_texts(*expression);
+    if (m_sums_only_texts)
+      add_texts(expression);
+    if (is_function(*expression, {"unhex", "acos", "asin"}))
+      allow_errors(expression);
     if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY)
     {
       auto &node= *expression->Cast<duckdb::SubqueryExpression>()
@@ -884,6 +948,9 @@ private:
       replacement= null_safe_equal(*expression);
     else if (m_pipes_as_concat && is_function(*expression, {"||"}))
       replacement= concatenation(*expression);
+    else if (is_function(*expression, {"from_base64"}))
+      expression->Cast<FunctionExpression>().SetFunctionName(
+          MARIADB_FROM_BASE64);
     else if (is_function(*expression, {"json_value"}))
       expression->Cast<FunctionExpression>().SetFunctionName(
           MARIADB_JSON_VALUE);
@@ -1229,7 +1296,8 @@ private:
   const unsigned m_increment;
   const bool m_merges_derived;
   const bool m_pipes_as_concat;
-  const bool m_has_text_extremes;
+  const bool m_has_text_extremes, m_sums_only_texts, m_shows_dates_or_texts;
+  const uint64_t m_concat_bytes;
   std::string m_refusal;
 };
 
@@ -1238,10 +1306,11 @@ private:
 std::string adapt_mariadb_statement(duckdb::SelectStatement &statement,
                                     unsigned div_precision_increment,
                                     bool merges_derived, bool pipes_as_concat,
-                                    bool has_text_extremes)
+                                    const StatementNames &names,
+                                    uint64_t concat_bytes)
 {
   StatementAdapter adapter(div_precision_increment, merges_derived,
-                           pipes_as_concat, has_text_extremes);
+                           pipes_as_concat, names, concat_bytes);
   adapter.adapt(*statement.node);
   adapter.adapt_result(*statement.node);
   adapter.sort_rollup(*statement.node);
