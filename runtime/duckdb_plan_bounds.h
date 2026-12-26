@@ -46,6 +46,7 @@ struct DecimalPlan
   bool double_quotients= false;
   /** The statistics have all rows that the statement sees */
   bool knows_rows= false;
+  bool checking_query= false;
 };
 
 DecimalPlan plan_decimals(duckdb::ClientContext &context,

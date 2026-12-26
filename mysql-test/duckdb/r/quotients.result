@@ -604,6 +604,98 @@ sum(p3)
 7.7777
 10.1234
 drop table t;
+create table t(id int primary key,price decimal(10,2),qty int,tax decimal(5,2)) engine=innodb;
+insert into t values(1,23.17,7,19.44),(2,12345.67,3,20),(3,-0.03,125,-25.25),(4,0.01,50,1),(5,null,4,5),
+(6,0,0,null),(7,4321,1,-100),(8,1.01,null,999.99),(9,0.01,50,-99);
+select id,1+tax/100,tax/100+1,price*qty*(1+tax/100),round(price*qty*(1+tax/100),2) from t order by id;
+id	1+tax/100	tax/100+1	price*qty*(1+tax/100)	round(price*qty*(1+tax/100),2)
+1	1.194400	1.194400	193.71973600	193.72
+2	1.200000	1.200000	44444.41200000	44444.41
+3	0.747500	0.747500	-2.80312500	-2.80
+4	1.010000	1.010000	0.50500000	0.51
+5	1.050000	1.050000	NULL	NULL
+6	NULL	NULL	NULL	NULL
+7	0.000000	0.000000	0.00000000	0.00
+8	10.999900	10.999900	NULL	NULL
+9	0.010000	0.010000	0.00500000	0.01
+select sum(price*qty*(1+tax/100)),round(sum(price*qty*(1+tax/100)),2),sum(price*(1+tax/300)) from t;
+sum(price*qty*(1+tax/100))	round(sum(price*qty*(1+tax/100)),2)	sum(price*(1+tax/300))
+44635.83861100	44635.84	16078.41863388
+select id,price+0.000,0.000+price,price+tax/100,tax/100+price,price+qty from t order by id;
+id	price+0.000	0.000+price	price+tax/100	tax/100+price	price+qty
+1	23.170	23.170	23.364400	23.364400	30.17
+2	12345.670	12345.670	12345.870000	12345.870000	12348.67
+3	-0.030	-0.030	-0.282500	-0.282500	124.97
+4	0.010	0.010	0.020000	0.020000	50.01
+5	NULL	NULL	NULL	NULL	NULL
+6	0.000	0.000	NULL	NULL	0.00
+7	4321.000	4321.000	4320.000000	4320.000000	4322.00
+8	1.010	1.010	11.009900	11.009900	NULL
+9	0.010	0.010	-0.980000	-0.980000	50.01
+select id,tax/0,1+tax/(-100),tax/100/100,tax/100+99999999,tax/100+100000000 from t where id<3 order by id;
+id	tax/0	1+tax/(-100)	tax/100/100	tax/100+99999999	tax/100+100000000
+1	NULL	0.805600	0.0019440000	99999999.194400	100000000.194400
+2	NULL	0.800000	0.0020000000	99999999.200000	100000000.200000
+set div_precision_increment=0;
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.19	1.19	193.7197
+2	0.20	1.20	44444.4120
+3	-0.25	0.75	-2.8031
+set div_precision_increment=8;
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.1944000000	1.1944000000	193.719736000000
+2	0.2000000000	1.2000000000	44444.412000000000
+3	-0.2525000000	0.7475000000	-2.803125000000
+set div_precision_increment=default;
+begin;
+insert into t values(10,99999999.99,2147483647,999.99);
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+2362210536627353582.15
+rollback;
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+44635.84
+drop table t;
+create table t(id int primary key,n int,q decimal(13,9)) engine=innodb;
+insert into t values(1,2147483647,-0.000000001),(2,-2147483648,0.000000001),(3,-1,-0.000000051),(4,null,null);
+select id,n/100,(n/100)*(n/10),floor(n/100),n/100+1,1+n/100 from t order by id;
+id	n/100	(n/100)*(n/10)	floor(n/100)	n/100+1	1+n/100
+1	21474836.4700	4611686014132420.60900000	21474836	21474837.4700	21474837.4700
+2	-21474836.4800	4611686018427387.90400000	-21474837	-21474835.4800	-21474835.4800
+3	-0.0100	0.00100000	-1	0.9900	0.9900
+4	NULL	NULL	NULL	NULL	NULL
+set div_precision_increment=12;
+select id,(n/100)*(n/10),round(n/100*n/10,3) from t order by id;
+id	(n/100)*(n/10)	round(n/100*n/10,3)
+1	4611686014132420.609000000000000000000000	4611686014132420.609
+2	4611686018427387.904000000000000000000000	4611686018427387.904
+3	0.001000000000000000000000	0.001
+4	NULL	NULL
+select sum(n/100*(n/10)) from t;
+sum(n/100*(n/10))
+9223372032559808.514000000000000000000000
+set div_precision_increment=0;
+select id,q/100,q/100=0,q/(-100) from t order by id;
+id	q/100	q/100=0	q/(-100)
+1	-0.000000000	0	0.000000000
+2	0.000000000	1	-0.000000000
+3	-0.000000000	0	0.000000000
+4	NULL	NULL	NULL
+begin;
+update t set n=n+1 where id=3;
+update t set q=q/100;
+select * from t order by id;
+id	n	q
+1	2147483647	0.000000000
+2	-2147483648	0.000000000
+3	0	0.000000000
+4	NULL	NULL
+rollback;
+set div_precision_increment=default;
+drop table t;
 create table t(id int primary key,p decimal(10,2),q int,d decimal(12,3),w decimal(38,10),f double,e decimal(12,4)) engine=duckdb;
 insert into t select seq,seq/100*7,seq%13,seq/1000*3,seq/7,seq/3,seq*1.2345 from seq_1_to_3000;
 insert into t values(4000,1.00,0,0.375,null,null,null),(4001,12.50,3,0.375,1,1,1200),(4002,119.00,3,0.375,1,1,1200),(4003,0.06,3,0.375,1,1,1200),(4004,0.35,7,0.375,1,1,1200),(4005,0.05,7,0.375,1,1,1200);
@@ -1204,4 +1296,96 @@ sum(p3)
 6.3550
 7.7777
 10.1234
+drop table t;
+create table t(id int primary key,price decimal(10,2),qty int,tax decimal(5,2)) engine=duckdb;
+insert into t values(1,23.17,7,19.44),(2,12345.67,3,20),(3,-0.03,125,-25.25),(4,0.01,50,1),(5,null,4,5),
+(6,0,0,null),(7,4321,1,-100),(8,1.01,null,999.99),(9,0.01,50,-99);
+select id,1+tax/100,tax/100+1,price*qty*(1+tax/100),round(price*qty*(1+tax/100),2) from t order by id;
+id	1+tax/100	tax/100+1	price*qty*(1+tax/100)	round(price*qty*(1+tax/100),2)
+1	1.194400	1.194400	193.71973600	193.72
+2	1.200000	1.200000	44444.41200000	44444.41
+3	0.747500	0.747500	-2.80312500	-2.80
+4	1.010000	1.010000	0.50500000	0.51
+5	1.050000	1.050000	NULL	NULL
+6	NULL	NULL	NULL	NULL
+7	0.000000	0.000000	0.00000000	0.00
+8	10.999900	10.999900	NULL	NULL
+9	0.010000	0.010000	0.00500000	0.01
+select sum(price*qty*(1+tax/100)),round(sum(price*qty*(1+tax/100)),2),sum(price*(1+tax/300)) from t;
+sum(price*qty*(1+tax/100))	round(sum(price*qty*(1+tax/100)),2)	sum(price*(1+tax/300))
+44635.83861100	44635.84	16078.41863388
+select id,price+0.000,0.000+price,price+tax/100,tax/100+price,price+qty from t order by id;
+id	price+0.000	0.000+price	price+tax/100	tax/100+price	price+qty
+1	23.170	23.170	23.364400	23.364400	30.17
+2	12345.670	12345.670	12345.870000	12345.870000	12348.67
+3	-0.030	-0.030	-0.282500	-0.282500	124.97
+4	0.010	0.010	0.020000	0.020000	50.01
+5	NULL	NULL	NULL	NULL	NULL
+6	0.000	0.000	NULL	NULL	0.00
+7	4321.000	4321.000	4320.000000	4320.000000	4322.00
+8	1.010	1.010	11.009900	11.009900	NULL
+9	0.010	0.010	-0.980000	-0.980000	50.01
+select id,tax/0,1+tax/(-100),tax/100/100,tax/100+99999999,tax/100+100000000 from t where id<3 order by id;
+id	tax/0	1+tax/(-100)	tax/100/100	tax/100+99999999	tax/100+100000000
+1	NULL	0.805600	0.0019440000	99999999.194400	100000000.194400
+2	NULL	0.800000	0.0020000000	99999999.200000	100000000.200000
+set div_precision_increment=0;
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.19	1.19	193.7197
+2	0.20	1.20	44444.4120
+3	-0.25	0.75	-2.8031
+set div_precision_increment=8;
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.1944000000	1.1944000000	193.719736000000
+2	0.2000000000	1.2000000000	44444.412000000000
+3	-0.2525000000	0.7475000000	-2.803125000000
+set div_precision_increment=default;
+begin;
+insert into t values(10,99999999.99,2147483647,999.99);
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+2362210536627353582.15
+rollback;
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+44635.84
+drop table t;
+create table t(id int primary key,n int,q decimal(13,9)) engine=duckdb;
+insert into t values(1,2147483647,-0.000000001),(2,-2147483648,0.000000001),(3,-1,-0.000000051),(4,null,null);
+select id,n/100,(n/100)*(n/10),floor(n/100),n/100+1,1+n/100 from t order by id;
+id	n/100	(n/100)*(n/10)	floor(n/100)	n/100+1	1+n/100
+1	21474836.4700	4611686014132420.60900000	21474836	21474837.4700	21474837.4700
+2	-21474836.4800	4611686018427387.90400000	-21474837	-21474835.4800	-21474835.4800
+3	-0.0100	0.00100000	-1	0.9900	0.9900
+4	NULL	NULL	NULL	NULL	NULL
+set div_precision_increment=12;
+select id,(n/100)*(n/10),round(n/100*n/10,3) from t order by id;
+id	(n/100)*(n/10)	round(n/100*n/10,3)
+1	4611686014132420.609000000000000000000000	4611686014132420.609
+2	4611686018427387.904000000000000000000000	4611686018427387.904
+3	0.001000000000000000000000	0.001
+4	NULL	NULL
+select sum(n/100*(n/10)) from t;
+sum(n/100*(n/10))
+9223372032559808.514000000000000000000000
+set div_precision_increment=0;
+select id,q/100,q/100=0,q/(-100) from t order by id;
+id	q/100	q/100=0	q/(-100)
+1	-0.000000000	0	0.000000000
+2	0.000000000	1	-0.000000000
+3	-0.000000000	0	0.000000000
+4	NULL	NULL	NULL
+begin;
+update t set n=n+1 where id=3;
+update t set q=q/100;
+select * from t order by id;
+id	n	q
+1	2147483647	0.000000000
+2	-2147483648	0.000000000
+3	0	0.000000000
+4	NULL	NULL
+rollback;
+set div_precision_increment=default;
 drop table t;

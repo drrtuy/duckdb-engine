@@ -124,6 +124,39 @@ while ($n)
   select sum(p3),sum(w),sum(q),if(1,sum(p3),1.23456),coalesce(sum(b),1.123456789012) from t;
   select sum(p3) from t union select p4 from t order by 1;
   drop table t;
+  eval create table t(id int primary key,price decimal(10,2),qty int,tax decimal(5,2)) engine=$e;
+  insert into t values(1,23.17,7,19.44),(2,12345.67,3,20),(3,-0.03,125,-25.25),(4,0.01,50,1),(5,null,4,5),
+    (6,0,0,null),(7,4321,1,-100),(8,1.01,null,999.99),(9,0.01,50,-99);
+  select id,1+tax/100,tax/100+1,price*qty*(1+tax/100),round(price*qty*(1+tax/100),2) from t order by id;
+  select sum(price*qty*(1+tax/100)),round(sum(price*qty*(1+tax/100)),2),sum(price*(1+tax/300)) from t;
+  select id,price+0.000,0.000+price,price+tax/100,tax/100+price,price+qty from t order by id;
+  select id,tax/0,1+tax/(-100),tax/100/100,tax/100+99999999,tax/100+100000000 from t where id<3 order by id;
+  set div_precision_increment=0;
+  select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+  set div_precision_increment=8;
+  select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+  set div_precision_increment=default;
+  begin;
+  insert into t values(10,99999999.99,2147483647,999.99);
+  select round(sum(price*qty*(1+tax/100)),2) from t;
+  rollback;
+  select round(sum(price*qty*(1+tax/100)),2) from t;
+  drop table t;
+  eval create table t(id int primary key,n int,q decimal(13,9)) engine=$e;
+  insert into t values(1,2147483647,-0.000000001),(2,-2147483648,0.000000001),(3,-1,-0.000000051),(4,null,null);
+  select id,n/100,(n/100)*(n/10),floor(n/100),n/100+1,1+n/100 from t order by id;
+  set div_precision_increment=12;
+  select id,(n/100)*(n/10),round(n/100*n/10,3) from t order by id;
+  select sum(n/100*(n/10)) from t;
+  set div_precision_increment=0;
+  select id,q/100,q/100=0,q/(-100) from t order by id;
+  begin;
+  update t set n=n+1 where id=3;
+  update t set q=q/100;
+  select * from t order by id;
+  rollback;
+  set div_precision_increment=default;
+  drop table t;
   --enable_warnings
   dec $n;
 }

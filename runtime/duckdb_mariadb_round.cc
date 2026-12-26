@@ -671,6 +671,50 @@ static void resolve_quotient(duckdb::ResolveScalarFunctionTypesInput &input)
     });
     return;
   }
+  if (UseDecimalPlan::current().checking_query && data.cut > 0 &&
+      data.cut == scale[0] + increment && width[1] - scale[1] > increment)
+  {
+    const auto &divisor= input.GetArgument(1);
+    if (divisor.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT)
+      throw duckdb::BinderException("the quotient can be negative zero");
+    const auto &value= divisor.Cast<duckdb::BoundConstantExpression>().GetValue();
+    if (!value.IsNull() &&
+        std::fabs(value.GetValue<double>()) > std::pow(10.0, increment))
+      throw duckdb::BinderException("the quotient can be negative zero");
+  }
+  const auto dividend= input.GetArgument(0).GetReturnType().id();
+  if (TYPE == QuotientType::PART && width[0] <= 18 && data.digits <= 18 &&
+      (dividend == duckdb::LogicalTypeId::DECIMAL ||
+       dividend == duckdb::LogicalTypeId::INTEGER) &&
+      input.GetArgument(1).GetReturnType().id() == duckdb::LogicalTypeId::INTEGER &&
+      input.GetArgument(1).GetExpressionClass() ==
+          duckdb::ExpressionClass::BOUND_CONSTANT)
+  {
+    const auto &value= input.GetArgument(1)
+                           .Cast<duckdb::BoundConstantExpression>()
+                           .GetValue();
+    const int divisor= value.IsNull() ? 0 : value.GetValue<int32_t>();
+    const int64_t power= (int64_t) powers_of_ten()[data.shift];
+    int needed= width[0] + data.shift;
+    for (int d= divisor; d >= 10; d/= 10)
+      needed--;
+    if (divisor > 0 && needed <= 18 && power % divisor == 0)
+    {
+      function.GetArguments()[0]= LogicalType::DECIMAL(18, scale[0]);
+      function.GetArguments()[1]= LogicalType::INTEGER;
+      function.SetReturnType(LogicalType::DECIMAL(
+          std::max({10, needed, data.digits}), data.digits));
+      function.SetFunctionCallback([factor= power / divisor](
+          duckdb::DataChunk &args, duckdb::ExpressionState &,
+          duckdb::Vector &result) {
+        keep_quotient();
+        duckdb::UnaryExecutor::Execute<int64_t, int64_t>(
+            args.data[0], result, args.size(),
+            [factor](int64_t a) { return a * factor; });
+      });
+      return;
+    }
+  }
   /* No wider than needed: DuckDB combines two of 38 digits by losing some */
   data.width=
       std::min(std::max(integer_digits + scale[1] + data.digits, 19), 38);
@@ -783,6 +827,12 @@ static bool calculate_as_double(duckdb::ResolveScalarFunctionTypesInput &input,
                         : std::min(integer_digits, ENOUGH_INTEGER_DIGITS);
   if (digits + needed <= 38)
     return false;
+  if (is_product && width[0] && width[1] &&
+      UseDecimalPlan::current().checking_query &&
+      integer_digits + shown_digits(input.GetArgument(0)) +
+              shown_digits(input.GetArgument(1)) >
+          38)
+    throw duckdb::BinderException("the product needs more than 38 digits");
   auto &function= input.GetBoundFunction();
   for (auto &argument : function.GetArguments())
     argument= LogicalType::DOUBLE;
@@ -832,6 +882,63 @@ static void resolve_product(duckdb::ResolveScalarFunctionTypesInput &input)
 
 static void resolve_sum(duckdb::ResolveScalarFunctionTypesInput &input)
 {
+  for (int i= 0; i < 2; i++)
+  {
+    const auto &number= input.GetArgument(i);
+    const auto &other= input.GetArgument(1 - i);
+    uint8_t width, scale, other_width, other_scale;
+    if (number.GetReturnType().id() != duckdb::LogicalTypeId::DECIMAL ||
+        !number.GetReturnType().GetDecimalProperties(width, scale) ||
+        !other.GetReturnType().GetDecimalProperties(other_width, other_scale))
+      continue;
+    if (other.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONSTANT &&
+        other.GetReturnType().id() == duckdb::LogicalTypeId::INTEGER &&
+        is_quotient(number))
+    {
+      const auto &value= other.Cast<duckdb::BoundConstantExpression>().GetValue();
+      if (value.IsNull())
+        continue;
+      const auto magnitude= std::abs(value.GetValue<int64_t>());
+      while (other_width > 1 &&
+             magnitude < (int64_t) powers_of_ten()[other_width - 1])
+        other_width--;
+    }
+    else if (other_scale <= scale)
+      continue;
+    const int digits= std::max(scale, other_scale);
+    const int needed= digits + std::max(width - scale, other_width - other_scale) + 1;
+    if (needed > 18 || needed <= 9)
+      continue;
+    auto &function= input.GetBoundFunction();
+    const auto type= LogicalType::DECIMAL(needed, digits);
+    const int64_t factor= (int64_t) powers_of_ten()[digits - scale];
+    function.GetArguments()[i]= LogicalType::DECIMAL(std::max<int>(10, width), scale);
+    function.GetArguments()[1 - i]= type;
+    function.SetReturnType(type);
+    function.SetStatisticsCallback(nullptr);
+    if (other.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONSTANT &&
+        !other.Cast<duckdb::BoundConstantExpression>().GetValue().IsNull())
+    {
+      const auto value= other.Cast<duckdb::BoundConstantExpression>()
+                            .GetValue().DefaultCastAs(type).GetValueUnsafe<int64_t>();
+      function.SetFunctionCallback([i, factor, value](duckdb::DataChunk &args,
+                                                      duckdb::ExpressionState &,
+                                                      duckdb::Vector &result) {
+        duckdb::UnaryExecutor::Execute<int64_t, int64_t>(
+            args.data[i], result, args.size(),
+            [factor, value](int64_t a) { return a * factor + value; });
+      });
+      return;
+    }
+    function.SetFunctionCallback([i, factor](duckdb::DataChunk &args,
+                                             duckdb::ExpressionState &,
+                                             duckdb::Vector &result) {
+      duckdb::BinaryExecutor::Execute<int64_t, int64_t, int64_t>(
+          args.data[i], args.data[1 - i], result, args.size(),
+          [factor](int64_t a, int64_t b) { return a * factor + b; });
+    });
+    return;
+  }
   if (!calculate_as_double<std::plus<double>>(input, false))
     resolve_decimal_sum(input);
 }

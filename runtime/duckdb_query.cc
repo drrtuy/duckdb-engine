@@ -1121,6 +1121,9 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
     auto &context= *connection.context;
     std::vector<std::string> unsuitable;
     context.RunFunctionInTransaction([&]() {
+      DecimalPlan initial;
+      initial.checking_query= true;
+      const UseDecimalPlan checking(initial);
       auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
       bound.plan->ResolveOperatorTypes();
       last_bound= {statement.get(), plan_decimals(context, *bound.plan)};
