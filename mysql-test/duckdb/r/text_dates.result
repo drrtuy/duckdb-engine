@@ -82,6 +82,90 @@ id
 2
 4
 DROP TABLE t;
+set @old_sql_mode=@@sql_mode;
+set sql_mode='ALLOW_INVALID_DATES';
+create table t(id int primary key,d date,dt datetime) engine=innodb;
+insert into t values(1,'2000-02-29','2000-03-01 03:04:05'),(2,'0001-01-01','0001-01-02'),(3,'9999-12-31','9999-12-30'),(4,null,null),(5,'2000-02-29','2000-03-03'),(6,'0000-00-00',null),(7,'2024-00-15',null),(8,'2024-02-31',null);
+select id,d,concat(d),date(concat(d)),cast(cast(d as char) as date) from t where id<6 order by id;
+id	d	concat(d)	date(concat(d))	cast(cast(d as char) as date)
+1	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+2	0001-01-01	0001-01-01	0001-01-01	0001-01-01
+3	9999-12-31	9999-12-31	9999-12-31	9999-12-31
+4	NULL	NULL	NULL	NULL
+5	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+select id,concat(concat(d),'x'),concat_ws('|',concat(d),'x'),cast(cast(d as char(7)) as date) from t where id<6 order by id;
+id	concat(concat(d),'x')	concat_ws('|',concat(d),'x')	cast(cast(d as char(7)) as date)
+1	2000-02-29x	2000-02-29|x	NULL
+2	0001-01-01x	0001-01-01|x	NULL
+3	9999-12-31x	9999-12-31|x	NULL
+4	NULL	x	NULL
+5	2000-02-29x	2000-02-29|x	NULL
+select date(concat(d)) k,count(*) from t where id<6 group by k order by k;
+k	count(*)
+NULL	1
+0001-01-01	1
+2000-02-29	2
+9999-12-31	1
+select sum(datediff(dt,cast(s as date))) from (select dt,concat(d) s from t where id<6) x;
+sum(datediff(dt,cast(s as date)))
+4
+select max(s),count(distinct s),sum(datediff(dt,cast(s as date))) from (select dt,concat(d) s from t where id<6) x;
+max(s)	count(distinct s)	sum(datediff(dt,cast(s as date)))
+9999-12-31	3	4
+select count(*) from t a join (select concat(d) z,count(*) n from t where id<6 group by z) b on a.d=cast(b.z as date) where a.id<6;
+count(*)
+4
+select id,d,concat(d),date(concat(d)),cast(cast(d as char) as date) from t order by id;
+id	d	concat(d)	date(concat(d))	cast(cast(d as char) as date)
+1	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+2	0001-01-01	0001-01-01	0001-01-01	0001-01-01
+3	9999-12-31	9999-12-31	9999-12-31	9999-12-31
+4	NULL	NULL	NULL	NULL
+5	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+6	0000-00-00	0000-00-00	0000-00-00	0000-00-00
+7	2024-00-15	2024-00-15	2024-00-15	2024-00-15
+8	2024-02-31	2024-02-31	2024-02-31	2024-02-31
+select id,concat(concat(d),'x'),length(concat(d)),concat(d) from t order by id;
+id	concat(concat(d),'x')	length(concat(d))	concat(d)
+1	2000-02-29x	10	2000-02-29
+2	0001-01-01x	10	0001-01-01
+3	9999-12-31x	10	9999-12-31
+4	NULL	NULL	NULL
+5	2000-02-29x	10	2000-02-29
+6	0000-00-00x	10	0000-00-00
+7	2024-00-15x	10	2024-00-15
+8	2024-02-31x	10	2024-02-31
+select id,cast(d as char),cast(concat(d) as date),datediff('2025-01-01',concat(d)) from t order by id;
+id	cast(d as char)	cast(concat(d) as date)	datediff('2025-01-01',concat(d))
+1	2000-02-29	2000-02-29	9073
+2	0001-01-01	0001-01-01	739251
+3	9999-12-31	9999-12-31	-2912807
+4	NULL	NULL	NULL
+5	2000-02-29	2000-02-29	9073
+6	0000-00-00	0000-00-00	NULL
+7	2024-00-15	2024-00-15	NULL
+8	2024-02-31	2024-02-31	NULL
+select concat(d) z,count(*) n from t group by z order by z;
+z	n
+NULL	1
+0000-00-00	1
+0001-01-01	1
+2000-02-29	2
+2024-00-15	1
+2024-02-31	1
+9999-12-31	1
+select max(s),count(distinct s),sum(datediff(dt,cast(s as date))) from (select dt,concat(d) s from t) x;
+max(s)	count(distinct s)	sum(datediff(dt,cast(s as date)))
+9999-12-31	6	4
+begin;
+update t set d='0000-00-00' where id=1;
+select id,date(concat(d)),cast(concat(d) as date) from t where id<3 order by id;
+id	date(concat(d))	cast(concat(d) as date)
+1	0000-00-00	0000-00-00
+2	0001-01-01	0001-01-01
+rollback;
+drop table t;
+set sql_mode=@old_sql_mode;
 CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), e ENUM('2024-01-05', 'x'), t TIME, i INT, b BIGINT,
 d DECIMAL(12, 4), f FLOAT) engine=duckdb;
 INSERT INTO t VALUES (1, '2024-01-05', 1, '23:59:59', 123456789, 9007199254740993, 12345.6789, NULL),
@@ -163,3 +247,87 @@ id
 2
 4
 DROP TABLE t;
+set @old_sql_mode=@@sql_mode;
+set sql_mode='ALLOW_INVALID_DATES';
+create table t(id int primary key,d date,dt datetime) engine=duckdb;
+insert into t values(1,'2000-02-29','2000-03-01 03:04:05'),(2,'0001-01-01','0001-01-02'),(3,'9999-12-31','9999-12-30'),(4,null,null),(5,'2000-02-29','2000-03-03'),(6,'0000-00-00',null),(7,'2024-00-15',null),(8,'2024-02-31',null);
+select id,d,concat(d),date(concat(d)),cast(cast(d as char) as date) from t where id<6 order by id;
+id	d	concat(d)	date(concat(d))	cast(cast(d as char) as date)
+1	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+2	0001-01-01	0001-01-01	0001-01-01	0001-01-01
+3	9999-12-31	9999-12-31	9999-12-31	9999-12-31
+4	NULL	NULL	NULL	NULL
+5	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+select id,concat(concat(d),'x'),concat_ws('|',concat(d),'x'),cast(cast(d as char(7)) as date) from t where id<6 order by id;
+id	concat(concat(d),'x')	concat_ws('|',concat(d),'x')	cast(cast(d as char(7)) as date)
+1	2000-02-29x	2000-02-29|x	NULL
+2	0001-01-01x	0001-01-01|x	NULL
+3	9999-12-31x	9999-12-31|x	NULL
+4	NULL	x	NULL
+5	2000-02-29x	2000-02-29|x	NULL
+select date(concat(d)) k,count(*) from t where id<6 group by k order by k;
+k	count(*)
+NULL	1
+0001-01-01	1
+2000-02-29	2
+9999-12-31	1
+select sum(datediff(dt,cast(s as date))) from (select dt,concat(d) s from t where id<6) x;
+sum(datediff(dt,cast(s as date)))
+4
+select max(s),count(distinct s),sum(datediff(dt,cast(s as date))) from (select dt,concat(d) s from t where id<6) x;
+max(s)	count(distinct s)	sum(datediff(dt,cast(s as date)))
+9999-12-31	3	4
+select count(*) from t a join (select concat(d) z,count(*) n from t where id<6 group by z) b on a.d=cast(b.z as date) where a.id<6;
+count(*)
+4
+select id,d,concat(d),date(concat(d)),cast(cast(d as char) as date) from t order by id;
+id	d	concat(d)	date(concat(d))	cast(cast(d as char) as date)
+1	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+2	0001-01-01	0001-01-01	0001-01-01	0001-01-01
+3	9999-12-31	9999-12-31	9999-12-31	9999-12-31
+4	NULL	NULL	NULL	NULL
+5	2000-02-29	2000-02-29	2000-02-29	2000-02-29
+6	0000-00-00	0000-00-00	0000-00-00	0000-00-00
+7	2024-00-15	2024-00-15	2024-00-15	2024-00-15
+8	2024-02-31	2024-02-31	2024-02-31	2024-02-31
+select id,concat(concat(d),'x'),length(concat(d)),concat(d) from t order by id;
+id	concat(concat(d),'x')	length(concat(d))	concat(d)
+1	2000-02-29x	10	2000-02-29
+2	0001-01-01x	10	0001-01-01
+3	9999-12-31x	10	9999-12-31
+4	NULL	NULL	NULL
+5	2000-02-29x	10	2000-02-29
+6	0000-00-00x	10	0000-00-00
+7	2024-00-15x	10	2024-00-15
+8	2024-02-31x	10	2024-02-31
+select id,cast(d as char),cast(concat(d) as date),datediff('2025-01-01',concat(d)) from t order by id;
+id	cast(d as char)	cast(concat(d) as date)	datediff('2025-01-01',concat(d))
+1	2000-02-29	2000-02-29	9073
+2	0001-01-01	0001-01-01	739251
+3	9999-12-31	9999-12-31	-2912807
+4	NULL	NULL	NULL
+5	2000-02-29	2000-02-29	9073
+6	0000-00-00	0000-00-00	NULL
+7	2024-00-15	2024-00-15	NULL
+8	2024-02-31	2024-02-31	NULL
+select concat(d) z,count(*) n from t group by z order by z;
+z	n
+NULL	1
+0000-00-00	1
+0001-01-01	1
+2000-02-29	2
+2024-00-15	1
+2024-02-31	1
+9999-12-31	1
+select max(s),count(distinct s),sum(datediff(dt,cast(s as date))) from (select dt,concat(d) s from t) x;
+max(s)	count(distinct s)	sum(datediff(dt,cast(s as date)))
+9999-12-31	6	4
+begin;
+update t set d='0000-00-00' where id=1;
+select id,date(concat(d)),cast(concat(d) as date) from t where id<3 order by id;
+id	date(concat(d))	cast(concat(d) as date)
+1	0000-00-00	0000-00-00
+2	0001-01-01	0001-01-01
+rollback;
+drop table t;
+set sql_mode=@old_sql_mode;

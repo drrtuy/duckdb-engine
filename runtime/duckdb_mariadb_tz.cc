@@ -1726,7 +1726,8 @@ private:
         continue;
       const auto &column= collated_text(*group);
       if (const auto plain= plain_column(column);
-          plain && determined.count(*plain))
+          (plain && determined.count(*plain)) ||
+          (date_in_text(column) && compares_ascii_by_case(collation_of({&group}))))
       {
         if (&column != group.get())
           group= column.Copy();
@@ -2070,6 +2071,26 @@ private:
     expression= std::move(whole);
   }
 
+  ExprPtr original_date(const duckdb::Expression &text)
+  {
+    if (const auto *date= date_in_text(text))
+      return date->Copy();
+    if (op_->type != duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+        op_->children[0]->type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION)
+      return nullptr;
+    auto &select= op_->children[0]->Cast<duckdb::LogicalProjection>();
+    const auto column= plain_column(text);
+    if (!column || column->first != select.table_index.index)
+      return nullptr;
+    const auto *date= date_in_text(*select.expressions[column->second]);
+    if (!date)
+      return nullptr;
+    const duckdb::ProjectionIndex position(select.expressions.size());
+    select.expressions.push_back(date->Copy());
+    return duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+        LogicalType::DATE, duckdb::ColumnBinding(select.table_index, position));
+  }
+
   /* A row that the statement drops may have text that is no date */
   void rewrite_time_cast(ExprPtr &expression)
   {
@@ -2081,6 +2102,14 @@ private:
     auto text= duckdb::BoundCastExpression::ChildMutable(
                    expression->Cast<duckdb::BoundFunctionExpression>())
                    ->Copy();
+    if (collations_ &&
+        expression->GetReturnType().id() == duckdb::LogicalTypeId::DATE)
+      if (auto date= original_date(*text))
+      {
+        date->SetAlias(expression->GetAlias());
+        expression= std::move(date);
+        return;
+      }
     expression= duckdb::BoundCastExpression::AddCastToType(
         context_, std::move(text), expression->GetReturnType(), true);
   }
@@ -2475,6 +2504,15 @@ private:
       return;
     }
     const auto &name= function.Function().GetName();
+    if (collations_ && name == duckdb::Identifier("concat") &&
+        date_in_text(*expression) &&
+        function.GetChildren()[0]->GetReturnType() == expression->GetReturnType())
+    {
+      auto text= std::move(function.GetChildrenMutable()[0]);
+      text->SetAlias(expression->GetAlias());
+      expression= std::move(text);
+      return;
+    }
     if (name == duckdb::Identifier("concat") ||
         name == duckdb::Identifier("concat_ws"))
       for (auto &child : function.GetChildrenMutable())

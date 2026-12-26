@@ -41,6 +41,8 @@ namespace myduck
 /** A CAST of text that is no constant to a DATE, DATETIME or TIME */
 bool is_text_as_time(const duckdb::Expression &expression);
 
+const duckdb::Expression *date_in_text(const duckdb::Expression &expression);
+
 /**
   DuckDB reads a date from text as MariaDB does if it is a whole date, and makes
   text of bytes if they are ASCII. The queries tell whether a table has others.

@@ -31,6 +31,7 @@
 #include "duckdb/planner/logical_operator_visitor.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace myduck
 {
@@ -52,6 +53,25 @@ bool is_text_as_time(const duckdb::Expression &expression)
          !duckdb::BoundCastExpression::Child(cast).IsFoldable();
 }
 
+const duckdb::Expression *date_in_text(const duckdb::Expression &expression)
+{
+  if (expression.GetExpressionClass() == duckdb::ExpressionClass::BOUND_COLUMN_REF)
+    return expression.GetReturnType().id() == duckdb::LogicalTypeId::DATE
+               ? &expression
+               : nullptr;
+  if (expression.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION ||
+      expression.GetReturnType().id() != duckdb::LogicalTypeId::VARCHAR)
+    return nullptr;
+  const auto &function= expression.Cast<duckdb::BoundFunctionExpression>();
+  const auto &name= function.Function().GetName();
+  if (function.GetChildren().size() != 1 ||
+      (name != duckdb::Identifier("concat") &&
+       name != duckdb::Identifier(MARIADB_CAST_MARKER) &&
+       !duckdb::BoundCastExpression::IsCast(expression)))
+    return nullptr;
+  return date_in_text(*function.GetChildren()[0]);
+}
+
 namespace
 {
 
@@ -66,6 +86,8 @@ struct Source
 {
   const duckdb::LogicalGet *table;
   std::string sql;
+  /* If it is the text of a DATE or DATETIME column: the name of that */
+  std::string date;
 };
 
 /** More than one for a UNION. None if they are not known. */
@@ -169,9 +191,8 @@ class UnsuitableText : private PlanColumns<Sources>
 {
 public:
   UnsuitableText(LogicalOperator &plan, std::vector<std::string> &queries)
-      : PlanColumns(plan), m_queries(queries)
+      : PlanColumns(plan), m_plan(plan), m_queries(queries)
   {
-    note_conditions(plan);
     visit(plan);
   }
   /* Only the first step of a recursion is found */
@@ -200,7 +221,8 @@ private:
     const duckdb::LogicalGet *table= nullptr;
     if (!name_columns(copy, op, table) || !table)
       return result;
-    result.list.push_back({table, copy->ToString()});
+    const auto *date= date_in_text(*copy);
+    result.list.push_back({table, copy->ToString(), date ? date->ToString() : ""});
     return result;
   }
 
@@ -210,7 +232,8 @@ private:
     if (get.GetTable())
       result.list.push_back(
           {&get, duckdb::KeywordHelper::WriteQuoted(
-                     get.names[column].GetIdentifierName(), '"')});
+                     get.names[column].GetIdentifierName(), '"'),
+           ""});
     return result;
   }
 
@@ -380,6 +403,8 @@ private:
   void add(const Expression &expression, const LogicalOperator &op,
            const char *begin, const std::string &end)
   {
+    if (!m_reads_text)
+      note_conditions(m_plan);
     const Sources sources= find(expression, op);
     m_reads_text= true;
     m_known= m_known && !sources.unknown && !sources.list.empty();
@@ -393,7 +418,12 @@ private:
           "." +
           duckdb::KeywordHelper::WriteQuoted(table->name.GetIdentifierName(),
                                              '"') +
-          " WHERE " + begin + source.sql + end;
+          " WHERE " +
+          (!source.date.empty() && !strcmp(begin, MARIADB_OTHER_TIME "(") &&
+                   end.find("'TIME'") == std::string::npos
+               /* All other dates are read as they were written */
+               ? source.date + " < DATE '0001-01-01'"
+               : begin + source.sql + end);
       for (const auto &condition : m_conditions)
         if (condition.table == source.table)
           query+= " AND " + condition.sql;
@@ -404,6 +434,7 @@ private:
     }
   }
 
+  LogicalOperator &m_plan;
   std::vector<std::string> &m_queries;
   std::vector<Source> m_conditions;
   bool m_known= true, m_reads_text= false, m_recurses= false;
