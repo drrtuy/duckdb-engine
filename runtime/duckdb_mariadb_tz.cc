@@ -88,6 +88,8 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_cross_product.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
@@ -745,6 +747,19 @@ static void without_trailing_spaces_func(duckdb::DataChunk &args,
                                          duckdb::ExpressionState &,
                                          duckdb::Vector &result)
 {
+  const auto &input= args.data[0];
+  if (input.GetVectorType() == duckdb::VectorType::FLAT_VECTOR &&
+      duckdb::FlatVector::Validity(input).CheckAllValid(args.size()))
+  {
+    const auto *values= duckdb::FlatVector::GetData<duckdb::string_t>(input);
+    if (std::none_of(values, values + args.size(), [](const auto &value) {
+          return value.GetSize() && value.GetData()[value.GetSize() - 1] == ' ';
+        }))
+    {
+      result.Reference(input);
+      return;
+    }
+  }
   duckdb::UnaryExecutor::Execute<duckdb::string_t, duckdb::string_t>(
       args.data[0], result, args.size(), without_trailing_spaces,
       duckdb::FunctionErrors::CANNOT_ERROR);
@@ -1401,6 +1416,116 @@ private:
                         [](unsigned char c) { return c < ' '; });
   }
 
+  static constexpr size_t MAX_KEY_LOOKUPS= 50;
+
+  std::optional<size_t> max_length(const duckdb::Expression &key)
+  {
+    if (!UseDecimalPlan::current().knows_rows)
+      return {};
+    duckdb::column_t column;
+    auto table= table_of(key, column);
+    if (!table)
+      return {};
+    const auto statistics= table->GetStatistics(context_, column);
+    if (!statistics ||
+        statistics->GetStatsType() != duckdb::StatisticsType::STRING_STATS ||
+        !duckdb::StringStats::HasMaxStringLength(*statistics))
+      return {};
+    return duckdb::StringStats::MaxStringLength(*statistics);
+  }
+
+  bool padded_lookup(ExprPtr &expression,
+                     const std::vector<ExprPtr *> &operands)
+  {
+    const auto &key= **operands.front();
+    if (!is_indexed(key))
+      return false;
+    const auto length= max_length(key);
+    if (!length || *length >= MAX_KEY_LOOKUPS)
+      return false;
+    const auto limit= *length;
+    auto list= duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+        duckdb::ExpressionType::COMPARE_IN, duckdb::LogicalType::BOOLEAN);
+    auto &children= list->GetChildrenMutable();
+    children.push_back(key.Copy());
+    for (size_t i= 1; i < operands.size(); i++)
+    {
+      std::string text;
+      if (!get_constant(**operands[i], text))
+        return false;
+      text.resize(text.find_last_not_of(' ') + 1);
+      if (limit < text.size() ||
+          limit - text.size() + children.size() > MAX_KEY_LOOKUPS)
+        return false;
+      for (;;)
+      {
+        children.push_back(literal(text));
+        if (text.size() == limit)
+          break;
+        text+= ' ';
+      }
+    }
+    expression= std::move(list);
+    return true;
+  }
+
+  void padded_join(duckdb::LogicalComparisonJoin &join, duckdb::Binder &binder)
+  {
+    using Type= duckdb::LogicalOperatorType;
+    if (join.join_type != duckdb::JoinType::INNER ||
+        join.conditions.size() != 1 ||
+        join.children[0]->type != Type::LOGICAL_GET ||
+        join.children[1]->type != Type::LOGICAL_GET)
+      return;
+    auto &condition= join.conditions[0];
+    if (!condition.IsComparison() ||
+        condition.GetComparisonType() != duckdb::ExpressionType::COMPARE_EQUAL ||
+        !is_function(condition.LeftReference(), WITHOUT_TRAILING_SPACES) ||
+        !is_function(condition.RightReference(), WITHOUT_TRAILING_SPACES))
+      return;
+    const auto left= join.children[0]->EstimateCardinality(context_);
+    const auto right= join.children[1]->EstimateCardinality(context_);
+    if (std::max(left, right) <= STANDARD_VECTOR_SIZE ||
+        std::min(left, right) > MAX_KEY_LOOKUPS)
+      return;
+    auto &large= left > right ? condition.LeftReference()
+                              : condition.RightReference();
+    auto &small= left > right ? condition.RightReference()
+                              : condition.LeftReference();
+    auto &rows= join.children[left > right ? 1 : 0];
+    const auto &key=
+        *large->Cast<duckdb::BoundFunctionExpression>().GetChildren()[0];
+    if (!is_indexed(key))
+      return;
+    const auto limit= max_length(key);
+    if (!limit || *limit >= MAX_KEY_LOOKUPS ||
+        (*limit + 1) * std::min(left, right) > MAX_KEY_LOOKUPS)
+      return;
+    const auto &other=
+        *small->Cast<duckdb::BoundFunctionExpression>().GetChildren()[0];
+    const auto width= max_length(other);
+    if (!width || *width >= MAX_KEY_LOOKUPS)
+      return;
+    duckdb::vector<LogicalType> types{LogicalType::VARCHAR};
+    duckdb::DataChunk padding;
+    padding.Initialize(context_, types, *limit + 1);
+    for (size_t i= 0; i <= *limit; i++)
+      padding.data[0].Append(duckdb::Value(std::string(i, ' ')));
+    auto values= duckdb::make_uniq<duckdb::ColumnDataCollection>(context_, types);
+    values->Append(padding);
+    auto suffixes= duckdb::make_uniq<duckdb::LogicalColumnDataGet>(
+        binder.GenerateTableIndex(), types, std::move(values));
+    suffixes->ResolveOperatorTypes();
+    duckdb::vector<ExprPtr> parts;
+    parts.push_back(std::move(small));
+    parts.push_back(column_of(*suffixes, 0));
+    large= key.Copy();
+    small= call("||", std::move(parts));
+    rows= duckdb::LogicalCrossProduct::Create(std::move(rows),
+                                             std::move(suffixes));
+    join.ResolveOperatorTypes();
+  }
+
   /*
     key = 'a' with an index: the key is in the range from 'a' to 'a!', which
     the index can find, and is 'a' without the spaces. The function counts as
@@ -1426,6 +1551,10 @@ private:
           text_key(context_, flipped ? *left : *right, collation));
       return true;
     }
+    if (binary && !(collation->state & MY_CS_NOPAD) &&
+        type == duckdb::ExpressionType::COMPARE_EQUAL &&
+        padded_lookup(expression, {&key, flipped ? &left : &right}))
+      return true;
     if (binary && &collated_text(*key) == key.get() &&
         !(collation->state & MY_CS_NOPAD) &&
         compare_with_spaces(expression, key, type, text))
@@ -2713,6 +2842,10 @@ private:
                       }))
       {
         Collation collation= collation_of(operands);
+        if (type == duckdb::ExpressionType::COMPARE_IN &&
+            compares_bytes(collation) && !(collation->state & MY_CS_NOPAD) &&
+            padded_lookup(expression, operands))
+          return;
         if (has_text_key(*operands[0], collation))
         {
           for (auto *operand : operands)
@@ -3270,6 +3403,9 @@ public:
       op= std::move(rows);
       return;
     }
+    if (collations_ &&
+        op->type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+      padded_join(op->Cast<duckdb::LogicalComparisonJoin>(), binder);
     const auto set= text_sets_.find(op.get());
     if (set == text_sets_.end())
       return;

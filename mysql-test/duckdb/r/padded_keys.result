@@ -33,6 +33,56 @@ select count(*) from t;
 count(*)
 900
 drop table t;
+create table paths(k varchar(64) collate utf8mb4_bin primary key, v int) engine=innodb;
+create table wanted(id int primary key, k varchar(64) collate utf8mb4_bin) engine=innodb;
+insert into paths select concat('k',seq),seq from seq_1_to_3000;
+insert into paths values('   ',3001),('Ä  ',3002);
+insert into wanted values(1,'Ä'),(2,'Ä '),(3,''),(4,null);
+select id,v from paths p join wanted w on p.k=w.k order by id;
+id	v
+1	3002
+2	3002
+3	3001
+select id,v from wanted w join paths p on w.k=p.k order by id;
+id	v
+1	3002
+2	3002
+3	3001
+select v from paths where k in ('Ä','k5 ','k5','') order by v;
+v
+5
+3001
+3002
+select v from paths where k in ('Ä',null,'k5') order by v;
+v
+5
+3002
+select v from paths where lower(k)='ä' order by v;
+v
+3002
+prepare seek from 'select v from paths where k=?';
+set @p='edge';
+execute seek using @p;
+v
+insert into paths values('edge        ',3003);
+execute seek using @p;
+v
+3003
+deallocate prepare seek;
+select v from paths where 'edge '=k;
+v
+3003
+select v from paths where k in ('edge','Ä') order by v;
+v
+3002
+3003
+drop table paths,wanted;
+create table labels(id int primary key,k varchar(12) collate utf8mb4_bin) engine=innodb;
+insert into labels values(1,'edge'),(2,'edge '),(3,'edge  '),(4,''),(5,' '),(6,null);
+select count(*),sum(n) from (select k,count(*) n from labels group by k) g;
+count(*)	sum(n)
+3	6
+drop table labels;
 create table t(k char(40) collate utf8mb4_bin not null primary key, v int) engine=innodb;
 insert into t select concat('r',seq,' '),1 from seq_1_to_500;
 replace into t select concat('r',seq),3 from seq_1_to_500;
@@ -171,6 +221,56 @@ select count(*) from t;
 count(*)
 900
 drop table t;
+create table paths(k varchar(64) collate utf8mb4_bin primary key, v int) engine=duckdb;
+create table wanted(id int primary key, k varchar(64) collate utf8mb4_bin) engine=duckdb;
+insert into paths select concat('k',seq),seq from seq_1_to_3000;
+insert into paths values('   ',3001),('Ä  ',3002);
+insert into wanted values(1,'Ä'),(2,'Ä '),(3,''),(4,null);
+select id,v from paths p join wanted w on p.k=w.k order by id;
+id	v
+1	3002
+2	3002
+3	3001
+select id,v from wanted w join paths p on w.k=p.k order by id;
+id	v
+1	3002
+2	3002
+3	3001
+select v from paths where k in ('Ä','k5 ','k5','') order by v;
+v
+5
+3001
+3002
+select v from paths where k in ('Ä',null,'k5') order by v;
+v
+5
+3002
+select v from paths where lower(k)='ä' order by v;
+v
+3002
+prepare seek from 'select v from paths where k=?';
+set @p='edge';
+execute seek using @p;
+v
+insert into paths values('edge        ',3003);
+execute seek using @p;
+v
+3003
+deallocate prepare seek;
+select v from paths where 'edge '=k;
+v
+3003
+select v from paths where k in ('edge','Ä') order by v;
+v
+3002
+3003
+drop table paths,wanted;
+create table labels(id int primary key,k varchar(12) collate utf8mb4_bin) engine=duckdb;
+insert into labels values(1,'edge'),(2,'edge '),(3,'edge  '),(4,''),(5,' '),(6,null);
+select count(*),sum(n) from (select k,count(*) n from labels group by k) g;
+count(*)	sum(n)
+3	6
+drop table labels;
 create table t(k char(40) collate utf8mb4_bin not null primary key, v int) engine=duckdb;
 insert into t select concat('r',seq,' '),1 from seq_1_to_500;
 replace into t select concat('r',seq),3 from seq_1_to_500;
