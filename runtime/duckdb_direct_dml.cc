@@ -20,6 +20,7 @@
 #include <my_global.h>
 #include <cmath>
 #include "sql_class.h"
+#include "item_strfunc.h"
 #include "sql_time.h"
 #include "tztime.h"
 #include "my_decimal.h"
@@ -37,8 +38,10 @@
 
 #include "dml_convertor.h"
 #include "duckdb_foreign_key.h"
+#include "duckdb_mariadb_collation.h"
 #include "duckdb_mariadb_round.h"
 #include "mariadb_checks.h"
+#include "mariadb_statement.h"
 #include "duckdb_types.h"
 
 namespace myduck
@@ -1686,6 +1689,24 @@ static bool can_assign_directly(const Field *field)
   }
 }
 
+static bool change_case(TABLE *table, Field *field, Item *value,
+                        AskedValue &asked)
+{
+  if (field->real_type() != MYSQL_TYPE_VARCHAR ||
+      !is_utf8(field->charset()) || field->charset()->mbmaxlen != 4 ||
+      value->collation.collation != field->charset())
+    return false;
+  const bool upper= dynamic_cast<Item_func_ucase *>(value);
+  if ((!upper && !dynamic_cast<Item_func_lcase *>(value)) ||
+      own_field(table, static_cast<Item_func *>(value)->arguments()[0]) != field)
+    return false;
+  const char *name= upper ? MARIADB_UPPER : MARIADB_LOWER;
+  return ask_for_text(field, value,
+                      std::string(name) + "(" + column_name(field) + ", " +
+                          std::to_string(field->charset()->number) + ")",
+                      asked);
+}
+
 static std::string increment_of(TABLE *table, Field *field, Item *value)
 {
   if (!is_integer(field) || field->is_unsigned() || field->real_maybe_null() ||
@@ -1770,6 +1791,12 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
       }
       sql= value_literal(field);
       result.constant_text= is_text(field) && !field->real_maybe_null();
+    }
+    else if (fields.elements == 1 && change_case(table, field, value, asked))
+    {
+      result.reads_row= true;
+      sql= asked.sql;
+      misfits= asked.misfits;
     }
     else if (!build_number(thd, table, &assigned, field, value, sql, misfits,
                            only_range, unscaled))

@@ -270,6 +270,14 @@ while ($engine)
   --disable_info
   SELECT id, HEX(label) FROM states WHERE id > 5000 ORDER BY id;
   DROP TABLE states;
+  eval CREATE TABLE titles (id INT PRIMARY KEY, label VARCHAR(8) COLLATE utf8mb4_turkish_ci) ENGINE=$engine;
+  INSERT INTO titles VALUES (1,'İiIı'),(2,'Ab '),(3,NULL),(4,'😀');
+  --enable_info
+  UPDATE titles SET label=LOWER(label);
+  UPDATE titles SET label=LOWER(label);
+  --disable_info
+  SELECT id, HEX(label) FROM titles ORDER BY id;
+  DROP TABLE titles;
   --echo # ROWNUM counts the changed rows
   SET sql_mode= ORACLE;
   eval CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=$engine;
