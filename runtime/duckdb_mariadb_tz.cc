@@ -3308,6 +3308,30 @@ private:
         source.types[position], source.GetColumnBindings()[position]);
   }
 
+  void reduce_intersect(duckdb::LogicalSetOperation &op)
+  {
+    if (!largest_ || op.setop_all || op.children.size() != 2)
+      return;
+    auto &right= op.children[1];
+    if (right->type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION ||
+        right->expressions.size() != 1)
+      return;
+    const auto &value= *right->expressions[0];
+    if (value.GetExpressionClass() != duckdb::ExpressionClass::BOUND_COLUMN_REF ||
+        !value.GetReturnType().IsIntegral() ||
+        !(largest_->of(value, *right) < STANDARD_VECTOR_SIZE / 2) ||
+        right->EstimateCardinality(context_) <= STANDARD_VECTOR_SIZE)
+      return;
+    right->ResolveOperatorTypes();
+    duckdb::vector<ExprPtr> target;
+    target.push_back(column_of(*right, 0));
+    auto keys= duckdb::make_uniq<duckdb::LogicalDistinct>(
+        std::move(target), duckdb::DistinctType::DISTINCT);
+    keys->children.push_back(std::move(right));
+    keys->ResolveOperatorTypes();
+    right= std::move(keys);
+  }
+
   /* EXCEPT and INTERSECT of text need the collations, see join_text_sets() */
   void note_text_set(duckdb::LogicalOperator &op)
   {
@@ -3406,6 +3430,8 @@ public:
     if (collations_ &&
         op->type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
       padded_join(op->Cast<duckdb::LogicalComparisonJoin>(), binder);
+    if (op->type == duckdb::LogicalOperatorType::LOGICAL_INTERSECT)
+      reduce_intersect(op->Cast<duckdb::LogicalSetOperation>());
     const auto set= text_sets_.find(op.get());
     if (set == text_sets_.end())
       return;

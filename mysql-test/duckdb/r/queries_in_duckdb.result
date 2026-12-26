@@ -402,6 +402,27 @@ id	extract(hour from tm)	extract(hour_minute from tm)
 3	NULL	NULL
 5	NULL	NULL
 6	NULL	NULL
+INSERT INTO u (id,n) SELECT seq+6, NULLIF(CAST(seq AS SIGNED) % 5, 0)-2 FROM seq_1_to_4096;
+select n from u where id<=16 intersect select n from u where id>16 order by 1;
+n
+NULL
+-1
+0
+1
+2
+select n from u where id<=16 intersect all select n from u where id>16 order by 1;
+n
+NULL
+NULL
+-1
+-1
+0
+0
+0
+1
+1
+2
+2
 DROP TABLE u, t2;
 # The date 0000-00-00 and years of two digits
 CREATE TABLE z (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=InnoDB;
@@ -1112,6 +1133,27 @@ id	extract(hour from tm)	extract(hour_minute from tm)
 6	NULL	NULL
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Conversion Error: extract specifier "hour_minute" not recognized)
+INSERT INTO u (id,n) SELECT seq+6, NULLIF(CAST(seq AS SIGNED) % 5, 0)-2 FROM seq_1_to_4096;
+select n from u where id<=16 intersect select n from u where id>16 order by 1;
+n
+NULL
+-1
+0
+1
+2
+select n from u where id<=16 intersect all select n from u where id>16 order by 1;
+n
+NULL
+NULL
+-1
+-1
+0
+0
+0
+1
+1
+2
+2
 DROP TABLE u, t2;
 # The date 0000-00-00 and years of two digits
 CREATE TABLE z (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=DuckDB;

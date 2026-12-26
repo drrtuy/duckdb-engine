@@ -90,6 +90,9 @@ select id from u where s = nullif('5_X ','5_y');
 --echo # EXTRACT without a TIME longer than a day
 delete from u where hour(tm) > 23;
 select id, extract(hour from tm), extract(hour_minute from tm) from u order by id;
+INSERT INTO u (id,n) SELECT seq+6, NULLIF(CAST(seq AS SIGNED) % 5, 0)-2 FROM seq_1_to_4096;
+select n from u where id<=16 intersect select n from u where id>16 order by 1;
+select n from u where id<=16 intersect all select n from u where id>16 order by 1;
 DROP TABLE u, t2;
 --echo # The date 0000-00-00 and years of two digits
 eval CREATE TABLE z (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=$engine;
