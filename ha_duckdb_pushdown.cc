@@ -55,6 +55,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 
 #include <cmath>
+#include <thread>
 
 extern handlerton *duckdb_hton;
 
@@ -3692,6 +3693,21 @@ bool prepare_dml_query(THD *thd, const TABLE *table, Item *condition,
   return !reason.empty();
 }
 
+static duckdb::unique_ptr<duckdb::DataChunk>
+fetch_chunk(myduck::DuckdbChunkStream &stream, bool writing= false)
+{
+  using State= duckdb::QueryResultState;
+  State state;
+  while (!duckdb::IsObservable(state= stream.ExecuteTask()))
+  {
+    if (state == State::BLOCKED || (writing && state == State::NO_TASKS_AVAILABLE))
+      stream.WaitForTask();
+    else if (state == State::NO_TASKS_AVAILABLE)
+      std::this_thread::yield();
+  }
+  return state == State::EXECUTION_ERROR ? nullptr : stream.Fetch();
+}
+
 bool run_dml_statement(
     THD *thd, const DmlQuery &query,
     duckdb::unique_ptr<duckdb::SQLStatement> statement,
@@ -3714,7 +3730,7 @@ bool run_dml_statement(
                                                      std::move(statement));
     try
     {
-      while (auto chunk= stream ? stream->Fetch() : nullptr)
+      while (auto chunk= stream ? fetch_chunk(*stream, true) : nullptr)
         use_chunk(*chunk);
       if (stream && stream->HasError())
         error= stream->GetError();
@@ -3942,7 +3958,7 @@ bool ha_duckdb_select_handler::count_found_rows()
   auto stream= open_stream(error, std::move(count_statement));
   try
   {
-    const auto chunk= stream ? stream->Fetch() : nullptr;
+    const auto chunk= stream ? fetch_chunk(*stream) : nullptr;
     if (chunk && chunk->size())
     {
       thd->limit_found_rows= chunk->GetValue(0, 0).GetValue<uint64_t>();
@@ -4022,7 +4038,7 @@ int ha_duckdb_select_handler::next_row()
     try
     {
       do
-        current_chunk= query_stream->Fetch();
+        current_chunk= fetch_chunk(*query_stream);
       while (current_chunk && current_chunk->size() == 0);
     }
     catch (std::exception &e)
