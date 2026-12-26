@@ -1100,6 +1100,33 @@ void store_numbers(duckdb::DataChunk &args, duckdb::Vector &result,
   args.data[1].ToUnifiedFormat(news);
   const auto *old_values= duckdb::UnifiedVectorFormat::GetData<COLUMN>(olds);
   const auto *new_values= duckdb::UnifiedVectorFormat::GetData<VALUE>(news);
+  if constexpr (std::is_integral_v<COLUMN> && std::is_integral_v<VALUE>)
+    if (olds.validity.CannotHaveNull() && news.validity.CannotHaveNull() &&
+        args.data[1].GetVectorType() == duckdb::VectorType::FLAT_VECTOR)
+    {
+      COLUMN *target= nullptr;
+      if constexpr (!std::is_same_v<COLUMN, VALUE>)
+      {
+        result.SetVectorType(duckdb::VectorType::FLAT_VECTOR);
+        target= duckdb::FlatVector::GetDataMutable<COLUMN>(result);
+      }
+      uint64_t changes= 0, misfits= 0;
+      for (duckdb::idx_t row= 0; row < args.size(); row++)
+      {
+        const auto value= new_values[row];
+        if constexpr (!std::is_same_v<COLUMN, VALUE>)
+          target[row]= (COLUMN) value;
+        changes+= (COLUMN) value != old_values[olds.sel->get_index(row)];
+        misfits+= (value < least) | (value > most);
+      }
+      if (!misfits)
+      {
+        counts.changes= changes;
+        if constexpr (std::is_same_v<COLUMN, VALUE>)
+          result.Reinterpret(args.data[1]);
+        return;
+      }
+    }
   result.SetVectorType(duckdb::VectorType::FLAT_VECTOR);
   auto *stored= duckdb::FlatVector::GetDataMutable<COLUMN>(result);
   auto &validity= duckdb::FlatVector::ValidityMutable(result);
@@ -1196,14 +1223,8 @@ void store(duckdb::DataChunk &args, duckdb::ExpressionState &state,
                                 args.data[2].GetValue(0).GetValue<int64_t>());
   if (args.data[0].GetType() == args.data[1].GetType())
   {
-    duckdb::Vector differences(LogicalType::BOOLEAN, args.size());
-    duckdb::VectorOperations::DistinctFrom(args.data[0], args.data[1],
-                                           differences, args.size());
-    duckdb::UnifiedVectorFormat format;
-    differences.ToUnifiedFormat(format);
-    const auto *differs= duckdb::UnifiedVectorFormat::GetData<bool>(format);
-    for (duckdb::idx_t row= 0; row < args.size(); row++)
-      stored.changes+= differs[format.sel->get_index(row)];
+    stored.changes= duckdb::VectorOperations::DistinctFrom(
+        args.data[0], args.data[1], nullptr, args.size(), nullptr, nullptr);
     result.Reference(args.data[1]);
   }
   else

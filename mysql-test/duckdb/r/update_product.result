@@ -119,6 +119,27 @@ SELECT SUM(a), SUM(b), SUM(id * a), MIN(a), MAX(a), BIT_XOR(CRC32(CONCAT(id, ':'
 SUM(a)	SUM(b)	SUM(id * a)	MIN(a)	MAX(a)	BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b)))
 4.798	-2.82	853.230	-0.747	0.746	3432103534
 DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO t SELECT seq, (CAST(seq AS SIGNED) - 3000) * 0.01 FROM seq_1_to_5000;
+DELETE FROM t WHERE id % 17 = 0;
+INSERT INTO t VALUES (5001, NULL), (5002, -99999999.99), (5003, 99999999.99), (5004, 1.99);
+UPDATE t SET price = FLOOR(price) + 0.99 WHERE id < 5005;
+SELECT ROW_COUNT();
+ROW_COUNT()
+4660
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
+UPDATE t SET price = 0.99 + FLOOR(price);
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price = FLOOR(price) + 1.99;
+ERROR 22003: Out of range value for column 'price' at row 4709
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
+DROP TABLE t;
 # DuckDB
 CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), p4 DECIMAL(12,4), u DECIMAL(8,2) UNSIGNED, qty INT,
 s SMALLINT, b BIGINT, bu BIGINT UNSIGNED, total DECIMAL(12,2), wide DECIMAL(38,10), f DOUBLE,
@@ -234,6 +255,27 @@ SUM(a)	SUM(b)	SUM(id * a)	MIN(a)	MAX(a)	BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b)
 4.798	-2.82	853.230	-0.747	0.746	3432103534
 Warnings:
 Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Catalog Error: Scalar Function with name crc32 does not exist!)
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2)) ENGINE=DuckDB;
+INSERT INTO t SELECT seq, (CAST(seq AS SIGNED) - 3000) * 0.01 FROM seq_1_to_5000;
+DELETE FROM t WHERE id % 17 = 0;
+INSERT INTO t VALUES (5001, NULL), (5002, -99999999.99), (5003, 99999999.99), (5004, 1.99);
+UPDATE t SET price = FLOOR(price) + 0.99 WHERE id < 5005;
+SELECT ROW_COUNT();
+ROW_COUNT()
+4660
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
+UPDATE t SET price = 0.99 + FLOOR(price);
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price = FLOOR(price) + 1.99;
+ERROR 22003: Out of range value for column 'price' at row 4709
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
 DROP TABLE t;
 # DuckDB runs them itself
 CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), qty INT, total DECIMAL(12,2)) ENGINE=DuckDB;

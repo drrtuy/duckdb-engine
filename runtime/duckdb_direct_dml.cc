@@ -1003,10 +1003,15 @@ bool NumberBuilder::build_round(Item_func *round, ExactNumber &number)
     return false;
   if (digits >= number.scale)
     return true;
-  if (++number.integer_digits + number.scale > 38)
+  if (number.integer_digits + number.scale >= 38)
     return false;
+  if (target && is_short_decimal(target) && digits < target->decimals())
+    number.sql= "round(" + number.as_decimal() + ", " +
+                std::to_string(digits) + ")";
+  else
+    number.sql= "(" + number.as_decimal((uint) digits) + ")";
+  number.integer_digits++;
   number.scale= (uint) digits;
-  number.sql= "(" + number.as_decimal(number.scale) + ")";
   number.scale_varies= number.is_bigint= false;
   return true;
 }
@@ -1110,9 +1115,12 @@ bool NumberBuilder::build_integer(Item_func *function, ExactNumber &number)
         !build(args[1], b) || !a.is_integer || !b.is_integer ||
         !is_constant(table, args[1]) || !args[1]->val_int())
       return false;
+    number.is_bigint= std::max(a.integer_digits, b.integer_digits) <= 18;
+    const auto *field= own_field(table, args[0]);
     const std::string type=
-        std::max(a.integer_digits, b.integer_digits) <= 18 ? "::BIGINT"
-                                                           : "::HUGEINT";
+        field && field->real_type() == MYSQL_TYPE_LONG && !field->is_unsigned() &&
+                b.largest <= INT32_MAX && args[1]->val_int() > 0
+            ? "::INTEGER" : number.is_bigint ? "::BIGINT" : "::HUGEINT";
     number.sql= "(" + a.sql + type + " % " + b.sql + type + ")";
     number.integer_digits= std::min(a.integer_digits, b.integer_digits);
     number.largest= std::min(a.largest, b.largest);
@@ -1132,7 +1140,7 @@ bool NumberBuilder::build_integer(Item_func *function, ExactNumber &number)
     number.sql= std::string(name[0] == 'f' ? "floor(" : "ceil(") +
                 a.as_decimal(a.scale) + ")";
     number.is_bigint= false;
-    number.integer_digits++;
+    number.integer_digits+= a.scale;
     number.largest= std::pow(10.0, number.integer_digits);
     number.scale= 0;
     number.scale_varies= false;
@@ -1251,8 +1259,7 @@ bool NumberBuilder::build(Item *item, ExactNumber &number)
     number.sql=
         number.is_bigint
             ? "(" + a.sql + "::BIGINT " + name + " " + b.sql + "::BIGINT)"
-            : "(" + a.as_decimal(number.scale) + " " + name + " " +
-                  b.as_decimal(number.scale) + ")";
+            : "(" + a.as_factor() + " " + name + " " + b.as_factor() + ")";
     number.is_nullable= a.is_nullable || b.is_nullable;
   }
   number.scale_varies= a.scale_varies || b.scale_varies;
@@ -1270,7 +1277,8 @@ bool NumberBuilder::build(Item *item, ExactNumber &number)
 /** column = a calculation with exact numbers, see NumberBuilder */
 static bool build_number(THD *thd, TABLE *table, const MY_BITMAP *assigned,
                          const Field *field, Item *item, std::string &value,
-                         std::string &misfits, bool &only_range)
+                         std::string &misfits, bool &only_range,
+                         std::string &unscaled)
 {
   if (!is_integer(field) && !is_short_decimal(field))
     return false;
@@ -1284,6 +1292,8 @@ static bool build_number(THD *thd, TABLE *table, const MY_BITMAP *assigned,
       38)
     return false;
   value= number.as_decimal(kept);
+  if (number.scale < kept)
+    unscaled= number.sql;
   const auto *decimal= static_cast<const Field_new_decimal *>(field);
   const uint integer_digits= number.integer_digits_with(kept);
   if (!is_integer(field) && integer_digits > decimal->precision - kept &&
@@ -1333,6 +1343,15 @@ bool ConditionBuilder::compare_numbers(Item *left, Item *right,
   if (!builder.misfits.empty() ||
       std::max(a.integer_digits, b.integer_digits) + scale > 38)
     return false;
+  if (!scale && (a.is_bigint || b.is_bigint) &&
+      std::max(a.integer_digits, b.integer_digits) <= 18)
+  {
+    if (a.is_bigint && (!right || (b.is_integer && is_constant(table, right))))
+      result.sql= "(" + a.sql + " " + op + " " + b.sql + ")";
+    else
+      result.sql= "(" + a.sql + "::BIGINT " + op + " " + b.sql + "::BIGINT)";
+    return true;
+  }
   result.sql= "(" + a.as_decimal(scale) + " " + op + " " +
               b.as_decimal(scale) + ")";
   return true;
@@ -1712,7 +1731,7 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
     /* MariaDB takes the new value of a column that was assigned before */
     const bool can_ask_for_it= can_ask && !depends_on(table, value, &assigned);
     bitmap_set_bit(&assigned, field->field_index);
-    std::string sql, misfits;
+    std::string sql, misfits, unscaled;
     bool only_range= false;
     AskedValue asked;
     bool is_asked= false;
@@ -1732,7 +1751,7 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
       sql= value_literal(field);
     }
     else if (!build_number(thd, table, &assigned, field, value, sql, misfits,
-                           only_range))
+                           only_range, unscaled))
     {
       if (!can_ask_for_it ||
           !ask_for_value(field, value, result.is_asked.size(), asked))
@@ -1764,6 +1783,8 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
     stores_all= stores_all && !stored.empty();
     result.one_row_set+= (result.one_row_set.empty() ? "" : ", ") + stored;
     add(field, sql);
+    if (!unscaled.empty())
+      casts.back().second= "CAST(" + unscaled + " AS " + column_type(field) + ")";
     result.changed+= (result.changed.empty() ? "(" : " OR ") +
                      differs(field, sql, "TRY_CAST");
     counted+= (counted.empty() ? "(" : " OR ") + differs(field, sql, "CAST");

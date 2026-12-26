@@ -79,6 +79,19 @@ while ($n)
   UPDATE t SET b = b * 0.50;
   SELECT SUM(a), SUM(b), SUM(id * a), MIN(a), MAX(a), BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b))) FROM t;
   DROP TABLE t;
+  eval CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2)) ENGINE=$e;
+  INSERT INTO t SELECT seq, (CAST(seq AS SIGNED) - 3000) * 0.01 FROM seq_1_to_5000;
+  DELETE FROM t WHERE id % 17 = 0;
+  INSERT INTO t VALUES (5001, NULL), (5002, -99999999.99), (5003, 99999999.99), (5004, 1.99);
+  UPDATE t SET price = FLOOR(price) + 0.99 WHERE id < 5005;
+  SELECT ROW_COUNT();
+  SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+  UPDATE t SET price = 0.99 + FLOOR(price);
+  SELECT ROW_COUNT();
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET price = FLOOR(price) + 1.99;
+  SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+  DROP TABLE t;
   dec $n;
 }
 
