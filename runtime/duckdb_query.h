@@ -95,7 +95,7 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      const StatementNames &names, const EnumColumns &enums,
                      size_t enum_sort_keys, std::string &error,
-                     BoundQuery *changed_rows= nullptr);
+                     BoundQuery *changed_rows, bool has_external_tables);
 
 /** Whether DuckDB can bind another statement made of the parts of such a query */
 bool duckdb_can_bind(THD *thd, const duckdb::SQLStatement &statement);

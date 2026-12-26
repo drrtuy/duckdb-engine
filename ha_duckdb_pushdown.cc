@@ -3285,7 +3285,7 @@ duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
     register_external_tables(thd);
   bool result= myduck::duckdb_can_bind(
       thd, query, statement, read_names(thd), enums, enum_sort_keys, error,
-      changed_rows);
+      changed_rows, has_external_tables);
   if (result && has_external_tables && reads_rows(thd) &&
       myduck::external_tables_have_incomplete_dates(thd))
   {

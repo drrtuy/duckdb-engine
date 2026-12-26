@@ -144,6 +144,17 @@ while ($n)
   select id from n where (st,id) in ((1,1),(2,2),('a',3)) order by id;
   select id from n where (st,id) not in ((1,1),(5,2)) order by id;
   drop table n,other;
+  eval create table n(id int primary key,st enum('z','a')) engine=$e;
+  insert into n values(1,'z'),(2,'a');
+  select id,st from n where id=1;
+  update n set st='a' where id=1;
+  select id,st from n where id=1;
+  drop table n;
+  eval create table n(id int primary key,st enum('a','z')) engine=$e;
+  insert into n values(1,'z'),(2,'a');
+  select id,st from n where id=1;
+  select id,st from n order by st;
+  drop table n;
   set sql_mode=default;
   --enable_warnings
   dec $n;

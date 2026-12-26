@@ -56,6 +56,7 @@
 #include "re2/re2.h"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -1089,13 +1090,34 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      const StatementNames &names, const EnumColumns &enums,
                      size_t enum_sort_keys, std::string &error,
-                     BoundQuery *changed_rows)
+                     BoundQuery *changed_rows, bool has_external_tables)
 {
   last_bound.statement= nullptr;
   try
   {
-    auto &connection=
-        get_thd_context(thd)->bind_connection(get_thd_schema(thd));
+    const auto schema= get_thd_schema(thd);
+    auto &connection= get_thd_context(thd)->bind_connection(schema);
+    struct ParsedSelect : duckdb::ClientContextState
+    {
+      std::string text, schema;
+      duckdb::unique_ptr<duckdb::SQLStatement> syntax, adapted;
+      duckdb::unique_ptr<duckdb::LogicalOperator> plan;
+      duckdb::StatementProperties properties;
+    };
+    duckdb::shared_ptr<ParsedSelect> last;
+    if (!statement && !changed_rows && query.size() <= 4096)
+    {
+      last= connection.context->registered_state->GetOrCreate<ParsedSelect>(
+          "mariadb_parsed_select");
+      if (!last->syntax || last->text != query)
+      {
+        last->plan.reset();
+        auto parsed= parse_mariadb_statement(connection, query);
+        last->text= query;
+        last->syntax= std::move(parsed);
+      }
+      statement= last->syntax->Copy();
+    }
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
     error= resolve_mariadb_names(statement->Cast<duckdb::SelectStatement>(),
@@ -1117,15 +1139,44 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
                                    statement_checks(thd, changed_rows != nullptr));
     if (!error.empty())
       return false;
-    auto copy= statement->Copy();
+    if (has_external_tables || enum_sort_keys ||
+        thd->lex->sql_command != SQLCOM_SELECT)
+      last.reset();
     auto &context= *connection.context;
     std::vector<std::string> unsuitable;
     context.RunFunctionInTransaction([&]() {
       DecimalPlan initial;
       initial.checking_query= true;
       const UseDecimalPlan checking(initial);
-      auto bound= duckdb::Binder::CreateBinder(context)->Bind(*copy);
-      bound.plan->ResolveOperatorTypes();
+      duckdb::BoundStatement bound;
+      if (last && last->plan && last->schema == schema &&
+          statement->Cast<duckdb::SelectStatement>().Equals(*last->adapted) &&
+          std::all_of(last->properties.read_databases.begin(),
+                      last->properties.read_databases.end(),
+                      [&](const auto &db) {
+                        return duckdb::CheckCatalogIdentity(context, db.first,
+                                                           db.second);
+                      }))
+        bound.plan= std::move(last->plan);
+      else
+      {
+        auto copy= statement->Copy();
+        auto binder= duckdb::Binder::CreateBinder(context);
+        bound= binder->Bind(*copy);
+        bound.plan->ResolveOperatorTypes();
+        const auto &properties= binder->GetStatementProperties();
+        if (last && !properties.always_require_rebind &&
+            properties.IsReadOnly() && properties.bound_all_parameters &&
+            !properties.parameter_count && !properties.read_databases.empty())
+        {
+          last->plan.reset();
+          last->adapted= statement->Copy();
+          last->schema= schema;
+          last->properties= properties;
+        }
+        else
+          last.reset();
+      }
       last_bound= {statement.get(), plan_decimals(context, *bound.plan)};
       /* The statistics do not have the rows of this transaction yet */
       auto *ctx= get_thd_context(thd);
@@ -1153,6 +1204,8 @@ bool duckdb_can_bind(THD *thd, const std::string &query,
         else if (use.as_number)
           error= "the query uses the number of an ENUM or SET";
       }
+      if (last && error.empty())
+        last->plan= std::move(bound.plan);
     });
     if (error.empty() && finds_row(thd, unsuitable))
       error= "a text that DuckDB reads in another way";

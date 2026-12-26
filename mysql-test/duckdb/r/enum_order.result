@@ -615,6 +615,26 @@ id
 2
 3
 drop table n,other;
+create table n(id int primary key,st enum('z','a')) engine=innodb;
+insert into n values(1,'z'),(2,'a');
+select id,st from n where id=1;
+id	st
+1	z
+update n set st='a' where id=1;
+select id,st from n where id=1;
+id	st
+1	a
+drop table n;
+create table n(id int primary key,st enum('a','z')) engine=innodb;
+insert into n values(1,'z'),(2,'a');
+select id,st from n where id=1;
+id	st
+1	z
+select id,st from n order by st;
+id	st
+2	a
+1	z
+drop table n;
 set sql_mode=default;
 set sql_mode='';
 # Sorting
@@ -1229,4 +1249,24 @@ id
 2
 3
 drop table n,other;
+create table n(id int primary key,st enum('z','a')) engine=duckdb;
+insert into n values(1,'z'),(2,'a');
+select id,st from n where id=1;
+id	st
+1	z
+update n set st='a' where id=1;
+select id,st from n where id=1;
+id	st
+1	a
+drop table n;
+create table n(id int primary key,st enum('a','z')) engine=duckdb;
+insert into n values(1,'z'),(2,'a');
+select id,st from n where id=1;
+id	st
+1	z
+select id,st from n order by st;
+id	st
+2	a
+1	z
+drop table n;
 set sql_mode=default;

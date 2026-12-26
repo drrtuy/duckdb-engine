@@ -46,6 +46,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <string_view>
 
 namespace myduck
 {
@@ -67,13 +68,15 @@ const char *const NEXT_STEP= "mariadb_next_step";
 const char *const STEP_COLUMN= "mariadb recursion step";
 
 bool is_function(const ParsedExpression &expression,
-                 std::initializer_list<const char *> names)
+                 std::initializer_list<std::string_view> names)
 {
   if (expression.GetExpressionClass() != ExpressionClass::FUNCTION)
     return false;
-  const auto &name= expression.Cast<FunctionExpression>().FunctionName();
-  return std::any_of(names.begin(), names.end(), [&](const char *other) {
-    return name == Identifier(other);
+  const auto &name=
+      expression.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+  return std::any_of(names.begin(), names.end(), [&](std::string_view other) {
+    return duckdb::StringUtil::CIEquals(name.data(), name.size(),
+                                         other.data(), other.size());
   });
 }
 

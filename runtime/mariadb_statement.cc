@@ -50,6 +50,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <string_view>
 #include <functional>
 
 namespace myduck
@@ -267,13 +268,15 @@ private:
   }
 
   static bool is_function(const ParsedExpression &expression,
-                          std::initializer_list<const char *> names)
+                          std::initializer_list<std::string_view> names)
   {
     if (expression.GetExpressionClass() != ExpressionClass::FUNCTION)
       return false;
-    const auto &name= expression.Cast<FunctionExpression>().FunctionName();
-    return std::any_of(names.begin(), names.end(), [&](const char *other) {
-      return name == Identifier(other);
+    const auto &name=
+        expression.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+    return std::any_of(names.begin(), names.end(), [&](std::string_view other) {
+      return duckdb::StringUtil::CIEquals(name.data(), name.size(),
+                                           other.data(), other.size());
     });
   }
 

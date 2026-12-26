@@ -168,4 +168,53 @@ connection default;
 DROP USER peg_column_user@localhost;
 DROP TABLE peg_dest;
 DROP TABLE peg_i;
+SELECT * FROM peg_t ORDER BY id;
+id	v	after"error	norm space	norm space
+1	a	8	1	2
+2	b	7	1	2
+3	a	7	1	2
+ALTER TABLE peg_t ADD COLUMN added INT NOT NULL DEFAULT 5;
+SELECT * FROM peg_t ORDER BY id;
+id	v	after"error	norm space	norm space	added
+1	a	8	1	2	5
+2	b	7	1	2	5
+3	a	7	1	2	5
+SET @saved_increment=@@div_precision_increment, div_precision_increment=2;
+SELECT id/3 FROM peg_t ORDER BY id;
+id/3
+0.33
+0.67
+1.00
+SET div_precision_increment=5;
+SELECT id/3 FROM peg_t ORDER BY id;
+id/3
+0.33333
+0.66667
+1.00000
+SET div_precision_increment=@saved_increment;
 DROP TABLE peg_t;
+CREATE TABLE peg_nums(id INT PRIMARY KEY, n DECIMAL(18,2), qty INT, st ENUM('z','a')) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO peg_nums VALUES (1, 1.25, 9, 'z'), (2, 7.50, 3, 'a');
+SELECT id,ROUND(n*qty*(1+19/100),2) FROM peg_nums ORDER BY id;
+id	ROUND(n*qty*(1+19/100),2)
+1	13.39
+2	26.78
+INSERT INTO peg_nums VALUES (3,9999999999999999.99,2000000000,'a');
+SELECT id,ROUND(n*qty*(1+19/100),2) FROM peg_nums ORDER BY id;
+id	ROUND(n*qty*(1+19/100),2)
+1	13.39
+2	26.78
+3	23799999999999999976200000.00
+SELECT st FROM peg_nums ORDER BY st;
+st
+z
+a
+a
+SELECT st FROM peg_nums ORDER BY st;
+st
+z
+a
+a
+SHOW WARNINGS;
+Level	Code	Message
+DROP TABLE peg_nums;

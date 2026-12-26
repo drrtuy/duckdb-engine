@@ -90,7 +90,24 @@ DROP USER peg_column_user@localhost;
 
 DROP TABLE peg_dest;
 DROP TABLE peg_i;
+SELECT * FROM peg_t ORDER BY id;
+ALTER TABLE peg_t ADD COLUMN added INT NOT NULL DEFAULT 5;
+SELECT * FROM peg_t ORDER BY id;
+SET @saved_increment=@@div_precision_increment, div_precision_increment=2;
+SELECT id/3 FROM peg_t ORDER BY id;
+SET div_precision_increment=5;
+SELECT id/3 FROM peg_t ORDER BY id;
+SET div_precision_increment=@saved_increment;
 DROP TABLE peg_t;
+CREATE TABLE peg_nums(id INT PRIMARY KEY, n DECIMAL(18,2), qty INT, st ENUM('z','a')) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO peg_nums VALUES (1, 1.25, 9, 'z'), (2, 7.50, 3, 'a');
+SELECT id,ROUND(n*qty*(1+19/100),2) FROM peg_nums ORDER BY id;
+INSERT INTO peg_nums VALUES (3,9999999999999999.99,2000000000,'a');
+SELECT id,ROUND(n*qty*(1+19/100),2) FROM peg_nums ORDER BY id;
+SELECT st FROM peg_nums ORDER BY st;
+SELECT st FROM peg_nums ORDER BY st;
+SHOW WARNINGS;
+DROP TABLE peg_nums;
 --disable_query_log
 SET SESSION sql_mode = @saved_sql_mode;
 --enable_query_log

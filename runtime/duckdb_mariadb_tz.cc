@@ -103,6 +103,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 
 namespace myduck
@@ -2168,10 +2169,14 @@ private:
                : nullptr;
   }
 
-  static bool is_function(const ExprPtr &expression, const char *name)
+  static bool is_function(const ExprPtr &expression, std::string_view name)
   {
     const auto *function= function_name(expression);
-    return function && *function == duckdb::Identifier(name);
+    if (!function)
+      return false;
+    const auto &actual= function->GetIdentifierName();
+    return duckdb::StringUtil::CIEquals(actual.data(), actual.size(),
+                                        name.data(), name.size());
   }
 
   static duckdb::vector<ExprPtr> &arguments_of(ExprPtr &expression)
