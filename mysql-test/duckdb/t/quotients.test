@@ -129,11 +129,15 @@ while ($n)
     (6,0,0,null),(7,4321,1,-100),(8,1.01,null,999.99),(9,0.01,50,-99);
   select id,1+tax/100,tax/100+1,price*qty*(1+tax/100),round(price*qty*(1+tax/100),2) from t order by id;
   select sum(price*qty*(1+tax/100)),round(sum(price*qty*(1+tax/100)),2),sum(price*(1+tax/300)) from t;
+  select k.id,(select 0.2*avg(m.tax) from t m where m.id=k.id and m.id<9) a,
+    (select avg(distinct m.tax) from t m where m.id%3=k.id%3) b from t k order by k.id;
+  select k.id,(select avg(m.qty) from t m where m.id%3=k.id%3) a from t k where k.tax is null or k.qty is null order by k.id;
   select id,price+0.000,0.000+price,price+tax/100,tax/100+price,price+qty from t order by id;
   select id,tax/0,1+tax/(-100),tax/100/100,tax/100+99999999,tax/100+100000000 from t where id<3 order by id;
   set div_precision_increment=0;
   select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
   set div_precision_increment=8;
+  select k.id,(select avg(m.tax) from t m where m.id%3=k.id%3) a from t k where k.id<4 order by k.id;
   select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
   set div_precision_increment=default;
   begin;
@@ -142,6 +146,13 @@ while ($n)
   rollback;
   select round(sum(price*qty*(1+tax/100)),2) from t;
   drop table t;
+  eval create table parts(id int primary key) engine=$e;
+  eval create table items(pk int primary key,id int,qty decimal(15,2),price decimal(15,2)) engine=$e;
+  insert into parts values(1),(2),(3);
+  insert into items values(1,1,0.01,7),(2,1,0.09,7),(3,2,0.00,21),(4,2,0.09,21),(5,3,null,7);
+  select sum(price)/7.0 from items i join parts p on p.id=i.id
+    where i.qty < (select 0.2*avg(j.qty) from items j where j.id=p.id);
+  drop table items, parts;
   eval create table t(id int primary key,n int,q decimal(13,9)) engine=$e;
   insert into t values(1,2147483647,-0.000000001),(2,-2147483648,0.000000001),(3,-1,-0.000000051),(4,null,null);
   select id,n/100,(n/100)*(n/10),floor(n/100),n/100+1,1+n/100 from t order by id;

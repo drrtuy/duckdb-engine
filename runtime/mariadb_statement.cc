@@ -83,10 +83,10 @@ public:
   /* Why MariaDB has to run the statement, or an empty text */
   const std::string &refusal() const { return m_refusal; }
 
-  void adapt(duckdb::QueryNode &node)
+  void adapt(duckdb::QueryNode &node, bool in_subquery= false)
   {
     ParsedExpressionIterator::EnumerateQueryNodeChildren(
-        node, [&](ParsedPtr &expression) { adapt(expression); },
+        node, [&](ParsedPtr &expression) { adapt(expression, in_subquery); },
         [&](duckdb::TableRef &table) {
           if (table.type == duckdb::TableReferenceType::SUBQUERY)
           {
@@ -907,7 +907,7 @@ private:
         Identifier("mariadb_text_to_double"), std::move(children));
   }
 
-  void adapt(ParsedPtr &expression)
+  void adapt(ParsedPtr &expression, bool in_subquery)
   {
     split_json_list(expression);
     if (is_function(*expression, {"regexp_matches", "regexp_replace",
@@ -919,7 +919,7 @@ private:
     if (is_function(*expression, {"~~", "!~~"}))
       escape_pattern(expression);
     ParsedExpressionIterator::EnumerateChildren(
-        *expression, [&](ParsedPtr &child) { adapt(child); });
+        *expression, [&](ParsedPtr &child) { adapt(child, in_subquery); });
     use_bytes(expression);
     if (m_shows_dates_or_texts)
       choose_texts(*expression);
@@ -932,7 +932,7 @@ private:
       auto &node= *expression->Cast<duckdb::SubqueryExpression>()
                        .SubqueryMutable()
                        ->node;
-      adapt(node);
+      adapt(node, true);
       check_json_columns(node, false);
     }
     if (expression->GetExpressionClass() == ExpressionClass::WINDOW)
@@ -1008,7 +1008,19 @@ private:
     {
       auto sum= expression->Copy(), count= expression->Copy();
       sum->Cast<FunctionExpression>().SetFunctionName("sum");
-      count->Cast<FunctionExpression>().SetFunctionName("count");
+      auto &denominator= count->Cast<FunctionExpression>();
+      auto &arguments= denominator.GetArgumentsMutable();
+      if (in_subquery && !denominator.Distinct() && arguments.size() == 1 &&
+          arguments[0].GetExpression().GetExpressionClass() ==
+              ExpressionClass::COLUMN_REF)
+      {
+        denominator.SetFunctionName("sum");
+        auto &argument= arguments[0].GetExpressionMutable();
+        argument= duckdb::make_uniq<duckdb::OperatorExpression>(
+            duckdb::ExpressionType::OPERATOR_IS_NOT_NULL, std::move(argument));
+      }
+      else
+        denominator.SetFunctionName("count");
       replacement= quotient(std::move(sum), std::move(count));
     }
     else if (expression->GetExpressionClass() == ExpressionClass::WINDOW &&
