@@ -16,7 +16,7 @@ The mapping is implemented in `duckdb_charset_collation.cc` (`get_duckdb_collati
 1. **DDL** (`ddl_convertor.cc`) — VARCHAR columns get `COLLATE <collation>` appended based on the column's `CHARSET_INFO`.
 2. **Session context** (`duckdb_context.cc`) — each DuckDB connection's `default_collation` is set from the MariaDB session's `collation_connection`.
 
-DuckDB applies a column collation to comparisons but not to `PRIMARY KEY`/`UNIQUE` checks, which compare bytes. For a primary key with a `NOCASE` or `NOCASE.NOACCENT` column, `ddl_convertor.cc` (`pk_index_exprs()`) therefore creates a unique index over `lower(col)` or `lower(strip_accents(col))` — the expressions DuckDB itself compares for these collations — instead of the constraint.
+DuckDB applies a column collation to comparisons but not to `PRIMARY KEY`/`UNIQUE` checks, which compare bytes. For a primary key with text that is not of a `_bin` collation of utf8, `ddl_convertor.cc` (`pk_index_exprs()`) therefore creates a unique index over `mariadb_text_key(column, collation)` instead of the constraint: the sort key of MariaDB, or its MD5 if that is shorter. Other DuckDB programs do not have this function. They can open the file and read the table, but for a table with this index a condition on the key, `INSERT` and `UPDATE` fail there, and so does `CHECKPOINT` if the WAL has changes to the index, until `DROP INDEX mdb_pk_<table>`. Online compaction leaves such a table out, as every table with an index. A `_bin` key with PAD SPACE keeps the constraint, and `ha_duckdb::may_have_padded_key()` looks for `'a'` and `'a '` when a key ends with a space, which is rare. Two sessions that insert `'a'` and `'a '` at the same moment do not see each other's key, and both rows stay.
 
 ### Supported charsets
 
@@ -47,38 +47,22 @@ COLLATION_NOCASE_NOACCENT = "NOCASE.NOACCENT"
 
 `POSIX` is used instead of `binary` because `binary` is a reserved keyword in DuckDB.
 
+## Comparisons in SELECT
+
+The mapping above only says whether case and accents count. A SELECT that DuckDB runs for MariaDB compares, sorts, groups and searches text by the MariaDB collation itself. `MariadbCastRewriter` (`runtime/duckdb_mariadb_tz.cc`) changes the bound plan before DuckDB optimizes it:
+
+- `PlanCollations` (`runtime/duckdb_mariadb_collation.cc`) finds the collation of each comparison from the columns that the text comes from, by the rules of MariaDB: `utf8mb4` wins over `utf8mb3` and that over other charsets, then a `_bin` collation wins. Literals, `CAST(x AS CHAR)`, `HEX()` and the like have `collation_connection`, but any column next to them wins.
+- For a collation other than `_bin` the text is replaced by `mariadb_weights(text, collation)`, the sort key of `strnxfrm()`. Equal texts have equal keys and the keys sort as the texts do. `MAX()` and `MIN()` become `arg_max(text, key)`.
+- For a `_bin` collation of utf8 with PAD SPACE the trailing spaces are removed.
+- `LIKE` and `LOCATE()` become `mariadb_like()` and `mariadb_locate()`, which call `wildcmp()` and `instr()` of the collation.
+
+A comparison of a key with a constant uses that index. In a table of an older version `key = 'constant'` keeps DuckDB's own functions, and so the index of the key, if the collation has no letters like the Czech `ch`, the constant is ASCII and the statistics of the column say that it has only ASCII text. Then both compare alike.
+
 ## Known Gaps
 
-### 1. Built-in `NOCASE` vs UCA case folding
-
-DuckDB's `NOCASE` applies `lower()` — simple Unicode case folding. MariaDB's UCA-based `_ci` collations use weight tables that handle complex cases (e.g. `ß` = `ss` in German, `İ` ≠ `I` in Turkish). This means comparison results can differ for non-ASCII characters.
-
-### 2. Built-in `NOACCENT` vs UCA accent handling
-
-DuckDB's `NOACCENT` uses `strip_accents()` which removes combining diacritical marks. MariaDB's `_ai` collations use UCA primary weights which may group characters differently (e.g. ligatures like `æ`).
-
-### 3. No `_as_cs` UCA equivalent
-
-MariaDB's `_as_cs` collations use full UCA tertiary weights for ordering. DuckDB's `POSIX` (binary) preserves case and accent sensitivity but produces a different sort order — it sorts by UTF-8 byte values, not UCA weights. This affects `ORDER BY` results.
-
-### 4. Non-UTF8 charsets lose collation semantics
-
-Any charset other than `utf8mb3`/`utf8mb4`/`ascii` is mapped to binary comparison. MariaDB's `latin1_swedish_ci` ordering (which treats `ä` = `a`, `ö` = `o`, etc.) is lost.
-
-## Possible Improvements
-
-### Use ICU locale collations for better UCA fidelity
-
-DuckDB's ICU extension registers collations for all available ICU locales. The relevant ICU collation tags for MariaDB equivalence are:
-
-| UCA behavior | ICU tag | DuckDB collation |
-|---|---|---|
-| accent-insensitive, case-insensitive (`_ai_ci`) | `und-u-ks-level1-kc-true` | `icu_noaccent` (already registered) |
-| accent-sensitive, case-insensitive (`_as_ci`) | `und-u-ks-level2` | Not yet registered |
-| accent-sensitive, case-sensitive (`_as_cs`) | `und-u-ks-level3` | Not yet registered |
-
-Registering `und-u-ks-level2` and `und-u-ks-level3` as custom DuckDB collations and mapping to them would provide much closer UCA equivalence for UTF-8 collations.
-
-### Register MariaDB-named collations
-
-An alternative approach is to register collations with MariaDB-compatible names (e.g. `utf8mb4_0900_ai_ci`) that delegate to the corresponding ICU collator. This would allow the DDL converter to emit the original collation name and avoid translation entirely.
+- The unique index of a text key holds the sort keys of MariaDB. If a new version of MariaDB changed the sort keys of a collation, `ALTER TABLE ... FORCE` would be needed. Another DuckDB program can read the file, but cannot write to such a table, because it does not have the function.
+- Tables that an older version of the engine made keep their index over `lower(strip_accents(column))` until `ALTER TABLE ... FORCE`: it takes `'ß'` and `'ss'` as two keys and refuses `'й'` next to `'и'`.
+- Spaces followed by a control character in the middle of a text, such as `'a  \t'`, sort by their bytes, while `'a\t'` sorts before `'a'` as in MariaDB.
+- In such an older table a lookup by a key without case does not find a key that has control characters, which MariaDB ignores, such as `'e\0'` for `'e'`.
+- `x IN (SELECT y ...)` with columns of different collations of one charset gets an answer in some cases where MariaDB refuses with an "Illegal mix of collations" error.
+- Quack sessions compare text by the mapped collation only.

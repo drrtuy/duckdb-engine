@@ -1,4 +1,5 @@
 #include "mariadb_dialect.h"
+#include "mariadb_statement.h"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -8,6 +9,8 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/common/enums/date_part_specifier.hpp"
+#include "duckdb/optimizer/rule/date_trunc_simplification.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
@@ -272,6 +275,83 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_xor(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
 
+/* | binds less than &, and & less than << and >>. In DuckDB they are equal. */
+int bit_operator_level(const std::string &op)
+{
+  return op == "|" ? 1 : op == "&" ? 2 : 3;
+}
+
+void initialize_bitwise(duckdb::PEGTransformer &transformer,
+                        duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  auto &optional= list.Child<duckdb::OptionalParseResult>(1);
+  duckdb::vector<duckdb::reference<duckdb::ParseResult>> tails;
+  if (optional.HasResult())
+    for (auto &tail :
+         optional.GetResult().Cast<duckdb::RepeatParseResult>().GetChildren())
+      tails.push_back(tail);
+  process.ReserveChildSlots(1 + tails.size());
+  for (duckdb::idx_t i= tails.size(); i > 0; i--)
+    process.PushChild({transformer.GetRule("BitwiseExpressionTail"),
+                       tails[i - 1].get()}, i);
+  process.PushChild({transformer.GetRule("TildeExpression"), list.GetChild(0)},
+                    0);
+}
+
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_bitwise(
+    duckdb::PEGTransformer &transformer, duckdb::GeneratedTransformProcess &process)
+{
+  duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> values;
+  std::vector<std::string> operators;
+  auto apply_last= [&]() {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    auto right= std::move(values.back());
+    values.pop_back();
+    children.push_back(std::move(values.back()));
+    children.push_back(std::move(right));
+    auto result= duckdb::make_uniq<duckdb::FunctionExpression>(
+        duckdb::Identifier(operators.back()), std::move(children));
+    result->IsOperatorMutable()= true;
+    values.back()= std::move(result);
+    operators.pop_back();
+  };
+  values.push_back(
+      process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0));
+  for (duckdb::idx_t i= 1; i < process.child_results.size(); i++)
+  {
+    auto tail= process.TakeResult<duckdb::BinaryExpressionTail>(i);
+    while (!operators.empty() && bit_operator_level(operators.back()) >=
+                                     bit_operator_level(tail.op))
+      apply_last();
+    operators.push_back(tail.op);
+    values.push_back(std::move(tail.expression));
+  }
+  while (!operators.empty())
+    apply_last();
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      std::move(values[0]));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_bitwise(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      "BitwiseExpression", initialize_bitwise, finalize_bitwise, nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
+
+/* '1.9' and all other text but plain integers */
+bool is_rounded_text(const duckdb::ParsedExpression &constant)
+{
+  const auto &literal=
+      constant.Cast<duckdb::ConstantExpression>().GetLiteral();
+  return literal.kind == duckdb::LiteralKind::STRING &&
+         (literal.text.empty() || literal.text.size() > 18 ||
+          literal.text.find_first_not_of("0123456789") != std::string::npos);
+}
+
 void initialize_convert(duckdb::PEGTransformer &,
                         duckdb::GeneratedTransformProcess &process)
 {
@@ -288,8 +368,55 @@ duckdb::arena_ptr<duckdb::TransformResultValue> finalize_convert(
   auto expression=
       process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0);
   auto type= process.TakeResult<duckdb::LogicalType>(1);
-  auto result= duckdb::make_uniq<duckdb::CastExpression>(
-      type, std::move(expression));
+  /* SIGNED, INT and UNSIGNED have 64 bits */
+  const std::string name= duckdb::StringUtil::Lower(type.ToString());
+  if (name == "unsigned")
+  {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    children.push_back(std::move(expression));
+    return transformer
+        .MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+            duckdb::make_uniq<duckdb::FunctionExpression>(
+                "mariadb_bits", std::move(children)));
+  }
+  const bool constant=
+      expression->GetExpressionClass() == duckdb::ExpressionClass::CONSTANT;
+  if (name == "signed" || name == "int" || name == "integer")
+  {
+    type= duckdb::LogicalType::BIGINT;
+    /* '1.9' is 1; DuckDB rounds it when it reads the query */
+    if (constant && is_rounded_text(*expression))
+    {
+      duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> arguments;
+      arguments.push_back(std::move(expression));
+      expression= duckdb::make_uniq<duckdb::FunctionExpression>(
+          "mariadb_text_to_bigint", std::move(arguments));
+    }
+  }
+  duckdb::unique_ptr<duckdb::ParsedExpression> result=
+      duckdb::make_uniq<duckdb::CastExpression>(type, std::move(expression));
+  /* CHAR(7) cuts the text off; DuckDB ignores the length */
+  const size_t length= name.find("char(");
+  if (length != std::string::npos)
+  {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> arguments;
+    arguments.push_back(std::move(result));
+    arguments.push_back(duckdb::ConstantExpression::Integer(
+        std::strtoll(name.c_str() + length + 5, nullptr, 10)));
+    result= duckdb::make_uniq<duckdb::FunctionExpression>(
+        "left", std::move(arguments));
+  }
+  bool numeric= type.IsNumeric();
+  for (const char *numeric_name : {"decimal", "numeric", "double", "float"})
+    numeric|= duckdb::StringUtil::StartsWith(name, numeric_name);
+  /* Around a constant loses_text() would not see CAST('infinity' AS DATE) */
+  if (numeric || !constant)
+  {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    children.push_back(std::move(result));
+    result= duckdb::make_uniq<duckdb::FunctionExpression>(
+        MARIADB_CAST_MARKER, std::move(children));
+  }
   return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
       std::move(result));
 }
@@ -299,6 +426,188 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_convert(
 {
   static const duckdb::TransformFrameOps operations{
       "MariadbConvertExpression", initialize_convert, finalize_convert, nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
+
+/* EXTRACT(WEEK FROM date) is WEEK(date), so MICROSECOND */
+void initialize_extract(duckdb::PEGTransformer &,
+                        duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  process.ReserveChildSlots(1);
+  process.PushChild(list.GetChild(4), 0);
+}
+
+template <bool WEEK>
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_extract(
+    duckdb::PEGTransformer &transformer,
+    duckdb::GeneratedTransformProcess &process)
+{
+  duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+  children.push_back(
+      process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0));
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      duckdb::make_uniq<duckdb::FunctionExpression>(
+          WEEK ? "week" : "microsecond", std::move(children)));
+}
+
+template <bool WEEK>
+duckdb::arena_ptr<duckdb::TransformProcess> start_extract(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      WEEK ? "MariadbExtractWeekExpression"
+           : "MariadbExtractMicrosecondExpression",
+      initialize_extract, finalize_extract<WEEK>, nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
+
+/* INTERVAL n DAY with any expression; DuckDB wants parentheses around it */
+void initialize_interval(duckdb::PEGTransformer &,
+                         duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  process.ReserveChildSlots(2);
+  process.PushChild(list.GetChild(1), 0);
+  process.PushChild(list.GetChild(2), 1);
+}
+
+/* What DuckDB makes of INTERVAL (n) DAY */
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_interval(
+    duckdb::PEGTransformer &transformer,
+    duckdb::GeneratedTransformProcess &process)
+{
+  using duckdb::LogicalType;
+  auto amount=
+      process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0);
+  const auto unit= process.TakeResult<duckdb::DatePartSpecifier>(1);
+  const std::string name=
+      duckdb::DateTruncSimplificationRule::DatePartToFunc(unit);
+  if (name.empty())
+    throw duckdb::ParserException("this INTERVAL is left to MariaDB");
+  auto call= [](const std::string &function,
+                duckdb::unique_ptr<duckdb::ParsedExpression> argument) {
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+    children.push_back(std::move(argument));
+    return duckdb::make_uniq<duckdb::FunctionExpression>(
+        duckdb::Identifier(function), std::move(children));
+  };
+  /* INTERVAL 1.5 HOUR are two hours, but INTERVAL '1.5' HOUR is one */
+  const bool is_number=
+      amount->GetExpressionClass() == duckdb::ExpressionClass::CONSTANT &&
+      amount->ToString().find('\'') == std::string::npos;
+  duckdb::unique_ptr<duckdb::ParsedExpression> result=
+      duckdb::make_uniq<duckdb::CastExpression>(LogicalType::DOUBLE,
+                                                std::move(amount));
+  if (unit != duckdb::DatePartSpecifier::SECOND)
+    result= duckdb::make_uniq<duckdb::CastExpression>(
+        unit == duckdb::DatePartSpecifier::HOUR ||
+                unit == duckdb::DatePartSpecifier::MINUTE ||
+                unit == duckdb::DatePartSpecifier::MICROSECONDS
+            ? LogicalType::BIGINT
+            : LogicalType::INTEGER,
+        call(is_number ? "round" : "trunc", std::move(result)));
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      call(name, std::move(result)));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_interval(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      "MariadbIntervalExpression", initialize_interval, finalize_interval,
+      nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
+
+/*
+  GROUP_CONCAT( DISTINCT? expressions ORDER BY? SEPARATOR? ). It joins the text
+  of all its expressions; DuckDB would take the second one for the separator.
+*/
+void initialize_group_concat(duckdb::PEGTransformer &transformer,
+                             duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  auto values= duckdb::PEGTransformerFactory::ExtractParseResultsFromList(list.GetChild(3));
+  auto &order= list.Child<duckdb::OptionalParseResult>(4);
+  process.ReserveChildSlots(values.size() + 1);
+  if (order.HasResult())
+    process.PushChild(order.GetResult(), 0);
+  for (duckdb::idx_t i= values.size(); i > 0; i--)
+    process.PushChild(values[i - 1].get(), i);
+}
+
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_group_concat(
+    duckdb::PEGTransformer &transformer,
+    duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> values;
+  for (duckdb::idx_t i= 1; i < process.child_results.size(); i++)
+    values.push_back(
+        process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(i));
+  auto &order= list.Child<duckdb::OptionalParseResult>(4);
+  duckdb::vector<duckdb::OrderByNode> keys;
+  if (order.HasResult())
+    keys= process.TakeResult<duckdb::vector<duckdb::OrderByNode>>(0);
+  for (auto &key : keys)
+  {
+    /* A number is the position of an expression */
+    if (key.expression->GetExpressionType() !=
+        duckdb::ExpressionType::VALUE_CONSTANT)
+      continue;
+    const std::string number= key.expression->ToString();
+    if (number.find_first_not_of("0123456789") != std::string::npos)
+      continue;
+    const unsigned long position= std::strtoul(number.c_str(), nullptr, 10);
+    if (position < 1 || position > values.size())
+      throw duckdb::ParserException("Unknown ORDER BY in GROUP_CONCAT");
+    key.expression= values[position - 1]->Copy();
+  }
+  if (values.size() > 1)
+  {
+    auto joined= duckdb::make_uniq<duckdb::FunctionExpression>(
+        "concat", std::move(values));
+    values.clear();
+    values.push_back(std::move(joined));
+  }
+  const bool distinct= list.Child<duckdb::OptionalParseResult>(2).HasResult();
+  duckdb::unique_ptr<duckdb::ParsedExpression> key;
+  if (distinct)
+  {
+    /* MariaDB drops the later ones of equal rows, and sorts then */
+    for (const auto &order_key : keys)
+      if (!order_key.expression->Equals(*values[0]))
+        throw duckdb::ParserException(
+            "GROUP_CONCAT(DISTINCT a ORDER BY b) sorts by another value");
+    key= values[0]->Copy();
+  }
+  auto &separator= list.Child<duckdb::OptionalParseResult>(5);
+  values.push_back(duckdb::ConstantExpression::FromValue(duckdb::Value(
+      separator.HasResult()
+          ? separator.GetResult()
+                .Cast<duckdb::ListParseResult>()
+                .Child<duckdb::StringLiteralParseResult>(1)
+                .result
+          : std::string(","))));
+  if (distinct)
+    values.push_back(std::move(key));
+  auto result= duckdb::make_uniq<duckdb::FunctionExpression>(
+      distinct ? MARIADB_CONCAT_DISTINCT : "group_concat", std::move(values));
+  result->OrderByMutable()->orders= std::move(keys);
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      std::move(result));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_group_concat(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      "MariadbGroupConcatExpression", initialize_group_concat,
+      finalize_group_concat, nullptr};
   return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
@@ -392,8 +701,34 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_current_time(
 
 }
 
-void register_mariadb_xor_function(duckdb::DatabaseInstance &db)
+static void cast_marker_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
+                             duckdb::Vector &result)
 {
+  result.Reference(args.data[0]);
+}
+
+static void resolve_cast_marker(duckdb::ResolveScalarFunctionTypesInput &input)
+{
+  auto &function= input.GetBoundFunction();
+  function.GetArguments()[0]= input.GetArgumentType(0);
+  function.SetReturnType(input.GetArgumentType(0));
+}
+
+static void register_cast_marker(duckdb::DatabaseInstance &db)
+{
+  duckdb::ScalarFunction marker({duckdb::LogicalType::ANY},
+                                duckdb::LogicalType::ANY, cast_marker_func);
+  marker.SetResolveTypesCallback(resolve_cast_marker);
+  duckdb::ScalarFunctionSet functions(MARIADB_CAST_MARKER);
+  functions.AddFunction(std::move(marker));
+  duckdb::CreateScalarFunctionInfo info(std::move(functions));
+  duckdb::Catalog::GetSystemCatalog(db).CreateFunction(
+      duckdb::CatalogTransaction::GetSystemTransaction(db), info);
+}
+
+void register_mariadb_dialect_functions(duckdb::DatabaseInstance &db)
+{
+  register_cast_marker(db);
   duckdb::ScalarFunction function(
       duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::ANY, duckdb::LogicalType::ANY},
       duckdb::LogicalType::UBIGINT, nullptr);
@@ -410,6 +745,10 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   const auto &exponent= *grammar.GetRule("ExponentiationExpression");
   grammar.SetTransformProcess("ExponentiationExpression", start_xor,
                               exponent.collapsible, exponent.suppress_suggestions);
+  const auto &bitwise= *grammar.GetRule("BitwiseExpression");
+  grammar.SetTransformProcess("BitwiseExpression", start_bitwise,
+                              bitwise.collapsible,
+                              bitwise.suppress_suggestions);
   grammar.AddRule("MariadbUserVariable <- '@'", start_user_variable);
   grammar.AddTerminalRuleOverride(
       "MariadbUserVariable", [](const duckdb::PEGKeywordHelper &) {
@@ -426,6 +765,39 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   grammar.SetExpressionDepth("MariadbConvertExpression",
                              duckdb::ExpressionDepthKind::NESTING);
   grammar.PrependChoice("SingleExpression", "MariadbConvertExpression");
+  grammar.AddRule(
+      "MariadbCastExpression <- 'CAST' '(' Expression 'AS' Type ')'",
+      start_convert);
+  grammar.SetExpressionDepth("MariadbCastExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression", "MariadbCastExpression");
+  grammar.AddRule(
+      "MariadbExtractWeekExpression <- 'EXTRACT' '(' 'WEEK' 'FROM' Expression ')'",
+      start_extract<true>);
+  grammar.SetExpressionDepth("MariadbExtractWeekExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression", "MariadbExtractWeekExpression");
+  grammar.AddRule(
+      "MariadbExtractMicrosecondExpression <- "
+      "'EXTRACT' '(' 'MICROSECOND' 'FROM' Expression ')'",
+      start_extract<false>);
+  grammar.SetExpressionDepth("MariadbExtractMicrosecondExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression",
+                        "MariadbExtractMicrosecondExpression");
+  grammar.AddRule("MariadbIntervalExpression <- 'INTERVAL' Expression Interval",
+                  start_interval);
+  grammar.SetExpressionDepth("MariadbIntervalExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression", "MariadbIntervalExpression");
+  grammar.AddRule("MariadbSeparator <- 'SEPARATOR' StringLiteral");
+  grammar.AddRule(
+      "MariadbGroupConcatExpression <- 'GROUP_CONCAT' '(' DistinctKeyword? "
+      "List(Expression) OrderByClause? MariadbSeparator? ')'",
+      start_group_concat);
+  grammar.SetExpressionDepth("MariadbGroupConcatExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression", "MariadbGroupConcatExpression");
   grammar.AddChoice("RegexMatchToken", "'REGEXP'");
   grammar.AddChoice("RegexMatchToken", "'RLIKE'");
   grammar.AddRule("MariadbInvalidRegexExpression <- 'REGEXP' / 'RLIKE'",

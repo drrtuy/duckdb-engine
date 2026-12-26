@@ -1,0 +1,42 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+
+--echo #
+--echo # The statements in the binary log give the same rows when they run again: they come
+--echo # with the time zone if DuckDB calculates with a TIMESTAMP
+--echo #
+
+let $n= 6;
+while ($n)
+{
+  let $sql= `SELECT ELT($n, 'UPDATE t SET a = HOUR(ts) + LENGTH(x)', 'UPDATE t SET a = LENGTH(x) WHERE HOUR(ts) = 6', 'UPDATE t SET dt = ts WHERE LENGTH(x) = 2', 'UPDATE t SET ts = dt WHERE LENGTH(x) = 2', 'DELETE FROM t WHERE DATE(ts) = "2024-06-02"', 'DELETE FROM t WHERE dt < ts')`;
+  RESET MASTER;
+  CREATE DATABASE db_log;
+  USE db_log;
+  SET time_zone= '+00:00';
+  CREATE TABLE t (id INT PRIMARY KEY, a INT, x VARCHAR(20), ts TIMESTAMP NULL, dt DATETIME) ENGINE=DuckDB;
+  INSERT INTO t VALUES (1,0,'x1','2024-01-01 23:30:00','2024-01-01 23:30:00'), (2,0,'x2','2024-06-01 23:30:00','2024-06-02 06:30:00'), (3,0,'10','2024-06-01 12:30:00',NULL);
+  SET time_zone= '+07:00';
+  eval $sql;
+  let $rows= `SELECT GROUP_CONCAT(CONCAT_WS(',', id, a, ts, dt) ORDER BY id SEPARATOR '; ') FROM t`;
+  let $log= query_get_value(SHOW BINARY LOGS, Log_name, 1);
+  FLUSH LOGS;
+  let $MYSQLD_DATADIR= `SELECT @@datadir`;
+  --exec $MYSQL_BINLOG $MYSQLD_DATADIR/$log > $MYSQLTEST_VARDIR/tmp/direct_dml_log.sql
+  USE test;
+  DROP DATABASE db_log;
+  --exec $MYSQL < $MYSQLTEST_VARDIR/tmp/direct_dml_log.sql
+  USE db_log;
+  let $replayed= `SELECT GROUP_CONCAT(CONCAT_WS(',', id, a, ts, dt) ORDER BY id SEPARATOR '; ') FROM t`;
+  --echo $rows
+  if ($rows != $replayed)
+  {
+    --echo They give: $replayed
+  }
+  USE test;
+  DROP DATABASE db_log;
+  --remove_file $MYSQLTEST_VARDIR/tmp/direct_dml_log.sql
+  dec $n;
+}
+SET time_zone= DEFAULT;

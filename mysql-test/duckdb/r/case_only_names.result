@@ -1,0 +1,149 @@
+CREATE DATABASE db_case;
+USE db_case;
+CREATE TABLE Orders (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO Orders VALUES (1);
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+# DuckDB has one table for both names, so the second one is refused
+CREATE TABLE orders (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+ERROR 42S01: DuckDB does not tell 'db_case.orders' from its table 'db_case.Orders': it compares names without case
+ALTER TABLE t RENAME orders, ALGORITHM=COPY;
+ERROR 42S01: DuckDB does not tell 'db_case.orders' from its table 'db_case.Orders': it compares names without case
+ALTER TABLE i RENAME orders, ENGINE=DuckDB;
+ERROR 42S01: DuckDB does not tell 'db_case.orders' from its table 'db_case.Orders': it compares names without case
+RENAME TABLE t TO orders;
+ERROR HY000: Got error 168 'Catalog Error: Could not rename "t" to "orders": another entry with this name already exists!' from DuckDB
+# DROP TABLE of the other name leaves the table alone
+DROP TABLE IF EXISTS orders;
+Warnings:
+Note	1051	Unknown table 'db_case.orders'
+DROP TABLE orders;
+ERROR 42S02: Unknown table 'db_case.orders'
+SELECT * FROM Orders;
+id
+1
+SHOW TABLES;
+Tables_in_db_case
+Orders
+i
+t
+DROP DATABASE db_case;
+# Two databases that share one DuckDB schema
+call mtr.add_suppression("DuckDB: schema 'db_shared' is not dropped");
+call mtr.add_suppression("DuckDB: DROP TABLE of 'db_shared.p' failed");
+CREATE DATABASE Db_shared;
+CREATE DATABASE db_shared;
+CREATE TABLE Db_shared.x (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO db_shared.t VALUES (1);
+ALTER TABLE db_shared.t ADD v INT FIRST, ALGORITHM=COPY;
+SELECT * FROM db_shared.t;
+v	id
+NULL	1
+CREATE OR REPLACE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT * FROM db_shared.t;
+id
+DROP TABLE db_shared.t;
+CREATE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE db_shared.x (id INT PRIMARY KEY) ENGINE=DuckDB;
+ERROR 42S01: DuckDB does not tell 'db_shared.x' from its table 'Db_shared.x': it compares names without case
+SELECT run_in_duckdb("SELECT table_name FROM duckdb_tables() WHERE lower(schema_name) = 'db_shared' ORDER BY ALL");
+run_in_duckdb("SELECT table_name FROM duckdb_tables() WHERE lower(schema_name) = 'db_shared' ORDER BY ALL")
+table_name	
+VARCHAR	
+[ Rows: 2]
+t
+x
+
+
+# The other way round: the table is in the database that did not name the schema
+INSERT INTO db_shared.t VALUES (1);
+DROP TABLE Db_shared.t;
+ERROR 42S02: Unknown table 'Db_shared.t'
+DROP TABLE IF EXISTS Db_shared.t;
+Warnings:
+Note	1051	Unknown table 'Db_shared.t'
+CREATE TABLE Db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+ERROR 42S01: DuckDB does not tell 'Db_shared.t' from its table 'db_shared.t': it compares names without case
+ALTER TABLE Db_shared.x RENAME Db_shared.t, ALGORITHM=COPY;
+ERROR 42S01: DuckDB does not tell 'Db_shared.t' from its table 'db_shared.t': it compares names without case
+SELECT * FROM db_shared.t;
+id
+1
+# A table of another engine does not count
+CREATE TABLE Db_shared.t (id INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE db_shared.t;
+CREATE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE Db_shared.t;
+SELECT * FROM db_shared.t;
+id
+# A frm file that cannot be read does not give the table away
+FLUSH TABLES;
+DROP TABLE IF EXISTS Db_shared.t;
+Warnings:
+Note	1051	Unknown table 'Db_shared.t'
+SELECT * FROM db_shared.t;
+id
+# A table that waited for its FOREIGN KEY child belongs to the other database now
+CREATE TABLE db_shared.p (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT run_in_duckdb("CREATE TABLE db_shared.c (pid INT REFERENCES db_shared.p (id))");
+run_in_duckdb("CREATE TABLE db_shared.c (pid INT REFERENCES db_shared.p (id))")
+Count	
+BIGINT	
+[ Rows: 0]
+
+
+DROP DATABASE db_shared;
+SELECT run_in_duckdb("DROP TABLE db_shared.c");
+run_in_duckdb("DROP TABLE db_shared.c")
+Success	
+BOOLEAN	
+[ Rows: 0]
+
+
+SELECT run_in_duckdb("DROP TABLE db_shared.p");
+run_in_duckdb("DROP TABLE db_shared.p")
+Success	
+BOOLEAN	
+[ Rows: 0]
+
+
+CREATE TABLE Db_shared.p (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO Db_shared.p VALUES (1);
+CREATE DATABASE db_shared;
+DROP DATABASE db_shared;
+SELECT * FROM Db_shared.p;
+id
+1
+# A view of the user in DuckDB takes its name
+SELECT run_in_duckdb("CREATE VIEW db_shared.vv AS SELECT 1 AS id");
+run_in_duckdb("CREATE VIEW db_shared.vv AS SELECT 1 AS id")
+Count	
+BIGINT	
+[ Rows: 0]
+
+
+CREATE TABLE Db_shared.vv (id INT PRIMARY KEY) ENGINE=DuckDB;
+ERROR 42S01: DuckDB still has a table 'Db_shared.vv' that MariaDB does not know. DROP TABLE removes it; if MariaDB has another table of this name, rename that one first
+SELECT run_in_duckdb("DROP VIEW db_shared.vv");
+run_in_duckdb("DROP VIEW db_shared.vv")
+Success	
+BOOLEAN	
+[ Rows: 0]
+
+
+CREATE DATABASE db_shared;
+DROP DATABASE db_shared;
+Warnings:
+Warning	1105	DuckDB: schema 'db_shared' is not dropped, it still has: p, x
+SELECT * FROM Db_shared.x;
+id
+DROP DATABASE Db_shared;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE lower(schema_name) = 'db_shared'");
+run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE lower(schema_name) = 'db_shared'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+

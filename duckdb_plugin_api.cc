@@ -1,3 +1,4 @@
+#include <mutex>
 #include <my_global.h>
 #include "sql_class.h"
 #include "sql_plugin.h"
@@ -41,7 +42,7 @@ int CatalogSnapshot(const char *database, const char *table, uint32_t folded,
         std::string(folded ? "lower(table_schema)=? AND lower(table_name)=?" : "table_schema=? AND table_name=?") +
         " ORDER BY ordinal_position");
     if (prepared->HasError()) return DUCKDB_API_ERROR;
-    auto result = prepared->Execute(std::string(database), std::string(table));
+    auto result = prepared->Execute(duckdb::Value(std::string(database)), duckdb::Value(std::string(table)));
     if (result->HasError()) return DUCKDB_API_ERROR;
     std::string snapshot;
     while (auto chunk = result->Fetch())
@@ -90,6 +91,10 @@ void *CheckpointerStart(uint64_t wal_bytes, duckdb_checkpoint_report_fn report, 
   }
 }
 
+/* Two of them would compact the same tables at once */
+static std::mutex online_mutex;
+static void *online_checkpointer = nullptr;
+
 void *CheckpointerStartOnline(uint64_t wal_bytes, duckdb_checkpoint_report_fn report, uint32_t vacuum_every,
                               duckdb_checkpoint_report_fn vacuum_report, const char *swap_schema,
                               uint32_t min_dead_percent, uint64_t max_table_rows, uint64_t copy_rows_per_sec,
@@ -98,6 +103,8 @@ void *CheckpointerStartOnline(uint64_t wal_bytes, duckdb_checkpoint_report_fn re
   if (!wal_bytes || !report || !vacuum_every || !vacuum_report || !swap_schema || !*swap_schema ||
       !compaction_report)
     return nullptr;
+  std::lock_guard<std::mutex> guard(online_mutex);
+  if (online_checkpointer) return nullptr;
   auto forward = [context](duckdb_checkpoint_report_fn target) {
     return [target, context](const myduck::CheckpointResult &result) {
       duckdb_checkpoint_report out = {result.microseconds, result.failed ? 1 : 0, result.error.c_str()};
@@ -114,10 +121,11 @@ void *CheckpointerStartOnline(uint64_t wal_bytes, duckdb_checkpoint_report_fn re
                                       result.error.c_str()};
       compaction_report(context, &out);
     };
-    return new myduck::Checkpointer(
+    online_checkpointer = new myduck::Checkpointer(
         std::string(mysql_real_data_home) + myduck::DUCKDB_FILE_NAME + ".wal", wal_bytes,
         forward(report), vacuum_every, forward(vacuum_report), std::string(swap_schema), min_dead_percent,
         max_table_rows, &online, max_interval_ms);
+    return online_checkpointer;
   }
   catch (...)
   {
@@ -128,6 +136,8 @@ void *CheckpointerStartOnline(uint64_t wal_bytes, duckdb_checkpoint_report_fn re
 void CheckpointerStop(void *checkpointer)
 {
   delete static_cast<myduck::Checkpointer *>(checkpointer);
+  std::lock_guard<std::mutex> guard(online_mutex);
+  if (checkpointer && checkpointer == online_checkpointer) online_checkpointer = nullptr;
 }
 
 int CheckpointerVacuumDue(void *checkpointer)

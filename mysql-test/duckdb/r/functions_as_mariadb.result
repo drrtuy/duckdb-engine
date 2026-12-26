@@ -1,0 +1,466 @@
+#
+# Functions that DuckDB calculates in another way
+#
+set names utf8mb4;
+create table t(id int primary key, i int, b bigint, ub bigint unsigned, ui int unsigned, d2 decimal(12,2), d5 decimal(12,5), d10 decimal(30,10), f double, fl float, s varchar(20), g int, y year, ts datetime, dt date, z int(6) zerofill, vb varbinary(5)) engine=innodb;
+insert into t values(1,10,9007199254740993,18446744073709551615,5,10.00,1.00000,1.0000000000,2.5,0.1,'7',1,1999,'2026-01-02 03:04:05','2026-01-02',5,'ab'),(2,3,-7,1,0,2.01,2.00000,33333333333.3333333333,-2.5,1.5,'abc',1,2001,'2026-02-02 03:04:05','9999-12-31',6,'cd'),(3,-2,5,7,7,-1.50,-0.66667,-123456789.1234567891,1.005,2.5,'Чай',2,1970,null,null,null,null),(4,0,0,0,1,0.00,0.00001,0,3.5,-0.5,'',2,2069,'2000-01-01','2000-02-29',1,''),(5,null,null,null,null,null,null,null,null,null,null,3,null,null,null,null,null),(6,7,9223372036854775807,9223372036854775808,9,99999.99,9999999.99999,99999999999999999999.9999999999,1e15,1e10,'x\n',3,2099,'2026-12-31 23:59:59','2026-12-31',99,'zz');
+set sql_mode='HIGH_NOT_PRECEDENCE';
+select id from t where not i between 1 and 2 order by id;
+id
+4
+set sql_mode=default;
+set sql_mode='HIGH_NOT_PRECEDENCE';
+select id from t where not i=0 order by id;
+id
+1
+2
+3
+6
+set sql_mode=default;
+select id from t where y=99 order by id;
+id
+1
+select id from t where y in (99,1) or y between 1 and 70 order by id;
+id
+1
+2
+select id from t where y>98 order by id;
+id
+1
+2
+4
+6
+select id from t where y=2001 or y=1970 order by id;
+id
+2
+3
+select id,upper(s),lower(s),ucase('straße'),lcase('ÀÉ'),upper('ß'),lower('İI'),length(upper('ŉ')) from t order by id;
+id	upper(s)	lower(s)	ucase('straße')	lcase('ÀÉ')	upper('ß')	lower('İI')	length(upper('ŉ'))
+1	7	7	STRAßE	àé	ß	ii	2
+2	ABC	abc	STRAßE	àé	ß	ii	2
+3	ЧАЙ	чай	STRAßE	àé	ß	ii	2
+4			STRAßE	àé	ß	ii	2
+5	NULL	NULL	STRAßE	àé	ß	ii	2
+6	X
+	x
+	STRAßE	àé	ß	ii	2
+set names utf8mb4 collate utf8mb4_uca1400_turkish_ai_ci;
+select upper('iı'),lower('Iİ') from t where id=1;
+upper('iı')	lower('Iİ')
+İI	ıi
+set names utf8mb4;
+select id,concat(round(d2,4)),concat(round(d2,1),'x'),concat(round(d5,7)),concat(round(d2,-1)),concat(round(i,2)) from t order by id;
+id	concat(round(d2,4))	concat(round(d2,1),'x')	concat(round(d5,7))	concat(round(d2,-1))	concat(round(i,2))
+1	10.0000	10.0x	1.0000000	10	10
+2	2.0100	2.0x	2.0000000	0	3
+3	-1.5000	-1.5x	-0.6666700	0	-2
+4	0.0000	0.0x	0.0000100	0	0
+5	NULL	NULL	NULL	NULL	NULL
+6	99999.9900	100000.0x	9999999.9999900	100000	7
+select id,substr(s,-i),substr('hello',i),substr('hello',-i,2),substr('hello',2,i),left('hello',i),right('hello',i),left('hello',-1),right('hello',-1),substr('hello',0),substr('hello',-9),mid('hello',i,2),right(s,2) from t order by id;
+id	substr(s,-i)	substr('hello',i)	substr('hello',-i,2)	substr('hello',2,i)	left('hello',i)	right('hello',i)	left('hello',-1)	right('hello',-1)	substr('hello',0)	substr('hello',-9)	mid('hello',i,2)	right(s,2)
+1				ello	hello	hello						7
+2	abc	llo	ll	ell	hel	llo					ll	bc
+3	ай	lo	el								lo	ай
+4												
+5	NULL	NULL	NULL	NULL	NULL	NULL					NULL	NULL
+6				ello	hello	hello						x
+
+select id,substr('дом',i-1,1),left('дом',i-1),right('дом',i-1),substr('hello',2,-1) from t order by id;
+id	substr('дом',i-1,1)	left('дом',i-1)	right('дом',i-1)	substr('hello',2,-1)
+1		дом	дом	
+2	о	до	ом	
+3	д			
+4	м			
+5	NULL	NULL	NULL	
+6		дом	дом	
+select id,abs(ui-3) from t where id=3;
+id	abs(ui-3)
+3	4
+select sum(ui-1) from t where ui>0;
+sum(ui-1)
+18
+select sum(cast(ui as signed)-1) from t;
+sum(cast(ui as signed)-1)
+17
+select sum(ui)-100 from t;
+sum(ui)-100
+-78
+select id,z,concat(z) from t order by id;
+id	z	concat(z)
+1	000005	000005
+2	000006	000006
+3	NULL	NULL
+4	000001	000001
+5	NULL	NULL
+6	000099	000099
+select id,concat('a',vb),concat(s,vb) from t order by id;
+id	concat('a',vb)	concat(s,vb)
+1	aab	7ab
+2	acd	abccd
+3	NULL	NULL
+4	a	
+5	NULL	NULL
+6	azz	x
+zz
+select g,sum(d2) from t group by g with rollup;
+g	sum(d2)
+1	12.01
+2	-1.50
+3	99999.99
+NULL	100010.50
+select g k,s,sum(d2) from t group by k,s with rollup limit 5;
+k	s	sum(d2)
+1	7	10.00
+1	abc	2.01
+1	NULL	12.01
+2		0.00
+2	Чай	-1.50
+select 1,g,sum(d2) from t group by 2 with rollup;
+1	g	sum(d2)
+1	1	12.01
+1	2	-1.50
+1	3	99999.99
+1	NULL	100010.50
+select date_format(ts,'%Y') yy,count(*) from t group by yy with rollup;
+yy	count(*)
+NULL	2
+2000	1
+2026	3
+NULL	6
+select date_format(ts,'%Y'),count(*) from t group by date_format(ts,'%Y') with rollup;
+date_format(ts,'%Y')	count(*)
+NULL	2
+2000	1
+2026	3
+NULL	6
+select g,id%2,avg(d2) from t group by g,id%2 with rollup having count(*)>1;
+g	id%2	avg(d2)
+1	NULL	6.005000
+2	NULL	-0.750000
+3	NULL	99999.990000
+NULL	NULL	20002.100000
+select distinct g from t order by i,g limit 2;
+g
+3
+2
+select distinct g,i from t order by i,g;
+g	i
+3	NULL
+2	-2
+2	0
+1	3
+3	7
+1	10
+select distinct g from t order by g desc;
+g
+3
+2
+1
+select id,pow(i,2),pow(i,3) from t order by id;
+id	pow(i,2)	pow(i,3)
+1	100	1000
+2	9	27
+3	4	-8
+4	0	0
+5	NULL	NULL
+6	49	343
+select exp(1),power(2,10) from t where id=1;
+exp(1)	power(2,10)
+2.718281828459045	1024
+select id from t where i>0 and pow(i,0.5)>2 order by id;
+id
+1
+6
+select id,hex(s) from t where s='чай' or s='X' order by id;
+id	hex(s)
+3	D0A7D0B0D0B9
+select id from t where s like '%ча%' order by id;
+id
+3
+select id from t where s in ('ЧАЙ') order by id;
+id
+3
+select id,s=concat('ча','й') from t order by id;
+id	s=concat('ча','й')
+1	0
+2	0
+3	1
+4	0
+5	NULL
+6	0
+select id from t where s regexp 'x$' order by id;
+id
+6
+select stddev(d2),variance(i),std(f) from t;
+stddev(d2)	variance(i)	std(f)
+39998.945197	19.4400	399999999999999.56
+# An error below 0 and out of range
+select sum(ui-1) from t;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`t`.`ui` - 1'
+select max(ui-i) from t where id=1;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`t`.`ui` - `test`.`t`.`i`'
+select id,pow(i,0.5) from t order by id;
+ERROR 22003: DOUBLE value is out of range in 'pow(`test`.`t`.`i`,0.5)'
+select exp(1000) from t where id=1;
+ERROR 22003: DOUBLE value is out of range in 'exp(1000)'
+select id,length(concat(now())),length(concat('at ',now(),' e')),length(upper(now())) from t where id=1;
+id	length(concat(now()))	length(concat('at ',now(),' e'))	length(upper(now()))
+1	19	24	19
+select id,dt+interval 1 day,date_add(dt,interval 1 year),ts-interval 3000 year from t order by id;
+id	dt+interval 1 day	date_add(dt,interval 1 year)	ts-interval 3000 year
+1	2026-01-03	2027-01-02	NULL
+2	NULL	NULL	NULL
+3	NULL	NULL	NULL
+4	2000-03-01	2001-02-28	NULL
+5	NULL	NULL	NULL
+6	2027-01-01	2027-12-31	NULL
+select id from t where dt+interval 1 day is null order by id;
+id
+2
+3
+5
+select ~ui&7,~ui from t where id=1;
+~ui&7	~ui
+2	18446744073709551610
+select id,reverse(s) from t order by id;
+id	reverse(s)
+1	7
+2	cba
+3	йаЧ
+4	
+5	NULL
+6	
+x
+drop table t;
+create table t(id int primary key, i int, b bigint, ub bigint unsigned, ui int unsigned, d2 decimal(12,2), d5 decimal(12,5), d10 decimal(30,10), f double, fl float, s varchar(20), g int, y year, ts datetime, dt date, z int(6) zerofill, vb varbinary(5)) engine=duckdb;
+insert into t values(1,10,9007199254740993,18446744073709551615,5,10.00,1.00000,1.0000000000,2.5,0.1,'7',1,1999,'2026-01-02 03:04:05','2026-01-02',5,'ab'),(2,3,-7,1,0,2.01,2.00000,33333333333.3333333333,-2.5,1.5,'abc',1,2001,'2026-02-02 03:04:05','9999-12-31',6,'cd'),(3,-2,5,7,7,-1.50,-0.66667,-123456789.1234567891,1.005,2.5,'Чай',2,1970,null,null,null,null),(4,0,0,0,1,0.00,0.00001,0,3.5,-0.5,'',2,2069,'2000-01-01','2000-02-29',1,''),(5,null,null,null,null,null,null,null,null,null,null,3,null,null,null,null,null),(6,7,9223372036854775807,9223372036854775808,9,99999.99,9999999.99999,99999999999999999999.9999999999,1e15,1e10,'x\n',3,2099,'2026-12-31 23:59:59','2026-12-31',99,'zz');
+set sql_mode='HIGH_NOT_PRECEDENCE';
+select id from t where not i between 1 and 2 order by id;
+id
+4
+set sql_mode=default;
+set sql_mode='HIGH_NOT_PRECEDENCE';
+select id from t where not i=0 order by id;
+id
+1
+2
+3
+6
+set sql_mode=default;
+select id from t where y=99 order by id;
+id
+1
+select id from t where y in (99,1) or y between 1 and 70 order by id;
+id
+1
+2
+select id from t where y>98 order by id;
+id
+1
+2
+4
+6
+select id from t where y=2001 or y=1970 order by id;
+id
+2
+3
+select id,upper(s),lower(s),ucase('straße'),lcase('ÀÉ'),upper('ß'),lower('İI'),length(upper('ŉ')) from t order by id;
+id	upper(s)	lower(s)	ucase('straße')	lcase('ÀÉ')	upper('ß')	lower('İI')	length(upper('ŉ'))
+1	7	7	STRAßE	àé	ß	ii	2
+2	ABC	abc	STRAßE	àé	ß	ii	2
+3	ЧАЙ	чай	STRAßE	àé	ß	ii	2
+4			STRAßE	àé	ß	ii	2
+5	NULL	NULL	STRAßE	àé	ß	ii	2
+6	X
+	x
+	STRAßE	àé	ß	ii	2
+set names utf8mb4 collate utf8mb4_uca1400_turkish_ai_ci;
+select upper('iı'),lower('Iİ') from t where id=1;
+upper('iı')	lower('Iİ')
+İI	ıi
+set names utf8mb4;
+select id,concat(round(d2,4)),concat(round(d2,1),'x'),concat(round(d5,7)),concat(round(d2,-1)),concat(round(i,2)) from t order by id;
+id	concat(round(d2,4))	concat(round(d2,1),'x')	concat(round(d5,7))	concat(round(d2,-1))	concat(round(i,2))
+1	10.0000	10.0x	1.0000000	10	10
+2	2.0100	2.0x	2.0000000	0	3
+3	-1.5000	-1.5x	-0.6666700	0	-2
+4	0.0000	0.0x	0.0000100	0	0
+5	NULL	NULL	NULL	NULL	NULL
+6	99999.9900	100000.0x	9999999.9999900	100000	7
+select id,substr(s,-i),substr('hello',i),substr('hello',-i,2),substr('hello',2,i),left('hello',i),right('hello',i),left('hello',-1),right('hello',-1),substr('hello',0),substr('hello',-9),mid('hello',i,2),right(s,2) from t order by id;
+id	substr(s,-i)	substr('hello',i)	substr('hello',-i,2)	substr('hello',2,i)	left('hello',i)	right('hello',i)	left('hello',-1)	right('hello',-1)	substr('hello',0)	substr('hello',-9)	mid('hello',i,2)	right(s,2)
+1				ello	hello	hello						7
+2	abc	llo	ll	ell	hel	llo					ll	bc
+3	ай	lo	el								lo	ай
+4												
+5	NULL	NULL	NULL	NULL	NULL	NULL					NULL	NULL
+6				ello	hello	hello						x
+
+select id,substr('дом',i-1,1),left('дом',i-1),right('дом',i-1),substr('hello',2,-1) from t order by id;
+id	substr('дом',i-1,1)	left('дом',i-1)	right('дом',i-1)	substr('hello',2,-1)
+1		дом	дом	
+2	о	до	ом	
+3	д			
+4	м			
+5	NULL	NULL	NULL	
+6		дом	дом	
+select id,abs(ui-3) from t where id=3;
+id	abs(ui-3)
+3	4
+select sum(ui-1) from t where ui>0;
+sum(ui-1)
+18
+select sum(cast(ui as signed)-1) from t;
+sum(cast(ui as signed)-1)
+17
+select sum(ui)-100 from t;
+sum(ui)-100
+-78
+select id,z,concat(z) from t order by id;
+id	z	concat(z)
+1	000005	000005
+2	000006	000006
+3	NULL	NULL
+4	000001	000001
+5	NULL	NULL
+6	000099	000099
+select id,concat('a',vb),concat(s,vb) from t order by id;
+id	concat('a',vb)	concat(s,vb)
+1	aab	7ab
+2	acd	abccd
+3	NULL	NULL
+4	a	
+5	NULL	NULL
+6	azz	x
+zz
+select g,sum(d2) from t group by g with rollup;
+g	sum(d2)
+1	12.01
+2	-1.50
+3	99999.99
+NULL	100010.50
+select g k,s,sum(d2) from t group by k,s with rollup limit 5;
+k	s	sum(d2)
+1	7	10.00
+1	abc	2.01
+1	NULL	12.01
+2		0.00
+2	Чай	-1.50
+select 1,g,sum(d2) from t group by 2 with rollup;
+1	g	sum(d2)
+1	1	12.01
+1	2	-1.50
+1	3	99999.99
+1	NULL	100010.50
+select date_format(ts,'%Y') yy,count(*) from t group by yy with rollup;
+yy	count(*)
+NULL	2
+2000	1
+2026	3
+NULL	6
+select date_format(ts,'%Y'),count(*) from t group by date_format(ts,'%Y') with rollup;
+date_format(ts,'%Y')	count(*)
+NULL	2
+2000	1
+2026	3
+NULL	6
+select g,id%2,avg(d2) from t group by g,id%2 with rollup having count(*)>1;
+g	id%2	avg(d2)
+1	NULL	6.005000
+2	NULL	-0.750000
+3	NULL	99999.990000
+NULL	NULL	20002.100000
+select distinct g from t order by i,g limit 2;
+g
+3
+2
+select distinct g,i from t order by i,g;
+g	i
+3	NULL
+2	-2
+2	0
+1	3
+3	7
+1	10
+select distinct g from t order by g desc;
+g
+3
+2
+1
+select id,pow(i,2),pow(i,3) from t order by id;
+id	pow(i,2)	pow(i,3)
+1	100	1000
+2	9	27
+3	4	-8
+4	0	0
+5	NULL	NULL
+6	49	343
+select exp(1),power(2,10) from t where id=1;
+exp(1)	power(2,10)
+2.718281828459045	1024
+select id from t where i>0 and pow(i,0.5)>2 order by id;
+id
+1
+6
+select id,hex(s) from t where s='чай' or s='X' order by id;
+id	hex(s)
+3	D0A7D0B0D0B9
+select id from t where s like '%ча%' order by id;
+id
+3
+select id from t where s in ('ЧАЙ') order by id;
+id
+3
+select id,s=concat('ча','й') from t order by id;
+id	s=concat('ча','й')
+1	0
+2	0
+3	1
+4	0
+5	NULL
+6	0
+select id from t where s regexp 'x$' order by id;
+id
+6
+select stddev(d2),variance(i),std(f) from t;
+stddev(d2)	variance(i)	std(f)
+39998.945197	19.4400	399999999999999.56
+# An error below 0 and out of range
+select sum(ui-1) from t;
+ERROR 22003: BIGINT UNSIGNED value is out of range
+select max(ui-i) from t where id=1;
+ERROR 22003: BIGINT UNSIGNED value is out of range
+select id,pow(i,0.5) from t order by id;
+ERROR 22003: DOUBLE value is out of range in 'pow()'
+select exp(1000) from t where id=1;
+ERROR 22003: DOUBLE value is out of range in 'exp()'
+select id,length(concat(now())),length(concat('at ',now(),' e')),length(upper(now())) from t where id=1;
+id	length(concat(now()))	length(concat('at ',now(),' e'))	length(upper(now()))
+1	19	24	19
+select id,dt+interval 1 day,date_add(dt,interval 1 year),ts-interval 3000 year from t order by id;
+id	dt+interval 1 day	date_add(dt,interval 1 year)	ts-interval 3000 year
+1	2026-01-03	2027-01-02	NULL
+2	NULL	NULL	NULL
+3	NULL	NULL	NULL
+4	2000-03-01	2001-02-28	NULL
+5	NULL	NULL	NULL
+6	2027-01-01	2027-12-31	NULL
+select id from t where dt+interval 1 day is null order by id;
+id
+2
+3
+5
+select ~ui&7,~ui from t where id=1;
+~ui&7	~ui
+2	18446744073709551610
+select id,reverse(s) from t order by id;
+id	reverse(s)
+1	7
+2	cba
+3	йаЧ
+4	
+5	NULL
+6	
+x
+drop table t;

@@ -63,24 +63,20 @@ DROP TABLE `db"ident_esc`.`t"name`;
 DROP DATABASE `db"ident_esc`;
 
 --echo #
---echo # 5) Backslash quote-boundary mismatches disable raw SQL forwarding
+--echo # 5) Backslash quote-boundary mismatches leave the statement to MariaDB
 --echo #
 CREATE TABLE lexical_guard (id INT PRIMARY KEY, v VARCHAR(100)) ENGINE=DuckDB;
 INSERT INTO lexical_guard VALUES (1, 'safe');
 SELECT COUNT(*) FROM lexical_guard
 WHERE v = 'missing\' OR true -- ';
---error ER_GET_ERRMSG
 UPDATE lexical_guard SET v = 'changed\' WHERE true -- ' WHERE id = 999;
 SELECT * FROM lexical_guard;
---error ER_GET_ERRMSG
 DELETE FROM lexical_guard WHERE v = 'missing\' OR true -- ';
 SELECT COUNT(*) FROM lexical_guard;
---error ER_GET_ERRMSG
 UPDATE lexical_guard SET v = 'safe\'';
 SELECT * FROM lexical_guard;
 UPDATE /* user's \' comment */ lexical_guard SET v = 'unchanged' WHERE id = 999;
 UPDATE lexical_guard SET v = 'unchanged\n' WHERE id = 999;
---error ER_GET_ERRMSG
 UPDATE lexical_guard SET v = "changed\" WHERE true -- " WHERE id = 999;
 SELECT * FROM lexical_guard;
 DROP TABLE lexical_guard;

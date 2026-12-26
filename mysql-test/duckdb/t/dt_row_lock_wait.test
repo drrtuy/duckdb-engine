@@ -1,0 +1,32 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+--echo # The target waits for a session that has changed the row
+--connection master
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 1);
+--sync_slave_with_master
+SET SESSION sql_log_bin= 0;
+BEGIN;
+UPDATE t SET v = 77 WHERE id = 1;
+--connection master
+UPDATE t SET v = 2 WHERE id = 1;
+DELETE FROM t WHERE id = 2;
+--source include/save_master_gtid.inc
+--connection slave1
+--real_sleep 2
+--source include/check_slave_is_running.inc
+SELECT * FROM t ORDER BY id;
+--connection slave
+COMMIT;
+--source include/sync_with_master_gtid.inc
+SELECT * FROM t ORDER BY id;
+
+SET SESSION sql_log_bin= 1;
+
+--connection master
+DROP TABLE t;
+--sync_slave_with_master
+--source include/rpl_end.inc

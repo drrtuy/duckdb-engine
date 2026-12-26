@@ -28,7 +28,10 @@
 
 #include "duckdb.hpp"
 #include "duckdb_query.h"
+#include "duckdb_mariadb_collation.h"
+#include "mariadb_statement.h"
 
+#include <functional>
 #include <vector>
 #include <string>
 
@@ -57,8 +60,16 @@ public:
   ~ha_duckdb_select_handler() override;
 
   void set_user_variable_statement(duckdb::unique_ptr<duckdb::SQLStatement> statement);
+  void sort_by_number(myduck::EnumColumns &&columns) { enums= std::move(columns); }
   void set_cross_engine(std::vector<std::string> &&tables);
   size_t external_table_count() const;
+
+  /* The text of DuckDB's error is reported already */
+  void print_error(int error, myf errflag) override
+  {
+    if (!thd->is_error())
+      select_handler::print_error(error, errflag);
+  }
 
 protected:
   int init_scan() override;
@@ -67,13 +78,21 @@ protected:
 
 private:
   void end_interruptible();
+  duckdb::unique_ptr<myduck::DuckdbChunkStream>
+  open_stream(std::string &error,
+              duckdb::unique_ptr<duckdb::SQLStatement> statement);
+  bool count_found_rows();
 
   /** Set while the query may be interrupted by KILL / max_statement_time */
   myduck::DuckdbThdContext *interruptible_ctx= nullptr;
   std::unique_ptr<myduck::DuckdbChunkStream> query_stream;
   duckdb::unique_ptr<duckdb::SQLStatement> user_variable_statement;
+  /* For FOUND_ROWS(), if the statement has an OFFSET */
+  duckdb::unique_ptr<duckdb::SQLStatement> count_statement;
+  myduck::EnumColumns enums;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index;
+  ha_rows returned_rows= 0;
 
   StringBuffer<4096> query_string;
 
@@ -99,5 +118,37 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
 */
 select_handler *create_duckdb_unit_handler(THD *thd,
                                            SELECT_LEX_UNIT *sel_unit);
+
+/** Finds the rows of an UPDATE or DELETE, and the new values, as a SELECT does */
+struct DmlQuery
+{
+  std::unique_ptr<myduck::ChangeOfRows> rows;
+  /** Of the values that are asked for */
+  myduck::BoundQuery bound;
+  myduck::EnumColumns enums;
+};
+
+/**
+  @param condition  what the optimizer has made of it
+  @param values     the new values that the query has to calculate
+  @param is_asked   for each value of the statement, whether it is one of them
+  @return true if DuckDB cannot give the same rows and values as MariaDB
+*/
+bool prepare_dml_query(THD *thd, const TABLE *table, Item *condition,
+                       List<Item> &values, const std::vector<bool> &is_asked,
+                       DmlQuery &query);
+
+/**
+  Run a statement made of the rows, with the rules of MariaDB.
+  @param has_warnings  MariaDB would have given a warning or an error
+  @return true if there is an @p error, which is not reported
+*/
+bool run_dml_statement(
+    THD *thd, const DmlQuery &query,
+    duckdb::unique_ptr<duckdb::SQLStatement> statement,
+    const std::function<void(duckdb::DataChunk &)> &use_chunk,
+    bool &has_warnings, std::string &error);
+
+bool get_statement_parameters(THD *thd, std::vector<duckdb::Value> &values);
 
 #endif /* HA_DUCKDB_PUSHDOWN_H */

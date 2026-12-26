@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -49,10 +50,90 @@ static inline bool is_uuid_field(const Field *field)
          field->type_handler()->type_collection() == uuid_coll;
 }
 
+static inline bool is_inet_type(const Type_handler *type)
+{
+  static const std::array<const Type_collection *, 2> collections= [] {
+    std::array<const Type_collection *, 2> found{};
+    static const LEX_CSTRING names[]= {{STRING_WITH_LEN("inet6")},
+                                       {STRING_WITH_LEN("inet4")}};
+    for (size_t i= 0; i < found.size(); i++)
+    {
+      const Type_handler *th=
+          Type_handler::handler_by_name(current_thd, names[i]);
+      found[i]= th ? th->type_collection() : nullptr;
+    }
+    return found;
+  }();
+  const auto *collection= type->type_collection();
+  return collection &&
+         (collection == collections[0] || collection == collections[1]);
+}
+
+/* In a _bin collation of utf8 the bytes of a text sort as it says */
+static inline bool compares_text_bytes(const CHARSET_INFO *collation)
+{
+  return collation->state & MY_CS_BINSORT &&
+         collation->state & MY_CS_UNICODE && collation->mbminlen == 1;
+}
+
+static inline bool is_text_key(const Field *field)
+{
+  return (field->real_type() == MYSQL_TYPE_STRING ||
+          field->real_type() == MYSQL_TYPE_VARCHAR ||
+          field->real_type() == MYSQL_TYPE_BLOB) &&
+         field->has_charset() && !is_uuid_field(field);
+}
+
+/*
+  Text whose keys are unique by mariadb_text_key(text, collation), made of
+  the sort key of MariaDB (runtime/duckdb_mariadb_collation.cc)
+*/
+static inline bool has_weights_as_key(const Field *field)
+{
+  return is_text_key(field) && !compares_text_bytes(field->charset());
+}
+
+/* A _bin key is unique by its bytes in DuckDB, but 'a' is 'a ' in MariaDB */
+static inline bool has_padded_key(const Field *field)
+{
+  return is_text_key(field) && compares_text_bytes(field->charset()) &&
+         !(field->charset()->state & MY_CS_NOPAD);
+}
+
+/*
+  More digits than a DECIMAL of DuckDB has. With a scale up to 18 the column is
+  a DECIMAL(38, scale) there, which refuses larger numbers. Otherwise it is text
+  as MariaDB prints the number: '-0.50' with a scale of 2.
+*/
+static inline bool is_long_decimal(const Field *field)
+{
+  return field->real_type() == MYSQL_TYPE_NEWDECIMAL &&
+         static_cast<const Field_new_decimal *>(field)->precision > 38;
+}
+
+static inline bool is_decimal_text(const Field *field)
+{
+  return is_long_decimal(field) && field->decimals() > 18;
+}
+
+/* Without the zeros of ZEROFILL, so that equal numbers have equal text */
+static inline std::string long_decimal_text(Field *field)
+{
+  my_decimal buffer;
+  StringBuffer<DECIMAL_MAX_STR_LENGTH + 1> text;
+  field->val_decimal(&buffer)->to_string(&text, 0, 0, 0);
+  return std::string(text.ptr(), text.length());
+}
+
+static inline bool is_inet_field(const Field *field)
+{
+  return is_inet_type(field->type_handler());
+}
+
 /**
-  Name of the DuckDB sequence backing the AUTO_INCREMENT column of a table.
-  MariaDB allows at most one AUTO_INCREMENT column per table, so the table
-  name alone identifies the sequence.
+  Default name of the DuckDB sequence backing the AUTO_INCREMENT column of a
+  new table. After RENAME TABLE the sequence keeps its name, so the sequence
+  of an existing table comes from myduck::find_autoinc_sequence().
 */
 std::string autoinc_sequence_name(const std::string &table_name);
 
@@ -61,9 +142,10 @@ Field *find_autoinc_field(const TABLE *table);
 
 /**
   DuckDB checks PRIMARY KEY uniqueness on the stored bytes and ignores the
-  column collation. A primary key with a case- or accent-insensitive string
-  column is therefore enforced by a unique index over the expressions DuckDB
-  compares for that collation, named after the table. DuckDB refuses most
+  column collation. A primary key with a text column that is not of a _bin
+  collation is therefore enforced by a unique index over the sort keys of
+  MariaDB, named after the table. Tables of older versions have
+  lower(strip_accents(column)) there. DuckDB refuses most
   ALTER TABLE operations while an index depends on the table, so the index
   is dropped and created again around them.
 
@@ -73,9 +155,12 @@ Field *find_autoinc_field(const TABLE *table);
 */
 std::string pk_index_exprs(const TABLE *table, bool *collated= nullptr);
 
+/** What has_weights_as_key() means, for a text in SQL */
+std::string weights_of(const std::string &text, const Field *field);
+
 /**
   Statements creating the index. The expressions are also stored as the
-  index comment, for callers that have no TABLE (see pk_index_lookup_stmt()).
+  index comment, for callers that have no TABLE (see myduck::key_index()).
 */
 std::string pk_index_create_stmt(const std::string &schema_name,
                                  const std::string &table_name,
@@ -85,9 +170,7 @@ std::string pk_index_create_stmt(const std::string &schema_name,
 std::string pk_index_drop_stmt(const std::string &schema_name,
                                const std::string &table_name);
 
-/** Query returning the expressions of the index; no row if there is none. */
-std::string pk_index_lookup_stmt(const std::string &schema_name,
-                                 const std::string &table_name);
+std::string pk_index_name(const std::string &table_name);
 
 class BaseConvertor
 {
@@ -180,11 +263,18 @@ public:
                        const std::string &schema_name,
                        const std::string &table_name)
       : m_schema_name(schema_name), m_table_name(table_name), m_thd(thd),
-        m_table(table), m_create_info(create_info)
+        m_table(table), m_create_info(create_info),
+        m_autoinc_sequence(autoinc_sequence_name(table_name))
   {
   }
 
   ~CreateTableConvertor() override= default;
+
+  void set_autoinc_sequence(const std::string &name, bool replace)
+  {
+    m_autoinc_sequence= name;
+    m_replace_sequence= replace;
+  }
 
   bool check() override;
 
@@ -202,6 +292,9 @@ private:
 
   /** Create info */
   const HA_CREATE_INFO *m_create_info;
+
+  std::string m_autoinc_sequence;
+  bool m_replace_sequence= false;
 
   /** Append column definition to output.
   @param[in, out]  output  output stream */
@@ -260,6 +353,13 @@ public:
   }
 
   ~AddColumnConvertor() override= default;
+
+  /**
+    Whether each added column has one value in all rows that DuckDB can take as
+    a constant. If not, the table has to be copied.
+  */
+  static bool has_constant_values(const TABLE *altered_table,
+                                  Alter_info *alter_info);
 
   bool check() override;
 

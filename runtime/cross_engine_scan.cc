@@ -31,19 +31,28 @@
 #include "cross_engine_scan.h"
 #include "fiber_scan.h"
 #include "ddl_convertor.h"
+#include "duckdb_charset_collation.h"
+#include "duckdb_config.h"
+#include "duckdb_context.h"
 #include "duckdb_log.h"
 #include "duckdb_timezone.h"
 #include "quack_guard/quack_guard.hpp"
 
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/datetime.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/main/error_manager.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -57,57 +66,66 @@ namespace myduck
    Thread-local registry of external (non-DuckDB) tables
    ---------------------------------------------------------------- */
 
-static thread_local std::unordered_map<std::string, TABLE *>
+/* Rows of a table that the session has read itself, before DuckDB starts */
+struct SessionRows
+{
+  duckdb::unique_ptr<duckdb::ColumnDataCollection> rows;
+  std::unordered_map<duckdb::idx_t, duckdb::idx_t> places;
+};
+
+struct ExternalTable
+{
+  std::vector<TABLE *> handlers;
+  std::string where_sql;
+  bool read_by_session= false;
+  std::shared_ptr<SessionRows> session_rows;
+};
+
+static thread_local std::unordered_map<std::string, ExternalTable>
     tls_external_tables;
-static thread_local std::unordered_map<std::string, std::string>
-    tls_external_where;
-static thread_local std::unordered_set<std::string>
-    tls_external_no_filter_pushdown;
-static thread_local bool tls_cross_engine_ryow= false;
+static thread_local std::string tls_external_default_db;
 
-void register_external_table(const std::string &name, TABLE *table)
+std::string external_table_key(const std::string &db, const std::string &name)
 {
-  tls_external_tables[name]= table;
+  auto escaped= [](const std::string &part) {
+    return duckdb::KeywordHelper::WriteQuoted(
+        lower_case_table_names ? duckdb::StringUtil::Lower(part) : part, '"');
+  };
+  return escaped(db) + "." + escaped(name);
 }
 
-void register_external_where(const std::string &name,
-                             const std::string &where_sql)
+void set_external_default_db(const std::string &db)
 {
-  tls_external_where[name]= where_sql;
+  tls_external_default_db= db;
 }
 
-std::string find_external_where(const std::string &name)
+void register_external_table(TABLE *table, const std::string &where_sql,
+                             bool read_by_session)
 {
-  auto it= tls_external_where.find(name);
-  if (it != tls_external_where.end())
-    return it->second;
-  return std::string();
-}
-
-void disable_external_filter_pushdown(const std::string &name)
-{
-  tls_external_no_filter_pushdown.insert(name);
+  auto &entry= tls_external_tables[external_table_key(
+      std::string(table->s->db.str, table->s->db.length),
+      std::string(table->s->table_name.str, table->s->table_name.length))];
+  if (entry.handlers.empty())
+    entry.where_sql= where_sql;
+  else if (!entry.where_sql.empty())
+    entry.where_sql= where_sql.empty()
+                         ? std::string()
+                         : "(" + entry.where_sql + ") OR (" + where_sql + ")";
+  entry.handlers.push_back(table);
+  entry.read_by_session|= read_by_session;
 }
 
 void clear_external_tables()
 {
   tls_external_tables.clear();
-  tls_external_where.clear();
-  tls_external_no_filter_pushdown.clear();
-  tls_cross_engine_ryow= false;
+  tls_external_default_db.clear();
 }
 
-TABLE *find_external_table(const std::string &name)
+static ExternalTable *find_external_table(const std::string &key)
 {
-  auto it= tls_external_tables.find(name);
-  if (it != tls_external_tables.end())
-    return it->second;
-  return nullptr;
+  auto it= tls_external_tables.find(key);
+  return it == tls_external_tables.end() ? nullptr : &it->second;
 }
-
-void register_cross_engine_ryow(bool enabled) { tls_cross_engine_ryow= enabled; }
-
-bool cross_engine_ryow_enabled() { return tls_cross_engine_ryow; }
 
 /* ----------------------------------------------------------------
    MariaDB Field → DuckDB LogicalType mapping
@@ -279,12 +297,24 @@ static void write_field_to_vector(Field *field, duckdb::Vector &vec,
       duckdb::FlatVector::SetNull(vec, row, true);
       return;
     }
+    String converted;
+    s= text_as_utf8(s, converted);
     if (!duckdb::Value::StringIsValid(s->ptr(), s->length()))
       throw duckdb::ErrorManager::InvalidUnicodeError(
           std::string(s->ptr(), s->length()), "_mdb_scan");
     duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[row]=
         duckdb::StringVector::AddStringOrBlob(vec, s->ptr(), s->length());
     return;
+  }
+  case duckdb::LogicalTypeId::DATE:
+  case duckdb::LogicalTypeId::TIMESTAMP: {
+    MYSQL_TIME time;
+    if (!field->get_date(&time,
+                         date_mode_t((ulonglong) TIME_FUZZY_DATES |
+                                     (ulonglong) TIME_INVALID_DATES)) &&
+        write_date_to_vector(time, vec, row))
+      return;
+    throw duckdb::InvalidInputException("a date without a day or month");
   }
   case duckdb::LogicalTypeId::UUID: {
     char raw_buf[128];
@@ -299,7 +329,7 @@ static void write_field_to_vector(Field *field, duckdb::Vector &vec,
     return;
   }
   default: {
-    /* DATE, DATETIME, DECIMAL, ...: a string literal cast to the column. */
+    /* DECIMAL, ...: a string literal cast to the column. */
     char raw_buf[128];
     String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
     String *s= field->val_str(&buf);
@@ -324,7 +354,7 @@ struct MdbScanBindData : duckdb::FunctionData
   std::string table_key;
   std::string where_sql;
   TABLE *table= nullptr;
-  bool direct= false;
+  std::shared_ptr<SessionRows> session_rows;
 
   duckdb::unique_ptr<duckdb::FunctionData> Copy() const override
   {
@@ -332,79 +362,294 @@ struct MdbScanBindData : duckdb::FunctionData
     copy->table_key= table_key;
     copy->where_sql= where_sql;
     copy->table= table;
-    copy->direct= direct;
+    copy->session_rows= session_rows;
     return duckdb::unique_ptr<duckdb::FunctionData>(std::move(copy));
   }
 
   bool Equals(const duckdb::FunctionData &other) const override
   {
-    return table_key == other.Cast<MdbScanBindData>().table_key;
+    return table == other.Cast<MdbScanBindData>().table;
   }
 };
+
+const charset_info_st *external_collation(const duckdb::LogicalGet &get,
+                                          size_t column)
+{
+  const auto *data= dynamic_cast<const MdbScanBindData *>(get.bind_data.get());
+  if (!data || !data->table || column >= get.names.size())
+    return nullptr;
+  for (Field **field= data->table->field; *field; field++)
+    if ((*field)->has_charset() &&
+        duckdb::Identifier(std::string((*field)->field_name.str,
+                                       (*field)->field_name.length)) ==
+            get.names[column])
+      return (*field)->charset();
+  return nullptr;
+}
 
 struct MdbScanGlobalState : duckdb::GlobalTableFunctionState
 {
   bool scan_started= false;
-  bool rnd_inited= false;
   bool finished= false;
   TABLE *table= nullptr;
   duckdb::vector<duckdb::idx_t> column_ids;
-  std::string table_key;
   std::string where_sql;
-  bool direct= false;
+
+  std::shared_ptr<SessionRows> session_rows;
+  duckdb::ColumnDataScanState session_scan;
+  duckdb::DataChunk session_chunk;
 
   /* Fiber-based scan for predicate pushdown */
   std::unique_ptr<FiberScanState> fiber;
 
   idx_t MaxThreads() const override { return 1; }
-
-  /*
-    Ends the direct ha_rnd_init() scan, if one is open.  The server
-    asserts at unlock that no handler scan is left open, and DuckDB may
-    stop pulling before EOF (a conversion error, LIMIT, cancellation).
-  */
-  void end_rnd_scan()
-  {
-    if (!rnd_inited)
-      return;
-    rnd_inited= false;
-    THD *prev_thd= _current_thd();
-    if (table->in_use && table->in_use != prev_thd)
-      set_current_thd(table->in_use);
-    table->file->ha_rnd_end();
-    if (_current_thd() != prev_thd)
-      set_current_thd(prev_thd);
-  }
-
-  ~MdbScanGlobalState() override { end_rnd_scan(); }
 };
 
-/*
-  Fails the scan with handler error `err`.  The handler reports it first,
-  on the connection's THD, as the server would for its own read: the
-  client then gets that error's own code (a lock wait timeout as 1205, a
-  deadlock as 1213, after which InnoDB has rolled the transaction back,
-  KILL as "interrupted"), since the first error raised wins over the
-  generic one the select handler raises for this exception.
-*/
-[[noreturn]] static void throw_handler_error(TABLE *tbl, int err)
+static bool is_old_row(TABLE *table)
 {
-  THD *thd= tbl->in_use;
-  THD *prev_thd= _current_thd();
-  if (thd && thd != prev_thd)
-    set_current_thd(thd);
-  tbl->file->print_error(err, MYF(0));
-  const char *fallback= my_get_err_msg(err);
-  std::string text= thd && thd->get_stmt_da()->is_error()
-                        ? std::string(thd->get_stmt_da()->message())
-                        : std::string(fallback ? fallback : "unknown error");
-  if (_current_thd() != prev_thd)
-    set_current_thd(prev_thd);
-  throw duckdb::InvalidInputException(
-      "_mdb_scan of `%s`.`%s` failed: %s (handler error %d)",
-      std::string(tbl->s->db.str, tbl->s->db.length),
-      std::string(tbl->s->table_name.str, tbl->s->table_name.length),
-      text, err);
+  return table->versioned() && !table->vers_end_field()->is_max();
+}
+
+/*
+  Reads the rows of an external table through the session's own handler, on the
+  session's own thread. A handler and the transaction behind it must not be used
+  by several threads, and DuckDB may scan a table more often, and from more
+  threads, than the statement names it.
+*/
+static bool read_rows_by_session(THD *thd, ExternalTable &external)
+{
+  TABLE *table= external.handlers[0];
+  auto session_rows= std::make_shared<SessionRows>();
+  duckdb::vector<duckdb::LogicalType> types;
+  std::vector<Field *> fields;
+  for (Field **field= table->field; *field; field++)
+  {
+    const uint index= (*field)->field_index;
+    bool used= false;
+    for (const TABLE *handler : external.handlers)
+      used|= bitmap_is_set(handler->read_set, index);
+    /* DuckDB asks for the first column when it only counts rows. */
+    if (!used && index)
+      continue;
+    session_rows->places[index]= types.size();
+    types.push_back(field_to_logical_type(*field));
+    fields.push_back(used ? *field : nullptr);
+  }
+  for (Field *field : fields)
+    if (field)
+      field->register_field_in_read_map();
+  if (table->versioned())
+    bitmap_set_bit(table->read_set, table->vers_end_field()->field_index);
+  types.push_back(duckdb::LogicalType::BOOLEAN);
+
+  auto &context= *get_thd_context(thd)->get_connection().context;
+  session_rows->rows= duckdb::make_uniq<duckdb::ColumnDataCollection>(
+      duckdb::BufferManager::GetBufferManager(context), types);
+  duckdb::DataChunk chunk;
+  chunk.Initialize(duckdb::Allocator::DefaultAllocator(), types);
+  duckdb::ColumnDataAppendState append;
+  session_rows->rows->InitializeAppend(append);
+  duckdb::idx_t count= 0;
+  auto flush= [&]() {
+    chunk.data[fields.size()].Reference(duckdb::Value::BOOLEAN(true),
+                                        duckdb::count_t(count));
+    chunk.SetChildCardinality(count);
+    session_rows->rows->Append(append, chunk);
+    chunk.Reset();
+    count= 0;
+  };
+
+  Sql_mode_instant_remove no_padding(thd, MODE_PAD_CHAR_TO_FULL_LENGTH);
+  handler *file= table->file;
+  int error= 0;
+  DBUG_EXECUTE_IF("duckdb_mdb_scan_init_error",
+                  error= HA_ERR_LOCK_WAIT_TIMEOUT;);
+  if (!error)
+    error= file->ha_rnd_init(true);
+  if (error)
+  {
+    file->print_error(error, MYF(0));
+    return true;
+  }
+  struct Scan_guard
+  {
+    handler *file;
+    ~Scan_guard()
+    {
+      file->extra(HA_EXTRA_NO_CACHE);
+      file->ha_rnd_end();
+    }
+  } guard{file};
+  file->extra(HA_EXTRA_CACHE);
+
+  while (!thd->killed)
+  {
+    error= file->ha_rnd_next(table->record[0]);
+    DBUG_EXECUTE_IF("duckdb_mdb_scan_read_error",
+                    if (!error && count == 50) error= HA_ERR_LOCK_WAIT_TIMEOUT;);
+    if (error)
+      break;
+    if (is_old_row(table))
+      continue;
+    for (size_t i= 0; i < fields.size(); i++)
+      if (fields[i])
+        write_field_to_vector(fields[i], chunk.data[i], count);
+      else
+        duckdb::FlatVector::SetNull(chunk.data[i], count, true);
+    if (++count == STANDARD_VECTOR_SIZE)
+      flush();
+  }
+  if (thd->killed)
+    return true;
+  if (error != HA_ERR_END_OF_FILE)
+  {
+    file->print_error(error, MYF(0));
+    return true;
+  }
+  if (count)
+    flush();
+  external.session_rows= std::move(session_rows);
+  return false;
+}
+
+bool read_external_tables(THD *thd, std::string &error)
+{
+  try
+  {
+    for (auto &entry : tls_external_tables)
+      if (entry.second.read_by_session &&
+          read_rows_by_session(thd, entry.second))
+      {
+        error= thd->get_stmt_da()->is_error() ? thd->get_stmt_da()->message()
+                                              : "unknown error";
+        return true;
+      }
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
+  return true;
+}
+
+static bool is_date(const Field *field)
+{
+  switch (field->real_type())
+  {
+  case MYSQL_TYPE_DATE:
+  case MYSQL_TYPE_NEWDATE:
+  case MYSQL_TYPE_DATETIME:
+  case MYSQL_TYPE_DATETIME2:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool has_incomplete_date(Field *field)
+{
+  MYSQL_TIME time;
+  if (field->is_null() ||
+      field->get_date(&time, date_mode_t((ulonglong) TIME_FUZZY_DATES |
+                                         (ulonglong) TIME_INVALID_DATES)))
+    return false;
+  return !time.year || !time.month || !time.day ||
+         !duckdb::Date::IsValid(time.year, time.month, time.day);
+}
+
+static bool session_reads_incomplete_date(THD *thd, TABLE *table,
+                                          const std::vector<Field *> &dates)
+{
+  for (Field *field : dates)
+    field->register_field_in_read_map();
+  handler *file= table->file;
+  if (file->ha_rnd_init(true))
+    return false;
+  bool found= false;
+  while (!found && !thd->killed && !file->ha_rnd_next(table->record[0]))
+    found= std::any_of(dates.begin(), dates.end(), has_incomplete_date);
+  file->ha_rnd_end();
+  return found;
+}
+
+static void resume_fiber(FiberScanState &state)
+{
+  THD *session= _current_thd();
+  struct st_my_thread_var *mysys= my_thread_var;
+  set_current_thd(state.fiber_thd);
+  if (state.fiber_thd && state.fiber_thd->mysys_var)
+    set_mysys_var(state.fiber_thd->mysys_var);
+
+  if (!state.fiber_started)
+  {
+    fiber_context_spawn(&state.ctx, fiber_scan_func, &state);
+    state.fiber_started= true;
+  }
+  else
+  {
+    state.buffer.Reset();
+    fiber_context_continue(&state.ctx);
+  }
+
+  set_current_thd(session);
+  set_mysys_var(mysys);
+}
+
+static bool background_reads_incomplete_date(TABLE *table,
+                                             const std::vector<Field *> &dates,
+                                             const std::string &where)
+{
+  std::string condition;
+  for (const Field *field : dates)
+  {
+    std::string name= "`";
+    for (const char *c= field->field_name.str; *c; c++)
+      name+= *c == '`' ? "``" : std::string(1, *c);
+    name+= "`";
+    condition+= (condition.empty() ? "" : " OR ") + name +
+                " < '0001-01-01' OR DAYOFMONTH(" + name + ") = 0 OR MONTH(" + name + ") = 0 OR DAYOFMONTH(" + name +
+                ") > DAYOFMONTH(LAST_DAY(" + name + "))";
+  }
+  condition= "(" + condition + ")";
+  if (!where.empty())
+    condition= "(" + where + ") AND " + condition;
+  FiberScanState state;
+  if (state.init(table, {table->s->fields}, {duckdb::LogicalType::BIGINT},
+                 condition + " LIMIT 1"))
+    return false;
+  resume_fiber(state);
+  return !state.error && state.buffer.size();
+}
+
+bool external_tables_have_incomplete_dates(THD *thd)
+{
+  for (const auto &entry : tls_external_tables)
+  {
+    const ExternalTable &external= entry.second;
+    TABLE *table= external.handlers[0];
+    std::vector<Field *> dates;
+    for (Field **field= table->field; *field; field++)
+      if (is_date(*field) &&
+          std::any_of(external.handlers.begin(), external.handlers.end(),
+                      [&](const TABLE *handler) {
+                        return bitmap_is_set(handler->read_set,
+                                             (*field)->field_index);
+                      }))
+        dates.push_back(*field);
+    if (dates.empty())
+      continue;
+    if (external.read_by_session
+            ? session_reads_incomplete_date(thd, table, dates)
+            : background_reads_incomplete_date(table, dates,
+                                               external.where_sql))
+      return true;
+  }
+  return false;
 }
 
 static duckdb::unique_ptr<duckdb::FunctionData>
@@ -419,24 +664,34 @@ mdb_scan_bind(duckdb::ClientContext &context,
 
   auto key= input.inputs[0].GetValue<std::string>();
 
-  TABLE *tbl= find_external_table(key);
-  if (!tbl)
+  ExternalTable *external= find_external_table(key);
+  if (!external)
     throw duckdb::BinderException("_mdb_scan: table '%s' not found in "
                                   "external table registry",
                                   key.c_str());
 
+  TABLE *tbl= external->handlers[0];
   for (Field **f= tbl->field; *f && (*f)->invisible == VISIBLE; f++)
   {
     names.emplace_back(
         std::string((*f)->field_name.str, (*f)->field_name.length));
-    return_types.push_back(field_to_logical_type(*f));
+    auto type= field_to_logical_type(*f);
+    if (type.id() == duckdb::LogicalTypeId::VARCHAR && (*f)->has_charset() &&
+        !get_thd_force_no_collation(tbl->in_use))
+    {
+      std::string warning;
+      const auto collation= get_duckdb_collation((*f)->charset(), warning);
+      if (collation != COLLATION_BINARY)
+        type= duckdb::LogicalType::VARCHAR_COLLATION(collation);
+    }
+    return_types.push_back(std::move(type));
   }
 
   auto data= duckdb::make_uniq<MdbScanBindData>();
   data->table_key= key;
-  data->where_sql= find_external_where(key);
+  data->where_sql= external->where_sql;
   data->table= tbl;
-  data->direct= cross_engine_ryow_enabled();
+  data->session_rows= external->session_rows;
   return duckdb::unique_ptr<duckdb::FunctionData>(std::move(data));
 }
 
@@ -448,41 +703,8 @@ mdb_scan_init_global(duckdb::ClientContext &context,
   auto state= duckdb::make_uniq<MdbScanGlobalState>();
   state->table= bind_data.table;
   state->column_ids= input.column_ids;
-  state->table_key= bind_data.table_key;
   state->where_sql= bind_data.where_sql;
-  state->direct= bind_data.direct;
-
-  if ((myduck::duckdb_log_options & LOG_DUCKDB_QUERY) && input.filters)
-  {
-    TABLE *tbl= bind_data.table;
-    for (auto &entry : *input.filters)
-    {
-      duckdb::idx_t proj_idx= entry.GetIndex();
-      std::string col_name= "?";
-      /* Map projected index → original column via column_ids → field name */
-      if (proj_idx < input.column_ids.size())
-      {
-        duckdb::idx_t orig_idx= input.column_ids[proj_idx];
-        uint i= 0;
-        for (Field **f= tbl->field; *f; f++, i++)
-        {
-          if (i == orig_idx)
-          {
-            col_name= (*f)->field_name.str;
-            break;
-          }
-        }
-      }
-      const duckdb::TableFilter &filter= entry.Filter();
-      std::string desc=
-          filter.filter_type == duckdb::TableFilterType::EXPRESSION_FILTER
-              ? filter.Cast<duckdb::ExpressionFilter>().ToString(col_name)
-              : "filter type " + std::to_string((int) filter.filter_type);
-      sql_print_information(
-          "CROSS-ENGINE: DuckDB filter[%llu] col='%s': %s",
-          (ulonglong) proj_idx, col_name.c_str(), desc.c_str());
-    }
-  }
+  state->session_rows= bind_data.session_rows;
 
   return duckdb::unique_ptr<duckdb::GlobalTableFunctionState>(
       std::move(state));
@@ -508,32 +730,60 @@ static void mdb_scan_function(duckdb::ClientContext &context,
     return;
   }
 
+  if (state.session_rows)
+  {
+    const auto &rows= *state.session_rows->rows;
+    if (!state.scan_started)
+    {
+      duckdb::vector<duckdb::column_t> places;
+      for (auto column : state.column_ids)
+      {
+        const auto place= state.session_rows->places.find(column);
+        if (place != state.session_rows->places.end())
+          places.push_back(place->second);
+        else if (column >= tbl->s->fields)
+          places.push_back(rows.ColumnCount() - 1);
+        else
+          throw duckdb::InvalidInputException(
+              "_mdb_scan of `%s`.`%s`: column `%s` was not read",
+              std::string(tbl->s->db.str, tbl->s->db.length),
+              std::string(tbl->s->table_name.str, tbl->s->table_name.length),
+              std::string(tbl->field[column]->field_name.str));
+      }
+      rows.InitializeScan(state.session_scan, std::move(places));
+      rows.InitializeScanChunk(state.session_scan, state.session_chunk);
+      state.scan_started= true;
+    }
+    if (!rows.Scan(state.session_scan, state.session_chunk))
+    {
+      output.SetChildCardinality(0);
+      state.finished= true;
+      return;
+    }
+    output.Reference(state.session_chunk);
+    return;
+  }
+
   /* ---- Lazy fiber initialization on first call ---- */
   if (!state.scan_started)
   {
-    const std::string &where_sql= state.where_sql;
-    /* RYOW mode reads via the direct handler scan below (parent trx);
-       otherwise use a fiber running a synthetic SELECT for pushdown. */
-    if (!state.direct)
+    duckdb::vector<duckdb::LogicalType> col_types;
+    uint nfields= tbl->s->fields;
+    for (auto col_idx : state.column_ids)
     {
-      duckdb::vector<duckdb::LogicalType> col_types;
-      uint nfields= tbl->s->fields;
-      for (auto col_idx : state.column_ids)
-      {
-        if (col_idx >= nfields)
-          col_types.push_back(duckdb::LogicalType::BIGINT);
-        else
-          col_types.push_back(field_to_logical_type(tbl->field[col_idx]));
-      }
+      if (col_idx >= nfields)
+        col_types.push_back(duckdb::LogicalType::BIGINT);
+      else
+        col_types.push_back(field_to_logical_type(tbl->field[col_idx]));
+    }
 
-      state.fiber= std::make_unique<FiberScanState>();
-      if (state.fiber->init(tbl, state.column_ids, col_types, where_sql))
-      {
-        state.finished= true;
-        output.SetChildCardinality(0);
-        state.fiber.reset();
-        return;
-      }
+    state.fiber= std::make_unique<FiberScanState>();
+    if (state.fiber->init(tbl, state.column_ids, col_types, state.where_sql))
+    {
+      state.finished= true;
+      output.SetChildCardinality(0);
+      state.fiber.reset();
+      return;
     }
     state.scan_started= true;
   }
@@ -546,29 +796,7 @@ static void mdb_scan_function(duckdb::ClientContext &context,
       Fibers share the OS thread, so we must swap current_thd and
       my_thread_var manually around spawn/continue.
     */
-    THD *prev_thd= _current_thd();
-    struct st_my_thread_var *prev_mysys= my_thread_var;
-    THD *fiber_thd= state.fiber->fiber_thd;
-
-    set_current_thd(fiber_thd);
-    if (fiber_thd && fiber_thd->mysys_var)
-      set_mysys_var(fiber_thd->mysys_var);
-
-    if (!state.fiber->fiber_started)
-    {
-      fiber_context_spawn(&state.fiber->ctx, fiber_scan_func,
-                          state.fiber.get());
-      state.fiber->fiber_started= true;
-    }
-    else
-    {
-      state.fiber->buffer.Reset();
-      fiber_context_continue(&state.fiber->ctx);
-    }
-
-    /* Restore caller TLS */
-    set_current_thd(prev_thd);
-    set_mysys_var(prev_mysys);
+    resume_fiber(*state.fiber);
 
     if (state.fiber->error)
     {
@@ -593,87 +821,6 @@ static void mdb_scan_function(duckdb::ClientContext &context,
     }
     return;
   }
-
-  /* ---- Fallback: direct ha_rnd_next (no fiber) ---- */
-  THD *prev_thd= _current_thd();
-  if (tbl->in_use && tbl->in_use != prev_thd)
-    set_current_thd(tbl->in_use);
-
-  if (!state.rnd_inited)
-  {
-    uint nf= tbl->s->fields;
-    bitmap_clear_all(tbl->read_set);
-    for (auto col_idx : state.column_ids)
-    {
-      if (col_idx < nf)
-        bitmap_set_bit(tbl->read_set, static_cast<uint>(col_idx));
-    }
-
-    int err= 0;
-    DBUG_EXECUTE_IF("duckdb_mdb_scan_init_error",
-                    err= HA_ERR_LOCK_WAIT_TIMEOUT;);
-    if (!err)
-      err= tbl->file->ha_rnd_init(true);
-    if (err)
-    {
-      state.finished= true;
-      if (_current_thd() != prev_thd)
-        set_current_thd(prev_thd);
-      throw_handler_error(tbl, err);
-    }
-    state.rnd_inited= true;
-  }
-
-  duckdb::idx_t count= 0;
-  duckdb::idx_t ncols= state.column_ids.size();
-  uint nfields= tbl->s->fields;
-
-  try
-  {
-    while (count < STANDARD_VECTOR_SIZE)
-    {
-      int err= tbl->file->ha_rnd_next(tbl->record[0]);
-      /* A read error the handler returns without reporting it itself */
-      DBUG_EXECUTE_IF("duckdb_mdb_scan_read_error",
-                      if (!err && count == 50) err= HA_ERR_LOCK_WAIT_TIMEOUT;);
-      if (err == HA_ERR_END_OF_FILE)
-      {
-        state.end_rnd_scan();
-        state.finished= true;
-        break;
-      }
-      /* Anything else (a lock wait timeout, a deadlock, KILL, an I/O
-         error) must fail the query, not end it with the rows so far */
-      if (err)
-        throw_handler_error(tbl, err);
-
-      for (duckdb::idx_t i= 0; i < ncols; i++)
-      {
-        if (state.column_ids[i] >= nfields)
-        {
-          duckdb::FlatVector::SetNull(output.data[i], count, true);
-          continue;
-        }
-        Field *field= tbl->field[state.column_ids[i]];
-        write_field_to_vector(field, output.data[i], count);
-      }
-      count++;
-    }
-  }
-  catch (...)
-  {
-    /* E.g. a value DuckDB cannot cast, such as DATETIME '0000-00-00'. */
-    state.finished= true;
-    if (_current_thd() != prev_thd)
-      set_current_thd(prev_thd);
-    state.end_rnd_scan();
-    throw;
-  }
-
-  output.SetChildCardinality(count);
-
-  if (_current_thd() != prev_thd)
-    set_current_thd(prev_thd);
 }
 
 /* ----------------------------------------------------------------
@@ -687,30 +834,25 @@ duckdb::unique_ptr<duckdb::TableRef> mariadb_replacement_scan(
   if (quack_guard::IsQuackSession(context))
     return nullptr;
 
-  TABLE *tbl= find_external_table(input.table_name);
-  if (!tbl)
+  const std::string key= external_table_key(
+      input.schema_name.empty() ? tls_external_default_db : input.schema_name,
+      input.table_name);
+  if (!find_external_table(key))
     return nullptr;
 
   auto ref= duckdb::make_uniq<duckdb::TableFunctionRef>();
 
   duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
   children.push_back(
-      duckdb::ConstantExpression::FromValue(duckdb::Value(input.table_name)));
-
-  const bool no_filter_pushdown=
-      cross_engine_ryow_enabled() ||
-      tls_external_no_filter_pushdown.count(input.table_name) > 0;
-  const char *func_name=
-      no_filter_pushdown ? "_mdb_scan_direct" : "_mdb_scan";
-
+      duckdb::ConstantExpression::FromValue(duckdb::Value(key)));
   ref->function= duckdb::make_uniq<duckdb::FunctionExpression>(
-      func_name, std::move(children));
+      "_mdb_scan", std::move(children));
   ref->alias= duckdb::Identifier(input.table_name);
 
   if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
     sql_print_information(
-        "DuckDB cross-engine: replacement scan redirected '%s' to %s",
-        input.table_name.c_str(), func_name);
+        "DuckDB cross-engine: replacement scan redirected %s to _mdb_scan",
+        key.c_str());
 
   return duckdb::unique_ptr<duckdb::TableRef>(std::move(ref));
 }
@@ -725,29 +867,18 @@ void register_cross_engine_scan(duckdb::DatabaseInstance &db)
                                  mdb_scan_function, mdb_scan_bind,
                                  mdb_scan_init_global);
   mdb_scan.projection_pushdown= true;
-  mdb_scan.filter_pushdown= true;
+  mdb_scan.filter_pushdown= false;
 
   duckdb::CreateTableFunctionInfo info(std::move(mdb_scan));
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
   auto transaction= duckdb::CatalogTransaction::GetSystemTransaction(db);
   catalog.CreateFunction(transaction, info);
 
-  /* RYOW variant: reads via the parent transaction's handler, so it cannot
-     honor pushed-down filters.  Disable filter_pushdown so DuckDB keeps the
-     Filter operator above the scan and applies predicates itself. */
-  duckdb::TableFunction mdb_scan_direct(
-      "_mdb_scan_direct", {duckdb::LogicalType::VARCHAR}, mdb_scan_function,
-      mdb_scan_bind, mdb_scan_init_global);
-  mdb_scan_direct.projection_pushdown= true;
-  mdb_scan_direct.filter_pushdown= false;
-  duckdb::CreateTableFunctionInfo info_direct(std::move(mdb_scan_direct));
-  catalog.CreateFunction(transaction, info_direct);
-
   auto &config= duckdb::DBConfig::GetConfig(db);
   config.replacement_scans.emplace_back(mariadb_replacement_scan);
 
   sql_print_information("DuckDB: cross-engine scan registered "
-                        "(_mdb_scan + _mdb_scan_direct + replacement scan)");
+                        "(_mdb_scan + replacement scan)");
 }
 
 } /* namespace myduck */

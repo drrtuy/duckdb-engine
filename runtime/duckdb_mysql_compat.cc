@@ -33,6 +33,15 @@
 #undef UNKNOWN
 
 #include "duckdb_mysql_compat.h"
+#include "duckdb_mariadb_date.h"
+#include "duckdb_mariadb_collation.h"
+#include "duckdb_mariadb_enum.h"
+#include "duckdb_mariadb_integer.h"
+#include "duckdb_mariadb_json.h"
+#include "duckdb_mariadb_round.h"
+#include "mariadb_checks.h"
+#include "duckdb_time_cast.h"
+#include "duckdb_charset_collation.h"
 #include "mariadb_dialect.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -40,17 +49,21 @@
 #include "duckdb/common/bit_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <string_view>
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/vector/constant_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/function/scalar/string_functions.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
@@ -58,17 +71,22 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/datetime.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/connection.hpp"
 
 #include "duckdb/common/types/string_type.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar/strftime_format.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include <random>
 #include "duckdb/function/scalar/regexp.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "re2/re2.h"
+#include "utf8proc_wrapper.hpp"
+#include "utf8proc.hpp"
 
 namespace myduck
 {
@@ -142,9 +160,9 @@ static void ord_byte_func(duckdb::DataChunk &args,
                           duckdb::ExpressionState &state,
                           duckdb::Vector &result)
 {
-  duckdb::UnaryExecutor::Execute<duckdb::string_t, int32_t>(
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, int64_t>(
       args.data[0], result, args.size(),
-      [](duckdb::string_t s) -> int32_t {
+      [](duckdb::string_t s) -> int64_t {
         auto data= (const unsigned char *) s.GetData();
         auto size= s.GetSize();
         if (size == 0)
@@ -160,9 +178,9 @@ static void ord_byte_func(duckdb::DataChunk &args,
           char_len= 2;
         /* Single byte — same as ASCII */
         if (char_len == 1)
-          return (int32_t) c;
+          return (int64_t) c;
         /* Multibyte: (b1 * 256 + b2) * 256 + b3 ... */
-        int32_t val= 0;
+        int64_t val= 0;
         for (int i= 0; i < char_len && i < (int) size; i++)
           val= val * 256 + data[i];
         return val;
@@ -473,35 +491,6 @@ static void WriteOctBytes(uint64_t x, char *&output, idx_t buffer_size)
   }
 }
 
-template <class T>
-static void WriteHugeIntOctBytes(T x, char *&output, idx_t buffer_size)
-{
-  idx_t offset= buffer_size * 3;
-  auto upper= x.upper;
-  auto lower= x.lower;
-
-  for (; offset >= 69; offset -= 3)
-  {
-    uint8_t byte= (upper >> (offset - 66)) & 0x07;
-    *output= Blob::HEX_TABLE[byte];
-    output++;
-  }
-
-  {
-    uint8_t byte= ((upper & 0x03) << 1) + ((lower >> offset) & 0x01);
-    *output= Blob::HEX_TABLE[byte];
-    output++;
-    offset -= 3;
-  }
-
-  for (; offset >= 3; offset -= 3)
-  {
-    uint8_t byte= (lower >> (offset - 3)) & 0x07;
-    *output= Blob::HEX_TABLE[byte];
-    output++;
-  }
-}
-
 /* ================================================================
    Hex operator structs
    ================================================================ */
@@ -661,32 +650,22 @@ struct OctIntegralOperator {
   }
 };
 
+/* MariaDB works in 64 bits here and limits larger numbers */
 struct OctHugeIntOperator {
   template <class INPUT_TYPE, class RESULT_TYPE>
   static RESULT_TYPE Operation(INPUT_TYPE input, StringHeap &heap)
   {
-    idx_t num_leading_zero=
-        CountZeros<hugeint_t>::Leading(UnsafeNumericCast<hugeint_t>(input));
-    idx_t buffer_size=
-        (sizeof(INPUT_TYPE) * 2 - num_leading_zero + 2) / 3;
-
-    if (buffer_size == 0)
+    uint64_t bits= UINT64_MAX;
+    if (input >= INPUT_TYPE(0))
     {
-      auto target= heap.EmptyString(1);
-      auto output= target.GetDataWriteable();
-      *output= '0';
-      target.Finalize();
-      return target;
+      if (input <= INPUT_TYPE(0, UINT64_MAX))
+        bits= static_cast<uint64_t>(input);
     }
-
-    D_ASSERT(buffer_size > 0);
-    auto target= heap.EmptyString(buffer_size);
-    auto output= target.GetDataWriteable();
-
-    WriteHugeIntOctBytes<hugeint_t>(input, output, buffer_size);
-
-    target.Finalize();
-    return target;
+    else if (input >= INPUT_TYPE(INT64_MIN))
+      bits= static_cast<uint64_t>(static_cast<int64_t>(input));
+    else
+      bits= static_cast<uint64_t>(INT64_MIN);
+    return OctIntegralOperator::Operation<uint64_t, RESULT_TYPE>(bits, heap);
   }
 };
 
@@ -694,28 +673,10 @@ struct OctUhugeIntOperator {
   template <class INPUT_TYPE, class RESULT_TYPE>
   static RESULT_TYPE Operation(INPUT_TYPE input, StringHeap &heap)
   {
-    idx_t num_leading_zero=
-        CountZeros<uhugeint_t>::Leading(UnsafeNumericCast<uhugeint_t>(input));
-    idx_t buffer_size=
-        (sizeof(INPUT_TYPE) * 2 - num_leading_zero + 2) / 3;
-
-    if (buffer_size == 0)
-    {
-      auto target= heap.EmptyString(1);
-      auto output= target.GetDataWriteable();
-      *output= '0';
-      target.Finalize();
-      return target;
-    }
-
-    D_ASSERT(buffer_size > 0);
-    auto target= heap.EmptyString(buffer_size);
-    auto output= target.GetDataWriteable();
-
-    WriteHugeIntOctBytes<uhugeint_t>(input, output, buffer_size);
-
-    target.Finalize();
-    return target;
+    return OctIntegralOperator::Operation<uint64_t, RESULT_TYPE>(
+        input <= INPUT_TYPE(UINT64_MAX) ? static_cast<uint64_t>(input)
+                                        : UINT64_MAX,
+        heap);
   }
 };
 
@@ -922,75 +883,167 @@ static void ToOctFunction(DataChunk &args, ExpressionState &state,
    This is the reversed argument order of DuckDB's instr(str, substr).
    ================================================================ */
 
+static bool starts_character(char c) { return (c & 0xC0) != 0x80; }
+
+static int64_t locate(duckdb::string_t needle, duckdb::string_t haystack,
+                      int64_t position)
+{
+  const std::string_view text(haystack.GetData(), haystack.GetSize());
+  const std::string_view part(needle.GetData(), needle.GetSize());
+  if (position < 1)
+    return 0;
+  size_t start= 0;
+  for (int64_t skipped= 1; skipped < position; skipped++)
+  {
+    if (start == text.size())
+      return 0;
+    do
+      start++;
+    while (start < text.size() && !starts_character(text[start]));
+  }
+  const size_t found= text.find(part, start);
+  if (found == std::string_view::npos)
+    return 0;
+  return position + std::count_if(text.begin() + start, text.begin() + found,
+                                  starts_character);
+}
+
+/*
+  In a collation without case. Accents count: MariaDB compares pieces with the
+  same number of bytes, so it does not find 'e' in 'é'.
+*/
+static int64_t locate_any_case(duckdb::string_t needle,
+                               duckdb::string_t haystack, int64_t position)
+{
+  thread_local std::string lower_needle, lower_haystack;
+  auto to_lower= [](duckdb::string_t text, std::string &out) {
+    out.resize(duckdb::LowerLength(text.GetData(), text.GetSize()));
+    duckdb::LowerCase(text.GetData(), text.GetSize(), out.data());
+    return duckdb::string_t(out.data(), (uint32_t) out.size());
+  };
+  return locate(to_lower(needle, lower_needle),
+                to_lower(haystack, lower_haystack), position);
+}
+
+template <int64_t (*LOCATE)(duckdb::string_t, duckdb::string_t, int64_t)>
 static void locate_2arg_func(duckdb::DataChunk &args,
-                             duckdb::ExpressionState &state,
+                             duckdb::ExpressionState &,
                              duckdb::Vector &result)
 {
-  auto &needle_vec= args.data[0];
-  auto &haystack_vec= args.data[1];
-  auto count= args.size();
-
   duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
                                   int64_t>(
-      needle_vec, haystack_vec, result, count,
-      [](duckdb::string_t needle, duckdb::string_t haystack) -> int64_t {
-        if (needle.GetSize() == 0)
-          return 1;
-        auto haystack_data= haystack.GetData();
-        auto haystack_size= haystack.GetSize();
-        auto needle_data= needle.GetData();
-        auto needle_size= needle.GetSize();
-
-        if (needle_size > haystack_size)
-          return 0;
-
-        for (duckdb::idx_t i= 0; i <= haystack_size - needle_size; i++)
-        {
-          if (memcmp(haystack_data + i, needle_data, needle_size) == 0)
-            return (int64_t)(i + 1);
-        }
-        return 0;
+      args.data[0], args.data[1], result, args.size(),
+      [](duckdb::string_t needle, duckdb::string_t haystack) {
+        return LOCATE(needle, haystack, 1);
       });
 }
 
+template <int64_t (*LOCATE)(duckdb::string_t, duckdb::string_t, int64_t)>
 static void locate_3arg_func(duckdb::DataChunk &args,
-                             duckdb::ExpressionState &state,
+                             duckdb::ExpressionState &,
                              duckdb::Vector &result)
 {
-  auto &needle_vec= args.data[0];
-  auto &haystack_vec= args.data[1];
-  auto &pos_vec= args.data[2];
-
   duckdb::TernaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
                                    int64_t, int64_t>(
-      needle_vec, haystack_vec, pos_vec, result,
-      [](duckdb::string_t needle, duckdb::string_t haystack,
-         int64_t pos) -> int64_t {
-        if (pos < 1)
-          return 0;
-        if (needle.GetSize() == 0)
-          return pos;
+      args.data[0], args.data[1], args.data[2], result, LOCATE);
+}
 
-        auto haystack_data= haystack.GetData();
-        auto haystack_size= (int64_t) haystack.GetSize();
-        auto needle_data= needle.GetData();
-        auto needle_size= (int64_t) needle.GetSize();
+/* A binary collation wins, and literals have the one of the session */
+static bool ignores_case(duckdb::ClientContext &context,
+                         const duckdb::Expression &first,
+                         const duckdb::Expression &second)
+{
+  bool any_case= false, binary= false;
+  auto note= [&](const std::string &collation) {
+    if (!collation.empty())
+      (duckdb::StringUtil::Contains(duckdb::StringUtil::Lower(collation),
+                                    "nocase")
+           ? any_case
+           : binary)= true;
+  };
+  for (const auto *text : {&first, &second})
+    if (text->GetReturnType().id() == duckdb::LogicalTypeId::VARCHAR)
+      note(duckdb::StringType::GetCollation(text->GetReturnType()));
+  duckdb::Value collation;
+  if (!any_case && !binary &&
+      context.TryGetCurrentSetting("default_collation", collation))
+    note(collation.ToString());
+  return any_case && !binary;
+}
 
-        /* pos is 1-based; convert to 0-based offset */
-        int64_t start= pos - 1;
-        if (start >= haystack_size)
-          return 0;
+static duckdb::unique_ptr<duckdb::FunctionData>
+bind_locate(duckdb::BindScalarFunctionInput &input)
+{
+  auto &arguments= input.GetArguments();
+  const bool any_case=
+      ignores_case(input.GetClientContext(), *arguments[0], *arguments[1]);
+  if (any_case && arguments.size() == 3)
+    input.GetBoundFunction().SetFunctionCallback(
+        locate_3arg_func<locate_any_case>);
+  else if (any_case)
+    input.GetBoundFunction().SetFunctionCallback(
+        locate_2arg_func<locate_any_case>);
+  return nullptr;
+}
 
-        if (needle_size > haystack_size - start)
-          return 0;
+/* The text before (after, for a negative count) the count-th delimiter */
+static duckdb::string_t substring_index(duckdb::string_t input,
+                                        duckdb::string_t delimiter,
+                                        int64_t count)
+{
+  const std::string_view text(input.GetData(), input.GetSize());
+  const std::string_view part(delimiter.GetData(), delimiter.GetSize());
+  if (part.empty() || count == 0)
+    return duckdb::string_t("", 0);
+  size_t position= count > 0 ? 0 : text.size();
+  while (count > 0)
+  {
+    const size_t found= text.find(part, position);
+    if (found == std::string_view::npos)
+      return input;
+    if (--count == 0)
+      return duckdb::string_t(input.GetData(), (uint32_t) found);
+    position= found + part.size();
+  }
+  while (true)
+  {
+    const size_t found=
+        position < part.size() ? std::string_view::npos
+                               : text.rfind(part, position - part.size());
+    if (found == std::string_view::npos)
+      return input;
+    if (++count == 0)
+      return duckdb::string_t(
+          input.GetData() + found + part.size(),
+          (uint32_t) (text.size() - found - part.size()));
+    position= found;
+  }
+}
 
-        for (int64_t i= start; i <= haystack_size - needle_size; i++)
-        {
-          if (memcmp(haystack_data + i, needle_data, needle_size) == 0)
-            return i + 1;
-        }
-        return 0;
+static void substring_index_func(duckdb::DataChunk &args,
+                                 duckdb::ExpressionState &,
+                                 duckdb::Vector &result)
+{
+  duckdb::TernaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
+                                   int64_t, duckdb::string_t>(
+      args.data[0], args.data[1], args.data[2], result,
+      [&](duckdb::string_t input, duckdb::string_t delimiter, int64_t count) {
+        return duckdb::StringVector::AddString(
+            result, substring_index(input, delimiter, count));
       });
+}
+
+static void register_substring_index_function(
+    duckdb::Catalog &catalog, duckdb::CatalogTransaction transaction)
+{
+  duckdb::ScalarFunction function(
+      "mariadb_substring_index",
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+       duckdb::LogicalType::BIGINT},
+      duckdb::LogicalType::VARCHAR, substring_index_func);
+  duckdb::CreateScalarFunctionInfo info(std::move(function));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
 }
 
 /* ================================================================
@@ -1007,13 +1060,118 @@ static void locate_3arg_func(duckdb::DataChunk &args,
    ================================================================ */
 
 static duckdb::unique_ptr<duckdb::FunctionData>
+regexp_find_bind(duckdb::BindScalarFunctionInput &input)
+{
+  auto &arguments= input.GetArguments();
+  duckdb_re2::RE2::Options options;
+  options.set_log_errors(false);
+  options.set_case_sensitive(
+      !ignores_case(input.GetClientContext(), *arguments[0], *arguments[1]));
+  std::string constant;
+  const bool is_constant= duckdb::regexp_util::TryParseConstantPattern(
+      input.TryGetConstant(1), constant);
+  return duckdb::make_uniq<duckdb::RegexpMatchesBindData>(options, constant,
+                                                          is_constant);
+}
+
+/* '$' is the place before a newline at the end as well */
+static bool has_newline_before_end(const duckdb_re2::RE2 &re, const char *text,
+                                   size_t size)
+{
+  return size && text[size - 1] == '\n' &&
+         re.pattern().find('$') != std::string::npos;
+}
+
+static void replace_all(std::string &text, const duckdb_re2::RE2 &re,
+                        duckdb::string_t replace)
+{
+  const duckdb_re2::StringPiece with(replace.GetData(), replace.GetSize());
+  if (duckdb_re2::RE2::GlobalReplace(&text, re, with) ||
+      !has_newline_before_end(re, text.data(), text.size()))
+    return;
+  text.pop_back();
+  duckdb_re2::RE2::GlobalReplace(&text, re, with);
+  text+= '\n';
+}
+
+/* Calls the visitor with the first match in each string, or an empty one */
+template <class RESULT, class VISITOR>
+static void regexp_find(duckdb::DataChunk &args, duckdb::ExpressionState &state,
+                        duckdb::Vector &result, VISITOR visitor)
+{
+  const auto &info= state.expr.Cast<duckdb::BoundFunctionExpression>()
+                        .BindInfo()
+                        ->Cast<duckdb::RegexpMatchesBindData>();
+  auto find= [&](const duckdb_re2::RE2 &re, const duckdb::string_t &text) {
+    duckdb_re2::StringPiece match(nullptr, 0);
+    size_t size= text.GetSize();
+    if (re.ok() &&
+        !re.Match(duckdb_re2::StringPiece(text.GetData(), size), 0, size,
+                  duckdb_re2::RE2::UNANCHORED, &match, 1) &&
+        has_newline_before_end(re, text.GetData(), size))
+      re.Match(duckdb_re2::StringPiece(text.GetData(), size - 1), 0, size - 1,
+               duckdb_re2::RE2::UNANCHORED, &match, 1);
+    return match;
+  };
+  if (info.constant_pattern)
+  {
+    const auto &re= duckdb::ExecuteFunctionState::GetFunctionState(state)
+                        ->Cast<duckdb::RegexLocalState>()
+                        .constant_pattern;
+    duckdb::UnaryExecutor::Execute<duckdb::string_t, RESULT>(
+        args.data[0], result, args.size(), [&](duckdb::string_t text) {
+          return visitor(text, find(re, text));
+        });
+    return;
+  }
+  duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t, RESULT>(
+      args.data[0], args.data[1], result, args.size(),
+      [&](duckdb::string_t text, duckdb::string_t pattern) {
+        const duckdb_re2::RE2 re(
+            duckdb_re2::StringPiece(pattern.GetData(), pattern.GetSize()),
+            info.options);
+        return visitor(text, find(re, text));
+      });
+}
+
+static void regexp_instr_func(duckdb::DataChunk &args,
+                              duckdb::ExpressionState &state,
+                              duckdb::Vector &result)
+{
+  regexp_find<int32_t>(
+      args, state, result,
+      [](const duckdb::string_t &text,
+         duckdb_re2::StringPiece match) -> int32_t {
+        if (!match.data())
+          return 0;
+        return 1 + (int32_t) std::count_if(text.GetData(), match.data(),
+                                           starts_character);
+      });
+}
+
+static void regexp_substr_func(duckdb::DataChunk &args,
+                               duckdb::ExpressionState &state,
+                               duckdb::Vector &result)
+{
+  regexp_find<duckdb::string_t>(
+      args, state, result,
+      [&](const duckdb::string_t &, duckdb_re2::StringPiece match) {
+        return duckdb::StringVector::AddString(
+            result, match.data() ? match.data() : "", match.size());
+      });
+}
+
+static duckdb::unique_ptr<duckdb::FunctionData>
 regexp_replace_bind(duckdb::BindScalarFunctionInput &input)
 {
+  auto &arguments= input.GetArguments();
   auto data= duckdb::make_uniq<duckdb::RegexpReplaceBindData>();
   data->constant_pattern= duckdb::regexp_util::TryParseConstantPattern(
       input.TryGetConstant(1), data->constant_string);
   data->global_replace= true;
   data->options.set_log_errors(false);
+  data->options.set_case_sensitive(
+      !ignores_case(input.GetClientContext(), *arguments[0], *arguments[1]));
   return duckdb::unique_ptr<duckdb::FunctionData>(std::move(data));
 }
 
@@ -1037,9 +1195,7 @@ static void regexp_replace_global_func(duckdb::DataChunk &args,
         strings, replaces, result,
         [&](duckdb::string_t input, duckdb::string_t replace) {
           std::string s= input.GetString();
-          duckdb_re2::RE2::GlobalReplace(
-              &s, lstate.constant_pattern,
-              duckdb_re2::StringPiece(replace.GetData(), replace.GetSize()));
+          replace_all(s, lstate.constant_pattern, replace);
           return duckdb::StringVector::AddString(result, s);
         });
   }
@@ -1056,9 +1212,7 @@ static void regexp_replace_global_func(duckdb::DataChunk &args,
           if (!re.ok())
             return duckdb::nullopt;
           std::string s= input.GetString();
-          duckdb_re2::RE2::GlobalReplace(
-              &s, re,
-              duckdb_re2::StringPiece(replace.GetData(), replace.GetSize()));
+          replace_all(s, re, replace);
           return duckdb::StringVector::AddString(result, s);
         });
   }
@@ -1159,6 +1313,32 @@ static uint32_t mc_calc_week(uint32_t l_year, uint32_t l_month, uint32_t l_day,
   return days / 7 + 1;
 }
 
+/*
+  The week of DATE_FORMAT(): %U, %u, %V, %v and the year of %X, %x. The week
+  behaviours are those of make_date_time() in sql/item_timefunc.cc.
+*/
+uint32_t mariadb_format_week(uint32_t year, uint32_t month, uint32_t day,
+                             char specifier, uint32_t *week_year)
+{
+  uint32_t behaviour= 0;
+  switch (specifier)
+  {
+  case 'U':
+    behaviour= MC_WEEK_FIRST_WEEKDAY;
+    break;
+  case 'u':
+    behaviour= MC_WEEK_MONDAY_FIRST;
+    break;
+  case 'V':
+  case 'X':
+    behaviour= MC_WEEK_YEAR | MC_WEEK_FIRST_WEEKDAY;
+    break;
+  default:
+    behaviour= MC_WEEK_YEAR | MC_WEEK_MONDAY_FIRST;
+  }
+  return mc_calc_week(year, month, day, behaviour, week_year);
+}
+
 /* WEEK(DATE, INTEGER) -> BIGINT */
 static void week_2arg_date_func(duckdb::DataChunk &args,
                                 duckdb::ExpressionState &,
@@ -1256,10 +1436,18 @@ static void to_days_varchar_func(duckdb::DataChunk &args,
 {
   duckdb::UnaryExecutor::Execute<duckdb::string_t, int64_t>(
       args.data[0], result, args.size(),
-      [](duckdb::string_t s) -> int64_t {
-        duckdb::date_t d=
-            duckdb::Date::FromCString(s.GetData(), s.GetSize());
-        return (int64_t) duckdb::Date::EpochDays(d) + MC_TO_DAYS_EPOCH_OFFSET;
+      [](duckdb::string_t s) -> duckdb::optional<int64_t> {
+        MYSQL_TIME time;
+        MYSQL_TIME_STATUS status;
+        my_time_status_init(&status);
+        duckdb::date_t date;
+        if (str_to_datetime_or_date(s.GetData(), s.GetSize(), &time, 0,
+                                    &status) ||
+            !duckdb::Date::TryFromDate((int32_t) time.year, (int32_t) time.month,
+                                       (int32_t) time.day, date))
+          return {};
+        return (int64_t) duckdb::Date::EpochDays(date) +
+               MC_TO_DAYS_EPOCH_OFFSET;
       });
 }
 
@@ -1417,6 +1605,16 @@ static void mariadb_datetime_varchar_func(duckdb::DataChunk &args,
       });
 }
 
+static duckdb::optional<duckdb::timestamp_t> midnight_plus(duckdb::date_t date,
+                                                          duckdb::dtime_t time)
+{
+  duckdb::timestamp_t out;
+  if (!duckdb::Value::IsFinite(date) ||
+      !duckdb::Timestamp::TryFromDatetime(date, time, out))
+    return duckdb::optional<duckdb::timestamp_t>();
+  return out;
+}
+
 static void mariadb_datetime_time_func(duckdb::DataChunk &args,
                                        duckdb::ExpressionState &,
                                        duckdb::Vector &result)
@@ -1425,7 +1623,7 @@ static void mariadb_datetime_time_func(duckdb::DataChunk &args,
                                   duckdb::timestamp_t>(
       args.data[0], args.data[1], result, args.size(),
       [](duckdb::dtime_t t, duckdb::date_t today) {
-        return duckdb::Timestamp::FromDatetime(today, t);
+        return midnight_plus(today, t);
       });
 }
 
@@ -1437,7 +1635,7 @@ static void mariadb_datetime_date_func(duckdb::DataChunk &args,
                                   duckdb::timestamp_t>(
       args.data[0], args.data[1], result, args.size(),
       [](duckdb::date_t d, duckdb::date_t) {
-        return duckdb::Timestamp::FromDatetime(d, duckdb::dtime_t(0));
+        return midnight_plus(d, duckdb::dtime_t(0));
       });
 }
 
@@ -1474,6 +1672,7 @@ static void register_mariadb_datetime_function(
   set.AddFunction(duckdb::ScalarFunction(
       {LogicalType::VARCHAR, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_varchar_func));
+  set.SetFallible();
   duckdb::CreateScalarFunctionInfo info(std::move(set));
   info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
   catalog.CreateFunction(transaction, info);
@@ -1884,6 +2083,7 @@ static void register_date_number_arith_functions(
     set.AddFunction(duckdb::ScalarFunction(
         {LogicalType::INTEGER, LogicalType::DATE}, LogicalType::BIGINT,
         mariadb_number_plus_date_func<int32_t>));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -1896,6 +2096,7 @@ static void register_date_number_arith_functions(
     set.AddFunction(duckdb::ScalarFunction(
         {LogicalType::DATE, LogicalType::DATE}, LogicalType::BIGINT,
         mariadb_date_minus_date_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -1906,60 +2107,254 @@ static void register_date_number_arith_functions(
    Registration
    ================================================================ */
 
+static duckdb::scalar_function_t
+null_if_any_argument_is_null(duckdb::scalar_function_t native)
+{
+  return [native= std::move(native)](duckdb::DataChunk &args,
+                                     duckdb::ExpressionState &state,
+                                     duckdb::Vector &result) {
+    for (const auto &input : args.data)
+    {
+      if (input.GetVectorType() == duckdb::VectorType::CONSTANT_VECTOR &&
+          duckdb::ConstantVector::IsNull(input))
+      {
+        duckdb::ConstantVector::SetNull(result, duckdb::count_t(args.size()));
+        return;
+      }
+    }
+
+    native(args, state, result);
+    for (const auto &input : args.data)
+    {
+      if (input.GetVectorType() == duckdb::VectorType::FLAT_VECTOR)
+      {
+        const auto &input_mask= duckdb::FlatVector::Validity(input);
+        if (input_mask.CanHaveNull())
+        {
+          result.Flatten();
+          auto &result_mask= duckdb::FlatVector::ValidityMutable(result);
+          result_mask.EnsureWritable();
+          result_mask.Combine(input_mask, args.size());
+        }
+      }
+      else if (input.GetVectorType() != duckdb::VectorType::CONSTANT_VECTOR)
+      {
+        auto entries= input.Validity();
+        if (entries.CanHaveNull())
+        {
+          result.Flatten();
+          auto &result_mask= duckdb::FlatVector::ValidityMutable(result);
+          result_mask.EnsureWritable();
+          for (duckdb::idx_t i= 0; i < args.size(); i++)
+          {
+            if (!entries.IsValid(i))
+              result_mask.SetInvalid(i);
+          }
+        }
+      }
+    }
+  };
+}
+
 static void register_concat_function(duckdb::Catalog &catalog,
                                       duckdb::CatalogTransaction transaction)
 {
   auto function= duckdb::ConcatFun::GetFunction();
-  auto native_concat= function.GetFunctionCallback();
   function.SetFunctionCallback(
-      [native_concat= std::move(native_concat)](duckdb::DataChunk &args,
-                                               duckdb::ExpressionState &state,
-                                               duckdb::Vector &result) {
-        for (const auto &input : args.data)
-        {
-          if (input.GetVectorType() == duckdb::VectorType::CONSTANT_VECTOR &&
-              duckdb::ConstantVector::IsNull(input))
-          {
-            duckdb::ConstantVector::SetNull(result, duckdb::count_t(args.size()));
-            return;
-          }
-        }
-
-        native_concat(args, state, result);
-        for (const auto &input : args.data)
-        {
-          if (input.GetVectorType() == duckdb::VectorType::FLAT_VECTOR)
-          {
-            const auto &input_mask= duckdb::FlatVector::Validity(input);
-            if (input_mask.CanHaveNull())
-            {
-              result.Flatten();
-              auto &result_mask= duckdb::FlatVector::ValidityMutable(result);
-              result_mask.EnsureWritable();
-              result_mask.Combine(input_mask, args.size());
-            }
-          }
-          else if (input.GetVectorType() != duckdb::VectorType::CONSTANT_VECTOR)
-          {
-            auto entries= input.Validity();
-            if (entries.CanHaveNull())
-            {
-              result.Flatten();
-              auto &result_mask= duckdb::FlatVector::ValidityMutable(result);
-              result_mask.EnsureWritable();
-              for (duckdb::idx_t i= 0; i < args.size(); i++)
-              {
-                if (!entries.IsValid(i))
-                  result_mask.SetInvalid(i);
-              }
-            }
-          }
-        }
-      });
+      null_if_any_argument_is_null(function.GetFunctionCallback()));
   duckdb::ScalarFunctionSet set("concat");
   set.AddFunction(std::move(function));
   duckdb::CreateScalarFunctionInfo info(std::move(set));
   info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
+static duckdb::resolve_scalar_types_t native_least_greatest[2];
+
+template <int NATIVE>
+static void
+resolve_least_greatest(duckdb::ResolveScalarFunctionTypesInput &input)
+{
+  native_least_greatest[NATIVE](input);
+  auto &function= input.GetBoundFunction();
+  function.SetFunctionCallback(
+      null_if_any_argument_is_null(function.GetFunctionCallback()));
+}
+
+template <int NATIVE>
+static void register_least_greatest(duckdb::Catalog &catalog,
+                                    duckdb::CatalogTransaction transaction,
+                                    const char *name)
+{
+  auto &schema= catalog.GetSchema(transaction, duckdb::Identifier(DEFAULT_SCHEMA));
+  auto entry= schema.GetEntry(transaction,
+                              duckdb::CatalogType::SCALAR_FUNCTION_ENTRY,
+                              duckdb::Identifier(name));
+  if (!entry)
+    throw duckdb::InternalException("function %s is missing", name);
+  duckdb::ScalarFunctionSet set{duckdb::Identifier(name)};
+  for (auto &native :
+       entry->Cast<duckdb::ScalarFunctionCatalogEntry>().functions.functions)
+  {
+    duckdb::ScalarFunction function= *native;
+    if (!function.HasResolveTypesCallback())
+      throw duckdb::InternalException("function %s has changed", name);
+    native_least_greatest[NATIVE]= function.GetResolveTypesCallback();
+    function.SetResolveTypesCallback(resolve_least_greatest<NATIVE>);
+    function.SetStatisticsCallback(nullptr);
+    set.AddFunction(std::move(function));
+  }
+  duckdb::CreateScalarFunctionInfo info(std::move(set));
+  info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
+template <class FUNCTION>
+static void null_outside_domain(duckdb::DataChunk &args,
+                                duckdb::ExpressionState &,
+                                duckdb::Vector &result)
+{
+  duckdb::UnaryExecutor::Execute<double, double>(
+      args.data[0], result, args.size(),
+      [](double value) -> duckdb::optional<double> {
+        if (!FUNCTION::defined(value))
+          return duckdb::optional<double>();
+        return FUNCTION::compute(value);
+      });
+}
+
+struct SquareRoot
+{
+  static bool defined(double x) { return x >= 0; }
+  static double compute(double x) { return std::sqrt(x); }
+};
+
+struct NaturalLogarithm
+{
+  static bool defined(double x) { return x > 0; }
+  static double compute(double x) { return std::log(x); }
+};
+
+struct BinaryLogarithm
+{
+  static bool defined(double x) { return x > 0; }
+  static double compute(double x) { return std::log2(x); }
+};
+
+struct DecimalLogarithm
+{
+  static bool defined(double x) { return x > 0; }
+  static double compute(double x) { return std::log10(x); }
+};
+
+static void logarithm_with_base(duckdb::DataChunk &args,
+                                duckdb::ExpressionState &,
+                                duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::Execute<double, double, double>(
+      args.data[0], args.data[1], result, args.size(),
+      [](double base, double value) -> duckdb::optional<double> {
+        const double divisor= base > 0 ? std::log(base) : 0;
+        if (divisor == 0 || !(value > 0))
+          return duckdb::optional<double>();
+        return std::log(value) / divisor;
+      });
+}
+
+static void register_math_functions(duckdb::Catalog &catalog,
+                                    duckdb::CatalogTransaction transaction)
+{
+  using duckdb::LogicalType;
+  auto add= [&](duckdb::ScalarFunctionSet set) {
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  };
+  auto unary= [&](const char *name, duckdb::scalar_function_t function) {
+    duckdb::ScalarFunctionSet set{duckdb::Identifier(name)};
+    set.AddFunction(duckdb::ScalarFunction({LogicalType::DOUBLE},
+                                           LogicalType::DOUBLE,
+                                           std::move(function)));
+    return set;
+  };
+  add(unary("sqrt", null_outside_domain<SquareRoot>));
+  add(unary("ln", null_outside_domain<NaturalLogarithm>));
+  add(unary("log2", null_outside_domain<BinaryLogarithm>));
+  add(unary("log10", null_outside_domain<DecimalLogarithm>));
+  auto log= unary("log", null_outside_domain<NaturalLogarithm>);
+  log.AddFunction(duckdb::ScalarFunction(
+      {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
+      logarithm_with_base));
+  add(std::move(log));
+}
+
+struct WeekFormatBindData : public duckdb::FunctionData
+{
+  explicit WeekFormatBindData(int32_t format_arg) : format(format_arg) {}
+
+  duckdb::unique_ptr<duckdb::FunctionData> Copy() const override
+  {
+    return duckdb::make_uniq<WeekFormatBindData>(format);
+  }
+
+  bool Equals(const duckdb::FunctionData &other) const override
+  {
+    return format == other.Cast<WeekFormatBindData>().format;
+  }
+
+  const int32_t format;
+};
+
+static duckdb::unique_ptr<duckdb::FunctionData>
+bind_week_format(duckdb::BindScalarFunctionInput &input)
+{
+  duckdb::Value value;
+  auto &context= input.GetClientContext();
+  const bool set= duckdb::ClientConfig::GetConfig(context).GetUserVariable(
+      duckdb::Identifier("mariadb_default_week_format"), value);
+  return duckdb::make_uniq<WeekFormatBindData>(
+      set && !value.IsNull() ? value.GetValue<int32_t>() : 0);
+}
+
+static void week_format_func(duckdb::DataChunk &args,
+                             duckdb::ExpressionState &state,
+                             duckdb::Vector &result)
+{
+  const auto &data= state.expr.Cast<duckdb::BoundFunctionExpression>()
+                        .BindInfo()
+                        ->Cast<WeekFormatBindData>();
+  result.Reference(duckdb::Value::INTEGER(data.format),
+                   duckdb::count_t(args.size()));
+}
+
+static void register_week_format(duckdb::Catalog &catalog,
+                                 duckdb::CatalogTransaction transaction)
+{
+  duckdb::ScalarFunction function("mariadb_week_format", {},
+                                  duckdb::LogicalType::INTEGER,
+                                  week_format_func, bind_week_format);
+  function.SetStability(duckdb::FunctionStability::CONSISTENT_WITHIN_QUERY);
+  duckdb::CreateScalarFunctionInfo info(std::move(function));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
+static void copy_aggregate(duckdb::Catalog &catalog,
+                           duckdb::CatalogTransaction transaction,
+                           const char *from, const char *to)
+{
+  auto &schema= catalog.GetSchema(transaction, duckdb::Identifier(DEFAULT_SCHEMA));
+  auto entry= schema.GetEntry(transaction,
+                              duckdb::CatalogType::AGGREGATE_FUNCTION_ENTRY,
+                              duckdb::Identifier(from));
+  if (!entry)
+    throw duckdb::InternalException("function %s is missing", from);
+  duckdb::AggregateFunctionSet set{duckdb::Identifier(to)};
+  for (auto &function :
+       entry->Cast<duckdb::AggregateFunctionCatalogEntry>().functions.functions)
+    set.AddFunction(function);
+  duckdb::CreateAggregateFunctionInfo info(std::move(set));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
   catalog.CreateFunction(transaction, info);
 }
 
@@ -2003,11 +2398,11 @@ static void register_length_functions(duckdb::Catalog &catalog,
     catalog.CreateFunction(transaction, info);
   }
 
-  /* ord(VARCHAR) -> INTEGER (multibyte byte-value, replaces DuckDB codepoint) */
+  /* ord(VARCHAR) -> BIGINT (multibyte byte-value, replaces DuckDB codepoint) */
   {
     duckdb::ScalarFunctionSet set("ord");
     set.AddFunction(duckdb::ScalarFunction(
-        {duckdb::LogicalType::VARCHAR}, duckdb::LogicalType::INTEGER,
+        {duckdb::LogicalType::VARCHAR}, duckdb::LogicalType::BIGINT,
         ord_byte_func));
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
@@ -2021,6 +2416,7 @@ static void register_length_functions(duckdb::Catalog &catalog,
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
          duckdb::LogicalType::VARCHAR},
         duckdb::LogicalType::BOOLEAN, json_contains_3arg_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2135,9 +2531,8 @@ static void register_bin_function(duckdb::Catalog &catalog,
   }
 }
 
-static void register_locate_mid_functions(duckdb::DatabaseInstance &db,
-                                          duckdb::Catalog &catalog,
-                                          duckdb::CatalogTransaction transaction)
+static void register_locate_functions(duckdb::Catalog &catalog,
+                                      duckdb::CatalogTransaction transaction)
 {
   /* locate(VARCHAR, VARCHAR) -> BIGINT  (2-arg) */
   /* locate(VARCHAR, VARCHAR, BIGINT) -> BIGINT  (3-arg) */
@@ -2145,62 +2540,39 @@ static void register_locate_mid_functions(duckdb::DatabaseInstance &db,
     duckdb::ScalarFunctionSet set("locate");
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
-        duckdb::LogicalType::BIGINT, locate_2arg_func));
+        duckdb::LogicalType::BIGINT, locate_2arg_func<locate>, bind_locate));
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
          duckdb::LogicalType::BIGINT},
-        duckdb::LogicalType::BIGINT, locate_3arg_func));
+        duckdb::LogicalType::BIGINT, locate_3arg_func<locate>, bind_locate));
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
-  }
-
-  /* mid() — registered via SQL macro calling DuckDB's substr() which
-     handles multibyte UTF-8 correctly. We use a dedicated connection
-     for macro creation since macros support overloading by arg count
-     only when created with different names — so we use one 3-arg macro
-     that the 2-arg call will match via DuckDB's default parameter.
-     Actually DuckDB substr already works as 2 or 3 arg. */
-  {
-    auto con= std::make_shared<duckdb::Connection>(db);
-    con->Query("CREATE OR REPLACE MACRO mid(s, p, n := NULL) AS "
-               "CASE WHEN n IS NULL THEN substr(s, p) "
-               "ELSE substr(s, p, n) END");
   }
 }
 
 static void register_regexp_functions(duckdb::Catalog &catalog,
                                       duckdb::CatalogTransaction transaction)
 {
-  /* regexp_instr(VARCHAR, VARCHAR) → INTEGER
-     Returns 1-based position of first match, 0 if no match. */
-  {
-    duckdb::ScalarFunctionSet set("regexp_instr");
-    set.AddFunction(duckdb::ScalarFunction(
-        {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
-        duckdb::LogicalType::INTEGER,
-        [](duckdb::DataChunk &args, duckdb::ExpressionState &,
-           duckdb::Vector &result) {
-          duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
-                                          int32_t>(
-              args.data[0], args.data[1], result, args.size(),
-              [](duckdb::string_t expr, duckdb::string_t pat) -> int32_t {
-                duckdb_re2::RE2 re(
-                    duckdb_re2::StringPiece(pat.GetData(), pat.GetSize()));
-                if (!re.ok())
-                  return 0;
-                duckdb_re2::StringPiece match;
-                duckdb_re2::StringPiece input(expr.GetData(), expr.GetSize());
-                if (re.Match(input, 0, expr.GetSize(),
-                             duckdb_re2::RE2::UNANCHORED, &match, 1))
-                  return (int32_t)(match.data() - expr.GetData()) + 1;
-                return 0;
-              });
-        }));
+  auto add= [&](duckdb::ScalarFunction function) {
+    duckdb::ScalarFunctionSet set(function.GetName());
+    set.AddFunction(std::move(function));
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
-  }
+  };
+  /* The position of the first match, from 1; 0 if there is none */
+  add(duckdb::ScalarFunction(
+      "regexp_instr",
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
+      duckdb::LogicalType::INTEGER, regexp_instr_func, regexp_find_bind,
+      nullptr, duckdb::RegexInitLocalState));
+  /* The first match, or an empty string */
+  add(duckdb::ScalarFunction(
+      "regexp_substr",
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
+      duckdb::LogicalType::VARCHAR, regexp_substr_func, regexp_find_bind,
+      nullptr, duckdb::RegexInitLocalState));
 
   /* regexp_replace(VARCHAR, VARCHAR, VARCHAR) → VARCHAR
      Global (replace-all) MariaDB semantics with bind-time pattern
@@ -2217,37 +2589,52 @@ static void register_regexp_functions(duckdb::Catalog &catalog,
     catalog.CreateFunction(transaction, info);
   }
 
-  /* regexp_substr(VARCHAR, VARCHAR) → VARCHAR
-     Returns the substring matching pattern, or NULL if no match. */
+}
+
+static bool read_json_code_unit(const char *data, size_t end, size_t position,
+                                uint32_t &unit)
+{
+  if (position + 5 > end || data[position] != 'u')
+    return false;
+  unit= 0;
+  for (size_t i= position + 1; i < position + 5; i++)
   {
-    duckdb::ScalarFunctionSet set("regexp_substr");
-    set.AddFunction(duckdb::ScalarFunction(
-        {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
-        duckdb::LogicalType::VARCHAR,
-        [](duckdb::DataChunk &args, duckdb::ExpressionState &,
-           duckdb::Vector &result) {
-          duckdb::BinaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
-                                          duckdb::string_t>(
-              args.data[0], args.data[1], result,
-              [&](duckdb::string_t expr, duckdb::string_t pat)
-                  -> duckdb::optional<duckdb::string_t> {
-                duckdb_re2::RE2 re(
-                    duckdb_re2::StringPiece(pat.GetData(), pat.GetSize()));
-                if (!re.ok())
-                  return duckdb::nullopt;
-                duckdb_re2::StringPiece match;
-                duckdb_re2::StringPiece input(expr.GetData(), expr.GetSize());
-                if (re.Match(input, 0, expr.GetSize(),
-                             duckdb_re2::RE2::UNANCHORED, &match, 1))
-                  return duckdb::StringVector::AddString(
-                      result, match.data(), match.size());
-                return duckdb::nullopt;
-              });
-        }));
-    duckdb::CreateScalarFunctionInfo info(std::move(set));
-    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
-    catalog.CreateFunction(transaction, info);
+    const char c= data[i];
+    const int digit= c >= '0' && c <= '9'   ? c - '0'
+                     : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                     : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                            : -1;
+    if (digit < 0)
+      return false;
+    unit= unit * 16 + digit;
   }
+  return true;
+}
+
+/* data[i] is the u of an escaped character, which can take two of them */
+static void append_json_code_point(const char *data, size_t end, size_t &i,
+                                   std::string &out)
+{
+  uint32_t code, low;
+  if (!read_json_code_unit(data, end, i, code))
+  {
+    out+= "\\u";
+    return;
+  }
+  i+= 4;
+  if (code >= 0xD800 && code < 0xDC00 && i + 1 < end && data[i + 1] == '\\' &&
+      read_json_code_unit(data, end, i + 2, low) && low >= 0xDC00 &&
+      low < 0xE000)
+  {
+    code= 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+    i+= 6;
+  }
+  if (code >= 0xD800 && code < 0xE000)
+    code= '?';
+  int size= 0;
+  char utf8[4];
+  duckdb::Utf8Proc::CodepointToUtf8(code, size, utf8);
+  out.append(utf8, size);
 }
 
 static void register_json_unquote_function(duckdb::Catalog &catalog,
@@ -2287,6 +2674,7 @@ static void register_json_unquote_function(duckdb::Catalog &catalog,
                     case 'n':  out+= '\n'; break;
                     case 'r':  out+= '\r'; break;
                     case 't':  out+= '\t'; break;
+                    case 'u':  append_json_code_point(data, size - 1, i, out); break;
                     default:   out+= '\\'; out+= data[i]; break;
                     }
                   }
@@ -2296,10 +2684,18 @@ static void register_json_unquote_function(duckdb::Catalog &catalog,
                 return duckdb::StringVector::AddString(result, out);
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   }
+}
+
+static duckdb::dtime_t limited_time(int64_t us)
+{
+  const int64_t limit=
+      us % 1000000 ? max_mariadb_time_us : max_mariadb_time_us / 1000000 * 1000000;
+  return duckdb::dtime_t(std::min(std::max(us, -limit), limit));
 }
 
 static void mariadb_time_from_micros_func(duckdb::DataChunk &args,
@@ -2308,7 +2704,22 @@ static void mariadb_time_from_micros_func(duckdb::DataChunk &args,
 {
   duckdb::UnaryExecutor::Execute<int64_t, duckdb::dtime_t>(
       args.data[0], result, args.size(),
-      [](int64_t micros) { return duckdb::dtime_t(micros); });
+      [](int64_t micros) { return limited_time(micros); });
+}
+
+template <class TIME, int64_t UNIT, int64_t COUNT>
+static void time_part_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
+                           duckdb::Vector &result)
+{
+  duckdb::UnaryExecutor::Execute<TIME, int64_t>(
+      args.data[0], result, args.size(), [](TIME time) {
+        int64_t us= time.value;
+        if (std::is_same<TIME, duckdb::dtime_t>::value)
+          us= std::abs(us);
+        else if (us < 0)
+          us= 1000000 - -(us % 1000000);
+        return us / UNIT % COUNT;
+      });
 }
 
 static void register_time_arith_functions(duckdb::Catalog &catalog,
@@ -2319,10 +2730,35 @@ static void register_time_arith_functions(duckdb::Catalog &catalog,
     set.AddFunction(duckdb::ScalarFunction(
         {duckdb::LogicalType::BIGINT}, duckdb::LogicalType::TIME,
         mariadb_time_from_micros_func));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   }
+
+  /* The parts of a negative TIME are positive, MICROSECOND leaves out seconds */
+  auto add_part= [&](const char *name, const duckdb::LogicalType &type,
+                     duckdb::scalar_function_t function) {
+    duckdb::ScalarFunctionSet set{duckdb::Identifier(name)};
+    set.AddFunction(duckdb::ScalarFunction({type}, duckdb::LogicalType::BIGINT,
+                                           std::move(function)));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  };
+  using duckdb::LogicalType;
+  add_part("hour", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 3600000000LL, INT64_MAX>);
+  add_part("minute", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 60000000, 60>);
+  add_part("second", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 1000000, 60>);
+  add_part("microsecond", LogicalType::TIME,
+           time_part_func<duckdb::dtime_t, 1, 1000000>);
+  add_part("microsecond", LogicalType::TIMESTAMP,
+           time_part_func<duckdb::timestamp_t, 1, 1000000>);
+  add_part("microsecond", LogicalType::TIMESTAMP_TZ,
+           time_part_func<duckdb::timestamp_tz_t, 1, 1000000>);
 
   /* addtime(TIMESTAMP/TIME, VARCHAR) → TIMESTAMP/TIME */
   {
@@ -2341,13 +2777,10 @@ static void register_time_arith_functions(duckdb::Catalog &catalog,
               [](duckdb::dtime_t t, duckdb::string_t s) -> duckdb::dtime_t {
                 int64_t us= parse_mariadb_interval_us(s.GetData(),
                                                       s.GetSize());
-                /* Wrap around 24h for DuckDB TIME range */
-                int64_t r= t.value + us;
-                const int64_t day_us= 86400LL * 1000000;
-                r= ((r % day_us) + day_us) % day_us;
-                return duckdb::dtime_t(r);
+                return limited_time(t.value + us);
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2370,12 +2803,10 @@ static void register_time_arith_functions(duckdb::Catalog &catalog,
               [](duckdb::dtime_t t, duckdb::string_t s) -> duckdb::dtime_t {
                 int64_t us= parse_mariadb_interval_us(s.GetData(),
                                                       s.GetSize());
-                int64_t r= t.value - us;
-                const int64_t day_us= 86400LL * 1000000;
-                r= ((r % day_us) + day_us) % day_us;
-                return duckdb::dtime_t(r);
+                return limited_time(t.value - us);
               });
         }));
+    set.SetFallible();
     duckdb::CreateScalarFunctionInfo info(std::move(set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
@@ -2486,17 +2917,47 @@ static void register_dow_functions(duckdb::Catalog &catalog,
   }
 }
 
+std::string collation_key(const char *text, size_t length,
+                          const std::string &collation)
+{
+  std::string key(text, length);
+  if (collation == COLLATION_NOCASE_NOACCENT)
+  {
+    auto stripped= utf8proc_remove_accents(
+        reinterpret_cast<const utf8proc_uint8_t *>(key.data()),
+        (utf8proc_ssize_t) key.size());
+    if (stripped)
+    {
+      key= reinterpret_cast<const char *>(stripped);
+      free(stripped);
+    }
+  }
+  if (collation != COLLATION_NOCASE && collation != COLLATION_NOCASE_NOACCENT)
+    return key;
+  std::string lower(duckdb::LowerLength(key.data(), key.size()), 0);
+  duckdb::LowerCase(key.data(), key.size(), lower.data());
+  return lower;
+}
+
 void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
 {
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
   auto transaction= duckdb::CatalogTransaction::GetSystemTransaction(db);
 
   register_concat_function(catalog, transaction);
+  register_least_greatest<0>(catalog, transaction, "least");
+  register_least_greatest<1>(catalog, transaction, "greatest");
+  register_math_functions(catalog, transaction);
+  register_week_format(catalog, transaction);
+  copy_aggregate(catalog, transaction, "stddev_pop", "std");
+  copy_aggregate(catalog, transaction, "stddev_pop", "stddev");
+  copy_aggregate(catalog, transaction, "var_pop", "variance");
   register_length_functions(catalog, transaction);
   register_hex_function(catalog, transaction);
   register_oct_function(catalog, transaction);
   register_bin_function(catalog, transaction);
-  register_locate_mid_functions(db, catalog, transaction);
+  register_locate_functions(catalog, transaction);
+  register_substring_index_function(catalog, transaction);
   register_regexp_functions(catalog, transaction);
   register_json_unquote_function(catalog, transaction);
   register_time_arith_functions(catalog, transaction);
@@ -2506,11 +2967,19 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_mariadb_datetime_function(catalog, transaction);
   register_str_to_date_rand_functions(catalog, transaction);
   register_date_number_arith_functions(catalog, transaction);
-  register_mariadb_xor_function(db);
+  register_mariadb_dialect_functions(db);
+  register_mariadb_rounding(db);
+  register_mariadb_checks(db);
+  register_mariadb_json_functions(db);
+  register_mariadb_integer_functions(db);
+  register_mariadb_enum_functions(db);
+  register_mariadb_collation_functions(db);
+  register_mariadb_date_functions(db);
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "
-      "(concat, octet_length, length, ascii, ord, hex, oct, bin, locate, mid, "
+      "(concat, least, greatest, octet_length, length, ascii, ord, hex, oct, "
+      "bin, locate, sqrt, ln, log, log2, log10, std, stddev, variance, "
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
       "weekday, mariadb_datetime, str_to_date, rand, date +/- number)");

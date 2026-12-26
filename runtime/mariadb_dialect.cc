@@ -170,6 +170,20 @@ parse_mariadb_statement(duckdb::Connection &connection, const std::string &query
 }
 
 duckdb::unique_ptr<duckdb::SQLStatement>
+parse_mariadb_change(duckdb::Connection &connection, const std::string &query)
+{
+  const MariadbUserVariableLookup lookup;
+  MariadbDialectScope scope(connection, lookup);
+  auto statements= connection.ExtractStatements(query);
+  if (statements.size() != 1 ||
+      (statements[0]->type != duckdb::StatementType::UPDATE_STATEMENT &&
+       statements[0]->type != duckdb::StatementType::DELETE_STATEMENT))
+    throw duckdb::InvalidInputException(
+        "MariaDB dialect parsing requires exactly one UPDATE or DELETE");
+  return std::move(statements[0]);
+}
+
+duckdb::unique_ptr<duckdb::SQLStatement>
 parse_mariadb_statement(duckdb::Connection &connection, const std::string &query,
                         const MariadbUserVariableLookup &lookup)
 {

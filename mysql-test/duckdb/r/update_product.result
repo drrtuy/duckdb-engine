@@ -1,0 +1,401 @@
+#
+# UPDATE t SET price = price * 1.05 runs in DuckDB, with the digits of InnoDB
+#
+SET timestamp= 1700000000;
+SET @saved_notes= @@sql_notes, sql_notes= 0;
+Warnings:
+Warning	1287	'@@sql_notes' is deprecated and will be removed in a future release. Please use '@@note_verbosity' instead
+# InnoDB
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), p4 DECIMAL(12,4), u DECIMAL(8,2) UNSIGNED, qty INT,
+s SMALLINT, b BIGINT, bu BIGINT UNSIGNED, total DECIMAL(12,2), wide DECIMAL(38,10), f DOUBLE,
+changed TIMESTAMP NOT NULL DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP, KEY (price)) ENGINE=InnoDB;
+INSERT INTO t (id, price, p4, u, qty, s, b, bu, total, wide, f) VALUES
+(1, 10.10, 1.0050, 0.05, 5, 3, 7, 7, 0, 1.5, 1.5), (2, -10.10, -1.0050, 1.10, -5, -3, -7, 0, 0, -1.5, 0.1),
+(3, 0.30, 0.0001, 99.99, 0, 32767, 4000000000, 5000000000, 0, 12345678.0000000001, 3), (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(5, 12345678.45, 12345678.4567, 123456.70, 2147483647, 1, -4000000000, 1, 0, 0, 0), (6, 0.01, 2.5, 0.01, 1, 5, 1, 1, 1, 1, 1);
+UPDATE t SET price = price * 1.05;
+affected rows: 4
+info: Rows matched: 6  Changed: 4  Warnings: 0
+UPDATE t SET price = 1.5 * price WHERE id < 4;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET p4 = p4 * 0.5, total = price * qty WHERE id <> 5;
+affected rows: 3
+info: Rows matched: 5  Changed: 3  Warnings: 0
+UPDATE t SET qty = qty * 1.5 WHERE id <> 5;
+affected rows: 3
+info: Rows matched: 5  Changed: 3  Warnings: 0
+UPDATE t SET s = s * 0.5, u = u * -0.0, b = b * 2;
+affected rows: 5
+info: Rows matched: 6  Changed: 5  Warnings: 0
+UPDATE t SET total = total * 1, wide = wide * 1.0000000001;
+affected rows: 4
+info: Rows matched: 6  Changed: 4  Warnings: 0
+UPDATE t SET total = p4 * p4 WHERE id < 4;
+affected rows: 2
+info: Rows matched: 3  Changed: 2  Warnings: 0
+UPDATE t SET wide = b * qty WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET price = price * 1 WHERE id = 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t SET wide = qty * 3 WHERE id = 3;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+# A column that was assigned before has its new value
+UPDATE t SET qty = qty * 2, total = qty * price WHERE id < 4;
+affected rows: 2
+info: Rows matched: 3  Changed: 2  Warnings: 0
+UPDATE t SET price = price * NULL WHERE id = 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET price = price * 1.1e0, total = f * 1.5 WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET p4 = p4 * '1.5' WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+SELECT * FROM t ORDER BY id;
+id	price	p4	u	qty	s	b	bu	total	wide	f	changed
+1	17.51	0.7537	0.00	16	2	14	7	2.25	112.0000000000	1.5	2023-11-14 22:13:20
+2	NULL	-0.5025	0.00	-16	-2	-14	0	254.72	-1.5000000002	0.1	2023-11-14 22:13:20
+3	0.48	0.0001	0.00	0	16384	8000000000	5000000000	0.00	0.0000000000	3	2023-11-14 22:13:20
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	2020-01-01 00:00:00
+5	12962962.37	12345678.4567	0.00	2147483647	1	-8000000000	1	0.00	0.0000000000	0	2023-11-14 22:13:20
+6	0.01	1.2500	0.00	2	3	2	1	0.01	1.0000000001	1	2023-11-14 22:13:20
+# Out of range: no row changes
+UPDATE t SET price = price * 9;
+ERROR 22003: Out of range value for column 'price' at row 5
+UPDATE t SET qty = qty * 2;
+ERROR 22003: Out of range value for column 'qty' at row 5
+UPDATE t SET u = price * -1 WHERE id = 1;
+ERROR 22003: Out of range value for column 'u' at row 1
+UPDATE t SET bu = bu * -0.05 WHERE id = 1;
+ERROR 22003: Out of range value for column 'bu' at row 1
+UPDATE t SET u = u * -0.1, bu = p4 * -0.001 WHERE id = 1;
+ERROR 22003: Out of range value for column 'bu' at row 1
+UPDATE t SET qty = qty * CAST('2x' AS SIGNED) WHERE id = 1;
+ERROR 22007: Truncated incorrect INTEGER value: '2x'
+UPDATE t SET qty = qty + CAST('2x' AS SIGNED) WHERE id = 1;
+ERROR 22007: Truncated incorrect INTEGER value: '2x'
+UPDATE t SET wide = b * b * 1;
+ERROR 22003: BIGINT value is out of range in '...'
+UPDATE t SET wide = b * b;
+ERROR 22003: BIGINT value is out of range in '...'
+SET sql_mode= '';
+UPDATE t SET qty = qty * 2, u = p4 * -1 WHERE id IN (1, 5);
+Warnings:
+Warning	1264	Out of range value for column 'u' at row 1
+Warning	1264	Out of range value for column 'qty' at row 2
+Warning	1264	Out of range value for column 'u' at row 2
+SET sql_mode= DEFAULT;
+SELECT id, price, qty, u, wide FROM t ORDER BY id;
+id	price	qty	u	wide
+1	17.51	32	0.00	112.0000000000
+2	NULL	-16	0.00	-1.5000000002
+3	0.48	0	0.00	0.0000000000
+4	NULL	NULL	NULL	NULL
+5	12962962.37	2147483647	0.00	0.0000000000
+6	0.01	2	0.00	1.0000000001
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2) CHECK (price < 100)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 10.05), (2, 80);
+UPDATE t SET price = price * 1.5;
+ERROR 23000: CONSTRAINT `t.price` failed for `test`.`t`
+UPDATE t SET price = price * 1.1;
+SELECT * FROM t ORDER BY id;
+id	price
+1	11.06
+2	88.00
+DROP TABLE t;
+# Many halves
+CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(9,3), b DECIMAL(5,2)) ENGINE=InnoDB;
+INSERT INTO t SELECT seq, CAST(seq AS SIGNED) * 0.005 - 7.5, (CAST(seq AS SIGNED) % 41 - 20) * 0.05 FROM seq_1_to_3000;
+UPDATE t SET a = a * 0.1;
+UPDATE t SET a = a * b;
+UPDATE t SET b = b * 0.50;
+SELECT SUM(a), SUM(b), SUM(id * a), MIN(a), MAX(a), BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b))) FROM t;
+SUM(a)	SUM(b)	SUM(id * a)	MIN(a)	MAX(a)	BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b)))
+4.798	-2.82	853.230	-0.747	0.746	3432103534
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO t SELECT seq, (CAST(seq AS SIGNED) - 3000) * 0.01 FROM seq_1_to_5000;
+DELETE FROM t WHERE id % 17 = 0;
+INSERT INTO t VALUES (5001, NULL), (5002, -99999999.99), (5003, 99999999.99), (5004, 1.99);
+UPDATE t SET price = FLOOR(price) + 0.99 WHERE id < 5005;
+SELECT ROW_COUNT();
+ROW_COUNT()
+4660
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
+UPDATE t SET price = 0.99 + FLOOR(price);
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price = FLOOR(price) + 1.99;
+ERROR 22003: Out of range value for column 'price' at row 4709
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, b BIGINT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,5,1,3.25),(2,2,0,-3.25),(3,0,-2,0.05),
+(4,-2147483648,-9223372036854775808,0),(5,2147483647,9223372036854775807,99999999.99);
+UPDATE t SET n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+UPDATE t SET n=n+0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price=ROUND(price*0.9,1),n=n-1 WHERE id%3=0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE t SET n=n+1;
+ERROR 22003: Out of range value for column 'n' at row 5
+UPDATE t SET n=n-1;
+ERROR 22003: Out of range value for column 'n' at row 4
+UPDATE t SET b=b-1;
+ERROR 22003: BIGINT value is out of range in '...'
+UPDATE t SET n=n-1,price=ROUND(price*1.1,1) WHERE id IN (1,2,5);
+ERROR 22003: Out of range value for column 'price' at row 3
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	6	1	3.25
+2	3	0	-3.25
+3	0	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483647	9223372036854775807	99999999.99
+BEGIN;
+UPDATE t SET price=ROUND(price*0.9,1),n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+ROLLBACK;
+SET sql_mode='';
+UPDATE t SET n=n+1;
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+4	1
+UPDATE t SET n=n-2,price=ROUND(price*1.1,1);
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+5	2
+SET sql_mode=DEFAULT;
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	5	1	3.60
+2	2	0	-3.60
+3	-1	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483645	9223372036854775807	99999999.99
+DROP TABLE t;
+# DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), p4 DECIMAL(12,4), u DECIMAL(8,2) UNSIGNED, qty INT,
+s SMALLINT, b BIGINT, bu BIGINT UNSIGNED, total DECIMAL(12,2), wide DECIMAL(38,10), f DOUBLE,
+changed TIMESTAMP NOT NULL DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP, KEY (price)) ENGINE=DuckDB;
+INSERT INTO t (id, price, p4, u, qty, s, b, bu, total, wide, f) VALUES
+(1, 10.10, 1.0050, 0.05, 5, 3, 7, 7, 0, 1.5, 1.5), (2, -10.10, -1.0050, 1.10, -5, -3, -7, 0, 0, -1.5, 0.1),
+(3, 0.30, 0.0001, 99.99, 0, 32767, 4000000000, 5000000000, 0, 12345678.0000000001, 3), (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(5, 12345678.45, 12345678.4567, 123456.70, 2147483647, 1, -4000000000, 1, 0, 0, 0), (6, 0.01, 2.5, 0.01, 1, 5, 1, 1, 1, 1, 1);
+UPDATE t SET price = price * 1.05;
+affected rows: 4
+info: Rows matched: 6  Changed: 4  Warnings: 0
+UPDATE t SET price = 1.5 * price WHERE id < 4;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET p4 = p4 * 0.5, total = price * qty WHERE id <> 5;
+affected rows: 3
+info: Rows matched: 5  Changed: 3  Warnings: 0
+UPDATE t SET qty = qty * 1.5 WHERE id <> 5;
+affected rows: 3
+info: Rows matched: 5  Changed: 3  Warnings: 0
+UPDATE t SET s = s * 0.5, u = u * -0.0, b = b * 2;
+affected rows: 5
+info: Rows matched: 6  Changed: 5  Warnings: 0
+UPDATE t SET total = total * 1, wide = wide * 1.0000000001;
+affected rows: 4
+info: Rows matched: 6  Changed: 4  Warnings: 0
+UPDATE t SET total = p4 * p4 WHERE id < 4;
+affected rows: 2
+info: Rows matched: 3  Changed: 2  Warnings: 0
+UPDATE t SET wide = b * qty WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET price = price * 1 WHERE id = 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t SET wide = qty * 3 WHERE id = 3;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+# A column that was assigned before has its new value
+UPDATE t SET qty = qty * 2, total = qty * price WHERE id < 4;
+affected rows: 2
+info: Rows matched: 3  Changed: 2  Warnings: 0
+UPDATE t SET price = price * NULL WHERE id = 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET price = price * 1.1e0, total = f * 1.5 WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET p4 = p4 * '1.5' WHERE id = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+SELECT * FROM t ORDER BY id;
+id	price	p4	u	qty	s	b	bu	total	wide	f	changed
+1	17.51	0.7537	0.00	16	2	14	7	2.25	112.0000000000	1.5	2023-11-14 22:13:20
+2	NULL	-0.5025	0.00	-16	-2	-14	0	254.72	-1.5000000002	0.1	2023-11-14 22:13:20
+3	0.48	0.0001	0.00	0	16384	8000000000	5000000000	0.00	0.0000000000	3	2023-11-14 22:13:20
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	2020-01-01 00:00:00
+5	12962962.37	12345678.4567	0.00	2147483647	1	-8000000000	1	0.00	0.0000000000	0	2023-11-14 22:13:20
+6	0.01	1.2500	0.00	2	3	2	1	0.01	1.0000000001	1	2023-11-14 22:13:20
+# Out of range: no row changes
+UPDATE t SET price = price * 9;
+ERROR 22003: Out of range value for column 'price' at row 2
+UPDATE t SET qty = qty * 2;
+ERROR 22003: Out of range value for column 'qty' at row 2
+UPDATE t SET u = price * -1 WHERE id = 1;
+ERROR 22003: Out of range value for column 'u' at row 1
+UPDATE t SET bu = bu * -0.05 WHERE id = 1;
+ERROR 22003: Out of range value for column 'bu' at row 1
+UPDATE t SET u = u * -0.1, bu = p4 * -0.001 WHERE id = 1;
+ERROR 22003: Out of range value for column 'bu' at row 1
+UPDATE t SET qty = qty * CAST('2x' AS SIGNED) WHERE id = 1;
+ERROR 22007: Truncated incorrect INTEGER value: '2x'
+UPDATE t SET qty = qty + CAST('2x' AS SIGNED) WHERE id = 1;
+ERROR 22007: Truncated incorrect INTEGER value: '2x'
+UPDATE t SET wide = b * b * 1;
+ERROR 22003: BIGINT value is out of range in '...'
+UPDATE t SET wide = b * b;
+ERROR 22003: BIGINT value is out of range in '...'
+SET sql_mode= '';
+UPDATE t SET qty = qty * 2, u = p4 * -1 WHERE id IN (1, 5);
+Warnings:
+Warning	1264	Out of range value for column 'qty' at row 1
+Warning	1264	Out of range value for column 'u' at row 1
+Warning	1264	Out of range value for column 'u' at row 2
+SET sql_mode= DEFAULT;
+SELECT id, price, qty, u, wide FROM t ORDER BY id;
+id	price	qty	u	wide
+1	17.51	32	0.00	112.0000000000
+2	NULL	-16	0.00	-1.5000000002
+3	0.48	0	0.00	0.0000000000
+4	NULL	NULL	NULL	NULL
+5	12962962.37	2147483647	0.00	0.0000000000
+6	0.01	2	0.00	1.0000000001
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2) CHECK (price < 100)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10.05), (2, 80);
+UPDATE t SET price = price * 1.5;
+ERROR 23000: CONSTRAINT `t.price` failed for `test`.`t`
+UPDATE t SET price = price * 1.1;
+SELECT * FROM t ORDER BY id;
+id	price
+1	11.06
+2	88.00
+DROP TABLE t;
+# Many halves
+CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(9,3), b DECIMAL(5,2)) ENGINE=DuckDB;
+INSERT INTO t SELECT seq, CAST(seq AS SIGNED) * 0.005 - 7.5, (CAST(seq AS SIGNED) % 41 - 20) * 0.05 FROM seq_1_to_3000;
+UPDATE t SET a = a * 0.1;
+UPDATE t SET a = a * b;
+UPDATE t SET b = b * 0.50;
+SELECT SUM(a), SUM(b), SUM(id * a), MIN(a), MAX(a), BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b))) FROM t;
+SUM(a)	SUM(b)	SUM(id * a)	MIN(a)	MAX(a)	BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b)))
+4.798	-2.82	853.230	-0.747	0.746	3432103534
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Catalog Error: Scalar Function with name crc32 does not exist!)
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2)) ENGINE=DuckDB;
+INSERT INTO t SELECT seq, (CAST(seq AS SIGNED) - 3000) * 0.01 FROM seq_1_to_5000;
+DELETE FROM t WHERE id % 17 = 0;
+INSERT INTO t VALUES (5001, NULL), (5002, -99999999.99), (5003, 99999999.99), (5004, 1.99);
+UPDATE t SET price = FLOOR(price) + 0.99 WHERE id < 5005;
+SELECT ROW_COUNT();
+ROW_COUNT()
+4660
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
+UPDATE t SET price = 0.99 + FLOOR(price);
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price = FLOOR(price) + 1.99;
+ERROR 22003: Out of range value for column 'price' at row 4709
+SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
+4710	-21194.09	145031929.96	-99999999.01	99999999.99
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, b BIGINT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,5,1,3.25),(2,2,0,-3.25),(3,0,-2,0.05),
+(4,-2147483648,-9223372036854775808,0),(5,2147483647,9223372036854775807,99999999.99);
+UPDATE t SET n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+UPDATE t SET n=n+0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price=ROUND(price*0.9,1),n=n-1 WHERE id%3=0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE t SET n=n+1;
+ERROR 22003: Out of range value for column 'n' at row 5
+UPDATE t SET n=n-1;
+ERROR 22003: Out of range value for column 'n' at row 4
+UPDATE t SET b=b-1;
+ERROR 22003: BIGINT value is out of range in '...'
+UPDATE t SET n=n-1,price=ROUND(price*1.1,1) WHERE id IN (1,2,5);
+ERROR 22003: Out of range value for column 'price' at row 3
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	6	1	3.25
+2	3	0	-3.25
+3	0	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483647	9223372036854775807	99999999.99
+BEGIN;
+UPDATE t SET price=ROUND(price*0.9,1),n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+ROLLBACK;
+SET sql_mode='';
+UPDATE t SET n=n+1;
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+4	1
+UPDATE t SET n=n-2,price=ROUND(price*1.1,1);
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+5	2
+SET sql_mode=DEFAULT;
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	5	1	3.60
+2	2	0	-3.60
+3	-1	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483645	9223372036854775807	99999999.99
+DROP TABLE t;
+# DuckDB runs them itself
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), qty INT, total DECIMAL(12,2)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1, 1, 1), (2, 2, 2, 2);
+UPDATE t SET price = price * 1.05;
+Rows that MariaDB updated: 0
+UPDATE t SET total = price * qty;
+Rows that MariaDB updated: 0
+UPDATE t SET price = price * 1.05e0;
+Rows that MariaDB updated: 0
+DROP TABLE t;
+SET sql_notes= @saved_notes;
+Warnings:
+Warning	1287	'@@sql_notes' is deprecated and will be removed in a future release. Please use '@@note_verbosity' instead
+SET timestamp= DEFAULT;

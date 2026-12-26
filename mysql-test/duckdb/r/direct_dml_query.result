@@ -1,0 +1,965 @@
+#
+# UPDATE and DELETE with functions that DuckDB calculates in a SELECT run there
+# as one statement, with the rows, counts and errors of InnoDB
+#
+SET NAMES utf8mb4;
+SET timestamp= 1712000000;
+# InnoDB
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(12), b VARCHAR(8) COLLATE utf8mb4_bin, c CHAR(6), x TEXT, st ENUM('new','paid','sent'),
+n INT, k TINYINT, u INT UNSIGNED, p DECIMAL(10,2), f DOUBLE, g FLOAT, d DATE, dt DATETIME, ts TIMESTAMP NULL, nn INT NOT NULL DEFAULT 7) COLLATE utf8mb4_general_ci ENGINE=InnoDB;
+INSERT INTO t VALUES (1,'Abc','abc','a','one','new',1,1,5,1.25,0.5,1.5,'2024-03-01','2024-03-01 10:20:30','2024-03-01 10:20:30',1),
+(2,'abc ','ABC','b ','two','paid',NULL,-7,0,-2.55,NULL,NULL,NULL,NULL,NULL,2), (3,NULL,NULL,NULL,NULL,NULL,-5,NULL,NULL,NULL,1e10,-1,'2024-02-29','2023-12-31 23:59:59','2023-12-31 23:59:59',3),
+(4,'é1','12','x_y','four','sent',0,0,1,0,0,0,'9999-12-31','9999-12-31 00:00:00','2037-01-01 00:00:00',0), (5,'','paid','paid','','new',99,127,4000000000,99999999.99,-7.25,0.1,'2001-01-01','2001-01-01 00:00:00','2001-01-01 00:00:00',-7);
+# Conditions
+UPDATE t SET n = 10 WHERE LENGTH(s) > 3;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET n = 11 WHERE DATE(dt) = '2024-03-01' OR 1 = 0;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LOWER(s) = 'abc';
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET n = n + 1 WHERE s = c;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE t SET n = n + 1 WHERE NOT (s = x) AND k IS TRUE;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LEFT(s, 1) IN ('A', 'É');
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET n = n + 1 WHERE id = '4';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET n = n + 1 WHERE ts < NOW() - INTERVAL 30 DAY;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET n = n + 1 WHERE ts <> '2024-03-01 10:20:30' AND ts BETWEEN '2001-01-01' AND '2024-12-31';
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LENGTH(s) = 0 OR 1 = 1;
+affected rows: 5
+info: Rows matched: 5  Changed: 5  Warnings: 0
+UPDATE t SET n = 5 / n + 1 WHERE n <> 0 AND 5 / n > 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LENGTH(s) > 50;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+# Values
+UPDATE t SET s = CONCAT(TRIM(s), '-x') WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET b = LEFT(s, 2), s = UPPER(s), c = CONCAT(c, ' ') WHERE id < 3;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET x = p, s = n, c = d WHERE id = 6;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE t SET x = p, s = n WHERE id > 1;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET st = IF(n > 5, 'paid', 'new') WHERE p < 20;
+affected rows: 2
+info: Rows matched: 3  Changed: 2  Warnings: 0
+UPDATE t SET d = DATE(dt), dt = dt + INTERVAL 1 DAY WHERE id <> 4;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET ts = ts + INTERVAL 1 HOUR, k = s IS NULL WHERE id <> 4;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET p = TRUNCATE(p, 1), nn = LENGTH(x) WHERE x IS NOT NULL;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET f = f * 1.1, g = g / 3, u = SQRT(u) WHERE id > 0;
+affected rows: 3
+info: Rows matched: 5  Changed: 3  Warnings: 0
+UPDATE t SET n = DEFAULT, nn = DEFAULT, x = REVERSE(x) WHERE id = 5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET p = p * 2 WHERE x LIKE '%o%' ORDER BY id;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM t WHERE YEAR(d) = 2023 AND LENGTH(x) < 9 ORDER BY id;
+affected rows: 0
+DELETE FROM t WHERE LOWER(s) = 'nothing';
+affected rows: 0
+SELECT * FROM t ORDER BY id;
+id	s	b	c	x	st	n	k	u	p	f	g	d	dt	ts	nn
+1	ABC-X	Ab	a	one	paid	16	0	2	2.40	0.55	0.5	2024-03-01	2024-03-02 10:20:30	2024-03-01 11:20:30	3
+2	14	ab	b	-2.55	paid	14	0	0	-2.50	NULL	NULL	NULL	NULL	NULL	5
+3	-2	NULL	NULL	NULL	NULL	-2	0	NULL	NULL	11000000000	-0.333333	2023-12-31	2024-01-01 23:59:59	2024-01-01 00:59:59	3
+4	3	12	x_y	0.00	new	3	0	1	0.00	0	0	9999-12-31	9999-12-31 00:00:00	2037-01-01 00:00:00	4
+5	102	paid	paid	99.99999999	new	NULL	0	63246	99999999.90	-7.9750000000000005	0.0333333	2001-01-01	2001-01-02 00:00:00	2001-01-01 01:00:00	7
+# A row that would be stored in another way, or not at all
+UPDATE t SET s = CONCAT(s, 'abcdefghijkl') WHERE LENGTH(s) > 1;
+ERROR 22001: Data too long for column 's' at row 1
+UPDATE t SET k = LENGTH(CONCAT(s, x)) * 100;
+ERROR 22003: Out of range value for column 'k' at row 1
+UPDATE t SET nn = LENGTH(b) WHERE id > 0;
+ERROR 23000: Column 'nn' cannot be null
+UPDATE t SET st = LOWER(s) WHERE id = 1;
+ERROR 01000: Data truncated for column 'st' at row 1
+UPDATE t SET st = UPPER(st) WHERE st IS NOT NULL;
+UPDATE t SET f = 1 / LENGTH(IFNULL(NULLIF(s, 'ABC-X'), ''));
+ERROR 22012: Division by 0
+UPDATE t SET n = 1 WHERE s > 5;
+ERROR 22007: Truncated incorrect DECIMAL value: 'ABC-X'
+UPDATE t SET d = d + INTERVAL 9000 YEAR WHERE LENGTH(x) > 0;
+ERROR 22008: Datetime function: datetime field overflow
+SET sql_mode= '';
+UPDATE t SET s = CONCAT(s, 'abcdefghijkl'), nn = LENGTH(b) WHERE id < 3;
+Warnings:
+Warning	1265	Data truncated for column 's' at row 1
+Warning	1265	Data truncated for column 's' at row 2
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1265	Data truncated for column 's' at row 1
+Warning	1265	Data truncated for column 's' at row 2
+SET sql_mode= DEFAULT;
+SELECT id, s, st, n, k, f, nn FROM t ORDER BY id;
+id	s	st	n	k	f	nn
+1	ABC-Xabcdefg	paid	16	0	0.55	2
+2	14abcdefghij	paid	14	0	NULL	2
+3	-2	NULL	-2	0	11000000000	3
+4	3	new	3	0	0	4
+5	102	new	NULL	0	-7.9750000000000005	7
+# Prepared statements and programs
+PREPARE q FROM 'UPDATE t SET x = CONCAT(x, ?), n = ? WHERE LENGTH(x) > ?';
+SET @a= 'q', @b= 8, @c= 1;
+EXECUTE q USING @a, @b, @c;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+EXECUTE q USING @a, @b, @b;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DROP PREPARE q;
+CREATE PROCEDURE r(n INT) BEGIN UPDATE t SET t.n = LENGTH(x) + n WHERE t.n <> n AND LENGTH(x) > n; DELETE FROM t WHERE LENGTH(x) = n; END|
+CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW SET @sum= @sum + NEW.id|
+CALL r(3);
+SET @sum= 0;
+UPDATE t SET n = n + 1 WHERE LENGTH(x) > 1;
+SELECT @sum;
+@sum
+12
+SELECT id, x, n FROM t ORDER BY id;
+id	x	n
+1	oneq	8
+2	-2.55q	10
+3	NULL	-2
+4	0.00q	9
+5	99.99999999qq	17
+DROP PROCEDURE r;
+DROP TABLE t;
+# Transactions and savepoints
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), n INT) ENGINE=InnoDB;
+INSERT INTO t SELECT seq, CONCAT('Name', seq % 7), seq % 100 FROM seq_1_to_3000;
+BEGIN;
+UPDATE t SET s = UPPER(s) WHERE LENGTH(s) > 2 AND id < 2500;
+SAVEPOINT a;
+UPDATE t SET s = CONCAT(s, '-', n) WHERE n % 2 = 1 AND LENGTH(s) > 0;
+DELETE FROM t WHERE LENGTH(s) > 6;
+UPDATE t SET s = LOWER(s) WHERE UPPER(s) = 'NAME4' AND id < 100;
+SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+COUNT(*)	SUM(LENGTH(s))	MIN(s)	MAX(s)
+1500	7500	NAME0	NAME6
+ROLLBACK TO SAVEPOINT a;
+SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+COUNT(*)	SUM(LENGTH(s))	MIN(s)	MAX(s)
+3000	15000	NAME0	NAME6
+UPDATE t SET s = REPEAT(s, 5) WHERE LENGTH(s) > 3;
+ERROR 22001: Data too long for column 's' at row 1
+UPDATE t SET s = REVERSE(s) WHERE LOWER(s) = 'name3';
+COMMIT;
+SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+COUNT(*)	SUM(LENGTH(s))	MIN(s)	MAX(s)
+3000	15000	3EMAN	NAME6
+DROP TABLE t;
+# CHECK and generated columns
+CREATE TABLE t (id INT PRIMARY KEY, q INT, s VARCHAR(9), v INT AS (q * 2) VIRTUAL, w VARCHAR(12) AS (CONCAT(s, 'w')) STORED, z INT, CHECK (q >= 0), CHECK (q < z)) ENGINE=InnoDB;
+INSERT INTO t (id, q, s, z) VALUES (1,5,'a',10), (2,0,'bb',10), (3,1,'ccc',2), (4,NULL,NULL,NULL);
+UPDATE t SET z = z + LENGTH(s);
+UPDATE t SET q = q - 1 WHERE id <> 2;
+UPDATE t SET q = q - 1;
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t`
+UPDATE t SET q = LENGTH(s) + 9 WHERE LOWER(s) <> 'x';
+ERROR 23000: CONSTRAINT `CONSTRAINT_2` failed for `test`.`t`
+UPDATE t SET s = UPPER(s), q = LENGTH(s) WHERE v < 100;
+DELETE FROM t WHERE w = 'BBw';
+SELECT * FROM t ORDER BY id;
+id	q	s	v	w	z
+1	1	A	2	Aw	11
+3	3	CCC	6	CCCw	5
+4	NULL	NULL	NULL	NULL	NULL
+DROP TABLE t;
+# Values that stay the same as stored, ON UPDATE CURRENT_TIMESTAMP
+CREATE TABLE t (id INT PRIMARY KEY, k TINYINT, p DECIMAL(8,2), s VARCHAR(9), q DECIMAL(8,1), f FLOAT, up TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,1,1.5,'a',0.5,0.1,NULL), (2,3,9,'b',3,3,NULL), (3,33,99.99,'c',33.3,0.3,NULL);
+SET sql_notes= 0;
+Warnings:
+Warning	1287	'@@sql_notes' is deprecated and will be removed in a future release. Please use '@@note_verbosity' instead
+UPDATE t SET k = p / 3 WHERE LENGTH(s) > 0;
+affected rows: 0
+info: Rows matched: 3  Changed: 0  Warnings: 0
+UPDATE t SET q = p / 3 WHERE LENGTH(s) > 0;
+affected rows: 0
+info: Rows matched: 3  Changed: 0  Warnings: 0
+UPDATE t SET q = p * 0.333, k = p * 0.34 WHERE LENGTH(s) > 0;
+affected rows: 1
+info: Rows matched: 3  Changed: 1  Warnings: 0
+UPDATE t SET f = f * 1, s = LOWER(s);
+affected rows: 0
+info: Rows matched: 3  Changed: 0  Warnings: 0
+UPDATE t SET s = UPPER(s) WHERE id > 1;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+SET sql_notes= DEFAULT;
+Warnings:
+Warning	1287	'@@sql_notes' is deprecated and will be removed in a future release. Please use '@@note_verbosity' instead
+SELECT * FROM t ORDER BY id;
+id	k	p	s	q	f	up
+1	1	1.50	a	0.5	0.1	NULL
+2	3	9.00	B	3.0	3	2024-04-01 19:33:20
+3	34	99.99	C	33.3	0.3	2024-04-01 19:33:20
+# Text that is no number, and a date that no DATETIME can be
+UPDATE t SET k = 9 WHERE LENGTH(s) = '1x';
+ERROR 22007: Truncated incorrect DECIMAL value: '1x'
+UPDATE t SET k = 9 WHERE (k, s) > ('a', 2);
+ERROR 22007: Truncated incorrect DECIMAL value: 'a'
+UPDATE t SET k = 9 WHERE IF('a', 1, 0) + LENGTH(s) > 5;
+ERROR 22007: Truncated incorrect DOUBLE value: 'a'
+CREATE TABLE a (id INT PRIMARY KEY, d DATE) ENGINE=InnoDB;
+INSERT INTO a VALUES (1,'9999-12-31'), (2,'2024-01-01');
+UPDATE a SET d = '2000-01-01' WHERE d + INTERVAL 5 DAY = '2020-01-01 10:00:00';
+ERROR 22008: Datetime function: datetime field overflow
+SELECT * FROM a ORDER BY id;
+id	d
+1	9999-12-31
+2	2024-01-01
+SELECT id, k, s FROM t ORDER BY id;
+id	k	s
+1	1	a
+2	3	B
+3	34	C
+# The numbers of rows if DuckDB knows the new value beforehand
+CREATE TABLE n (id INT PRIMARY KEY, a INT, b INT) ENGINE=InnoDB;
+INSERT INTO n VALUES (1,5,5), (2,7,5), (3,7,5);
+UPDATE n SET a = a + 100 WHERE a = 5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE n SET b = NULL WHERE b = 5;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE n SET a = IFNULL(a,0) + 100 WHERE (id, a) = (1, 105);
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE n SET a = 7 WHERE LENGTH(a) = 1;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+SELECT * FROM n ORDER BY id;
+id	a	b
+1	205	NULL
+2	7	NULL
+3	7	NULL
+# One row at a time in a transaction
+CREATE TABLE r (k VARCHAR(9), n INT, i INT NOT NULL, d DECIMAL(4,1), u TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (k, n)) ENGINE=InnoDB;
+INSERT INTO r VALUES ('a',1,5,1.5,NULL), ('a',2,2147483647,99.9,NULL), ('b',1,0,NULL,NULL);
+BEGIN;
+INSERT INTO r VALUES ('c',1,1,1,NULL);
+UPDATE r SET i = i + 1 WHERE k = 'A' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE r SET i = i + 1, d = d + 0.5 WHERE n = 1 AND k = 'a' AND i > 5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE r SET i = 7 WHERE k = 'a' AND n = 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE r SET i = i + 1 WHERE k = 'a' AND n = 3;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE r SET i = i * 2 - 1, d = NULL WHERE k = 'c' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE r SET d = 2.25 WHERE k = 'c' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+UPDATE r SET i = i + 1 WHERE k = 'a' AND n = 2;
+ERROR 22003: Out of range value for column 'i' at row 1
+UPDATE r SET i = 1, d = d * 11 WHERE k = 'a' AND n = 2;
+ERROR 22003: Out of range value for column 'd' at row 1
+UPDATE r SET d = d - 0.25 WHERE k = 'a' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+UPDATE r SET i = 9 WHERE k = 'a' AND n = 1 AND d = 2;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+COMMIT;
+SELECT k, n, i, d, u IS NOT NULL FROM r ORDER BY k, n;
+k	n	i	d	u IS NOT NULL
+a	1	7	1.8	1
+a	2	2147483647	99.9	0
+b	1	0	NULL	0
+c	1	1	2.3	1
+DROP TABLE t, a, n, r;
+# A subquery and names
+CREATE TABLE o (id INT PRIMARY KEY, k VARCHAR(9), v INT) ENGINE=InnoDB;
+CREATE TABLE `r s` (id INT PRIMARY KEY, `select` VARCHAR(9), `a``b` INT) ENGINE=InnoDB;
+INSERT INTO o VALUES (1,'x',10), (2,'YY',20), (3,'q',NULL);
+INSERT INTO `r s` VALUES (1,'X',1), (2,'yy',2), (3,'zzz',3);
+UPDATE `r s` t SET `a``b` = (SELECT MAX(v) FROM o WHERE k = t.`select`) WHERE LENGTH(t.`select`) < 3;
+UPDATE test.`r s` SET `select` = "it's", `a``b` = `a``b` + LENGTH(`select`) WHERE UPPER(`select`) = "ZZZ";
+SELECT * FROM `r s` ORDER BY id;
+id	select	a`b
+1	X	10
+2	yy	20
+3	it's	7
+DROP TABLE o, `r s`;
+# Zero dates, and an error later in a transaction
+CREATE TABLE z (id INT PRIMARY KEY, x VARCHAR(4), d DATE, nn DATE NOT NULL, b BIGINT NOT NULL) ENGINE=InnoDB;
+INSERT INTO z VALUES (1,'a','2024-01-31','2024-01-31',-9223372036854775808), (2,'bb',NULL,'2024-01-31',5);
+SET sql_mode= '';
+UPDATE z SET d = '0000-00-00' WHERE LENGTH(x) = 1;
+BEGIN;
+UPDATE z SET b = 6 WHERE id = 2;
+UPDATE z SET nn = '0000-00-00' WHERE id = 1 AND LENGTH(x) = 1;
+UPDATE z SET b = b - LENGTH(x) WHERE id = 1;
+ERROR 22003: BIGINT value is out of range in '`test`.`z`.`b` - octet_length(`test`.`z`.`x`)'
+DELETE FROM z WHERE b - LENGTH(x) < 5;
+ERROR 22003: BIGINT value is out of range in '`test`.`z`.`b` - octet_length(`test`.`z`.`x`)'
+COMMIT;
+SET sql_mode= DEFAULT;
+UPDATE z SET x = CONCAT(x, 'éüä');
+ERROR 22001: Data too long for column 'x' at row 2
+UPDATE z SET x = CONCAT(x, 'éü') WHERE id = 2;
+SELECT * FROM z ORDER BY id;
+id	x	d	nn	b
+1	a	0000-00-00	0000-00-00	-9223372036854775808
+2	bbéü	NULL	2024-01-31	6
+SELECT MONTH(q), WEEK(q) FROM (SELECT DISTINCT id, d q FROM z) t ORDER BY id;
+MONTH(q)	WEEK(q)
+0	NULL
+NULL	NULL
+DROP TABLE z;
+# Numbers that are too large, also later in a transaction
+CREATE TABLE v (id INT PRIMARY KEY, bu BIGINT UNSIGNED, d DECIMAL(6,2), f DOUBLE, i INT, s VARCHAR(5)) ENGINE=InnoDB;
+INSERT INTO v VALUES (1,5,1.5,1e300,2147483647,'x'), (2,18446744073709551615,2,2,1,NULL);
+DELETE FROM v WHERE f * 1e10 > 1;
+ERROR 22003: DOUBLE value is out of range in '`test`.`v`.`f` * 1e10'
+DELETE FROM v WHERE 5 > -bu;
+ERROR 22003: BIGINT value is out of range in '-`test`.`v`.`bu`'
+BEGIN;
+UPDATE v SET i = 5 WHERE id = 2;
+UPDATE v SET d = (bu + 1) * (bu + 1) WHERE id = 2;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`v`.`bu` + 1'
+COMMIT;
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	2.00	2	5	NULL
+# Several columns of one row
+UPDATE v SET i = i + 1, s = 'y', d = d * 2 WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET i = i, s = s, d = d WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE v SET i = i + 0, s = 'z' WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET d = d + 1, i = i + 1 WHERE id = 1;
+Got one of the listed errors
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	4.00	2	6	z
+DROP TABLE v;
+CREATE TABLE states (id INT PRIMARY KEY, status ENUM('new','paid','done') NOT NULL, label VARCHAR(64) COLLATE utf8mb4_general_ci NOT NULL) ENGINE=InnoDB;
+INSERT INTO states SELECT seq, ELT(1 + seq % 3,'new','paid','done'), IF(seq % 2,'a long text value','') FROM seq_1_to_5000;
+DELETE FROM states WHERE id IN (1,9,2050,4097);
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 1331
+info: Rows matched: 1998  Changed: 1331  Warnings: 0
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 0
+info: Rows matched: 1998  Changed: 0  Warnings: 0
+UPDATE states SET status='paid' WHERE id % 4 = 2;
+affected rows: 1000
+info: Rows matched: 1249  Changed: 1000  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id < 3000;
+affected rows: 1498
+info: Rows matched: 2996  Changed: 1498  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id > 2048;
+affected rows: 1001
+info: Rows matched: 2950  Changed: 1001  Warnings: 0
+UPDATE states SET label='A long text value' WHERE id % 3 = 1;
+affected rows: 1665
+info: Rows matched: 1665  Changed: 1665  Warnings: 0
+BEGIN;
+affected rows: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 1799
+info: Rows matched: 2998  Changed: 1799  Warnings: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 0
+info: Rows matched: 2998  Changed: 0  Warnings: 0
+UPDATE states SET status='new' WHERE id > 2000;
+affected rows: 2998
+info: Rows matched: 2998  Changed: 2998  Warnings: 0
+ROLLBACK;
+affected rows: 0
+SELECT status, COUNT(*), SUM(id), SUM(ASCII(label)) FROM states GROUP BY status ORDER BY status;
+status	COUNT(*)	SUM(id)	SUM(ASCII(label))
+new	748	1869495	72556
+paid	2000	5002454	156688
+done	2248	5624394	202088
+INSERT INTO states VALUES (5001,'new','ß'),(5002,'new','Zoë'),(5003,'paid','AB'),(5004,'paid','ab');
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 0
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+SELECT id, HEX(label) FROM states WHERE id > 5000 ORDER BY id;
+id	HEX(label)
+5001	C39F
+5002	5A4FC38B
+5003	4142
+5004	4142
+DROP TABLE states;
+CREATE TABLE titles (id INT PRIMARY KEY, label VARCHAR(8) COLLATE utf8mb4_turkish_ci) ENGINE=InnoDB;
+INSERT INTO titles VALUES (1,'İiIı'),(2,'Ab '),(3,NULL),(4,'😀');
+UPDATE titles SET label=LOWER(label);
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 0
+UPDATE titles SET label=LOWER(label);
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+SELECT id, HEX(label) FROM titles ORDER BY id;
+id	HEX(label)
+1	6969C4B1C4B1
+2	616220
+3	NULL
+4	F09F9880
+DROP TABLE titles;
+SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+CREATE TABLE ratios (id INT PRIMARY KEY, n INT, z INT, v INT, w INT) ENGINE=InnoDB;
+INSERT INTO ratios VALUES (1,4,0,10,NULL),(2,5,1,11,NULL),(3,NULL,NULL,12,NULL);
+UPDATE ratios SET v=v+1 WHERE n % 0 = NULL OR id=1;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z <> 3 AND z <> 0;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=COALESCE(n / z = w + NULL, 0);
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z = COALESCE(NULL,NULL) OR id=2;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE z <> 0 AND n % z = 0;
+SELECT id, v FROM ratios ORDER BY id;
+id	v
+1	10
+2	12
+3	12
+DROP TABLE ratios;
+SET sql_mode=DEFAULT;
+# ROWNUM counts the changed rows
+SET sql_mode= ORACLE;
+CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=InnoDB;
+INSERT INTO w VALUES (3,3), (4,4), (5,5);
+DELETE FROM w WHERE n = ROWNUM;
+UPDATE w SET n = 9 WHERE ROWNUM < 2;
+SELECT * FROM w ORDER BY id;
+id	n
+3	9
+4	4
+5	5
+DROP TABLE w;
+SET sql_mode= DEFAULT;
+# DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(12), b VARCHAR(8) COLLATE utf8mb4_bin, c CHAR(6), x TEXT, st ENUM('new','paid','sent'),
+n INT, k TINYINT, u INT UNSIGNED, p DECIMAL(10,2), f DOUBLE, g FLOAT, d DATE, dt DATETIME, ts TIMESTAMP NULL, nn INT NOT NULL DEFAULT 7) COLLATE utf8mb4_general_ci ENGINE=DuckDB;
+INSERT INTO t VALUES (1,'Abc','abc','a','one','new',1,1,5,1.25,0.5,1.5,'2024-03-01','2024-03-01 10:20:30','2024-03-01 10:20:30',1),
+(2,'abc ','ABC','b ','two','paid',NULL,-7,0,-2.55,NULL,NULL,NULL,NULL,NULL,2), (3,NULL,NULL,NULL,NULL,NULL,-5,NULL,NULL,NULL,1e10,-1,'2024-02-29','2023-12-31 23:59:59','2023-12-31 23:59:59',3),
+(4,'é1','12','x_y','four','sent',0,0,1,0,0,0,'9999-12-31','9999-12-31 00:00:00','2037-01-01 00:00:00',0), (5,'','paid','paid','','new',99,127,4000000000,99999999.99,-7.25,0.1,'2001-01-01','2001-01-01 00:00:00','2001-01-01 00:00:00',-7);
+# Conditions
+UPDATE t SET n = 10 WHERE LENGTH(s) > 3;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET n = 11 WHERE DATE(dt) = '2024-03-01' OR 1 = 0;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LOWER(s) = 'abc';
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET n = n + 1 WHERE s = c;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE t SET n = n + 1 WHERE NOT (s = x) AND k IS TRUE;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LEFT(s, 1) IN ('A', 'É');
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET n = n + 1 WHERE id = '4';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET n = n + 1 WHERE ts < NOW() - INTERVAL 30 DAY;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET n = n + 1 WHERE ts <> '2024-03-01 10:20:30' AND ts BETWEEN '2001-01-01' AND '2024-12-31';
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LENGTH(s) = 0 OR 1 = 1;
+affected rows: 5
+info: Rows matched: 5  Changed: 5  Warnings: 0
+UPDATE t SET n = 5 / n + 1 WHERE n <> 0 AND 5 / n > 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t SET n = n + 1 WHERE LENGTH(s) > 50;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+# Values
+UPDATE t SET s = CONCAT(TRIM(s), '-x') WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET b = LEFT(s, 2), s = UPPER(s), c = CONCAT(c, ' ') WHERE id < 3;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET x = p, s = n, c = d WHERE id = 6;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE t SET x = p, s = n WHERE id > 1;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET st = IF(n > 5, 'paid', 'new') WHERE p < 20;
+affected rows: 2
+info: Rows matched: 3  Changed: 2  Warnings: 0
+UPDATE t SET d = DATE(dt), dt = dt + INTERVAL 1 DAY WHERE id <> 4;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET ts = ts + INTERVAL 1 HOUR, k = s IS NULL WHERE id <> 4;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET p = TRUNCATE(p, 1), nn = LENGTH(x) WHERE x IS NOT NULL;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET f = f * 1.1, g = g / 3, u = SQRT(u) WHERE id > 0;
+affected rows: 3
+info: Rows matched: 5  Changed: 3  Warnings: 0
+UPDATE t SET n = DEFAULT, nn = DEFAULT, x = REVERSE(x) WHERE id = 5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET p = p * 2 WHERE x LIKE '%o%' ORDER BY id;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM t WHERE YEAR(d) = 2023 AND LENGTH(x) < 9 ORDER BY id;
+affected rows: 0
+DELETE FROM t WHERE LOWER(s) = 'nothing';
+affected rows: 0
+SELECT * FROM t ORDER BY id;
+id	s	b	c	x	st	n	k	u	p	f	g	d	dt	ts	nn
+1	ABC-X	Ab	a	one	paid	16	0	2	2.40	0.55	0.5	2024-03-01	2024-03-02 10:20:30	2024-03-01 11:20:30	3
+2	14	ab	b	-2.55	paid	14	0	0	-2.50	NULL	NULL	NULL	NULL	NULL	5
+3	-2	NULL	NULL	NULL	NULL	-2	0	NULL	NULL	11000000000	-0.333333	2023-12-31	2024-01-01 23:59:59	2024-01-01 00:59:59	3
+4	3	12	x_y	0.00	new	3	0	1	0.00	0	0	9999-12-31	9999-12-31 00:00:00	2037-01-01 00:00:00	4
+5	102	paid	paid	99.99999999	new	NULL	0	63246	99999999.90	-7.9750000000000005	0.0333333	2001-01-01	2001-01-02 00:00:00	2001-01-01 01:00:00	7
+# Rows that MariaDB changed one by one: 0
+# A row that would be stored in another way, or not at all
+UPDATE t SET s = CONCAT(s, 'abcdefghijkl') WHERE LENGTH(s) > 1;
+ERROR 22001: Data too long for column 's' at row 1
+UPDATE t SET k = LENGTH(CONCAT(s, x)) * 100;
+ERROR 22003: Out of range value for column 'k' at row 1
+UPDATE t SET nn = LENGTH(b) WHERE id > 0;
+ERROR 23000: Column 'nn' cannot be null
+UPDATE t SET st = LOWER(s) WHERE id = 1;
+ERROR 01000: Data truncated for column 'st' at row 1
+UPDATE t SET st = UPPER(st) WHERE st IS NOT NULL;
+UPDATE t SET f = 1 / LENGTH(IFNULL(NULLIF(s, 'ABC-X'), ''));
+ERROR 22012: Division by 0
+UPDATE t SET n = 1 WHERE s > 5;
+ERROR 22007: Truncated incorrect DECIMAL value: 'ABC-X'
+UPDATE t SET d = d + INTERVAL 9000 YEAR WHERE LENGTH(x) > 0;
+ERROR 22008: Datetime function: datetime field overflow
+SET sql_mode= '';
+UPDATE t SET s = CONCAT(s, 'abcdefghijkl'), nn = LENGTH(b) WHERE id < 3;
+Warnings:
+Warning	1265	Data truncated for column 's' at row 1
+Warning	1265	Data truncated for column 's' at row 2
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1265	Data truncated for column 's' at row 1
+Warning	1265	Data truncated for column 's' at row 2
+SET sql_mode= DEFAULT;
+SELECT id, s, st, n, k, f, nn FROM t ORDER BY id;
+id	s	st	n	k	f	nn
+1	ABC-Xabcdefg	paid	16	0	0.55	2
+2	14abcdefghij	paid	14	0	NULL	2
+3	-2	NULL	-2	0	11000000000	3
+4	3	new	3	0	0	4
+5	102	new	NULL	0	-7.9750000000000005	7
+# Prepared statements and programs
+PREPARE q FROM 'UPDATE t SET x = CONCAT(x, ?), n = ? WHERE LENGTH(x) > ?';
+SET @a= 'q', @b= 8, @c= 1;
+EXECUTE q USING @a, @b, @c;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+EXECUTE q USING @a, @b, @b;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DROP PREPARE q;
+CREATE PROCEDURE r(n INT) BEGIN UPDATE t SET t.n = LENGTH(x) + n WHERE t.n <> n AND LENGTH(x) > n; DELETE FROM t WHERE LENGTH(x) = n; END|
+CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW SET @sum= @sum + NEW.id|
+CALL r(3);
+SET @sum= 0;
+UPDATE t SET n = n + 1 WHERE LENGTH(x) > 1;
+SELECT @sum;
+@sum
+12
+SELECT id, x, n FROM t ORDER BY id;
+id	x	n
+1	oneq	8
+2	-2.55q	10
+3	NULL	-2
+4	0.00q	9
+5	99.99999999qq	17
+DROP PROCEDURE r;
+DROP TABLE t;
+# Transactions and savepoints
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), n INT) ENGINE=DuckDB;
+INSERT INTO t SELECT seq, CONCAT('Name', seq % 7), seq % 100 FROM seq_1_to_3000;
+BEGIN;
+UPDATE t SET s = UPPER(s) WHERE LENGTH(s) > 2 AND id < 2500;
+SAVEPOINT a;
+UPDATE t SET s = CONCAT(s, '-', n) WHERE n % 2 = 1 AND LENGTH(s) > 0;
+DELETE FROM t WHERE LENGTH(s) > 6;
+UPDATE t SET s = LOWER(s) WHERE UPPER(s) = 'NAME4' AND id < 100;
+SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+COUNT(*)	SUM(LENGTH(s))	MIN(s)	MAX(s)
+1500	7500	NAME0	NAME6
+ROLLBACK TO SAVEPOINT a;
+SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+COUNT(*)	SUM(LENGTH(s))	MIN(s)	MAX(s)
+3000	15000	NAME0	NAME6
+UPDATE t SET s = REPEAT(s, 5) WHERE LENGTH(s) > 3;
+ERROR 22001: Data too long for column 's' at row 1
+UPDATE t SET s = REVERSE(s) WHERE LOWER(s) = 'name3';
+COMMIT;
+SELECT COUNT(*), SUM(LENGTH(s)), MIN(s), MAX(s) FROM t;
+COUNT(*)	SUM(LENGTH(s))	MIN(s)	MAX(s)
+3000	15000	3EMAN	NAME6
+DROP TABLE t;
+# CHECK and generated columns
+CREATE TABLE t (id INT PRIMARY KEY, q INT, s VARCHAR(9), v INT AS (q * 2) VIRTUAL, w VARCHAR(12) AS (CONCAT(s, 'w')) STORED, z INT, CHECK (q >= 0), CHECK (q < z)) ENGINE=DuckDB;
+INSERT INTO t (id, q, s, z) VALUES (1,5,'a',10), (2,0,'bb',10), (3,1,'ccc',2), (4,NULL,NULL,NULL);
+UPDATE t SET z = z + LENGTH(s);
+UPDATE t SET q = q - 1 WHERE id <> 2;
+UPDATE t SET q = q - 1;
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t`
+UPDATE t SET q = LENGTH(s) + 9 WHERE LOWER(s) <> 'x';
+ERROR 23000: CONSTRAINT `CONSTRAINT_2` failed for `test`.`t`
+UPDATE t SET s = UPPER(s), q = LENGTH(s) WHERE v < 100;
+DELETE FROM t WHERE w = 'BBw';
+SELECT * FROM t ORDER BY id;
+id	q	s	v	w	z
+1	1	A	2	Aw	11
+3	3	CCC	6	CCCw	5
+4	NULL	NULL	NULL	NULL	NULL
+DROP TABLE t;
+# Values that stay the same as stored, ON UPDATE CURRENT_TIMESTAMP
+CREATE TABLE t (id INT PRIMARY KEY, k TINYINT, p DECIMAL(8,2), s VARCHAR(9), q DECIMAL(8,1), f FLOAT, up TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,1,1.5,'a',0.5,0.1,NULL), (2,3,9,'b',3,3,NULL), (3,33,99.99,'c',33.3,0.3,NULL);
+SET sql_notes= 0;
+Warnings:
+Warning	1287	'@@sql_notes' is deprecated and will be removed in a future release. Please use '@@note_verbosity' instead
+UPDATE t SET k = p / 3 WHERE LENGTH(s) > 0;
+affected rows: 0
+info: Rows matched: 3  Changed: 0  Warnings: 0
+UPDATE t SET q = p / 3 WHERE LENGTH(s) > 0;
+affected rows: 0
+info: Rows matched: 3  Changed: 0  Warnings: 0
+UPDATE t SET q = p * 0.333, k = p * 0.34 WHERE LENGTH(s) > 0;
+affected rows: 1
+info: Rows matched: 3  Changed: 1  Warnings: 0
+UPDATE t SET f = f * 1, s = LOWER(s);
+affected rows: 0
+info: Rows matched: 3  Changed: 0  Warnings: 0
+UPDATE t SET s = UPPER(s) WHERE id > 1;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+SET sql_notes= DEFAULT;
+Warnings:
+Warning	1287	'@@sql_notes' is deprecated and will be removed in a future release. Please use '@@note_verbosity' instead
+SELECT * FROM t ORDER BY id;
+id	k	p	s	q	f	up
+1	1	1.50	a	0.5	0.1	NULL
+2	3	9.00	B	3.0	3	2024-04-01 19:33:20
+3	34	99.99	C	33.3	0.3	2024-04-01 19:33:20
+# Text that is no number, and a date that no DATETIME can be
+UPDATE t SET k = 9 WHERE LENGTH(s) = '1x';
+ERROR 22007: Truncated incorrect DECIMAL value: '1x'
+UPDATE t SET k = 9 WHERE (k, s) > ('a', 2);
+ERROR 22007: Truncated incorrect DECIMAL value: 'a'
+UPDATE t SET k = 9 WHERE IF('a', 1, 0) + LENGTH(s) > 5;
+ERROR 22007: Truncated incorrect DOUBLE value: 'a'
+CREATE TABLE a (id INT PRIMARY KEY, d DATE) ENGINE=DuckDB;
+INSERT INTO a VALUES (1,'9999-12-31'), (2,'2024-01-01');
+UPDATE a SET d = '2000-01-01' WHERE d + INTERVAL 5 DAY = '2020-01-01 10:00:00';
+ERROR 22008: Datetime function: datetime field overflow
+SELECT * FROM a ORDER BY id;
+id	d
+1	9999-12-31
+2	2024-01-01
+SELECT id, k, s FROM t ORDER BY id;
+id	k	s
+1	1	a
+2	3	B
+3	34	C
+# The numbers of rows if DuckDB knows the new value beforehand
+CREATE TABLE n (id INT PRIMARY KEY, a INT, b INT) ENGINE=DuckDB;
+INSERT INTO n VALUES (1,5,5), (2,7,5), (3,7,5);
+UPDATE n SET a = a + 100 WHERE a = 5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE n SET b = NULL WHERE b = 5;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE n SET a = IFNULL(a,0) + 100 WHERE (id, a) = (1, 105);
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE n SET a = 7 WHERE LENGTH(a) = 1;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+SELECT * FROM n ORDER BY id;
+id	a	b
+1	205	NULL
+2	7	NULL
+3	7	NULL
+# One row at a time in a transaction
+CREATE TABLE r (k VARCHAR(9), n INT, i INT NOT NULL, d DECIMAL(4,1), u TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (k, n)) ENGINE=DuckDB;
+INSERT INTO r VALUES ('a',1,5,1.5,NULL), ('a',2,2147483647,99.9,NULL), ('b',1,0,NULL,NULL);
+BEGIN;
+INSERT INTO r VALUES ('c',1,1,1,NULL);
+UPDATE r SET i = i + 1 WHERE k = 'A' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE r SET i = i + 1, d = d + 0.5 WHERE n = 1 AND k = 'a' AND i > 5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE r SET i = 7 WHERE k = 'a' AND n = 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE r SET i = i + 1 WHERE k = 'a' AND n = 3;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+UPDATE r SET i = i * 2 - 1, d = NULL WHERE k = 'c' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE r SET d = 2.25 WHERE k = 'c' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+UPDATE r SET i = i + 1 WHERE k = 'a' AND n = 2;
+ERROR 22003: Out of range value for column 'i' at row 1
+UPDATE r SET i = 1, d = d * 11 WHERE k = 'a' AND n = 2;
+ERROR 22003: Out of range value for column 'd' at row 1
+UPDATE r SET d = d - 0.25 WHERE k = 'a' AND n = 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE r SET i = 9 WHERE k = 'a' AND n = 1 AND d = 2;
+affected rows: 0
+info: Rows matched: 0  Changed: 0  Warnings: 0
+COMMIT;
+SELECT k, n, i, d, u IS NOT NULL FROM r ORDER BY k, n;
+k	n	i	d	u IS NOT NULL
+a	1	7	1.8	1
+a	2	2147483647	99.9	0
+b	1	0	NULL	0
+c	1	1	2.3	1
+DROP TABLE t, a, n, r;
+# A subquery and names
+CREATE TABLE o (id INT PRIMARY KEY, k VARCHAR(9), v INT) ENGINE=DuckDB;
+CREATE TABLE `r s` (id INT PRIMARY KEY, `select` VARCHAR(9), `a``b` INT) ENGINE=DuckDB;
+INSERT INTO o VALUES (1,'x',10), (2,'YY',20), (3,'q',NULL);
+INSERT INTO `r s` VALUES (1,'X',1), (2,'yy',2), (3,'zzz',3);
+UPDATE `r s` t SET `a``b` = (SELECT MAX(v) FROM o WHERE k = t.`select`) WHERE LENGTH(t.`select`) < 3;
+UPDATE test.`r s` SET `select` = "it's", `a``b` = `a``b` + LENGTH(`select`) WHERE UPPER(`select`) = "ZZZ";
+SELECT * FROM `r s` ORDER BY id;
+id	select	a`b
+1	X	10
+2	yy	20
+3	it's	7
+DROP TABLE o, `r s`;
+# Zero dates, and an error later in a transaction
+CREATE TABLE z (id INT PRIMARY KEY, x VARCHAR(4), d DATE, nn DATE NOT NULL, b BIGINT NOT NULL) ENGINE=DuckDB;
+INSERT INTO z VALUES (1,'a','2024-01-31','2024-01-31',-9223372036854775808), (2,'bb',NULL,'2024-01-31',5);
+SET sql_mode= '';
+UPDATE z SET d = '0000-00-00' WHERE LENGTH(x) = 1;
+BEGIN;
+UPDATE z SET b = 6 WHERE id = 2;
+UPDATE z SET nn = '0000-00-00' WHERE id = 1 AND LENGTH(x) = 1;
+UPDATE z SET b = b - LENGTH(x) WHERE id = 1;
+ERROR 22003: BIGINT value is out of range in '`test`.`z`.`b` - octet_length(`test`.`z`.`x`)'
+DELETE FROM z WHERE b - LENGTH(x) < 5;
+ERROR 22003: BIGINT value is out of range in '`test`.`z`.`b` - octet_length(`test`.`z`.`x`)'
+COMMIT;
+SET sql_mode= DEFAULT;
+UPDATE z SET x = CONCAT(x, 'éüä');
+ERROR 22001: Data too long for column 'x' at row 2
+UPDATE z SET x = CONCAT(x, 'éü') WHERE id = 2;
+SELECT * FROM z ORDER BY id;
+id	x	d	nn	b
+1	a	0000-00-00	0000-00-00	-9223372036854775808
+2	bbéü	NULL	2024-01-31	6
+SELECT MONTH(q), WEEK(q) FROM (SELECT DISTINCT id, d q FROM z) t ORDER BY id;
+MONTH(q)	WEEK(q)
+0	NULL
+NULL	NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+DROP TABLE z;
+# Numbers that are too large, also later in a transaction
+CREATE TABLE v (id INT PRIMARY KEY, bu BIGINT UNSIGNED, d DECIMAL(6,2), f DOUBLE, i INT, s VARCHAR(5)) ENGINE=DuckDB;
+INSERT INTO v VALUES (1,5,1.5,1e300,2147483647,'x'), (2,18446744073709551615,2,2,1,NULL);
+DELETE FROM v WHERE f * 1e10 > 1;
+ERROR 22003: DOUBLE value is out of range in '`test`.`v`.`f` * 1e10'
+DELETE FROM v WHERE 5 > -bu;
+ERROR 22003: BIGINT value is out of range in '-`test`.`v`.`bu`'
+BEGIN;
+UPDATE v SET i = 5 WHERE id = 2;
+UPDATE v SET d = (bu + 1) * (bu + 1) WHERE id = 2;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`v`.`bu` + 1'
+COMMIT;
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	2.00	2	5	NULL
+# Several columns of one row
+UPDATE v SET i = i + 1, s = 'y', d = d * 2 WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET i = i, s = s, d = d WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE v SET i = i + 0, s = 'z' WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE v SET d = d + 1, i = i + 1 WHERE id = 1;
+Got one of the listed errors
+SELECT * FROM v ORDER BY id;
+id	bu	d	f	i	s
+1	5	1.50	1e300	2147483647	x
+2	18446744073709551615	4.00	2	6	z
+DROP TABLE v;
+CREATE TABLE states (id INT PRIMARY KEY, status ENUM('new','paid','done') NOT NULL, label VARCHAR(64) COLLATE utf8mb4_general_ci NOT NULL) ENGINE=DuckDB;
+INSERT INTO states SELECT seq, ELT(1 + seq % 3,'new','paid','done'), IF(seq % 2,'a long text value','') FROM seq_1_to_5000;
+DELETE FROM states WHERE id IN (1,9,2050,4097);
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 1331
+info: Rows matched: 1998  Changed: 1331  Warnings: 0
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 0
+info: Rows matched: 1998  Changed: 0  Warnings: 0
+UPDATE states SET status='paid' WHERE id % 4 = 2;
+affected rows: 1000
+info: Rows matched: 1249  Changed: 1000  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id < 3000;
+affected rows: 1498
+info: Rows matched: 2996  Changed: 1498  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id > 2048;
+affected rows: 1001
+info: Rows matched: 2950  Changed: 1001  Warnings: 0
+UPDATE states SET label='A long text value' WHERE id % 3 = 1;
+affected rows: 1665
+info: Rows matched: 1665  Changed: 1665  Warnings: 0
+BEGIN;
+affected rows: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 1799
+info: Rows matched: 2998  Changed: 1799  Warnings: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 0
+info: Rows matched: 2998  Changed: 0  Warnings: 0
+UPDATE states SET status='new' WHERE id > 2000;
+affected rows: 2998
+info: Rows matched: 2998  Changed: 2998  Warnings: 0
+ROLLBACK;
+affected rows: 0
+SELECT status, COUNT(*), SUM(id), SUM(ASCII(label)) FROM states GROUP BY status ORDER BY status;
+status	COUNT(*)	SUM(id)	SUM(ASCII(label))
+new	748	1869495	72556
+paid	2000	5002454	156688
+done	2248	5624394	202088
+INSERT INTO states VALUES (5001,'new','ß'),(5002,'new','Zoë'),(5003,'paid','AB'),(5004,'paid','ab');
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 0
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+SELECT id, HEX(label) FROM states WHERE id > 5000 ORDER BY id;
+id	HEX(label)
+5001	C39F
+5002	5A4FC38B
+5003	4142
+5004	4142
+DROP TABLE states;
+CREATE TABLE titles (id INT PRIMARY KEY, label VARCHAR(8) COLLATE utf8mb4_turkish_ci) ENGINE=DuckDB;
+INSERT INTO titles VALUES (1,'İiIı'),(2,'Ab '),(3,NULL),(4,'😀');
+UPDATE titles SET label=LOWER(label);
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 0
+UPDATE titles SET label=LOWER(label);
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+SELECT id, HEX(label) FROM titles ORDER BY id;
+id	HEX(label)
+1	6969C4B1C4B1
+2	616220
+3	NULL
+4	F09F9880
+DROP TABLE titles;
+SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+CREATE TABLE ratios (id INT PRIMARY KEY, n INT, z INT, v INT, w INT) ENGINE=DuckDB;
+INSERT INTO ratios VALUES (1,4,0,10,NULL),(2,5,1,11,NULL),(3,NULL,NULL,12,NULL);
+UPDATE ratios SET v=v+1 WHERE n % 0 = NULL OR id=1;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z <> 3 AND z <> 0;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=COALESCE(n / z = w + NULL, 0);
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z = COALESCE(NULL,NULL) OR id=2;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE z <> 0 AND n % z = 0;
+SELECT id, v FROM ratios ORDER BY id;
+id	v
+1	10
+2	12
+3	12
+DROP TABLE ratios;
+SET sql_mode=DEFAULT;
+# ROWNUM counts the changed rows
+SET sql_mode= ORACLE;
+CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=DuckDB;
+INSERT INTO w VALUES (3,3), (4,4), (5,5);
+DELETE FROM w WHERE n = ROWNUM;
+UPDATE w SET n = 9 WHERE ROWNUM < 2;
+SELECT * FROM w ORDER BY id;
+id	n
+3	9
+4	4
+5	5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (sql_mode)
+DROP TABLE w;
+SET sql_mode= DEFAULT;

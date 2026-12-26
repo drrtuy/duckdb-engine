@@ -1,0 +1,544 @@
+# No child stays without its parent when two sessions write at the same time
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+CREATE TABLE p (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+connect  other, localhost, root,,;
+connection default;
+SET GLOBAL duckdb_dml_in_batch= 1;
+# batch 1: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 1), then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 1), then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, then INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, then INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), then DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), then DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE p SET id = 9 WHERE id = 1, then INSERT INTO c SELECT 5, id FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE p SET id = 9 WHERE id = 1, then INSERT INTO c SELECT 5, id FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c SELECT 5, id FROM p WHERE id = 1, then UPDATE p SET id = 9 WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c SELECT 5, id FROM p WHERE id = 1, then UPDATE p SET id = 9 WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, then UPDATE c SET pid = 1 WHERE id = 3, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, then UPDATE c SET pid = 1 WHERE id = 3, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE c SET pid = 1 WHERE id = 3, then UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE c SET pid = 1 WHERE id = 3, then UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then REPLACE INTO c VALUES (3, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then REPLACE INTO c VALUES (3, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: REPLACE INTO c VALUES (3, 1), then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: REPLACE INTO c VALUES (3, 1), then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 1: UPDATE p SET v = 5 WHERE id = 1, then INSERT INTO c VALUES (5, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: UPDATE p SET v = 5 WHERE id = 1, then INSERT INTO c VALUES (5, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 1), then UPDATE p SET v = 5 WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 1), then UPDATE p SET v = 5 WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 2), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 2), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 2), then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: INSERT INTO c VALUES (5, 2), then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then UPDATE c SET id = 8 WHERE id = 3, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: DELETE FROM p WHERE id = 1, then UPDATE c SET id = 8 WHERE id = 3, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: UPDATE c SET id = 8 WHERE id = 3, then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 1: UPDATE c SET id = 8 WHERE id = 3, then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+SET GLOBAL duckdb_dml_in_batch= 0;
+# batch 0: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 1), then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 1), then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, then INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, then INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), then DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 2), (6, NULL), (7, 1), then DELETE FROM p WHERE id = 1 AND LENGTH(UUID()) = 36, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE p SET id = 9 WHERE id = 1, then INSERT INTO c SELECT 5, id FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE p SET id = 9 WHERE id = 1, then INSERT INTO c SELECT 5, id FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c SELECT 5, id FROM p WHERE id = 1, then UPDATE p SET id = 9 WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c SELECT 5, id FROM p WHERE id = 1, then UPDATE p SET id = 9 WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, then UPDATE c SET pid = 1 WHERE id = 3, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, then UPDATE c SET pid = 1 WHERE id = 3, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE c SET pid = 1 WHERE id = 3, then UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE c SET pid = 1 WHERE id = 3, then UPDATE p SET id = 9 WHERE id = 1 AND LENGTH(UUID()) = 36, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE c SET pid = 1 WHERE id = 3 AND LENGTH(UUID()) = 36, then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then REPLACE INTO c VALUES (3, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then REPLACE INTO c VALUES (3, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: REPLACE INTO c VALUES (3, 1), then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: REPLACE INTO c VALUES (3, 1), then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on insert: another transaction has deleted the parent row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (3, 1) ON DUPLICATE KEY UPDATE pid = 1, then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+children_without_parent
+0
+# batch 0: UPDATE p SET v = 5 WHERE id = 1, then INSERT INTO c VALUES (5, 1), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: UPDATE p SET v = 5 WHERE id = 1, then INSERT INTO c VALUES (5, 1), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 1), then UPDATE p SET v = 5 WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 1), then UPDATE p SET v = 5 WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 2), default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then INSERT INTO c VALUES (5, 2), other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 2), then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: INSERT INTO c VALUES (5, 2), then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then UPDATE c SET id = 8 WHERE id = 3, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: DELETE FROM p WHERE id = 1, then UPDATE c SET id = 8 WHERE id = 3, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: UPDATE c SET id = 8 WHERE id = 3, then DELETE FROM p WHERE id = 1, default commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+# batch 0: UPDATE c SET id = 8 WHERE id = 3, then DELETE FROM p WHERE id = 1, other commits first
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+children_without_parent
+0
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+#
+# A parent that was deleted after the transaction had started
+#
+DELETE FROM c;
+DELETE FROM p;
+INSERT INTO p VALUES (1, 1), (2, 2);
+BEGIN;
+SELECT * FROM p ORDER BY id;
+id	v
+1	1
+2	2
+connection other;
+DELETE FROM p WHERE id = 1;
+connection default;
+INSERT INTO c VALUES (1, 1);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("id: 1")
+ROLLBACK;
+#
+# A DELETE that is the whole transaction waits for the child
+#
+BEGIN;
+INSERT INTO c VALUES (1, 2);
+connection other;
+DELETE FROM p WHERE id = 2;
+connection default;
+COMMIT;
+connection other;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("pid: 2")
+connection default;
+DELETE FROM c;
+#
+# TRUNCATE, and ALTER of either table while a child is not committed
+#
+BEGIN;
+INSERT INTO c VALUES (1, 2);
+connection other;
+TRUNCATE p;
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+ALTER TABLE p ADD COLUMN w INT;
+TRUNCATE p;
+ERROR 40001: TransactionContext Error: Conflict on tuple deletion: another transaction refers to the row; try restarting transaction
+ALTER TABLE c MODIFY pid INT, ADD COLUMN w INT, ALGORITHM=COPY;
+connection default;
+COMMIT;
+connection other;
+DELETE FROM p WHERE id = 2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("pid: 2")
+#
+# A transaction can write both itself, and rolls back
+#
+connection default;
+BEGIN;
+INSERT INTO p VALUES (3, 3, 3);
+INSERT INTO c VALUES (3, 3, 3), (4, NULL, 4);
+COMMIT;
+BEGIN;
+INSERT INTO c VALUES (5, 3, 5);
+ROLLBACK;
+DELETE FROM c WHERE id = 3;
+DELETE FROM p WHERE id = 3;
+SELECT * FROM p ORDER BY id;
+id	v	w
+2	2	NULL
+SELECT * FROM c ORDER BY id;
+id	pid	w
+1	2	NULL
+4	NULL	4
+disconnect other;
+DROP TABLE c, p;

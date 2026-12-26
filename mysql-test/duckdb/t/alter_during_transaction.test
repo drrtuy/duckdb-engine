@@ -1,0 +1,114 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # A transaction that is older than a change of the table by another session
+--echo # gets a conflict when it uses the table
+CREATE TABLE other_table (id INT PRIMARY KEY) ENGINE=DuckDB;
+connect (other, localhost, root,,);
+connection default;
+
+let $ddl= 7;
+while ($ddl)
+{
+  if ($ddl == 7) { let $change= ALTER TABLE t ADD COLUMN y INT; }
+  if ($ddl == 6) { let $change= ALTER TABLE t DROP COLUMN s; }
+  if ($ddl == 5) { let $change= ALTER TABLE t RENAME COLUMN s TO s2; }
+  if ($ddl == 4) { let $change= ALTER TABLE t MODIFY s VARCHAR(30), ALGORITHM=COPY; }
+  if ($ddl == 3) { let $change= CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT, q INT) ENGINE=DuckDB; }
+  if ($ddl == 2) { let $change= RENAME TABLE t TO x, u TO t, x TO u; }
+  if ($ddl == 1) { let $change= TRUNCATE t; }
+  dec $ddl;
+  let $dml= 6;
+  while ($dml)
+  {
+    if ($dml == 6) { let $use= UPDATE t SET v = v + 1 WHERE id = 1; }
+    if ($dml == 5) { let $use= UPDATE t SET v = v + LENGTH(UUID()) WHERE id = 1; }
+    if ($dml == 4) { let $use= INSERT INTO t (id, v) VALUES (9, 9); }
+    if ($dml == 3) { let $use= REPLACE INTO t (id, v) VALUES (1, 7); }
+    if ($dml == 2) { let $use= DELETE FROM t WHERE id = 1; }
+    if ($dml == 1) { let $use= SELECT * FROM t; }
+    dec $dml;
+    --echo # $change, then $use
+    --disable_query_log
+    --disable_warnings
+    CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(20)) ENGINE=DuckDB;
+    CREATE TABLE u (id INT PRIMARY KEY, v INT, s VARCHAR(20)) ENGINE=DuckDB;
+    INSERT INTO t VALUES (1, 1, 'a');
+    INSERT INTO u VALUES (1, 10, 'u');
+    BEGIN;
+    INSERT INTO other_table VALUES (1);
+    connection other;
+    eval $change;
+    connection default;
+    --disable_abort_on_error
+    --sorted_result
+    eval $use;
+    COMMIT;
+    --enable_abort_on_error
+    ROLLBACK;
+    DELETE FROM other_table;
+    DROP TABLE t, u;
+    --enable_warnings
+    --enable_query_log
+  }
+}
+
+--echo # A table that the other session creates, and one that is only read
+BEGIN;
+INSERT INTO other_table VALUES (1);
+connection other;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+connection default;
+--error ER_LOCK_DEADLOCK
+INSERT INTO t VALUES (1);
+ROLLBACK;
+BEGIN;
+SELECT * FROM other_table;
+connection other;
+ALTER TABLE t ADD COLUMN v INT;
+connection default;
+SELECT * FROM other_table;
+INSERT INTO other_table VALUES (2);
+COMMIT;
+SELECT * FROM other_table;
+DROP TABLE t;
+
+--echo # The rows of a table that was swapped out do not come under the name of the new one
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(9)) ENGINE=DuckDB;
+CREATE TABLE n LIKE t;
+CREATE TABLE report (v VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 'old');
+INSERT INTO n VALUES (1, 'new');
+let $i= 2;
+while ($i)
+{
+  dec $i;
+  let $use= SELECT v FROM t;
+  if ($i) { let $use= INSERT INTO report SELECT v FROM t; }
+  BEGIN;
+  SELECT * FROM other_table;
+  connection other;
+  RENAME TABLE t TO t_old, n TO t;
+  connection default;
+  --error ER_LOCK_DEADLOCK
+  eval $use;
+  eval $use;
+  RENAME TABLE t TO n, t_old TO t;
+}
+SELECT * FROM report;
+
+--echo # A NULL of the old rows is not read as 0 when the column is NOT NULL now
+INSERT INTO t VALUES (2, NULL);
+BEGIN;
+SELECT * FROM other_table;
+connection other;
+DELETE FROM t WHERE v IS NULL;
+ALTER TABLE t MODIFY v VARCHAR(9) NOT NULL;
+connection default;
+--error ER_LOCK_DEADLOCK
+SELECT id, v, v IS NULL FROM t;
+ROLLBACK;
+disconnect other;
+DROP TABLE t, n, report, other_table;
+--source ../include/restore_test_db.inc

@@ -1,0 +1,20 @@
+# The log of DuckDB does not grow for ever, whoever commits
+SET @saved_threshold= @@GLOBAL.duckdb_checkpoint_threshold;
+SET GLOBAL duckdb_checkpoint_threshold= 102400;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(100)) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t SELECT seq, MD5(seq) FROM seq_1_to_50000;
+BEGIN;
+INSERT INTO i VALUES (1);
+INSERT INTO t SELECT seq, MD5(seq) FROM seq_50001_to_100000;
+COMMIT;
+SELECT run_in_duckdb('CREATE TABLE main.r AS SELECT i, md5(i::VARCHAR) AS m FROM range(100000) x(i)');
+SELECT run_in_duckdb('DROP TABLE main.r');
+SELECT COUNT(*) FROM t;
+COUNT(*)
+100000
+DROP TABLE t, i;
+SET GLOBAL duckdb_checkpoint_threshold= @saved_threshold;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;

@@ -1,0 +1,89 @@
+#
+# A statement on a table of another database must not change where
+# unqualified names of the session point
+#
+CREATE DATABASE db_live;
+CREATE DATABASE db_arch;
+CREATE TABLE db_live.t (id INT PRIMARY KEY, s VARCHAR(10)) ENGINE=DuckDB;
+CREATE TABLE db_arch.t (id INT PRIMARY KEY, s VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO db_live.t VALUES (1,'live'),(2,'live'),(3,'live'),(4,'live'),(5,'live'),(6,'live'),(7,'live');
+INSERT INTO db_arch.t VALUES (1,'arch'),(2,'arch'),(3,'arch'),(4,'arch'),(5,'arch'),(6,'arch'),(7,'arch');
+USE db_live;
+SELECT MIN(s) FROM t;
+MIN(s)
+live
+CREATE TABLE db_arch.x (id INT AUTO_INCREMENT PRIMARY KEY) ENGINE=DuckDB;
+SELECT MIN(s), COUNT(*) FROM t;
+MIN(s)	COUNT(*)
+live	7
+DELETE FROM t WHERE id = 1;
+ALTER TABLE db_arch.x ADD COLUMN v INT;
+SELECT MIN(s), COUNT(*) FROM t;
+MIN(s)	COUNT(*)
+live	6
+DELETE FROM t WHERE id = 2;
+RENAME TABLE db_arch.x TO db_arch.y;
+SELECT MIN(s), COUNT(*) FROM t;
+MIN(s)	COUNT(*)
+live	5
+DELETE FROM t WHERE id = 3;
+CREATE OR REPLACE TABLE db_arch.y (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SELECT MIN(s), COUNT(*) FROM t;
+MIN(s)	COUNT(*)
+live	4
+DELETE FROM t WHERE id = 4;
+INSERT INTO db_arch.y VALUES (1,1),(2,2);
+UPDATE db_arch.y SET v= v + 1;
+DELETE FROM db_arch.y WHERE id = 1;
+SELECT MIN(s), COUNT(*) FROM t;
+MIN(s)	COUNT(*)
+live	3
+DELETE FROM t WHERE id = 5;
+TRUNCATE TABLE db_arch.y;
+SELECT MIN(s), COUNT(*) FROM t;
+MIN(s)	COUNT(*)
+live	2
+DELETE FROM t WHERE id = 6;
+DROP TABLE db_arch.y;
+SELECT MIN(s), COUNT(*) FROM t;
+MIN(s)	COUNT(*)
+live	1
+DELETE FROM t WHERE id = 7;
+SELECT COUNT(*) FROM db_live.t;
+COUNT(*)
+0
+SELECT COUNT(*) FROM db_arch.t;
+COUNT(*)
+7
+# The database is dropped and created again under the session
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+DROP DATABASE db_live;
+CREATE DATABASE db_live;
+USE db_live;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+# Two sessions in a database that has no DuckDB tables
+CREATE DATABASE db_plain;
+USE db_plain;
+BEGIN;
+SELECT COUNT(*) FROM db_arch.t;
+COUNT(*)
+7
+connect  other,localhost,root,,db_plain;
+SELECT COUNT(*) FROM db_arch.t;
+COUNT(*)
+7
+SELECT COUNT(*) FROM db_arch.t;
+COUNT(*)
+7
+disconnect other;
+connection default;
+COMMIT;
+DROP DATABASE db_plain;
+USE test;
+DROP DATABASE db_live;
+DROP DATABASE db_arch;

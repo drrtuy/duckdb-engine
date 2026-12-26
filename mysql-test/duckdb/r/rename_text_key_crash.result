@@ -1,0 +1,82 @@
+# DuckDB opens again after RENAME of tables with a text key and a crash
+CREATE TABLE a (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b LIKE a;
+CREATE TABLE c LIKE a;
+CREATE TABLE g (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT, w INT AS (v + 1) VIRTUAL) ENGINE=DuckDB;
+CREATE TABLE h LIKE g;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO a VALUES ('a', 1);
+INSERT INTO b VALUES ('b', 2);
+INSERT INTO c VALUES ('c', 3);
+INSERT INTO g (k, v) VALUES ('g', 4);
+INSERT INTO h (k, v) VALUES ('h', 5);
+# A swap, a circle, a table that gets its name back, and another engine
+RENAME TABLE g TO tmp, h TO g, tmp TO h;
+RENAME TABLE a TO tmp, i TO i2, b TO a, c TO b, tmp TO c, i2 TO i;
+RENAME TABLE a TO tmp, tmp TO tmp2, tmp2 TO a;
+RENAME TABLE a TO tmp, b TO a, tmp TO b, missing TO m;
+ERROR 42S02: Table 'test.missing' doesn't exist
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+ALTER TABLE b ADD COLUMN x INT;
+# Kill and restart
+SELECT * FROM a;
+k	v
+c	3
+SELECT * FROM b;
+k	v	x
+b	2	NULL
+SELECT * FROM c;
+k	v
+a	1
+SELECT * FROM g;
+k	v	w
+h	5	6
+SELECT * FROM h;
+k	v	w
+g	4	5
+INSERT INTO a VALUES ('C', 0);
+ERROR 23000: Duplicate entry 'C' for key 'PRIMARY'
+INSERT INTO b VALUES ('B', 0, 0);
+ERROR 23000: Duplicate entry 'B' for key 'PRIMARY'
+INSERT INTO c VALUES ('A', 0);
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
+INSERT INTO g (k) VALUES ('H');
+ERROR 23000: Duplicate entry 'H' for key 'PRIMARY'
+INSERT INTO h (k) VALUES ('G');
+ERROR 23000: Duplicate entry 'G' for key 'PRIMARY'
+DROP TABLE a, b, c, g, h, i;
+#
+# The key stays if the last rename is not reached
+#
+CREATE DATABASE keys_stay;
+USE keys_stay;
+CREATE TABLE a (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b LIKE a;
+CREATE TABLE T (id INT) ENGINE=InnoDB;
+CREATE TABLE x (id INT) ENGINE=InnoDB;
+CREATE TABLE i (id INT) ENGINE=InnoDB;
+INSERT INTO a VALUES ('a');
+INSERT INTO b VALUES ('b');
+# Another table whose name differs only in case is renamed next
+RENAME TABLE a TO t, T TO u;
+INSERT INTO t VALUES ('A');
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
+RENAME TABLE t TO a;
+# The undo renames DuckDB tables back
+RENAME TABLE a TO t, b TO c, t TO x, c TO b;
+ERROR 42S01: Table 'x' already exists
+INSERT INTO a VALUES ('A');
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
+INSERT INTO b VALUES ('B');
+ERROR 23000: Duplicate entry 'B' for key 'PRIMARY'
+# The first rename is committed before the last one fails
+RENAME TABLE a TO t, i TO T, t TO b;
+ERROR 42S01: Table 'b' already exists
+INSERT INTO a VALUES ('A');
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
+# Kill and restart
+INSERT INTO a VALUES ('A');
+ERROR 23000: Duplicate entry 'A' for key 'PRIMARY'
+INSERT INTO b VALUES ('B');
+ERROR 23000: Duplicate entry 'B' for key 'PRIMARY'
+DROP DATABASE keys_stay;

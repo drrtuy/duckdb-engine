@@ -1,0 +1,28 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # A row event that updates several rows of a table that is not batched
+--echo #
+
+RESET MASTER;
+CREATE DATABASE db_row_event;
+USE db_row_event;
+CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT) ENGINE=InnoDB;
+INSERT INTO p VALUES (1,1,1),(2,2,2),(3,3,3);
+FLUSH BINARY LOGS;
+UPDATE p SET a = a + 10 WHERE id < 3;
+UPDATE p SET b = id * 100, a = IF(id = 3, a, a + 1);
+FLUSH BINARY LOGS;
+let $datadir= `SELECT @@datadir`;
+let $log= query_get_value(SHOW BINARY LOGS, Log_name, 2);
+
+SET sql_log_bin= 0;
+DROP TABLE p;
+CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT) ENGINE=DuckDB;
+INSERT INTO p VALUES (1,1,1),(2,2,2),(3,3,3);
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB;
+--exec $MYSQL_BINLOG --disable-log-bin $datadir/$log | $MYSQL
+SELECT * FROM p ORDER BY id;
+
+DROP DATABASE db_row_event;

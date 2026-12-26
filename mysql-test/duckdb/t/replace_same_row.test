@@ -1,0 +1,22 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # REPLACE with an identical row counts one row, as in InnoDB
+let $engine= InnoDB;
+while ($engine)
+{
+  eval CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(10)) ENGINE=$engine;
+  INSERT INTO t VALUES (1, 10, 'a'), (2, NULL, NULL);
+  --enable_info
+  REPLACE INTO t VALUES (1, 10, 'a');
+  REPLACE INTO t VALUES (2, NULL, NULL), (1, 11, 'a'), (3, 3, 'c');
+  REPLACE INTO t SELECT * FROM (SELECT * FROM t) AS d;
+  --disable_info
+  SELECT * FROM t ORDER BY id;
+  DROP TABLE t;
+  let $next= ;
+  if ($engine == InnoDB) { let $next= DuckDB; }
+  let $engine= $next;
+}
+--source ../include/restore_test_db.inc

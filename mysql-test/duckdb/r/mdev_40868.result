@@ -1,12 +1,17 @@
-call mtr.add_suppression("FIBER: execution error");
 CREATE TABLE t1 (c2 DATETIME) ENGINE=InnoDB;
 INSERT INTO t1 VALUES ('0000-00-00');
-CREATE TABLE t2 (c1 INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE t2 (c1 DATETIME PRIMARY KEY) ENGINE=DuckDB;
 SELECT * FROM t2 UNION SELECT * FROM t1;
-ERROR HY000: Got error 122 'Invalid Input Error: _mdb_scan of `test`.`t1` failed: Got error 168 'Failed to cast value: timestamp field value out of range: "0000-00-00 00:00:00"' from DuckDB' from DuckDB
+c1
+0000-00-00 00:00:00
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
 SET SESSION duckdb_cross_engine_ryow=1;
 SELECT * FROM t2 UNION SELECT * FROM t1;
-ERROR HY000: Got error 122 'Invalid Input Error: Failed to cast value: timestamp field value out of range: "0000-00-00 00:00:00"' from DuckDB
+c1
+0000-00-00 00:00:00
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a date without a day or month, such as 0000-00-00)
 SET SESSION duckdb_cross_engine_ryow=DEFAULT;
 SELECT 1 AS still_alive;
 still_alive
@@ -14,10 +19,38 @@ still_alive
 CREATE TABLE t3 (a INT) ENGINE=InnoDB;
 INSERT INTO t3 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 100) SELECT a.n FROM s a, s b;
 SET SESSION duckdb_cross_engine_ryow=1;
-SELECT COUNT(*) FROM (SELECT * FROM t2 UNION ALL SELECT * FROM t3 LIMIT 3) d;
+SELECT COUNT(*) FROM (SELECT 1 FROM t2 UNION ALL SELECT * FROM t3 LIMIT 3) d;
 COUNT(*)
 3
 SET SESSION duckdb_cross_engine_ryow=DEFAULT;
 DROP TABLE t3;
+DROP TABLE t2;
+CREATE TABLE t2 (c1 INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT * FROM t2 UNION SELECT * FROM t1;
+c1
+0000-00-00 00:00:00
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+INSERT INTO t2 VALUES (7);
+INSERT INTO t1 VALUES ('2024-01-02 03:04:05');
+SELECT * FROM t2 UNION SELECT * FROM t1 ORDER BY c1;
+c1
+0000-00-00 00:00:00
+2024-01-02 03:04:05
+7
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+SET SESSION duckdb_cross_engine_ryow=1;
+SELECT * FROM t2 UNION ALL SELECT * FROM t1 ORDER BY c1;
+c1
+0000-00-00 00:00:00
+2024-01-02 03:04:05
+7
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
+SET SESSION duckdb_cross_engine_ryow=DEFAULT;
+SELECT 1 AS still_alive;
+still_alive
+1
 DROP TABLE t2;
 DROP TABLE t1;

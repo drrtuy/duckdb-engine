@@ -1,0 +1,2424 @@
+#
+# Keys of text are unique as the collation says
+#
+set names utf8mb4;
+set @saved_batch= @@global.duckdb_dml_in_batch;
+set global duckdb_dml_in_batch= 0;
+create table u(k varchar(30) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=innodb;
+create table g(k varchar(30) collate utf8mb4_general_ci, n int, v int, primary key(k,n)) engine=innodb;
+create table b(k varchar(30) collate utf8mb4_bin primary key, v int) engine=innodb;
+create table s(k varchar(30) collate utf8mb4_uca1400_as_cs primary key, v int) engine=innodb;
+create table c(k char(10) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=innodb;
+create table q(id int primary key, k varchar(30) collate utf8mb4_uca1400_ai_ci, v int, unique(k)) engine=innodb;
+insert into u values('чай',1),('чаи',2),('straße',3),('a',4),('zz ',5);
+insert into g values('чай',1,1),('чаи',1,2),('a',1,3),('a ',2,4);
+insert into b values('чай',1),('a',2),('A',3),('b ',4),('straße',5),('strasse',6);
+insert into s values('a',1),('A',2),('ß',3),('ss',4),('é',5);
+insert into c values('a',1),('й',2),('и',3);
+insert into q values(1,'a',1),(2,'й',2),(3,'и',3);
+insert into u values('a ',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+61	4
+7A7A20	5
+replace into u values('a ',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	60
+insert into u values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	160
+insert ignore into u values('a ',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	160
+select v from u where k='a ';
+v
+160
+select v from u where k in ('a ','чай') order by v;
+v
+1
+160
+select v from u where k like 'a %' order by v;
+v
+160
+update u set v=v+1000 where k='a ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	1160
+update u set k='a ' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	1160
+delete from u where k='a ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+insert into u values('STRASSE',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+replace into u values('STRASSE',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	60
+insert into u values('STRASSE',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	160
+insert ignore into u values('STRASSE',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	160
+select v from u where k='STRASSE';
+v
+160
+select v from u where k in ('STRASSE','чай') order by v;
+v
+1
+160
+select v from u where k like 'STRASSE%' order by v;
+v
+160
+update u set v=v+1000 where k='STRASSE';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	1160
+update u set k='STRASSE' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	1160
+delete from u where k='STRASSE';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+insert into u values('ЧАЙ',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+replace into u values('ЧАЙ',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	60
+insert into u values('ЧАЙ',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	160
+insert ignore into u values('ЧАЙ',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	160
+select v from u where k='ЧАЙ';
+v
+160
+select v from u where k in ('ЧАЙ','чай') order by v;
+v
+160
+select v from u where k like 'ЧАЙ%' order by v;
+v
+160
+update u set v=v+1000 where k='ЧАЙ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	1160
+update u set k='ЧАЙ' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	1160
+delete from u where k='ЧАЙ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+insert into u values('new',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	50
+replace into u values('new',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	60
+insert into u values('new',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	160
+insert ignore into u values('new',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	160
+select v from u where k='new';
+v
+160
+select v from u where k in ('new','чай') order by v;
+v
+160
+select v from u where k like 'new%' order by v;
+v
+160
+update u set v=v+1000 where k='new';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	1160
+update u set k='new' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	1160
+delete from u where k='new';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+insert into b values('a ',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+61	2
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+replace into b values('a ',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	60
+insert into b values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	160
+insert ignore into b values('a ',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	160
+select v from b where k='a ';
+v
+160
+select v from b where k in ('a ','чай') order by v;
+v
+1
+160
+select v from b where k like 'a %' order by v;
+v
+160
+update b set v=v+1000 where k='a ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	1160
+update b set k='a ' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	1160
+delete from b where k='a ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+insert into b values('b',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+replace into b values('b',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	60
+insert into b values('b',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	160
+insert ignore into b values('b',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	160
+select v from b where k='b';
+v
+160
+select v from b where k in ('b','чай') order by v;
+v
+1
+160
+select v from b where k like 'b%' order by v;
+v
+160
+update b set v=v+1000 where k='b';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	1160
+update b set k='b' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	1160
+delete from b where k='b';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+insert into b values('new2 ',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	50
+replace into b values('new2 ',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	60
+insert into b values('new2 ',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	160
+insert ignore into b values('new2 ',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	160
+select v from b where k='new2 ';
+v
+160
+select v from b where k in ('new2 ','чай') order by v;
+v
+1
+160
+select v from b where k like 'new2 %' order by v;
+v
+160
+update b set v=v+1000 where k='new2 ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	1160
+update b set k='new2 ' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	1160
+delete from b where k='new2 ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+insert into s values('a ',50);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+61	1
+41	2
+C39F	3
+7373	4
+C3A9	5
+replace into s values('a ',60);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	60
+insert into s values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	160
+insert ignore into s values('a ',80);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	160
+select v from s where k='a ';
+v
+160
+select v from s where k in ('a ','чай') order by v;
+v
+160
+select v from s where k like 'a %' order by v;
+v
+160
+update s set v=v+1000 where k='a ';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	1160
+update s set k='a ' where v>1000 limit 1;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	1160
+delete from s where k='a ';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+insert into s values('SS',50);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	50
+replace into s values('SS',60);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	60
+insert into s values('SS',70) on duplicate key update v=v+100;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	160
+insert ignore into s values('SS',80);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	160
+select v from s where k='SS';
+v
+160
+select v from s where k in ('SS','чай') order by v;
+v
+160
+select v from s where k like 'SS%' order by v;
+v
+160
+update s set v=v+1000 where k='SS';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	1160
+update s set k='SS' where v>1000 limit 1;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	1160
+delete from s where k='SS';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+insert into c values('Й ',50);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B9	2
+D0B8	3
+replace into c values('Й ',60);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	60
+insert into c values('Й ',70) on duplicate key update v=v+100;
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	160
+insert ignore into c values('Й ',80);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	160
+select v from c where k='Й ';
+v
+160
+select v from c where k in ('Й ','чай') order by v;
+v
+160
+select v from c where k like 'Й %' order by v;
+v
+update c set v=v+1000 where k='Й ';
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	1160
+update c set k='Й ' where v>1000 limit 1;
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	1160
+delete from c where k='Й ';
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+replace into u values('чай',1),('чаи',2),('a',4);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+61	4
+7A7A20	5
+update u set k='A' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+41	4
+7A7A20	5
+update u set k='a ' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+6120	4
+7A7A20	5
+update u set k='á' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+C3A1	4
+7A7A20	5
+update u set k='a' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+61	4
+7A7A20	5
+begin;
+update u set k='tmp' where k='чай';
+update u set k='чай' where k='чаи';
+update u set k='чаи' where k='tmp';
+commit;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	1
+D187D0B0D0B9	2
+61	4
+7A7A20	5
+begin;
+delete from u where k='a';
+insert into u values('A ',9);
+delete from u where k='a';
+insert into u values('á',10);
+commit;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	1
+D187D0B0D0B9	2
+7A7A20	5
+C3A1	10
+update u set k=concat(k,'x');
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B878	1
+D187D0B0D0B978	2
+7A7A2078	5
+C3A178	10
+update u set k=upper(k);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D0A7D090D09858	1
+D0A7D090D09958	2
+5A5A2058	5
+C38158	10
+update u set k='same';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D0A7D090D09858	1
+D0A7D090D09958	2
+5A5A2058	5
+C38158	10
+insert into g values('A',1,9);
+insert into g values('A ',2,9);
+insert into g values('A',3,9);
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	1
+D187D0B0D0B8	1	2
+61	1	3
+6120	2	4
+41	3	9
+update g set n=n+1 where k='a';
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	1
+D187D0B0D0B8	1	2
+61	1	3
+6120	2	4
+41	3	9
+update g set v=v+1 where k='ЧАЙ';
+delete from g where k='чаи' and n=1;
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	2
+61	1	3
+6120	2	4
+41	3	9
+replace into g select k,n,v*2 from g;
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	4
+61	1	6
+6120	2	8
+41	3	18
+update u set v=v+1 where k between 'k100' and 'K110';
+select count(*),sum(v) from u;
+count(*)	sum(v)
+4	18
+alter table u add x int default 5;
+insert into u values('K100',1,1);
+select count(*),sum(x) from u;
+count(*)	sum(x)
+5	21
+alter table u rename column k to kk;
+insert into u values('K100',1,1);
+select v from u where kk='K100';
+v
+1
+alter table u modify kk varchar(40) collate utf8mb4_uca1400_ai_ci;
+insert into u values('K100',1,1);
+select v from u where kk='K100 ';
+v
+1
+rename table u to u2;
+insert into u2 values('K100',1,1);
+select v from u2 where kk='K100 ';
+v
+1
+rename table u2 to u;
+create table u3 like u;
+insert into u3 values('a',1,1),('чай',1,1),('чаи',1,1);
+insert into u3 values('A',1,1);
+select count(*) from u3;
+count(*)
+3
+truncate u3;
+insert into u3 values('a',1,1);
+insert into u3 values('A',1,1);
+select count(*) from u3;
+count(*)
+1
+drop table u3;
+alter table u force;
+insert into u values('K100',1,1);
+select count(*) from u;
+count(*)
+5
+alter table b modify k varchar(30) collate utf8mb4_general_ci;
+select count(*) from b;
+count(*)
+4
+alter table u drop primary key, add primary key(v,kk);
+select count(*) from u;
+count(*)
+5
+insert into q values(4,'ы',4);
+replace into q values(5,'ы',5);
+select id,hex(k),v from q order by id;
+id	hex(k)	v
+1	61	1
+2	D0B9	2
+3	D0B8	3
+5	D18B	5
+insert into q values(6,'A',6) on duplicate key update v=66;
+select id,hex(k),v from q order by id;
+id	hex(k)	v
+1	61	66
+2	D0B9	2
+3	D0B8	3
+5	D18B	5
+truncate g;
+select count(*) from g;
+count(*)
+0
+truncate s;
+select count(*) from s;
+count(*)
+0
+truncate c;
+select count(*) from c;
+count(*)
+0
+drop table u,g,b,s,c,q;
+set global duckdb_dml_in_batch= 1;
+create table u(k varchar(30) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=duckdb;
+create table g(k varchar(30) collate utf8mb4_general_ci, n int, v int, primary key(k,n)) engine=duckdb;
+create table b(k varchar(30) collate utf8mb4_bin primary key, v int) engine=duckdb;
+create table s(k varchar(30) collate utf8mb4_uca1400_as_cs primary key, v int) engine=duckdb;
+create table c(k char(10) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=duckdb;
+create table q(id int primary key, k varchar(30) collate utf8mb4_uca1400_ai_ci, v int, unique(k)) engine=duckdb;
+insert into u values('чай',1),('чаи',2),('straße',3),('a',4),('zz ',5);
+insert into g values('чай',1,1),('чаи',1,2),('a',1,3),('a ',2,4);
+insert into b values('чай',1),('a',2),('A',3),('b ',4),('straße',5),('strasse',6);
+insert into s values('a',1),('A',2),('ß',3),('ss',4),('é',5);
+insert into c values('a',1),('й',2),('и',3);
+insert into q values(1,'a',1),(2,'й',2),(3,'и',3);
+insert into u values('a ',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+61	4
+7A7A20	5
+replace into u values('a ',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	60
+insert into u values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	160
+insert ignore into u values('a ',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	160
+select v from u where k='a ';
+v
+160
+select v from u where k in ('a ','чай') order by v;
+v
+1
+160
+select v from u where k like 'a %' order by v;
+v
+160
+update u set v=v+1000 where k='a ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	1160
+update u set k='a ' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	1160
+delete from u where k='a ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+insert into u values('STRASSE',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+replace into u values('STRASSE',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	60
+insert into u values('STRASSE',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	160
+insert ignore into u values('STRASSE',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	160
+select v from u where k='STRASSE';
+v
+160
+select v from u where k in ('STRASSE','чай') order by v;
+v
+1
+160
+select v from u where k like 'STRASSE%' order by v;
+v
+160
+update u set v=v+1000 where k='STRASSE';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	1160
+update u set k='STRASSE' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	1160
+delete from u where k='STRASSE';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+insert into u values('ЧАЙ',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+replace into u values('ЧАЙ',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	60
+insert into u values('ЧАЙ',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	160
+insert ignore into u values('ЧАЙ',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	160
+select v from u where k='ЧАЙ';
+v
+160
+select v from u where k in ('ЧАЙ','чай') order by v;
+v
+160
+select v from u where k like 'ЧАЙ%' order by v;
+v
+160
+update u set v=v+1000 where k='ЧАЙ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	1160
+update u set k='ЧАЙ' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	1160
+delete from u where k='ЧАЙ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+insert into u values('new',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	50
+replace into u values('new',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	60
+insert into u values('new',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	160
+insert ignore into u values('new',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	160
+select v from u where k='new';
+v
+160
+select v from u where k in ('new','чай') order by v;
+v
+160
+select v from u where k like 'new%' order by v;
+v
+160
+update u set v=v+1000 where k='new';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	1160
+update u set k='new' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	1160
+delete from u where k='new';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+insert into b values('a ',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+61	2
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+replace into b values('a ',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	60
+insert into b values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	160
+insert ignore into b values('a ',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	160
+select v from b where k='a ';
+v
+160
+select v from b where k in ('a ','чай') order by v;
+v
+1
+160
+select v from b where k like 'a %' order by v;
+v
+160
+update b set v=v+1000 where k='a ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	1160
+update b set k='a ' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	1160
+delete from b where k='a ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+insert into b values('b',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+replace into b values('b',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	60
+insert into b values('b',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	160
+insert ignore into b values('b',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	160
+select v from b where k='b';
+v
+160
+select v from b where k in ('b','чай') order by v;
+v
+1
+160
+select v from b where k like 'b%' order by v;
+v
+160
+update b set v=v+1000 where k='b';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	1160
+update b set k='b' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	1160
+delete from b where k='b';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+insert into b values('new2 ',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	50
+replace into b values('new2 ',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	60
+insert into b values('new2 ',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	160
+insert ignore into b values('new2 ',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	160
+select v from b where k='new2 ';
+v
+160
+select v from b where k in ('new2 ','чай') order by v;
+v
+1
+160
+select v from b where k like 'new2 %' order by v;
+v
+160
+update b set v=v+1000 where k='new2 ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	1160
+update b set k='new2 ' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	1160
+delete from b where k='new2 ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+insert into s values('a ',50);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+61	1
+41	2
+C39F	3
+7373	4
+C3A9	5
+replace into s values('a ',60);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	60
+insert into s values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	160
+insert ignore into s values('a ',80);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	160
+select v from s where k='a ';
+v
+160
+select v from s where k in ('a ','чай') order by v;
+v
+160
+select v from s where k like 'a %' order by v;
+v
+160
+update s set v=v+1000 where k='a ';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	1160
+update s set k='a ' where v>1000 limit 1;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	1160
+delete from s where k='a ';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+insert into s values('SS',50);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	50
+replace into s values('SS',60);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	60
+insert into s values('SS',70) on duplicate key update v=v+100;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	160
+insert ignore into s values('SS',80);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	160
+select v from s where k='SS';
+v
+160
+select v from s where k in ('SS','чай') order by v;
+v
+160
+select v from s where k like 'SS%' order by v;
+v
+160
+update s set v=v+1000 where k='SS';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	1160
+update s set k='SS' where v>1000 limit 1;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	1160
+delete from s where k='SS';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+insert into c values('Й ',50);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B9	2
+D0B8	3
+replace into c values('Й ',60);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	60
+insert into c values('Й ',70) on duplicate key update v=v+100;
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	160
+insert ignore into c values('Й ',80);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	160
+select v from c where k='Й ';
+v
+160
+select v from c where k in ('Й ','чай') order by v;
+v
+160
+select v from c where k like 'Й %' order by v;
+v
+update c set v=v+1000 where k='Й ';
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	1160
+update c set k='Й ' where v>1000 limit 1;
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	1160
+delete from c where k='Й ';
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+replace into u values('чай',1),('чаи',2),('a',4);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+61	4
+7A7A20	5
+update u set k='A' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+41	4
+7A7A20	5
+update u set k='a ' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+6120	4
+7A7A20	5
+update u set k='á' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+C3A1	4
+7A7A20	5
+update u set k='a' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+61	4
+7A7A20	5
+begin;
+update u set k='tmp' where k='чай';
+update u set k='чай' where k='чаи';
+update u set k='чаи' where k='tmp';
+commit;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	1
+D187D0B0D0B9	2
+61	4
+7A7A20	5
+begin;
+delete from u where k='a';
+insert into u values('A ',9);
+delete from u where k='a';
+insert into u values('á',10);
+commit;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	1
+D187D0B0D0B9	2
+7A7A20	5
+C3A1	10
+update u set k=concat(k,'x');
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B878	1
+D187D0B0D0B978	2
+7A7A2078	5
+C3A178	10
+update u set k=upper(k);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D0A7D090D09858	1
+D0A7D090D09958	2
+5A5A2058	5
+C38158	10
+update u set k='same';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D0A7D090D09858	1
+D0A7D090D09958	2
+5A5A2058	5
+C38158	10
+insert into g values('A',1,9);
+insert into g values('A ',2,9);
+insert into g values('A',3,9);
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	1
+D187D0B0D0B8	1	2
+61	1	3
+6120	2	4
+41	3	9
+update g set n=n+1 where k='a';
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	1
+D187D0B0D0B8	1	2
+61	1	3
+6120	2	4
+41	3	9
+update g set v=v+1 where k='ЧАЙ';
+delete from g where k='чаи' and n=1;
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	2
+61	1	3
+6120	2	4
+41	3	9
+replace into g select k,n,v*2 from g;
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	4
+61	1	6
+6120	2	8
+41	3	18
+update u set v=v+1 where k between 'k100' and 'K110';
+select count(*),sum(v) from u;
+count(*)	sum(v)
+4	18
+alter table u add x int default 5;
+insert into u values('K100',1,1);
+select count(*),sum(x) from u;
+count(*)	sum(x)
+5	21
+alter table u rename column k to kk;
+insert into u values('K100',1,1);
+select v from u where kk='K100';
+v
+1
+alter table u modify kk varchar(40) collate utf8mb4_uca1400_ai_ci;
+insert into u values('K100',1,1);
+select v from u where kk='K100 ';
+v
+1
+rename table u to u2;
+insert into u2 values('K100',1,1);
+select v from u2 where kk='K100 ';
+v
+1
+rename table u2 to u;
+create table u3 like u;
+insert into u3 values('a',1,1),('чай',1,1),('чаи',1,1);
+insert into u3 values('A',1,1);
+select count(*) from u3;
+count(*)
+3
+truncate u3;
+insert into u3 values('a',1,1);
+insert into u3 values('A',1,1);
+select count(*) from u3;
+count(*)
+1
+drop table u3;
+alter table u force;
+insert into u values('K100',1,1);
+select count(*) from u;
+count(*)
+5
+alter table b modify k varchar(30) collate utf8mb4_general_ci;
+select count(*) from b;
+count(*)
+4
+alter table u drop primary key, add primary key(v,kk);
+select count(*) from u;
+count(*)
+5
+insert into q values(4,'ы',4);
+replace into q values(5,'ы',5);
+select id,hex(k),v from q order by id;
+id	hex(k)	v
+1	61	1
+2	D0B9	2
+3	D0B8	3
+5	D18B	5
+insert into q values(6,'A',6) on duplicate key update v=66;
+select id,hex(k),v from q order by id;
+id	hex(k)	v
+1	61	66
+2	D0B9	2
+3	D0B8	3
+5	D18B	5
+truncate g;
+select count(*) from g;
+count(*)
+0
+truncate s;
+select count(*) from s;
+count(*)
+0
+truncate c;
+select count(*) from c;
+count(*)
+0
+drop table u,g,b,s,c,q;
+set global duckdb_dml_in_batch= 0;
+create table u(k varchar(30) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=duckdb;
+create table g(k varchar(30) collate utf8mb4_general_ci, n int, v int, primary key(k,n)) engine=duckdb;
+create table b(k varchar(30) collate utf8mb4_bin primary key, v int) engine=duckdb;
+create table s(k varchar(30) collate utf8mb4_uca1400_as_cs primary key, v int) engine=duckdb;
+create table c(k char(10) collate utf8mb4_uca1400_ai_ci primary key, v int) engine=duckdb;
+create table q(id int primary key, k varchar(30) collate utf8mb4_uca1400_ai_ci, v int, unique(k)) engine=duckdb;
+insert into u values('чай',1),('чаи',2),('straße',3),('a',4),('zz ',5);
+insert into g values('чай',1,1),('чаи',1,2),('a',1,3),('a ',2,4);
+insert into b values('чай',1),('a',2),('A',3),('b ',4),('straße',5),('strasse',6);
+insert into s values('a',1),('A',2),('ß',3),('ss',4),('é',5);
+insert into c values('a',1),('й',2),('и',3);
+insert into q values(1,'a',1),(2,'й',2),(3,'и',3);
+insert into u values('a ',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+61	4
+7A7A20	5
+replace into u values('a ',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	60
+insert into u values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	160
+insert ignore into u values('a ',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	160
+select v from u where k='a ';
+v
+160
+select v from u where k in ('a ','чай') order by v;
+v
+1
+160
+select v from u where k like 'a %' order by v;
+v
+160
+update u set v=v+1000 where k='a ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	1160
+update u set k='a ' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+6120	1160
+delete from u where k='a ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+insert into u values('STRASSE',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+73747261C39F65	3
+7A7A20	5
+replace into u values('STRASSE',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	60
+insert into u values('STRASSE',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	160
+insert ignore into u values('STRASSE',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	160
+select v from u where k='STRASSE';
+v
+160
+select v from u where k in ('STRASSE','чай') order by v;
+v
+1
+160
+select v from u where k like 'STRASSE%' order by v;
+v
+160
+update u set v=v+1000 where k='STRASSE';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	1160
+update u set k='STRASSE' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+53545241535345	1160
+delete from u where k='STRASSE';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+insert into u values('ЧАЙ',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+7A7A20	5
+replace into u values('ЧАЙ',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	60
+insert into u values('ЧАЙ',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	160
+insert ignore into u values('ЧАЙ',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	160
+select v from u where k='ЧАЙ';
+v
+160
+select v from u where k in ('ЧАЙ','чай') order by v;
+v
+160
+select v from u where k like 'ЧАЙ%' order by v;
+v
+160
+update u set v=v+1000 where k='ЧАЙ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	1160
+update u set k='ЧАЙ' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+D0A7D090D099	1160
+delete from u where k='ЧАЙ';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+insert into u values('new',50);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	50
+replace into u values('new',60);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	60
+insert into u values('new',70) on duplicate key update v=v+100;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	160
+insert ignore into u values('new',80);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	160
+select v from u where k='new';
+v
+160
+select v from u where k in ('new','чай') order by v;
+v
+160
+select v from u where k like 'new%' order by v;
+v
+160
+update u set v=v+1000 where k='new';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	1160
+update u set k='new' where v>1000 limit 1;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+6E6577	1160
+delete from u where k='new';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	2
+7A7A20	5
+insert into b values('a ',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+61	2
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+replace into b values('a ',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	60
+insert into b values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	160
+insert ignore into b values('a ',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	160
+select v from b where k='a ';
+v
+160
+select v from b where k in ('a ','чай') order by v;
+v
+1
+160
+select v from b where k like 'a %' order by v;
+v
+160
+update b set v=v+1000 where k='a ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	1160
+update b set k='a ' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+6120	1160
+delete from b where k='a ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+insert into b values('b',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+6220	4
+73747261C39F65	5
+73747261737365	6
+replace into b values('b',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	60
+insert into b values('b',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	160
+insert ignore into b values('b',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	160
+select v from b where k='b';
+v
+160
+select v from b where k in ('b','чай') order by v;
+v
+1
+160
+select v from b where k like 'b%' order by v;
+v
+160
+update b set v=v+1000 where k='b';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	1160
+update b set k='b' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+62	1160
+delete from b where k='b';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+insert into b values('new2 ',50);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	50
+replace into b values('new2 ',60);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	60
+insert into b values('new2 ',70) on duplicate key update v=v+100;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	160
+insert ignore into b values('new2 ',80);
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	160
+select v from b where k='new2 ';
+v
+160
+select v from b where k in ('new2 ','чай') order by v;
+v
+1
+160
+select v from b where k like 'new2 %' order by v;
+v
+160
+update b set v=v+1000 where k='new2 ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	1160
+update b set k='new2 ' where v>1000 limit 1;
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+6E65773220	1160
+delete from b where k='new2 ';
+select hex(k),v from b order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+41	3
+73747261C39F65	5
+73747261737365	6
+insert into s values('a ',50);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+61	1
+41	2
+C39F	3
+7373	4
+C3A9	5
+replace into s values('a ',60);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	60
+insert into s values('a ',70) on duplicate key update v=v+100;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	160
+insert ignore into s values('a ',80);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	160
+select v from s where k='a ';
+v
+160
+select v from s where k in ('a ','чай') order by v;
+v
+160
+select v from s where k like 'a %' order by v;
+v
+160
+update s set v=v+1000 where k='a ';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	1160
+update s set k='a ' where v>1000 limit 1;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+6120	1160
+delete from s where k='a ';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+insert into s values('SS',50);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	50
+replace into s values('SS',60);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	60
+insert into s values('SS',70) on duplicate key update v=v+100;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	160
+insert ignore into s values('SS',80);
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	160
+select v from s where k='SS';
+v
+160
+select v from s where k in ('SS','чай') order by v;
+v
+160
+select v from s where k like 'SS%' order by v;
+v
+160
+update s set v=v+1000 where k='SS';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	1160
+update s set k='SS' where v>1000 limit 1;
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+5353	1160
+delete from s where k='SS';
+select hex(k),v from s order by v,hex(k);
+hex(k)	v
+41	2
+C39F	3
+7373	4
+C3A9	5
+insert into c values('Й ',50);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B9	2
+D0B8	3
+replace into c values('Й ',60);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	60
+insert into c values('Й ',70) on duplicate key update v=v+100;
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	160
+insert ignore into c values('Й ',80);
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	160
+select v from c where k='Й ';
+v
+160
+select v from c where k in ('Й ','чай') order by v;
+v
+160
+select v from c where k like 'Й %' order by v;
+v
+update c set v=v+1000 where k='Й ';
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	1160
+update c set k='Й ' where v>1000 limit 1;
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+D099	1160
+delete from c where k='Й ';
+select hex(k),v from c order by v,hex(k);
+hex(k)	v
+61	1
+D0B8	3
+replace into u values('чай',1),('чаи',2),('a',4);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+61	4
+7A7A20	5
+update u set k='A' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+41	4
+7A7A20	5
+update u set k='a ' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+6120	4
+7A7A20	5
+update u set k='á' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+C3A1	4
+7A7A20	5
+update u set k='a' where k='a';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B9	1
+D187D0B0D0B8	2
+61	4
+7A7A20	5
+begin;
+update u set k='tmp' where k='чай';
+update u set k='чай' where k='чаи';
+update u set k='чаи' where k='tmp';
+commit;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	1
+D187D0B0D0B9	2
+61	4
+7A7A20	5
+begin;
+delete from u where k='a';
+insert into u values('A ',9);
+delete from u where k='a';
+insert into u values('á',10);
+commit;
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B8	1
+D187D0B0D0B9	2
+7A7A20	5
+C3A1	10
+update u set k=concat(k,'x');
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D187D0B0D0B878	1
+D187D0B0D0B978	2
+7A7A2078	5
+C3A178	10
+update u set k=upper(k);
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D0A7D090D09858	1
+D0A7D090D09958	2
+5A5A2058	5
+C38158	10
+update u set k='same';
+select hex(k),v from u order by v,hex(k);
+hex(k)	v
+D0A7D090D09858	1
+D0A7D090D09958	2
+5A5A2058	5
+C38158	10
+insert into g values('A',1,9);
+insert into g values('A ',2,9);
+insert into g values('A',3,9);
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	1
+D187D0B0D0B8	1	2
+61	1	3
+6120	2	4
+41	3	9
+update g set n=n+1 where k='a';
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	1
+D187D0B0D0B8	1	2
+61	1	3
+6120	2	4
+41	3	9
+update g set v=v+1 where k='ЧАЙ';
+delete from g where k='чаи' and n=1;
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	2
+61	1	3
+6120	2	4
+41	3	9
+replace into g select k,n,v*2 from g;
+select hex(k),n,v from g order by v,n;
+hex(k)	n	v
+D187D0B0D0B9	1	4
+61	1	6
+6120	2	8
+41	3	18
+update u set v=v+1 where k between 'k100' and 'K110';
+select count(*),sum(v) from u;
+count(*)	sum(v)
+4	18
+alter table u add x int default 5;
+insert into u values('K100',1,1);
+select count(*),sum(x) from u;
+count(*)	sum(x)
+5	21
+alter table u rename column k to kk;
+insert into u values('K100',1,1);
+select v from u where kk='K100';
+v
+1
+alter table u modify kk varchar(40) collate utf8mb4_uca1400_ai_ci;
+insert into u values('K100',1,1);
+select v from u where kk='K100 ';
+v
+1
+rename table u to u2;
+insert into u2 values('K100',1,1);
+select v from u2 where kk='K100 ';
+v
+1
+rename table u2 to u;
+create table u3 like u;
+insert into u3 values('a',1,1),('чай',1,1),('чаи',1,1);
+insert into u3 values('A',1,1);
+select count(*) from u3;
+count(*)
+3
+truncate u3;
+insert into u3 values('a',1,1);
+insert into u3 values('A',1,1);
+select count(*) from u3;
+count(*)
+1
+drop table u3;
+alter table u force;
+insert into u values('K100',1,1);
+select count(*) from u;
+count(*)
+5
+alter table b modify k varchar(30) collate utf8mb4_general_ci;
+select count(*) from b;
+count(*)
+4
+alter table u drop primary key, add primary key(v,kk);
+select count(*) from u;
+count(*)
+5
+insert into q values(4,'ы',4);
+replace into q values(5,'ы',5);
+select id,hex(k),v from q order by id;
+id	hex(k)	v
+1	61	1
+2	D0B9	2
+3	D0B8	3
+5	D18B	5
+insert into q values(6,'A',6) on duplicate key update v=66;
+select id,hex(k),v from q order by id;
+id	hex(k)	v
+1	61	66
+2	D0B9	2
+3	D0B8	3
+5	D18B	5
+truncate g;
+select count(*) from g;
+count(*)
+0
+truncate s;
+select count(*) from s;
+count(*)
+0
+truncate c;
+select count(*) from c;
+count(*)
+0
+drop table u,g,b,s,c,q;
+set global duckdb_dml_in_batch= @saved_batch;

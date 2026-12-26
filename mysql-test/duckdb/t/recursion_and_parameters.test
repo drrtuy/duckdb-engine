@@ -1,0 +1,61 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Recursive CTEs, columns that depend on the session, IGNORE as a parameter
+--echo #
+
+--disable_abort_on_error
+--disable_warnings
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval create table t(id int primary key, a int, d int default 7,price decimal(10,2),qty int) engine=$e;
+  insert into t values(1,10,1,10.50,3),(2,20,2,10,3),(3,30,3,7.25,8);
+  eval create table v(id int primary key, dt datetime, d6 datetime(6), c char(5), u bigint as (unix_timestamp(dt)) virtual, ts timestamp as (dt) virtual, d datetime as (d6) virtual, l int as (length(c)) virtual,k int as (id*2) virtual) engine=$e;
+  set time_zone='+00:00';
+  insert into v(id,dt,d6,c) values(1,'2024-03-31 02:30:00','2024-03-31 02:30:00.6','ab');
+  with recursive c as (select id,price from t where id=1 union all select id+1,price*2 from c where id<3) select * from c order by id;
+  with recursive c as (select 1 id,cast(1 as decimal(20,6)) p,cast('a' as char(200)) s union all select id+1,p*1.1,concat(s,p/3) from c where id<5) select * from c order by id;
+  with recursive a as (select 1 id,cast(1 as decimal(20,6)) p union all select id+1,p*1.1 from a where id<5),b as (select id,p/3 q from a) select concat(q),q from b order by id;
+  with recursive c as (select id,price from t union all select id+1,price*2 from c where id<3) select concat(price),concat(price/3) from c order by 1;
+  set time_zone='+05:00';
+  select u from v;
+  set time_zone=default;
+  set time_zone='+05:00';
+  select ts from v;
+  set time_zone=default;
+  set sql_mode='TIME_ROUND_FRACTIONAL';
+  select d from v;
+  set sql_mode='PAD_CHAR_TO_FULL_LENGTH';
+  select l from v;
+  select k from v where k=2;
+  select max(concat(price/4)) over() from t;
+  select first_value(concat(qty/4,'')) over(partition by id) from t order by id;
+  select x.id from t x join t y on concat(x.qty/3)='1.0000' and y.id=x.id order by 1;
+  select group_concat(price/3 order by id) from t;
+  prepare s from 'update t set a=?, d=? where id>?';
+  execute s using ignore,9,1;
+  select * from t order by id;
+  execute s using 5,default,2;
+  select * from t order by id;
+  execute s using default,null,2;
+  select * from t order by id;
+  prepare s from 'update t set a=a+? where id=?';
+  execute s using 5,1;
+  execute s using ignore,1;
+  execute s using default,1;
+  select * from t order by id;
+  update t set a=a+1 where id=1;
+  select * from t order by id;
+  delete from t where id=1 returning id,a;
+  select * from t order by id;
+  drop table v;
+  drop table t;
+  set time_zone=default;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

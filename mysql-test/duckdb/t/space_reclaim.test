@@ -4,7 +4,7 @@
 --echo #
 --echo # DuckDB space reclaim test
 --echo #
---echo # Verifies that DROP TABLE + FORCE CHECKPOINT frees DuckDB storage
+--echo # Verifies that DROP TABLE + checkpoint frees DuckDB storage
 --echo # blocks, i.e. the disk-cleanup path reclaims used_blocks.
 --echo #
 --echo # Uses 4 SHA2 columns (incompressible data) over 5000 rows so several
@@ -42,7 +42,7 @@ SELECT COUNT(*) AS row_count FROM t_big;
 --echo #    so the data blocks are actually allocated on disk.
 --echo #
 --disable_result_log
-SELECT run_in_duckdb('FORCE CHECKPOINT');
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
 --enable_result_log
 
 --echo #
@@ -58,7 +58,7 @@ SELECT run_in_duckdb('FORCE CHECKPOINT');
 --echo #
 DROP TABLE t_big;
 --disable_result_log
-SELECT run_in_duckdb('FORCE CHECKPOINT');
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
 --enable_result_log
 
 --let $used_after_drop = `SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(run_in_duckdb('SELECT used_blocks FROM pragma_database_size()'), '\n', 4), '\n', -1) AS UNSIGNED)`
@@ -79,9 +79,9 @@ if (`SELECT $used_after_drop * 2 > $used_after_load`)
 {
   --echo used_blocks after load: $used_after_load
   --echo used_blocks after drop: $used_after_drop
-  --die Space reclaim failed: used_blocks not reduced by at least half after DROP TABLE + FORCE CHECKPOINT
+  --die Space reclaim failed: used_blocks not reduced by at least half after DROP TABLE + checkpoint
 }
---echo PASS: DROP TABLE + FORCE CHECKPOINT reclaimed at least half of used blocks
+--echo PASS: DROP TABLE + checkpoint reclaimed at least half of used blocks
 
 --echo #
 --echo # 6) Cleanup

@@ -1,0 +1,46 @@
+--source ../include/have_duckdb.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+--echo # Rows are found by a key with more than 38 digits
+--connection master
+CREATE DATABASE long_decimal;
+USE long_decimal;
+CREATE TABLE t (p DECIMAL(65,30), q INT, a DECIMAL(45,5), PRIMARY KEY (p, q)) ENGINE=InnoDB;
+
+--sync_slave_with_master
+ALTER TABLE long_decimal.t ENGINE=DuckDB;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+
+let $batch= 2;
+while ($batch)
+{
+  dec $batch;
+  --connection slave
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  --connection master
+  INSERT INTO t VALUES (1.5, 1, 1), (-12345678901234567890123456789012345.123, 1, 2),
+    (0, 1, 123456789012345678901234567890123.12345),
+    (1.500000000000000000000000000001, 1, 4), (2, 2, 5);
+  UPDATE t SET a = a + 1 WHERE p < 1;
+  UPDATE t SET p = p + 1 WHERE q = 2;
+  UPDATE t SET p = -p WHERE p < 0;
+  DELETE FROM t WHERE p = 1.5;
+  BEGIN;
+  DELETE FROM t WHERE p = 0;
+  INSERT INTO t VALUES (0, 1, 7);
+  COMMIT;
+  SELECT * FROM t ORDER BY p, q;
+  --sync_slave_with_master
+  --disable_warnings
+  SELECT * FROM long_decimal.t ORDER BY p, q;
+  --enable_warnings
+  --connection master
+  DELETE FROM t;
+}
+
+DROP DATABASE long_decimal;
+--sync_slave_with_master
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+
+--source include/rpl_end.inc

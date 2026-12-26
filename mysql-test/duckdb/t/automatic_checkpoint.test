@@ -1,0 +1,44 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # The log of DuckDB does not grow for ever, whoever commits
+SET @saved_threshold= @@GLOBAL.duckdb_checkpoint_threshold;
+SET GLOBAL duckdb_checkpoint_threshold= 102400;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(100)) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+let $kind= 3;
+while ($kind)
+{
+  if ($kind == 3)
+  {
+    INSERT INTO t SELECT seq, MD5(seq) FROM seq_1_to_50000;
+  }
+  if ($kind == 2)
+  {
+    BEGIN;
+    INSERT INTO i VALUES (1);
+    INSERT INTO t SELECT seq, MD5(seq) FROM seq_50001_to_100000;
+    COMMIT;
+  }
+  if ($kind == 1)
+  {
+    --disable_result_log
+    SELECT run_in_duckdb('CREATE TABLE main.r AS SELECT i, md5(i::VARCHAR) AS m FROM range(100000) x(i)');
+    --enable_result_log
+  }
+  let $wait_condition= SELECT run_in_duckdb("SELECT 'size ' || CASE WHEN wal_size IN ('0 bytes', '0') OR wal_size LIKE '% bytes' THEN 'small' ELSE wal_size END AS s FROM pragma_database_size() WHERE database_name = current_database()") LIKE '%size small%';
+  --source include/wait_condition.inc
+  dec $kind;
+}
+--disable_result_log
+SELECT run_in_duckdb('DROP TABLE main.r');
+--enable_result_log
+SELECT COUNT(*) FROM t;
+DROP TABLE t, i;
+SET GLOBAL duckdb_checkpoint_threshold= @saved_threshold;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+--source ../include/restore_test_db.inc

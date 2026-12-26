@@ -30,7 +30,6 @@
 #include "tztime.h"
 #include "duckdb_timezone.h"
 
-namespace myduck { extern my_bool use_double_for_decimal; }
 
 static const uint sizeof_trailing_comma= sizeof(", ") - 1;
 static const uint sizeof_trailing_and= sizeof(" AND ") - 1;
@@ -51,6 +50,13 @@ static void append_quoted_identifier(String &target, const char *name,
     target.append(&name[i], 1);
   }
   target.append(STRING_WITH_LEN("\""));
+}
+
+void trim_char(const Field *field, String &value)
+{
+  if (field->real_type() == MYSQL_TYPE_STRING && field->has_charset())
+    value.length((uint32) field->charset()->lengthsp(value.ptr(),
+                                                     value.length()));
 }
 
 void append_field_value_to_sql(String &target_str, Field *field)
@@ -100,19 +106,21 @@ void append_field_value_to_sql(String &target_str, Field *field)
       char buff[DECIMAL_MAX_STR_LENGTH + 1];
       int string_length= DECIMAL_MAX_STR_LENGTH + 1;
       decimal2string(&value, buff, &string_length, precision, dec, '0');
+      /* DuckDB counts the 0 in 0.123 as a digit, and has a DOUBLE for 39 */
+      const bool as_text= precision == 38;
+      if (as_text)
+        target_str.append('\'');
       target_str.append(buff, string_length);
-    }
-    else if (myduck::use_double_for_decimal)
-    {
-      /* DuckDB column is DOUBLE for precision >38 — emit as double literal */
-      char buff[64];
-      snprintf(buff, sizeof(buff), "%.17e", field->val_real());
-      target_str.append(buff, strlen(buff));
+      if (as_text)
+        target_str.append('\'');
     }
     else
     {
-      field->val_str(&field_value);
-      target_str.append(field_value);
+      /* A string for a column of any type */
+      target_str.append(STRING_WITH_LEN("'"));
+      const std::string text= long_decimal_text(field);
+      target_str.append(text.data(), text.size());
+      target_str.append(STRING_WITH_LEN("'"));
     }
     break;
   }
@@ -122,8 +130,7 @@ void append_field_value_to_sql(String &target_str, Field *field)
     if (days <= -myduck::days_at_timestart)
     {
       char buf[64];
-      int len= snprintf(buf, sizeof(buf),
-                        "duckdb_native_add(DATE '1970-01-01', %ld)", days);
+      int len= snprintf(buf, sizeof(buf), "make_date(%ld)", days);
       target_str.append(buf, len);
       break;
     }
@@ -207,6 +214,7 @@ void append_field_value_to_sql(String &target_str, Field *field)
   case MYSQL_TYPE_MEDIUM_BLOB:
   case MYSQL_TYPE_LONG_BLOB: {
     field->val_str(&field_value);
+    trim_char(field, field_value);
 
     if (is_uuid_field(field))
     {
@@ -278,7 +286,7 @@ std::string DMLConvertor::translate()
 
 void DMLConvertor::fill_index_fields_for_where(std::vector<Field *> &fields)
 {
-  if (m_table->s->primary_key != MAX_KEY)
+  if (m_table->s->primary_key != MAX_KEY && m_row_id != ALL_COLUMNS)
   {
     KEY *key_info= m_table->key_info + m_table->s->primary_key;
     KEY_PART_INFO *key_part= key_info->key_part;
@@ -296,10 +304,142 @@ void DMLConvertor::fill_index_fields_for_where(std::vector<Field *> &fields)
   }
 }
 
+static bool depends_on_session(THD *thd, Item *item)
+{
+  item= item->real_item();
+  if (item->type() == Item::FIELD_ITEM)
+  {
+    const auto type= static_cast<Item_field *>(item)->field->real_type();
+    return type == MYSQL_TYPE_TIMESTAMP || type == MYSQL_TYPE_TIMESTAMP2;
+  }
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> list(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= list++)
+      if (depends_on_session(thd, argument))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  for (const char *name :
+       {"from_unixtime", "unix_timestamp", "date_format", "time_format",
+        "dayname", "monthname", "week", "str_to_date", "convert_tz"})
+    if (!strcasecmp(function->func_name(), name))
+      return true;
+  /* It rounds or cuts, as sql_mode says */
+  if ((!strcmp(function->func_name(), "cast_as_datetime") ||
+       !strcmp(function->func_name(), "cast_as_time")) &&
+      function->decimals < function->arguments()[0]->decimals)
+    return true;
+  static const uint DEFAULT_INCREMENT= 4;
+  if (!strcmp(function->func_name(), "/") &&
+      thd->variables.div_precincrement != DEFAULT_INCREMENT)
+    return true;
+  for (uint i= 0; i < function->argument_count(); i++)
+    if (depends_on_session(thd, function->arguments()[i]))
+      return true;
+  return false;
+}
+
+bool is_changing_column(THD *thd, const Field *field)
+{
+  if (!field->vcol_info || field->stored_in_db())
+    return false;
+  const auto type= field->real_type();
+  Item *expression= field->vcol_info->expr;
+  return (field->vcol_info->flags & VCOL_NOT_STRICTLY_DETERMINISTIC) ||
+         (thd->variables.sql_mode &
+          (MODE_PAD_CHAR_TO_FULL_LENGTH | MODE_NO_UNSIGNED_SUBTRACTION)) ||
+         type == MYSQL_TYPE_TIMESTAMP || type == MYSQL_TYPE_TIMESTAMP2 ||
+         (field->cmp_type() == TIME_RESULT &&
+          field->decimals() < expression->decimals) ||
+         depends_on_session(thd, expression);
+}
+
+bool hides_row_id(const TABLE *table)
+{
+  for (Field **field= table->field; *field; field++)
+    if ((*field)->field_name.length == 5 &&
+        !strncasecmp((*field)->field_name.str, "rowid", 5))
+      return true;
+  return false;
+}
+
+std::string DMLConvertor::key_of(const uchar *row)
+{
+  if (m_table->s->primary_key == MAX_KEY)
+    return {};
+  String query;
+  query.append(STRING_WITH_LEN("SELECT "));
+  const KEY &key= m_table->key_info[m_table->s->primary_key];
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+  {
+    Field *field= key.key_part[i].field;
+    if (i)
+      query.append(STRING_WITH_LEN(", "));
+    append_row_value(query, field, row);
+    query.append(STRING_WITH_LEN(" AS "));
+    append_quoted_identifier(query, field->field_name.str,
+                             field->field_name.length);
+  }
+  return std::string(query.ptr(), query.length());
+}
+
+void DMLConvertor::append_key_condition(String &query, const Field *field,
+                                        const String &value)
+{
+  std::string column= quote_duckdb_identifier(field->field_name.str,
+                                              field->field_name.length);
+  std::string text(value.ptr(), value.length());
+  if (m_key_rule.weights && has_weights_as_key(field))
+  {
+    column= weights_of(column, field);
+    text= weights_of(text, field);
+  }
+  else if (m_key_rule.padded && has_padded_key(field))
+  {
+    /*
+      From 'a' to 'a!', which DuckDB finds in the index of the primary key,
+      unless the column alone has another condition, too
+    */
+    const std::string same= "rtrim(" + column + ", ' ') = rtrim(" + text +
+                            ", ' ')";
+    text= "rtrim(" + text + ", ' ')";
+    query.append(column.data(), column.size());
+    query.append(STRING_WITH_LEN(" >= "));
+    query.append(text.data(), text.size());
+    query.append(STRING_WITH_LEN(" AND "));
+    query.append(column.data(), column.size());
+    query.append(STRING_WITH_LEN(" < "));
+    query.append(text.data(), text.size());
+    query.append(STRING_WITH_LEN(" || '!' AND ("));
+    query.append(same.data(), same.size());
+    if (!hides_row_id(m_table))
+      query.append(STRING_WITH_LEN(" OR rowid < 0"));
+    query.append(STRING_WITH_LEN(")"));
+    return;
+  }
+  query.append(column.data(), column.size());
+  query.append(STRING_WITH_LEN(" = "));
+  query.append(text.data(), text.size());
+}
+
 void DMLConvertor::generate_where_clause(String &query)
 {
+  if (m_row_id >= 0)
+  {
+    query.append(STRING_WITH_LEN(" WHERE rowid = "));
+    query.append_longlong(m_row_id);
+    return;
+  }
+
   std::vector<Field *> fields;
   fill_index_fields_for_where(fields);
+  const bool may_be_null=
+      m_table->s->primary_key == MAX_KEY || m_row_id == ALL_COLUMNS;
   assert(fields.size());
 
   if (!fields.size())
@@ -309,11 +449,27 @@ void DMLConvertor::generate_where_clause(String &query)
 
   for (auto field : fields)
   {
-    append_quoted_identifier(query, field->field_name.str,
-                             field->field_name.length);
-    query.append(STRING_WITH_LEN(" = "));
-
-    append_where_value(query, field);
+    if (!may_be_null)
+    {
+      String value;
+      append_where_value(value, field);
+      append_key_condition(query, field, value);
+    }
+    else
+    {
+      const bool text= field->has_charset() && !is_uuid_field(field);
+      if (text)
+        query.append(STRING_WITH_LEN("encode("));
+      append_quoted_identifier(query, field->field_name.str,
+                               field->field_name.length);
+      if (text)
+        query.append(STRING_WITH_LEN("::VARCHAR) IS NOT DISTINCT FROM encode(("));
+      else
+        query.append(STRING_WITH_LEN(" IS NOT DISTINCT FROM "));
+      append_where_value(query, field);
+      if (text)
+        query.append(STRING_WITH_LEN(")::VARCHAR)"));
+    }
 
     query.append(STRING_WITH_LEN(" AND "));
   }
@@ -328,8 +484,8 @@ void InsertConvertor::generate_prefix(String &query)
 
 void InsertConvertor::generate_fields_and_values(String &query)
 {
-  std::vector<Field *> fields;
-  get_write_fields(m_table, fields);
+  const std::vector<Field *> fields(m_table->field,
+                                    m_table->field + m_table->s->fields);
 
   if (fields.size())
   {
@@ -376,6 +532,72 @@ void UpdateConvertor::generate_fields_and_values(String &query)
     query.append(STRING_WITH_LEN(", "));
   }
   query.length(query.length() - sizeof_trailing_comma);
+}
+
+void FindKeyConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT 1 FROM "));
+  append_table_name(m_table, query);
+}
+
+FindRowConvertor::FindRowConvertor(TABLE *table)
+    : DMLConvertor(table, ALL_COLUMNS)
+{
+  /* Types whose values are the same text in MariaDB and in DuckDB */
+  for (Field **field= table->field; *field; field++)
+    switch ((*field)->real_type()) {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+    case MYSQL_TYPE_LONGLONG:
+    case MYSQL_TYPE_NEWDATE:
+    case MYSQL_TYPE_DATETIME2:
+      m_fields.push_back(*field);
+      break;
+    case MYSQL_TYPE_VARCHAR:
+      if ((*field)->has_charset())
+        m_fields.push_back(*field);
+      break;
+    default:
+      break;
+    }
+}
+
+void FindRowConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT rowid FROM "));
+  append_table_name(m_table, query);
+}
+
+void ReadByKeyConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT "));
+  for (const Field *field : m_fields)
+  {
+    append_quoted_identifier(query, field->field_name.str,
+                             field->field_name.length);
+    query.append(STRING_WITH_LEN(", "));
+  }
+  query.length(query.length() - sizeof_trailing_comma);
+  query.append(STRING_WITH_LEN(" FROM "));
+  append_table_name(m_table, query);
+}
+
+void ReadByKeyConvertor::generate_where_clause(String &query)
+{
+  for (uint i= 0; i < m_key.user_defined_key_parts; i++)
+  {
+    Field *field= m_key.key_part[i].field;
+    if (i)
+      query.append(STRING_WITH_LEN(" AND "));
+    else
+      query.append(STRING_WITH_LEN(" WHERE "));
+    String value;
+    append_field_value_to_sql(value, field);
+    append_key_condition(query, field, value);
+  }
+  query.append(STRING_WITH_LEN(" LIMIT 1"));
 }
 
 void DeleteConvertor::generate_prefix(String &query)

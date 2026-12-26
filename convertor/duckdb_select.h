@@ -34,3 +34,8 @@ extern handlerton *duckdb_hton;
 
 void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
                                         THD *thd);
+
+/** The same for a row of a flat vector, without a Value for common types */
+void store_duckdb_vector_in_mysql_format(Field *field,
+                                         const duckdb::Vector &vector,
+                                         size_t row, THD *thd);

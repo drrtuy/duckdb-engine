@@ -1,0 +1,105 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Queries whose answers used to differ: a table in DuckDB and the same
+--echo # table in InnoDB must give the same results
+--echo #
+let $e= DuckDB;
+let $n= 2;
+while ($n)
+{
+  --disable_warnings
+  eval CREATE TABLE t (id INT PRIMARY KEY, i INT, d DECIMAL(12,3), f DOUBLE,
+    s VARCHAR(20), c CHAR(6), dt DATE, ts DATETIME, tz TIMESTAMP NULL)
+    ENGINE=$e;
+  INSERT INTO t VALUES
+    (1, 1, 2.5, 0.5, 'a', 'a ', '2026-01-01', '2026-01-01 10:00:00', '2026-01-01 23:30:00'),
+    (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+    (3, 0, 0, 0, '', '', '2024-12-30', '2024-12-30 00:00:00', '2024-12-30 00:30:00'),
+    (4, -3, 7, 1e10, 'zz', 'zz', '2020-12-31', '2020-12-31 01:00:00', '2020-12-31 00:00:00'),
+    (5, 2, NULL, 3, 'b', 'b', '2023-01-02', '2023-01-02 01:00:00', '2023-01-02 00:00:00');
+  select id from t order by i;
+  select id from t order by i desc;
+  select id from t order by i limit 2;
+  select id from t order by d desc, id limit 2;
+  select id, row_number() over (order by i) from t order by id;
+  select id, first_value(id) over (order by i desc) from t order by id;
+  select id, d/i from t order by id;
+  select id, f/i from t order by id;
+  select id, i/0, d/0, f/0, 1/0 from t order by id;
+  select sum(d)/sum(0) from t;
+  select id, f%0, i%0, d%0, mod(f,0) from t order by id;
+  select id, greatest(i,1), least(i,1), greatest(1,i,3), least(d,f) from t order by id;
+  select id from t where greatest(i,1) is null;
+  select id, greatest(1,null), least(null,1) from t order by id;
+  select max(greatest(i,d)) from t;
+  select id, week(dt), week(ts), week(tz), week(dt,1), week(dt,3), weekofyear(dt) from t order by id;
+  select id, yearweek(dt), yearweek(tz), yearweek(dt,1) from t order by id;
+  set default_week_format=3;
+  select id, week(dt) from t order by id;
+  set default_week_format=0;
+  select id, dayofweek(tz), weekday(tz), dayofweek(dt), weekday(ts) from t order by id;
+  select extract(week from dt) from t order by id;
+  select week('2026-01-31'), week(20260131), week(null) from t limit 1;
+  select week(dt), count(*) from t group by week(dt) order by 1;
+  select avg(f/i) from t;
+  select id from t where f/i > 1 order by id;
+  select id from t where f/i is null order by id;
+  select id, sqrt(f), ln(f), log(i), log10(i) from t order by id;
+  select min(i), max(i), min(greatest(i,d)) from t;
+  select distinct i from t order by i;
+  select i, count(*) from t group by i order by i;
+  select i from t union select 9 order by 1;
+  select id, lag(i) over (order by i desc, id) from t order by id;
+  select variance(i), var_pop(i), var_samp(i), std(i), stddev(i), stddev_pop(i), stddev_samp(i) from t;
+  select variance(f), std(f), stddev(d), variance(d) from t where id<4;
+  select id, std(i) over (order by id) from t order by id;
+  select id%2, variance(i), stddev(i) from t group by id%2 order by 1;
+  select variance(i), std(i), stddev_samp(i), var_samp(i) from t where id=1;
+  set default_week_format=1;
+  select id, week(ts) from t order by id;
+  set default_week_format=0;
+  select id, week(ts) from t order by id;
+  select id, log(2,8), log(i,8), log(1,5), log(0.5,f), log2(i), sqrt(i), sqrt(-1) from t order by id;
+  select id, dayofweek('2026-01-01'), weekday(null), dayname(tz), dayofmonth(tz), dayofyear(tz), hour(tz), quarter(tz), date(tz) from t order by id;
+  select id, extract(week from tz), extract(year from tz), extract(day from ts) from t order by id;
+  set default_week_format=3;
+  select extract(week from dt) from t order by id;
+  set default_week_format=0;
+  select log(f) from t where id=1;
+  set sql_select_limit=2;
+  select id from t order by id;
+  select id from t order by id limit 3;
+  select count(*) from (select id from t) x;
+  select id from t union all select 9 order by 1;
+  select sql_calc_found_rows id from t order by id;
+  select found_rows();
+  set sql_select_limit=default;
+  update t set c='x  ' where id=1;
+  select id, hex(c), c='x' from t order by id;
+  update t set c=concat(s,'  '), s='q ' where id in (1,4);
+  select id, hex(c), hex(s) from t order by id;
+  update t set c=null where id=1;
+  update t set c=default where id=4;
+  update t set c=12 where id=5;
+  select id, hex(c) from t order by id;
+  update t set `c`='`y` ' where `id`=5;
+  select id, c from t order by id;
+  select sqrt('16'), ln('1'), log2('8'), log10('100'), log('2', '8'), sqrt(null), log(null, 2), log(1, 5), log(0, 5) from t limit 1;
+  select week('2024-01-07', null), yearweek('2024-12-31', null) from t limit 1;
+  select id, r from (select id, row_number() over (partition by id%2 order by id) r from t) x where r=1 order by id;
+  select id, r from (select id, row_number() over (partition by id%2 order by i, id) r from t) x where r=1 order by id;
+  select x.id, t.id from t x left join t on t.id=x.id+3 order by t.id, x.id;
+  update t set i=extract(week from dt) where id in (3,4,5);
+  select id, i from t order by id;
+  update t set i=week(dt,3) where id in (3,4,5);
+  delete from t where extract(week from dt)=52;
+  select id, i from t order by id;
+  DROP TABLE t;
+  --enable_warnings
+  let $e= InnoDB;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

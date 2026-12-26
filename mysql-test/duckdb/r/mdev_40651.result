@@ -19,7 +19,7 @@ DROP TABLE t;
 SET GLOBAL duckdb_ignore_pk= OFF;
 CREATE TABLE t (c1 INT KEY) ENGINE=DuckDB;
 INSERT INTO t VALUES (1),(1);
-ERROR HY000: Got error 168 'Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "1"' from DuckDB
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
 INSERT INTO t VALUES (1),(2);
 ALTER TABLE t ADD c2 INT NOT NULL;
 SELECT * FROM t ORDER BY c1, c2;
@@ -37,11 +37,11 @@ c1	c2
 DROP TABLE t;
 SET GLOBAL duckdb_ignore_pk= @saved_ignore_pk;
 CREATE TABLE t (id INT PRIMARY KEY, c1 INT) ENGINE=DuckDB;
-INSERT INTO t VALUES (1, NULL);
-ALTER TABLE t ADD c2 INT, MODIFY c1 INT NOT NULL;
-ERROR HY000: Got error 168 'Constraint Error: NOT NULL constraint failed: t.c1' from DuckDB
+INSERT INTO t VALUES (1, 300);
+ALTER TABLE t ADD c2 INT, MODIFY c1 TINYINT;
+ERROR HY000: Got error 168 'Conversion Error: Type INT32 with value 300 can't be cast because the value is out of range for the destination type INT8' from DuckDB
 ALTER TABLE t ADD c2 INT;
 SELECT * FROM t ORDER BY id;
 id	c1	c2
-1	NULL	NULL
+1	300	NULL
 DROP TABLE t;

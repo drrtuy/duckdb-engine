@@ -1,0 +1,91 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # INVISIBLE columns work as in InnoDB: the two results are the same
+--disable_warnings
+let $engine= InnoDB;
+while ($engine)
+{
+  --echo # $engine
+  --disable_query_log
+  eval create table t(id int primary key,a int invisible default 5,b varchar(9)) engine=$engine;
+  insert into t values(1,'x');
+  insert into t(id,a,b) values(2,20,'y');
+  insert into t values(3,'z');
+  update t set a=a+1 where id=2;
+  update t set b='q' where a=5 and id=3;
+  update t set b=concat('q',length(uuid())) where a=5 and id=3;
+  delete from t where a=99;
+  replace into t values(1,'r');
+  insert into t values(2,'d') on duplicate key update a=a+100;
+  alter table t add column c int invisible default 9;
+  insert into t values(4,'n');
+  alter table t add column d int default 3 after id;
+  insert into t values(5,1,'m');
+  select 'cnt',count(*),sum(a),max(c) from t;
+  select 'star',t.* from t order by id;
+  eval create table u(primary key(id)) engine=$engine select * from t;
+  select 'u',u.* from u order by id;
+  create table l like t;
+  insert into l select * from t;
+  select 'l',id,a,c from l order by id;
+  alter table t modify a int;
+  select 'vis',t.* from t order by id;
+  alter table t modify b varchar(9) invisible default 'zz';
+  insert into t(id,d,a) values(6,6,6);
+  alter table t drop column c;
+  eval create table req(id int primary key,n int not null invisible default 0) engine=$engine;
+  insert into req values(1);
+  insert into req(id,n) values(2,2);
+  select 'req',id,n from req order by id;
+  select 'join',t.*,x.* from t join (select id i,b bb from t) x on i=id order by 2;
+  create view v as select * from t;
+  select 'v',v.* from v order by id;
+  update t set b='w' where id=1;
+  select 'cte',c.* from (with c as (select * from t) select * from c) c order by id;
+  insert into t select 10+id,d,a from t;
+  insert into t values(1,1,1) on duplicate key update d=d+1;
+  select 'natural',t.id from t natural join l order by 2;
+  prepare p from 'select * from t where id=?';
+  set @a=1;
+  execute p using @a;
+  alter table t modify b varchar(9), algorithm=copy;
+  alter table t modify b varchar(9) invisible, algorithm=copy;
+  truncate req;
+  insert into req values(7);
+  select 'g',id,group_concat(b) from t group by id order by id;
+  delete t from t join req on t.id=req.id-6 where t.d>0;
+  begin;
+  insert into t values(50,1,1);
+  select 'tx',t.* from t where id=50;
+  rollback;
+  drop view v;
+  drop table t, u, l, req;
+  --enable_query_log
+  let $next= ;
+  if ($engine == InnoDB) { let $next= DuckDB; }
+  let $engine= $next;
+}
+--enable_warnings
+
+--echo # The attribute is kept, and a system-versioned table is still refused
+CREATE TABLE t (id INT PRIMARY KEY, a CHAR(5) INVISIBLE DEFAULT 'x') ENGINE=DuckDB;
+ALTER TABLE t ADD COLUMN b INT INVISIBLE;
+--replace_regex /INVISIBLE DEFAULT ([^,\n]*)/DEFAULT \1 INVISIBLE/
+SHOW CREATE TABLE t;
+INSERT INTO t VALUES (1);
+SELECT * FROM t;
+SELECT id, a, b FROM t;
+--error ER_ILLEGAL_HA_CREATE_OPTION
+CREATE TABLE v (id INT PRIMARY KEY) ENGINE=DuckDB WITH SYSTEM VERSIONING;
+DROP TABLE t;
+
+--echo # A default of CHAR has no padding in DuckDB
+SET sql_mode= CONCAT(@@sql_mode, ',PAD_CHAR_TO_FULL_LENGTH');
+CREATE TABLE t (id INT PRIMARY KEY, a CHAR(5) DEFAULT 'x') ENGINE=DuckDB;
+ALTER TABLE t ADD COLUMN b CHAR(5) DEFAULT 'y';
+SELECT run_in_duckdb("SELECT column_name, column_default FROM duckdb_columns() WHERE table_name = 't'");
+SET sql_mode= DEFAULT;
+DROP TABLE t;
+--source ../include/restore_test_db.inc

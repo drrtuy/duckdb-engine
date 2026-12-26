@@ -1,0 +1,332 @@
+#
+# STORED and VIRTUAL columns
+#
+set names utf8mb4;
+set timestamp=1766462400;
+set sql_mode=default;
+create table t(id int primary key, n int, price decimal(10,2), g int as (n*2) stored, v int as (n*3) virtual, w varchar(20) as (concat('x',n)) virtual, x int as (v+g) virtual, brutto decimal(12,2) as (price*1.2) stored) engine=innodb charset=utf8mb4;
+insert into t(id,n,price) values(1,5,10),(2,6,2.55),(3,null,null);
+insert into t values(4,7,1,default,default,default,default,default);
+insert into t(id,n,price) select id+10,n+1,price from t where id<3;
+select * from t order by id;
+id	n	price	g	v	w	x	brutto
+1	5	10.00	10	15	x5	25	12.00
+2	6	2.55	12	18	x6	30	3.06
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	7	1.00	14	21	x7	35	1.20
+11	6	10.00	12	18	x6	30	12.00
+12	7	2.55	14	21	x7	35	3.06
+select id from t where v=15;
+id
+1
+select id from t where g>12 and w<>'x7' order by id;
+id
+select sum(v),sum(x),max(w),sum(brutto),count(distinct g) from t;
+sum(v)	sum(x)	max(w)	sum(brutto)	count(distinct g)
+93	155	x7	31.32	3
+select w,count(*) from t group by w order by w;
+w	count(*)
+NULL	1
+x5	1
+x6	2
+x7	2
+select a.id,b.id from t a join t b on a.v=b.v and a.id<b.id order by 1,2;
+id	id
+2	11
+4	12
+update t set n=8 where id=1;
+update t set n=n+1,price=price*2 where v>=18;
+update t set price=3 where w='x8';
+update t set n=20 order by id desc limit 1;
+select * from t order by id;
+id	n	price	g	v	w	x	brutto
+1	9	20.00	18	27	x9	45	24.00
+2	7	5.10	14	21	x7	35	6.12
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	8	3.00	16	24	x8	40	3.60
+11	7	20.00	14	21	x7	35	24.00
+12	20	3.00	40	60	x20	100	3.60
+delete from t where v=60;
+delete from t where g=16;
+insert into t(id,n) values(2,50) on duplicate key update n=values(n);
+replace into t(id,n) values(3,51);
+insert ignore into t(id,n) values(3,52);
+select * from t order by id;
+id	n	price	g	v	w	x	brutto
+1	9	20.00	18	27	x9	45	24.00
+2	50	5.10	100	150	x50	250	6.12
+3	51	NULL	102	153	x51	255	NULL
+11	7	20.00	14	21	x7	35	24.00
+begin;
+insert into t(id,n) values(30,30);
+update t set n=31 where id=30;
+select id,n,g,v,w,x from t where id=30;
+id	n	g	v	w	x
+30	31	62	93	x31	155
+rollback;
+insert into t(id,g) values(40,1);
+ERROR HY000: The value specified for generated column 'g' in table 't' has been ignored
+# ALTER
+alter table t add column y int as (n+1) virtual, add column z int as (n-1) stored after n;
+select * from t order by id;
+id	n	z	price	g	v	w	x	brutto	y
+1	9	8	20.00	18	27	x9	45	24.00	10
+2	50	49	5.10	100	150	x50	250	6.12	51
+3	51	50	NULL	102	153	x51	255	NULL	52
+11	7	6	20.00	14	21	x7	35	24.00	8
+alter table t modify v bigint as (n*4) virtual;
+alter table t modify z int as (n-2) stored;
+alter table t rename column n to m;
+alter table t add column plain int default 7;
+select * from t order by id;
+id	m	z	price	g	v	w	x	brutto	y	plain
+1	9	7	20.00	18	36	x9	54	24.00	10	7
+2	50	48	5.10	100	200	x50	300	6.12	51	7
+3	51	49	NULL	102	204	x51	306	NULL	52	7
+11	7	5	20.00	14	28	x7	42	24.00	8	7
+insert into t(id,m) values(60,6);
+update t set m=7 where id=60;
+select * from t where id=60;
+id	m	z	price	g	v	w	x	brutto	y	plain
+60	7	5	NULL	14	28	x7	42	NULL	8	7
+alter table t drop column y, drop column z;
+alter table t drop column m;
+ERROR 42S22: Unknown column 'm' in 'GENERATED ALWAYS AS'
+alter table t modify m varchar(10);
+select id,m,g,v,w from t order by id;
+id	m	g	v	w
+1	9	18	36	x9
+2	50	100	200	x50
+3	51	102	204	x51
+11	7	14	28	x7
+60	7	14	28	x7
+drop table t;
+# Values that change
+create table t(id int primary key, d datetime, old int as (timestampdiff(second,d,now())) virtual, y int as (year(d)) virtual) engine=innodb;
+insert into t(id,d) values(1,'2025-12-23 00:00:00'),(2,null);
+select id,old,y from t order by id;
+id	old	y
+1	14400	2025
+2	NULL	NULL
+set timestamp=1766462460;
+select id,old,y from t order by id;
+id	old	y
+1	14460	2025
+2	NULL	NULL
+select id from t where old>0;
+id
+1
+select id,y from t where y=2025;
+id	y
+1	2025
+set timestamp=1766462400;
+drop table t;
+# Of an AUTO_INCREMENT column
+create table t(id int auto_increment primary key, n int, v int as (id+1) virtual, w varchar(9) as (concat('A',id)) virtual) engine=innodb;
+insert into t(n) values(1),(2);
+insert into t(id,n) values(10,3),(0,4),(null,5);
+insert into t(n) select n from t where id<3 order by id;
+select * from t order by id;
+id	n	v	w
+1	1	2	A1
+2	2	3	A2
+10	3	11	A10
+11	4	12	A11
+12	5	13	A12
+14	1	15	A14
+15	2	16	A15
+select sum(v),max(w) from t where v>2;
+sum(v)	max(w)
+70	A2
+drop table t;
+# Without a primary key, with an error in the expression
+create table t(id int, n int, v int as (10/n) virtual, s varchar(3) as (repeat('a',n)) virtual) engine=innodb;
+set sql_mode='';
+insert into t(id,n) values(1,5),(2,0),(3,null),(3,null);
+select * from t order by id;
+id	n	v	s
+1	5	2	aaa
+2	0	NULL	
+3	NULL	NULL	NULL
+3	NULL	NULL	NULL
+update t set n=2 where id=3;
+set sql_mode=default;
+insert into t(id,n) values(4,0),(5,7);
+select id,v,s from t where id>3 order by id;
+id	v	s
+4	NULL	
+5	1	aaa
+delete from t where id>3;
+set sql_mode='';
+delete from t where v=5 limit 1;
+select * from t order by id;
+id	n	v	s
+1	5	2	aaa
+2	0	NULL	
+3	2	5	aa
+drop table t;
+set sql_mode=default;
+set sql_mode=default;
+create table t(id int primary key, n int, price decimal(10,2), g int as (n*2) stored, v int as (n*3) virtual, w varchar(20) as (concat('x',n)) virtual, x int as (v+g) virtual, brutto decimal(12,2) as (price*1.2) stored) engine=duckdb charset=utf8mb4;
+insert into t(id,n,price) values(1,5,10),(2,6,2.55),(3,null,null);
+insert into t values(4,7,1,default,default,default,default,default);
+insert into t(id,n,price) select id+10,n+1,price from t where id<3;
+select * from t order by id;
+id	n	price	g	v	w	x	brutto
+1	5	10.00	10	15	x5	25	12.00
+2	6	2.55	12	18	x6	30	3.06
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	7	1.00	14	21	x7	35	1.20
+11	6	10.00	12	18	x6	30	12.00
+12	7	2.55	14	21	x7	35	3.06
+select id from t where v=15;
+id
+1
+select id from t where g>12 and w<>'x7' order by id;
+id
+select sum(v),sum(x),max(w),sum(brutto),count(distinct g) from t;
+sum(v)	sum(x)	max(w)	sum(brutto)	count(distinct g)
+93	155	x7	31.32	3
+select w,count(*) from t group by w order by w;
+w	count(*)
+NULL	1
+x5	1
+x6	2
+x7	2
+select a.id,b.id from t a join t b on a.v=b.v and a.id<b.id order by 1,2;
+id	id
+2	11
+4	12
+update t set n=8 where id=1;
+update t set n=n+1,price=price*2 where v>=18;
+update t set price=3 where w='x8';
+update t set n=20 order by id desc limit 1;
+select * from t order by id;
+id	n	price	g	v	w	x	brutto
+1	9	20.00	18	27	x9	45	24.00
+2	7	5.10	14	21	x7	35	6.12
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+4	8	3.00	16	24	x8	40	3.60
+11	7	20.00	14	21	x7	35	24.00
+12	20	3.00	40	60	x20	100	3.60
+delete from t where v=60;
+delete from t where g=16;
+insert into t(id,n) values(2,50) on duplicate key update n=values(n);
+replace into t(id,n) values(3,51);
+insert ignore into t(id,n) values(3,52);
+select * from t order by id;
+id	n	price	g	v	w	x	brutto
+1	9	20.00	18	27	x9	45	24.00
+2	50	5.10	100	150	x50	250	6.12
+3	51	NULL	102	153	x51	255	NULL
+11	7	20.00	14	21	x7	35	24.00
+begin;
+insert into t(id,n) values(30,30);
+update t set n=31 where id=30;
+select id,n,g,v,w,x from t where id=30;
+id	n	g	v	w	x
+30	31	62	93	x31	155
+rollback;
+insert into t(id,g) values(40,1);
+ERROR HY000: The value specified for generated column 'g' in table 't' has been ignored
+# ALTER
+alter table t add column y int as (n+1) virtual, add column z int as (n-1) stored after n;
+select * from t order by id;
+id	n	z	price	g	v	w	x	brutto	y
+1	9	8	20.00	18	27	x9	45	24.00	10
+2	50	49	5.10	100	150	x50	250	6.12	51
+3	51	50	NULL	102	153	x51	255	NULL	52
+11	7	6	20.00	14	21	x7	35	24.00	8
+alter table t modify v bigint as (n*4) virtual;
+alter table t modify z int as (n-2) stored;
+alter table t rename column n to m;
+alter table t add column plain int default 7;
+select * from t order by id;
+id	m	z	price	g	v	w	x	brutto	y	plain
+1	9	7	20.00	18	36	x9	54	24.00	10	7
+2	50	48	5.10	100	200	x50	300	6.12	51	7
+3	51	49	NULL	102	204	x51	306	NULL	52	7
+11	7	5	20.00	14	28	x7	42	24.00	8	7
+insert into t(id,m) values(60,6);
+update t set m=7 where id=60;
+select * from t where id=60;
+id	m	z	price	g	v	w	x	brutto	y	plain
+60	7	5	NULL	14	28	x7	42	NULL	8	7
+alter table t drop column y, drop column z;
+alter table t drop column m;
+ERROR 42S22: Unknown column 'm' in 'GENERATED ALWAYS AS'
+alter table t modify m varchar(10);
+select id,m,g,v,w from t order by id;
+id	m	g	v	w
+1	9	18	36	x9
+2	50	100	200	x50
+3	51	102	204	x51
+11	7	14	28	x7
+60	7	14	28	x7
+drop table t;
+# Values that change
+create table t(id int primary key, d datetime, old int as (timestampdiff(second,d,now())) virtual, y int as (year(d)) virtual) engine=duckdb;
+insert into t(id,d) values(1,'2025-12-23 00:00:00'),(2,null);
+select id,old,y from t order by id;
+id	old	y
+1	14400	2025
+2	NULL	NULL
+set timestamp=1766462460;
+select id,old,y from t order by id;
+id	old	y
+1	14460	2025
+2	NULL	NULL
+select id from t where old>0;
+id
+1
+select id,y from t where y=2025;
+id	y
+1	2025
+set timestamp=1766462400;
+drop table t;
+# Of an AUTO_INCREMENT column
+create table t(id int auto_increment primary key, n int, v int as (id+1) virtual, w varchar(9) as (concat('A',id)) virtual) engine=duckdb;
+insert into t(n) values(1),(2);
+insert into t(id,n) values(10,3),(0,4),(null,5);
+insert into t(n) select n from t where id<3 order by id;
+select * from t order by id;
+id	n	v	w
+1	1	2	A1
+2	2	3	A2
+10	3	11	A10
+11	4	12	A11
+12	5	13	A12
+14	1	15	A14
+15	2	16	A15
+select sum(v),max(w) from t where v>2;
+sum(v)	max(w)
+70	A2
+drop table t;
+# Without a primary key, with an error in the expression
+create table t(id int, n int, v int as (10/n) virtual, s varchar(3) as (repeat('a',n)) virtual) engine=duckdb;
+set sql_mode='';
+insert into t(id,n) values(1,5),(2,0),(3,null),(3,null);
+select * from t order by id;
+id	n	v	s
+1	5	2	aaa
+2	0	NULL	
+3	NULL	NULL	NULL
+3	NULL	NULL	NULL
+update t set n=2 where id=3;
+set sql_mode=default;
+insert into t(id,n) values(4,0),(5,7);
+select id,v,s from t where id>3 order by id;
+id	v	s
+4	NULL	
+5	1	aaa
+delete from t where id>3;
+set sql_mode='';
+delete from t where v=5 limit 1;
+select * from t order by id;
+id	n	v	s
+1	5	2	aaa
+2	0	NULL	
+3	2	5	aa
+drop table t;
+set sql_mode=default;
+set timestamp=default;

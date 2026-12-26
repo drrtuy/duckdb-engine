@@ -24,7 +24,7 @@
     duckdb_load_{parquet,csv,json}(table, path)    -> rows loaded
     duckdb_export_{parquet,csv,json}(table, path)  -> rows written
     duckdb_export_database(dir)
-    duckdb_checkpoint([force]), duckdb_analyze([table]), duckdb_file_size(),
+    duckdb_checkpoint([wait]), duckdb_analyze([table]), duckdb_file_size(),
     duckdb_setting(name), duckdb_loaded_extensions()
 
   There is deliberately no import counterpart (IMPORT DATABASE would create
@@ -37,12 +37,14 @@
 */
 
 #define MYSQL_SERVER
+#include "duckdb_autoinc.h"
 #include "mariadb.h"
 #include "item.h"
 #include <mysql/plugin_function.h>
 
 #undef UNKNOWN
 
+#include "table_cache.h"
 #include "sql_acl.h"
 #include "privilege.h"
 #include "mysqld.h"
@@ -53,9 +55,13 @@
 #include "ha_duckdb.h"
 
 #include <sys/stat.h>
+#include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
 
+#include "duckdb_checkpoint.h"
+#include "duckdb_context.h"
 #include "duckdb_query.h"
 #include "duckdb_manager.h"
 #include "duckdb_types.h"
@@ -196,6 +202,25 @@ bool check_writable(THD *thd)
 }
 
 /*
+  A load writes to DuckDB without MariaDB, which alone knows how to check or
+  calculate these columns.
+*/
+bool check_loadable(THD *thd, TABLE_LIST *tl)
+{
+  TABLE_SHARE *share= tdc_acquire_share(thd, tl, GTS_TABLE);
+  if (!share)
+    return true;
+  bool refused= share->field_check_constraints || share->table_check_constraints ||
+                share->virtual_fields;
+  for (Field **field= share->field; *field; field++)
+    refused|= (*field)->real_type() == MYSQL_TYPE_ENUM ||
+              (*field)->real_type() == MYSQL_TYPE_SET || (*field)->vcol_info;
+  tdc_release_share(share);
+  return refused && fail("a table with CHECK, ENUM, SET or generated columns "
+                         "cannot be loaded this way, use LOAD DATA");
+}
+
+/*
   Prepare db.tbl for a wrapper that reads it (export, analyze) or writes it
   (load): check the table privileges, take the metadata locks a normal
   statement would take, then check that it is an ENGINE=DuckDB table.
@@ -241,7 +266,7 @@ bool prepare_table(THD *thd, privilege_t want, bool write,
                                               &tbl_l, &hton);
   if (!exists || hton != duckdb_hton)
     return fail("not an existing ENGINE=DuckDB table");
-  return false;
+  return write && check_loadable(thd, &tl);
 }
 
 /* Global gate for every function that touches files or the network. */
@@ -460,6 +485,8 @@ bool fn_transfer(THD *thd, const Args &a, FnResult &out)
   if (run_sql(thd, sql, &count))
     return true;
   out.num= count.IsNull() ? 0 : count.GetValue<int64_t>();
+  if (!WRITE)
+    myduck::loaded_files++;
   return false;
 }
 
@@ -484,23 +511,136 @@ bool fn_export_database(THD *thd, const Args &a, FnResult &out)
 
 /* ----- maintenance / introspection ----- */
 
+struct OwnLockSearch
+{
+  MDL_context *session;
+  bool found;
+};
+
+int find_own_lock(MDL_ticket *ticket, void *arg, bool granted)
+{
+  auto *search= static_cast<OwnLockSearch *>(arg);
+  if (!granted || ticket->get_ctx() != search->session)
+    return FALSE;
+  switch (ticket->get_key()->mdl_namespace())
+  {
+  case MDL_key::BACKUP:
+  case MDL_key::SCHEMA:
+  case MDL_key::TABLE:
+  case MDL_key::USER_LOCK:
+    search->found= true;
+    return TRUE;
+  default:
+    return FALSE;
+  }
+}
+
+bool check_can_wait_for_writers(THD *thd)
+{
+  OwnLockSearch search= {&thd->mdl_context, false};
+  mdl_iterate(find_own_lock, &search);
+  if (search.found || myduck::get_thd_context(thd)->has_transaction())
+    return fail("duckdb_checkpoint(1) is not allowed in a statement that "
+                "uses tables or in a session that holds locks");
+  return false;
+}
+
+bool try_checkpoint_until(THD *thd, duckdb::Connection &con,
+                          ulonglong deadline,
+                          myduck::CheckpointTurn *turn= nullptr)
+{
+  constexpr ulong POLL_US= 200;
+  for (;;)
+  {
+    if (myduck::try_checkpoint(con, turn))
+      return true;
+    if (thd->killed || my_interval_timer() >= deadline)
+      return false;
+    my_sleep(POLL_US);
+  }
+}
+
+bool run_checkpoint(THD *thd, bool wait)
+{
+  using std::chrono::nanoseconds;
+  constexpr ulonglong SECOND= 1000000000ULL;
+  const ulonglong longest_turn=
+      nanoseconds(myduck::LONGEST_CHECKPOINT_TURN).count();
+  const ulonglong longest_pause= 20 * longest_turn;
+  ulonglong turn_ns= nanoseconds(myduck::FIRST_CHECKPOINT_TURN).count();
+  ulonglong pause_ns= turn_ns;
+  const ulonglong deadline=
+      my_interval_timer() + thd->variables.lock_wait_timeout * SECOND;
+  try
+  {
+    auto con= myduck::DuckdbManager::CreateConnection();
+    if (!con)
+      return fail("DuckDB connection is not available");
+    if (myduck::try_checkpoint(*con))
+      return false;
+    if (!wait)
+      return fail("cannot checkpoint while other write transactions are "
+                  "running, duckdb_checkpoint(1) waits for them");
+    for (;;)
+    {
+      {
+        myduck::CheckpointTurn turn;
+        if (try_checkpoint_until(
+                thd, *con, std::min(deadline, my_interval_timer() + turn_ns),
+                &turn))
+          return false;
+      }
+      if (try_checkpoint_until(
+              thd, *con, std::min(deadline, my_interval_timer() + pause_ns)))
+        return false;
+      if (thd->killed)
+      {
+        thd->send_kill_message();
+        return true;
+      }
+      if (my_interval_timer() >= deadline)
+      {
+        my_error(ER_LOCK_WAIT_TIMEOUT, MYF(0));
+        return true;
+      }
+      turn_ns= std::min(turn_ns * 2, longest_turn);
+      pause_ns= std::min(pause_ns * 2, longest_pause);
+    }
+  }
+  catch (const std::exception &e)
+  {
+    report_duckdb_error(thd, duckdb::ErrorData(e).Message());
+    return true;
+  }
+}
+
 bool fn_checkpoint(THD *thd, const Args &a, FnResult &out)
 {
   if (check_no_open_trx(thd) || check_global_access(thd, SUPER_ACL))
     return true;
   /*
-    CHECKPOINT fails cleanly while other transactions are running.
-    FORCE CHECKPOINT aborts them instead, so it is only used when the caller
-    asks for it with duckdb_checkpoint(1).  See docs/space-reclaim.md.
+    A checkpoint cannot start while other write transactions are running.
+    duckdb_checkpoint(1) waits for a moment without them. It does not use
+    FORCE CHECKPOINT, which keeps new transactions from starting for the
+    whole wait: a session stopped there can hold a metadata lock or the
+    AUTO_INCREMENT mutex that a running transaction needs to finish.
+    See docs/space-reclaim.md.
   */
-  bool force= !a.empty() && a[0] == "1";
-  if (!a.empty() && !force && a[0] != "0")
+  bool wait= !a.empty() && a[0] == "1";
+  if (!a.empty() && !wait && a[0] != "0")
     return fail("duckdb_checkpoint() argument must be 0 or 1");
 
+  if (wait && check_can_wait_for_writers(thd))
+    return true;
+
   longlong before, after;
-  if (duckdb_file_bytes(before) ||
-      run_sql(thd, force ? "FORCE CHECKPOINT" : "CHECKPOINT") ||
-      duckdb_file_bytes(after))
+  if (duckdb_file_bytes(before))
+    return true;
+  const char *old_info= thd_proc_info(
+      thd, wait ? "Waiting for DuckDB write transactions" : "Checkpoint");
+  const bool failed= run_checkpoint(thd, wait);
+  thd_proc_info(thd, old_info);
+  if (failed || duckdb_file_bytes(after))
     return true;
   out.str= "size_before=" + std::to_string(before) +
            " size_after=" + std::to_string(after);

@@ -1,0 +1,29 @@
+# DuckDB opens after a crash that follows an ALTER of AUTO_INCREMENT
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t (v) VALUES (1), (2);
+INSERT INTO u (v) VALUES (1), (2);
+ALTER TABLE t MODIFY id INT NOT NULL;
+ALTER TABLE u FORCE, ALGORITHM=COPY;
+INSERT INTO u (v) VALUES (3);
+# Kill the server
+# restart
+SHOW CREATE TABLE t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `id` int(11) NOT NULL,
+  `v` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT * FROM t ORDER BY id;
+id	v
+1	1
+2	2
+INSERT INTO u (v) VALUES (4);
+SELECT v, id > 3 FROM u ORDER BY v;
+v	id > 3
+1	0
+2	0
+3	0
+4	1
+DROP TABLE t, u;

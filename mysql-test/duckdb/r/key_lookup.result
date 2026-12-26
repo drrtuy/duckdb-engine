@@ -1,0 +1,209 @@
+#
+# Queries that MariaDB runs row by row can look up rows by key
+#
+CREATE TABLE t (id INT PRIMARY KEY, i INT, s VARCHAR(20), a INET4) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1, 'a', '1.1.1.1'), (2, NULL, NULL, NULL), (3, 0, '', '3.3.3.3'), (4, -3, 'zz', NULL), (5, 2, 'b', '10.0.0.1');
+select i into @x from t where id=1;
+select @x;
+@x
+1
+set @y=(select i from t where id=5);
+select @y, (select i from t where id=99);
+@y	(select i from t where id=99)
+2	NULL
+select * from t where id=1 and sleep(0)=0;
+id	i	s	a
+1	1	a	1.1.1.1
+select id from t where id=5 and a > '9.0.0.1';
+id
+5
+select max(a) from t where id=3;
+max(a)
+3.3.3.3
+select a.id,b.id from t a, t b where a.id=1 and b.id=a.i+1 and sleep(0)=0;
+id	id
+1	2
+select a.id,b.i from t a join t b on b.id=a.i where sleep(0)=0 order by 1;
+id	i
+1	1
+5	NULL
+select a.id,(select b.i from t b where b.id=a.i) x from t a where sleep(0)=0 order by 1;
+id	x
+1	1
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+create table t2 (id int primary key, v int) engine=DuckDB;
+insert into t2 select id, i from t where id=5;
+create table n (id int primary key, v int) engine=innodb;
+insert into n values(1,0),(2,0);
+update n set v=(select i from t where id=5) where id=1;
+update n set v=v+7 where id=(select i from t where id=5);
+select * from n;
+id	v
+1	2
+2	7
+select * from t2;
+id	v
+5	2
+create table u (a int, b varchar(9), c int, primary key(a,b), unique(c)) engine=DuckDB;
+insert into u values(1,'x',10),(1,'y',20),(2,'x',null),(2,'y ',null);
+select c into @c from u where a=1 and b='Y';
+select a into @a from u where c=20;
+select @c, @a, count(*) from u where a=1 and sleep(0)=0;
+@c	@a	count(*)
+20	1	2
+select n.id, count(u.a) from n left join u on u.a=n.id and sleep(0)=0 group by n.id;
+id	count(u.a)
+1	2
+2	2
+select count(*) from u where c is null and sleep(0)=0;
+count(*)
+2
+create table d (d date primary key, n decimal(10,2), unique(n)) engine=DuckDB;
+insert into d values('2026-01-01',1.5),('2026-01-02',2.5);
+select (select n from d where d='2026-01-02' and sleep(0)=0) x, (select d from d where n=1.5 and sleep(0)=0) y;
+x	y
+2.50	2026-01-01
+create table b (id bigint unsigned primary key, t tinyint, unique(t)) engine=DuckDB;
+insert into b values(18446744073709551615,-128),(0,127);
+select t into @t from b where id=18446744073709551615;
+select id into @i from b where t=-128;
+select @t, @i;
+@t	@i
+-128	18446744073709551615
+begin;
+insert into t values(50,5,'n',null);
+update t set i=6 where id=1;
+select i into @x from t where id=50;
+set @y=(select i from t where id=1);
+select @x, @y;
+@x	@y
+5	6
+rollback;
+set @x=(select i from t where id=50), @y=(select i from t where id=1);
+select @x, @y;
+@x	@y
+NULL	1
+prepare p from 'select i from t where id=5 and sleep(0)=0';
+execute p;
+i
+2
+execute p;
+i
+2
+create temporary table w (id int, v int);
+insert into w values(1,33),(2,44);
+insert into n select x.id+700,x.v from (select * from w) x join t on t.id=x.id;
+select * from n order by id;
+id	v
+1	2
+2	7
+701	33
+702	44
+drop temporary table w;
+DROP TABLE t, t2, n, u, d, b;
+CREATE TABLE t (id INT PRIMARY KEY, i INT, s VARCHAR(20), a INET4) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 'a', '1.1.1.1'), (2, NULL, NULL, NULL), (3, 0, '', '3.3.3.3'), (4, -3, 'zz', NULL), (5, 2, 'b', '10.0.0.1');
+select i into @x from t where id=1;
+select @x;
+@x
+1
+set @y=(select i from t where id=5);
+select @y, (select i from t where id=99);
+@y	(select i from t where id=99)
+2	NULL
+select * from t where id=1 and sleep(0)=0;
+id	i	s	a
+1	1	a	1.1.1.1
+select id from t where id=5 and a > '9.0.0.1';
+id
+5
+select max(a) from t where id=3;
+max(a)
+3.3.3.3
+select a.id,b.id from t a, t b where a.id=1 and b.id=a.i+1 and sleep(0)=0;
+id	id
+1	2
+select a.id,b.i from t a join t b on b.id=a.i where sleep(0)=0 order by 1;
+id	i
+1	1
+5	NULL
+select a.id,(select b.i from t b where b.id=a.i) x from t a where sleep(0)=0 order by 1;
+id	x
+1	1
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+create table t2 (id int primary key, v int) engine=InnoDB;
+insert into t2 select id, i from t where id=5;
+create table n (id int primary key, v int) engine=innodb;
+insert into n values(1,0),(2,0);
+update n set v=(select i from t where id=5) where id=1;
+update n set v=v+7 where id=(select i from t where id=5);
+select * from n;
+id	v
+1	2
+2	7
+select * from t2;
+id	v
+5	2
+create table u (a int, b varchar(9), c int, primary key(a,b), unique(c)) engine=InnoDB;
+insert into u values(1,'x',10),(1,'y',20),(2,'x',null),(2,'y ',null);
+select c into @c from u where a=1 and b='Y';
+select a into @a from u where c=20;
+select @c, @a, count(*) from u where a=1 and sleep(0)=0;
+@c	@a	count(*)
+20	1	2
+select n.id, count(u.a) from n left join u on u.a=n.id and sleep(0)=0 group by n.id;
+id	count(u.a)
+1	2
+2	2
+select count(*) from u where c is null and sleep(0)=0;
+count(*)
+2
+create table d (d date primary key, n decimal(10,2), unique(n)) engine=InnoDB;
+insert into d values('2026-01-01',1.5),('2026-01-02',2.5);
+select (select n from d where d='2026-01-02' and sleep(0)=0) x, (select d from d where n=1.5 and sleep(0)=0) y;
+x	y
+2.50	2026-01-01
+create table b (id bigint unsigned primary key, t tinyint, unique(t)) engine=InnoDB;
+insert into b values(18446744073709551615,-128),(0,127);
+select t into @t from b where id=18446744073709551615;
+select id into @i from b where t=-128;
+select @t, @i;
+@t	@i
+-128	18446744073709551615
+begin;
+insert into t values(50,5,'n',null);
+update t set i=6 where id=1;
+select i into @x from t where id=50;
+set @y=(select i from t where id=1);
+select @x, @y;
+@x	@y
+5	6
+rollback;
+set @x=(select i from t where id=50), @y=(select i from t where id=1);
+select @x, @y;
+@x	@y
+NULL	1
+prepare p from 'select i from t where id=5 and sleep(0)=0';
+execute p;
+i
+2
+execute p;
+i
+2
+create temporary table w (id int, v int);
+insert into w values(1,33),(2,44);
+insert into n select x.id+700,x.v from (select * from w) x join t on t.id=x.id;
+select * from n order by id;
+id	v
+1	2
+2	7
+701	33
+702	44
+drop temporary table w;
+DROP TABLE t, t2, n, u, d, b;

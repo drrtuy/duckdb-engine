@@ -1,0 +1,60 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+CREATE DATABASE db_undo;
+USE db_undo;
+CREATE TABLE a (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO a VALUES (1);
+INSERT INTO b VALUES (2);
+
+--write_file $MYSQL_TMP_DIR/state.inc
+  --sorted_result
+  SHOW TABLES;
+  SELECT run_in_duckdb("SELECT schema_name, table_name FROM duckdb_tables() WHERE schema_name IN ('db_undo', 'main') ORDER BY ALL");
+  SELECT * FROM a;
+  SELECT * FROM b;
+EOF
+
+--echo # A swap leaves nothing behind
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+--source $MYSQL_TMP_DIR/state.inc
+RENAME TABLE a TO tmp, i TO i2, b TO a, tmp TO b;
+RENAME TABLE i2 TO i;
+--source $MYSQL_TMP_DIR/state.inc
+RENAME TABLE a TO tmp, tmp TO a;
+--source $MYSQL_TMP_DIR/state.inc
+
+--echo # The last rename of a swap fails in DuckDB
+SELECT run_in_duckdb("CREATE TABLE db_undo.taken (id INT)");
+--error ER_GET_ERRMSG
+RENAME TABLE a TO tmp, b TO a, tmp TO taken;
+SELECT run_in_duckdb("DROP TABLE db_undo.taken");
+--source $MYSQL_TMP_DIR/state.inc
+
+--echo # A rename of another engine fails before and after the last one in DuckDB
+--error ER_NO_SUCH_TABLE
+RENAME TABLE a TO tmp, missing TO m, b TO a, tmp TO b;
+--source $MYSQL_TMP_DIR/state.inc
+--error ER_NO_SUCH_TABLE
+RENAME TABLE a TO tmp, b TO a, tmp TO b, missing TO m;
+--source $MYSQL_TMP_DIR/state.inc
+
+--echo # Names that look like internal ones
+--error ER_NO_SUCH_TABLE
+RENAME TABLE a TO `#sqla`, b TO c, missing TO m;
+--source $MYSQL_TMP_DIR/state.inc
+
+--echo # RENAME together with another change
+ALTER TABLE a ADD COLUMN v INT, RENAME TO c;
+INSERT INTO c VALUES (3, 4);
+SELECT * FROM c ORDER BY id;
+ALTER TABLE c DROP COLUMN v, RENAME TO a;
+DELETE FROM a WHERE id = 3;
+ALTER TABLE a COMMENT='x', RENAME TO c;
+ALTER TABLE c RENAME TO a;
+--source $MYSQL_TMP_DIR/state.inc
+
+--remove_file $MYSQL_TMP_DIR/state.inc
+DROP DATABASE db_undo;

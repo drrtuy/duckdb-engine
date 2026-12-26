@@ -1,0 +1,90 @@
+# The target applies the transactions of one group in parallel, so they must
+# not depend on each other
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+INSERT INTO t VALUES (1, 1), (2, 2);
+SET @saved_count= @@GLOBAL.binlog_commit_wait_count, @saved_usec= @@GLOBAL.binlog_commit_wait_usec;
+SET GLOBAL binlog_commit_wait_count= 2, binlog_commit_wait_usec= 1500000;
+connect  other, localhost, root,,;
+# Independent
+connection default;
+RESET MASTER;
+BEGIN;
+SELECT COUNT(*) FROM u;
+connection other;
+INSERT INTO u VALUES (1);
+connection default;
+INSERT INTO t VALUES (3, 3);
+COMMIT;
+connection other;
+connection default;
+FLUSH BINARY LOGS;
+FOUND 2 /cid=/ in groups.sql
+# The first frees a key
+connection default;
+RESET MASTER;
+BEGIN;
+SELECT COUNT(*) FROM u;
+connection other;
+DELETE FROM t WHERE id = 1;
+connection default;
+INSERT INTO t VALUES (1, 10);
+COMMIT;
+connection other;
+connection default;
+FLUSH BINARY LOGS;
+NOT FOUND /cid=/ in groups.sql
+connection default;
+RESET MASTER;
+BEGIN;
+SELECT COUNT(*) FROM u;
+connection other;
+UPDATE t SET id = 20 WHERE id = 2;
+connection default;
+INSERT INTO t VALUES (2, 20);
+COMMIT;
+connection other;
+connection default;
+FLUSH BINARY LOGS;
+NOT FOUND /cid=/ in groups.sql
+# The first inserts the parent
+connection default;
+RESET MASTER;
+BEGIN;
+SELECT COUNT(*) FROM u;
+connection other;
+INSERT INTO p VALUES (1), (2);
+connection default;
+INSERT INTO c VALUES (1, 1);
+COMMIT;
+connection other;
+connection default;
+FLUSH BINARY LOGS;
+NOT FOUND /cid=/ in groups.sql
+# The first gives the child another parent
+connection default;
+RESET MASTER;
+BEGIN;
+SELECT COUNT(*) FROM u;
+connection other;
+UPDATE c SET p = 2 WHERE id = 1;
+connection default;
+DELETE FROM p WHERE id = 1;
+COMMIT;
+connection other;
+connection default;
+FLUSH BINARY LOGS;
+NOT FOUND /cid=/ in groups.sql
+disconnect other;
+SET GLOBAL binlog_commit_wait_count= @saved_count, binlog_commit_wait_usec= @saved_usec;
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+3	3
+20	2
+DROP TABLE c, p, t, u;

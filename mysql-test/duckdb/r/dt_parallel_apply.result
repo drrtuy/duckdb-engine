@@ -1,0 +1,69 @@
+include/master-slave.inc
+[connection master]
+# Transactions that change the same rows, run ahead of each other
+connection master;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+connection slave;
+ALTER TABLE t ENGINE=DuckDB;
+include/stop_slave.inc
+SET @saved_threads= @@GLOBAL.slave_parallel_threads;
+SET @saved_mode= @@GLOBAL.slave_parallel_mode;
+SET GLOBAL slave_parallel_threads= 4;
+# The position in a table that cannot be rolled back, then in InnoDB
+ALTER TABLE mysql.gtid_slave_pos ENGINE=Aria;
+SET GLOBAL slave_parallel_mode= 'optimistic';
+connection master;
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	160	40
+include/save_master_gtid.inc
+connection slave;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	160	40
+include/stop_slave.inc
+connection master;
+DELETE FROM t;
+connection slave;
+ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET GLOBAL slave_parallel_mode= 'optimistic';
+connection master;
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	160	40
+include/save_master_gtid.inc
+connection slave;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	160	40
+include/stop_slave.inc
+connection master;
+DELETE FROM t;
+connection slave;
+SET GLOBAL slave_parallel_mode= 'conservative';
+connection master;
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	160	40
+include/save_master_gtid.inc
+connection slave;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+COUNT(*)	SUM(v)	MAX(id)
+40	160	40
+include/stop_slave.inc
+connection master;
+DELETE FROM t;
+connection slave;
+SET GLOBAL slave_parallel_threads= @saved_threads;
+SET GLOBAL slave_parallel_mode= @saved_mode;
+include/start_slave.inc
+connection master;
+DROP TABLE t;
+connection slave;
+include/rpl_end.inc

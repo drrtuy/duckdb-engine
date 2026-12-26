@@ -1,0 +1,452 @@
+#
+# UPDATE and DELETE give the same rows and counts as in InnoDB
+#
+CREATE DATABASE db_direct;
+USE db_direct;
+SET timestamp= 1700000000.123456;
+SET time_zone= '+00:00';
+CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(60), price DECIMAL(10,2),
+st ENUM('pending','paid','shipped'), day DATE, qty INT, login DATETIME,
+changed TIMESTAMP NOT NULL DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP,
+pct INT, CHECK (pct BETWEEN 0 AND 100)) COLLATE utf8mb4_general_ci ENGINE=DuckDB;
+INSERT INTO t (id, email, price, st, day, qty, pct) VALUES
+(1,'ann@example.org',2.01,'shipped','2026-12-22',5,10),
+(2,'Bob@example.com',0.35,'pending','2026-12-23',2,20),
+(3,'cy@example.org ',1.15,'paid','2026-12-24',0,30);
+# ON UPDATE CURRENT_TIMESTAMP, only for rows that change
+UPDATE t SET qty = 5 WHERE id <= 2;
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+UPDATE t SET qty = 5 WHERE id <= 2;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+SELECT id, qty, changed FROM t ORDER BY id;
+id	qty	changed
+1	5	2020-01-01 00:00:00
+2	5	2023-11-14 22:13:20
+3	0	2020-01-01 00:00:00
+# CHECK, ENUM and ranges
+UPDATE t SET pct = 500 WHERE id = 1;
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `db_direct`.`t`
+UPDATE t SET st = 'PENDNG' WHERE id = 1;
+ERROR 01000: Data truncated for column 'st' at row 1
+UPDATE t SET qty = qty + 2147483647;
+ERROR 22003: Out of range value for column 'qty' at row 1
+SELECT id, pct, st, qty FROM t ORDER BY id;
+id	pct	st	qty
+1	10	shipped	5
+2	20	pending	5
+3	30	paid	0
+# Values
+UPDATE t SET price = price / 2, login = NOW(6);
+UPDATE t SET qty = qty + 100, pct = qty WHERE id = 3;
+UPDATE t SET price = price - 0.01, qty = 1 + qty WHERE price > 0.5;
+SELECT id, price, qty, pct, login FROM t ORDER BY id;
+id	price	qty	pct	login
+1	1.00	6	10	2023-11-14 22:13:20
+2	0.18	5	20	2023-11-14 22:13:20
+3	0.57	101	100	2023-11-14 22:13:20
+SELECT COUNT(*) FROM t WHERE login = '2023-11-14 22:13:20';
+COUNT(*)
+3
+# Conditions
+UPDATE t SET login = NULL WHERE id = 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET qty = 0 WHERE login <=> NULL;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET qty = 1 WHERE NOT (qty <=> 0);
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+DELETE FROM t WHERE day = '2026-12-23 09:00:00';
+affected rows: 0
+UPDATE t SET st = 'paid' WHERE email = 'BOB@example.com' AND day < '2026-12-23 09:00:00';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET st = 'paid' WHERE email = 'cy@example.org' OR email LIKE 'ANN%';
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+DELETE FROM t WHERE id IN (2, 7) OR price BETWEEN 100 AND 200;
+affected rows: 1
+DELETE FROM t;
+affected rows: 2
+SELECT * FROM t;
+id	email	price	st	day	qty	login	changed	pct
+# A procedure, a trigger and a prepared statement
+INSERT INTO t (id, email, qty) VALUES (1,'a',1),(2,'b',2),(3,'c',3);
+CREATE TABLE log_i (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE PROCEDURE p (IN k INT, IN n INT) BEGIN UPDATE t SET qty = n WHERE id = k; DELETE FROM t WHERE id = k + 1; END|
+CREATE TRIGGER tr AFTER INSERT ON log_i FOR EACH ROW UPDATE t SET qty = NEW.id WHERE id = NEW.id|
+CALL p(1, 50);
+INSERT INTO log_i VALUES (3);
+PREPARE s FROM 'UPDATE t SET email = ? WHERE id = ?';
+EXECUTE s USING 'it''s', 1;
+DROP PREPARE s;
+SELECT id, email, qty FROM t ORDER BY id;
+id	email	qty
+1	it's	50
+3	c	3
+DROP PROCEDURE p;
+DROP TABLE log_i;
+# Fixed floats, unsigned constants, wide decimals, padded CHAR
+CREATE TABLE n (id INT PRIMARY KEY, f FLOAT(10,2), q INT, d DECIMAL(38,30), c CHAR(5)) ENGINE=DuckDB;
+INSERT INTO n VALUES (1,0.1,3,1.5,'a'),(2,1.1,9,2.5,'b');
+UPDATE n SET q = q - CAST(5 AS UNSIGNED);
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`db_direct`.`n`.`q` - cast(5 as unsigned)'
+UPDATE n SET q = q - CAST(3 AS UNSIGNED) WHERE d < 5000000000;
+UPDATE n SET q = q + 1 WHERE f = 0.1;
+UPDATE n SET q = q + 10 WHERE f <> 1.1;
+SET @old_mode= @@sql_mode, sql_mode= CONCAT(@@sql_mode, ',PAD_CHAR_TO_FULL_LENGTH');
+UPDATE n SET q = 100 WHERE c LIKE 'a';
+UPDATE n SET q = 200 WHERE c LIKE 'b    ';
+UPDATE n SET q = q + 1 ORDER BY id;
+INSERT INTO n (id, q, c) VALUES (3, 7, 'c');
+SET sql_mode= @old_mode;
+SELECT id, f, q FROM n ORDER BY id;
+id	f	q
+1	0.10	12
+2	1.10	201
+3	NULL	7
+SELECT id FROM n WHERE c LIKE 'c';
+id
+3
+DROP TABLE n;
+# A variable that changes during the statement
+CREATE TABLE n (id INT PRIMARY KEY, i INT, v INT) ENGINE=DuckDB;
+INSERT INTO n VALUES (1,1,0),(2,2,0),(3,3,0);
+UPDATE n SET v = LAST_INSERT_ID(5) WHERE id = 7;
+CREATE TRIGGER tn AFTER UPDATE ON n FOR EACH ROW SET @n = @n + 1;
+SET @n = 2;
+UPDATE n SET v = 1 WHERE i < @n;
+SELECT * FROM n ORDER BY id;
+id	i	v
+1	1	1
+2	2	1
+3	3	1
+DROP TABLE n;
+# Trailing spaces, constants and columns
+CREATE TABLE n (id INT PRIMARY KEY, s VARCHAR(20), t VARCHAR(20), v INT) ENGINE=DuckDB;
+INSERT INTO n VALUES (1,'complete','complete ',0),(2,'complete ','x',0),(3,'Complete','complete  ',0),(4,'new','new',0);
+UPDATE n SET v = v + 1 WHERE s = t;
+UPDATE n SET v = v + 10 WHERE s = 'complete';
+UPDATE n SET v = v + 100 WHERE s <> 'complete  ';
+UPDATE n SET v = 0 WHERE s = _utf8mb4 x'EDA080' COLLATE utf8mb4_bin;
+SELECT id, v FROM n ORDER BY id;
+id	v
+1	11
+2	10
+3	11
+4	101
+DELETE FROM n WHERE s = 'complete';
+SELECT id FROM n;
+id
+4
+DROP TABLE n;
+# A column with the name of the row id in DuckDB
+CREATE TABLE n (id INT PRIMARY KEY, rowid INT, v INT) ENGINE=DuckDB;
+INSERT INTO n VALUES (1,100,1),(2,200,2),(3,300,3),(4,NULL,4),(5,1,5);
+UPDATE n SET v = 9 WHERE v = 1;
+UPDATE n SET v = v + 1 WHERE id >= 4;
+UPDATE n SET v = v + 1 WHERE id = 4;
+UPDATE n SET v = LENGTH(v) + 50 WHERE v = 2;
+DELETE FROM n WHERE v + 0 = 3;
+SELECT * FROM n ORDER BY id;
+id	rowid	v
+1	100	9
+2	200	51
+4	NULL	6
+5	1	6
+DROP TABLE n;
+# Trailing spaces in a binary collation, many rows
+CREATE TABLE n (id INT PRIMARY KEY, s VARCHAR(20) COLLATE utf8mb4_bin, v INT) ENGINE=DuckDB;
+INSERT INTO n VALUES (1,'a',0),(2,'a  ',0),(3,'a!',0),(4,'a b',0),(5,'A',0),(6,'',0),(7,' ',0);
+UPDATE n SET v = 1 WHERE s = 'a ';
+UPDATE n SET v = 2 WHERE s IN ('', 'a!');
+INSERT INTO n SELECT seq, 'x', 0 FROM seq_10_to_2000;
+UPDATE n SET v = 3 WHERE s = 'x';
+affected rows: 1991
+info: Rows matched: 1991  Changed: 1991  Warnings: 0
+UPDATE n SET v = 3 WHERE s = 'x' OR id < 3;
+affected rows: 2
+info: Rows matched: 1993  Changed: 2  Warnings: 0
+SELECT * FROM n WHERE id < 11 ORDER BY id;
+id	s	v
+1	a	3
+2	a  	3
+3	a!	2
+4	a b	0
+5	A	0
+6		2
+7	 	2
+10	x	3
+DROP TABLE n;
+# Long lists of numbers
+CREATE TABLE n (id INT PRIMARY KEY, u BIGINT UNSIGNED, p DECIMAL(10,2)) ENGINE=DuckDB;
+INSERT INTO n SELECT seq, seq, seq / 4 FROM seq_1_to_3000;
+INSERT INTO n VALUES (0, 18446744073709551615, NULL);
+affected rows: 1499
+info: Rows matched: 1500  Changed: 1499  Warnings: 0
+affected rows: 1500
+SELECT COUNT(*), SUM(u), SUM(p) FROM n;
+COUNT(*)	SUM(u)	SUM(p)
+1501	18446744073710677365	1500.00
+UPDATE n SET p = 2.75 WHERE id IN (1, 2.0, 3.5, NULL, 4);
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+DELETE FROM n WHERE p NOT IN (1, NULL);
+affected rows: 0
+DELETE FROM n WHERE p IN (2.75, 7, -3, 18446744073709551615);
+affected rows: 3
+DELETE FROM n WHERE u IN (18446744073709551615, -5);
+affected rows: 1
+SELECT COUNT(*), SUM(u), SUM(p) FROM n;
+COUNT(*)	SUM(u)	SUM(p)
+1497	1125743	1497.00
+DROP TABLE n;
+# A part of a period
+CREATE TABLE n (id INT PRIMARY KEY AUTO_INCREMENT, s DATE NOT NULL, e DATE NOT NULL, v INT, PERIOD FOR a (s, e)) ENGINE=DuckDB;
+INSERT INTO n (s, e, v) VALUES ('2020-01-01','2020-12-31',1);
+UPDATE n FOR PORTION OF a FROM '2020-02-01' TO '2020-03-15' SET v = 9;
+SELECT s, e, v FROM n ORDER BY s;
+s	e	v
+2020-01-01	2020-02-01	1
+2020-02-01	2020-03-15	9
+2020-03-15	2020-12-31	1
+DROP TABLE n;
+# A view with CHECK OPTION
+CREATE VIEW v AS SELECT id, qty FROM t WHERE qty < 60 WITH CHECK OPTION;
+UPDATE v SET qty = 55;
+UPDATE v SET qty = 70 WHERE id = 1;
+ERROR 44000: CHECK OPTION failed `db_direct`.`v`
+SELECT id, qty FROM t ORDER BY id;
+id	qty
+1	55
+3	55
+DROP VIEW v;
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(60), price DECIMAL(10,2),
+st ENUM('pending','paid','shipped'), day DATE, qty INT, login DATETIME,
+changed TIMESTAMP NOT NULL DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP,
+pct INT, CHECK (pct BETWEEN 0 AND 100)) COLLATE utf8mb4_general_ci ENGINE=InnoDB;
+INSERT INTO t (id, email, price, st, day, qty, pct) VALUES
+(1,'ann@example.org',2.01,'shipped','2026-12-22',5,10),
+(2,'Bob@example.com',0.35,'pending','2026-12-23',2,20),
+(3,'cy@example.org ',1.15,'paid','2026-12-24',0,30);
+# ON UPDATE CURRENT_TIMESTAMP, only for rows that change
+UPDATE t SET qty = 5 WHERE id <= 2;
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+UPDATE t SET qty = 5 WHERE id <= 2;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+SELECT id, qty, changed FROM t ORDER BY id;
+id	qty	changed
+1	5	2020-01-01 00:00:00
+2	5	2023-11-14 22:13:20
+3	0	2020-01-01 00:00:00
+# CHECK, ENUM and ranges
+UPDATE t SET pct = 500 WHERE id = 1;
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `db_direct`.`t`
+UPDATE t SET st = 'PENDNG' WHERE id = 1;
+ERROR 01000: Data truncated for column 'st' at row 1
+UPDATE t SET qty = qty + 2147483647;
+ERROR 22003: Out of range value for column 'qty' at row 1
+SELECT id, pct, st, qty FROM t ORDER BY id;
+id	pct	st	qty
+1	10	shipped	5
+2	20	pending	5
+3	30	paid	0
+# Values
+UPDATE t SET price = price / 2, login = NOW(6);
+Warnings:
+Note	1265	Data truncated for column 'price' at row 1
+Note	1265	Data truncated for column 'price' at row 2
+Note	1265	Data truncated for column 'price' at row 3
+UPDATE t SET qty = qty + 100, pct = qty WHERE id = 3;
+UPDATE t SET price = price - 0.01, qty = 1 + qty WHERE price > 0.5;
+SELECT id, price, qty, pct, login FROM t ORDER BY id;
+id	price	qty	pct	login
+1	1.00	6	10	2023-11-14 22:13:20
+2	0.18	5	20	2023-11-14 22:13:20
+3	0.57	101	100	2023-11-14 22:13:20
+SELECT COUNT(*) FROM t WHERE login = '2023-11-14 22:13:20';
+COUNT(*)
+3
+# Conditions
+UPDATE t SET login = NULL WHERE id = 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET qty = 0 WHERE login <=> NULL;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET qty = 1 WHERE NOT (qty <=> 0);
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+DELETE FROM t WHERE day = '2026-12-23 09:00:00';
+affected rows: 0
+UPDATE t SET st = 'paid' WHERE email = 'BOB@example.com' AND day < '2026-12-23 09:00:00';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET st = 'paid' WHERE email = 'cy@example.org' OR email LIKE 'ANN%';
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+DELETE FROM t WHERE id IN (2, 7) OR price BETWEEN 100 AND 200;
+affected rows: 1
+DELETE FROM t;
+affected rows: 2
+SELECT * FROM t;
+id	email	price	st	day	qty	login	changed	pct
+# A procedure, a trigger and a prepared statement
+INSERT INTO t (id, email, qty) VALUES (1,'a',1),(2,'b',2),(3,'c',3);
+CREATE TABLE log_i (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE PROCEDURE p (IN k INT, IN n INT) BEGIN UPDATE t SET qty = n WHERE id = k; DELETE FROM t WHERE id = k + 1; END|
+CREATE TRIGGER tr AFTER INSERT ON log_i FOR EACH ROW UPDATE t SET qty = NEW.id WHERE id = NEW.id|
+CALL p(1, 50);
+INSERT INTO log_i VALUES (3);
+PREPARE s FROM 'UPDATE t SET email = ? WHERE id = ?';
+EXECUTE s USING 'it''s', 1;
+DROP PREPARE s;
+SELECT id, email, qty FROM t ORDER BY id;
+id	email	qty
+1	it's	50
+3	c	3
+DROP PROCEDURE p;
+DROP TABLE log_i;
+# Fixed floats, unsigned constants, wide decimals, padded CHAR
+CREATE TABLE n (id INT PRIMARY KEY, f FLOAT(10,2), q INT, d DECIMAL(38,30), c CHAR(5)) ENGINE=InnoDB;
+INSERT INTO n VALUES (1,0.1,3,1.5,'a'),(2,1.1,9,2.5,'b');
+UPDATE n SET q = q - CAST(5 AS UNSIGNED);
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`db_direct`.`n`.`q` - cast(5 as unsigned)'
+UPDATE n SET q = q - CAST(3 AS UNSIGNED) WHERE d < 5000000000;
+UPDATE n SET q = q + 1 WHERE f = 0.1;
+UPDATE n SET q = q + 10 WHERE f <> 1.1;
+SET @old_mode= @@sql_mode, sql_mode= CONCAT(@@sql_mode, ',PAD_CHAR_TO_FULL_LENGTH');
+UPDATE n SET q = 100 WHERE c LIKE 'a';
+UPDATE n SET q = 200 WHERE c LIKE 'b    ';
+UPDATE n SET q = q + 1 ORDER BY id;
+INSERT INTO n (id, q, c) VALUES (3, 7, 'c');
+SET sql_mode= @old_mode;
+SELECT id, f, q FROM n ORDER BY id;
+id	f	q
+1	0.10	12
+2	1.10	201
+3	NULL	7
+SELECT id FROM n WHERE c LIKE 'c';
+id
+3
+DROP TABLE n;
+# A variable that changes during the statement
+CREATE TABLE n (id INT PRIMARY KEY, i INT, v INT) ENGINE=InnoDB;
+INSERT INTO n VALUES (1,1,0),(2,2,0),(3,3,0);
+UPDATE n SET v = LAST_INSERT_ID(5) WHERE id = 7;
+CREATE TRIGGER tn AFTER UPDATE ON n FOR EACH ROW SET @n = @n + 1;
+SET @n = 2;
+UPDATE n SET v = 1 WHERE i < @n;
+SELECT * FROM n ORDER BY id;
+id	i	v
+1	1	1
+2	2	1
+3	3	1
+DROP TABLE n;
+# Trailing spaces, constants and columns
+CREATE TABLE n (id INT PRIMARY KEY, s VARCHAR(20), t VARCHAR(20), v INT) ENGINE=InnoDB;
+INSERT INTO n VALUES (1,'complete','complete ',0),(2,'complete ','x',0),(3,'Complete','complete  ',0),(4,'new','new',0);
+UPDATE n SET v = v + 1 WHERE s = t;
+UPDATE n SET v = v + 10 WHERE s = 'complete';
+UPDATE n SET v = v + 100 WHERE s <> 'complete  ';
+UPDATE n SET v = 0 WHERE s = _utf8mb4 x'EDA080' COLLATE utf8mb4_bin;
+SELECT id, v FROM n ORDER BY id;
+id	v
+1	11
+2	10
+3	11
+4	101
+DELETE FROM n WHERE s = 'complete';
+SELECT id FROM n;
+id
+4
+DROP TABLE n;
+# A column with the name of the row id in DuckDB
+CREATE TABLE n (id INT PRIMARY KEY, rowid INT, v INT) ENGINE=InnoDB;
+INSERT INTO n VALUES (1,100,1),(2,200,2),(3,300,3),(4,NULL,4),(5,1,5);
+UPDATE n SET v = 9 WHERE v = 1;
+UPDATE n SET v = v + 1 WHERE id >= 4;
+UPDATE n SET v = v + 1 WHERE id = 4;
+UPDATE n SET v = LENGTH(v) + 50 WHERE v = 2;
+DELETE FROM n WHERE v + 0 = 3;
+SELECT * FROM n ORDER BY id;
+id	rowid	v
+1	100	9
+2	200	51
+4	NULL	6
+5	1	6
+DROP TABLE n;
+# Trailing spaces in a binary collation, many rows
+CREATE TABLE n (id INT PRIMARY KEY, s VARCHAR(20) COLLATE utf8mb4_bin, v INT) ENGINE=InnoDB;
+INSERT INTO n VALUES (1,'a',0),(2,'a  ',0),(3,'a!',0),(4,'a b',0),(5,'A',0),(6,'',0),(7,' ',0);
+UPDATE n SET v = 1 WHERE s = 'a ';
+UPDATE n SET v = 2 WHERE s IN ('', 'a!');
+INSERT INTO n SELECT seq, 'x', 0 FROM seq_10_to_2000;
+UPDATE n SET v = 3 WHERE s = 'x';
+affected rows: 1991
+info: Rows matched: 1991  Changed: 1991  Warnings: 0
+UPDATE n SET v = 3 WHERE s = 'x' OR id < 3;
+affected rows: 2
+info: Rows matched: 1993  Changed: 2  Warnings: 0
+SELECT * FROM n WHERE id < 11 ORDER BY id;
+id	s	v
+1	a	3
+2	a  	3
+3	a!	2
+4	a b	0
+5	A	0
+6		2
+7	 	2
+10	x	3
+DROP TABLE n;
+# Long lists of numbers
+CREATE TABLE n (id INT PRIMARY KEY, u BIGINT UNSIGNED, p DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO n SELECT seq, seq, seq / 4 FROM seq_1_to_3000;
+INSERT INTO n VALUES (0, 18446744073709551615, NULL);
+affected rows: 1499
+info: Rows matched: 1500  Changed: 1499  Warnings: 0
+affected rows: 1500
+SELECT COUNT(*), SUM(u), SUM(p) FROM n;
+COUNT(*)	SUM(u)	SUM(p)
+1501	18446744073710677365	1500.00
+UPDATE n SET p = 2.75 WHERE id IN (1, 2.0, 3.5, NULL, 4);
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+DELETE FROM n WHERE p NOT IN (1, NULL);
+affected rows: 0
+DELETE FROM n WHERE p IN (2.75, 7, -3, 18446744073709551615);
+affected rows: 3
+DELETE FROM n WHERE u IN (18446744073709551615, -5);
+affected rows: 1
+SELECT COUNT(*), SUM(u), SUM(p) FROM n;
+COUNT(*)	SUM(u)	SUM(p)
+1497	1125743	1497.00
+DROP TABLE n;
+# A part of a period
+CREATE TABLE n (id INT PRIMARY KEY AUTO_INCREMENT, s DATE NOT NULL, e DATE NOT NULL, v INT, PERIOD FOR a (s, e)) ENGINE=InnoDB;
+INSERT INTO n (s, e, v) VALUES ('2020-01-01','2020-12-31',1);
+UPDATE n FOR PORTION OF a FROM '2020-02-01' TO '2020-03-15' SET v = 9;
+SELECT s, e, v FROM n ORDER BY s;
+s	e	v
+2020-01-01	2020-02-01	1
+2020-02-01	2020-03-15	9
+2020-03-15	2020-12-31	1
+DROP TABLE n;
+# A view with CHECK OPTION
+CREATE VIEW v AS SELECT id, qty FROM t WHERE qty < 60 WITH CHECK OPTION;
+UPDATE v SET qty = 55;
+UPDATE v SET qty = 70 WHERE id = 1;
+ERROR 44000: CHECK OPTION failed `db_direct`.`v`
+SELECT id, qty FROM t ORDER BY id;
+id	qty
+1	55
+3	55
+DROP VIEW v;
+DROP TABLE t;
+DROP DATABASE db_direct;

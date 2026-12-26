@@ -1,0 +1,110 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Rows that bring their own id move AUTO_INCREMENT on
+--echo #
+let $e= DuckDB;
+let $n= 2;
+while ($n)
+{
+  eval CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=$e;
+  INSERT INTO a VALUES (5, 1), (7, 2);
+  INSERT INTO a (v) VALUES (3), (4);
+  INSERT INTO a VALUES (NULL, 5), (20, 6), (NULL, 7), (0, 8);
+  INSERT INTO a VALUES (15, 9), (5000, 10), (-3, 11);
+  INSERT INTO a (v) VALUES (12);
+  UPDATE a SET id = 6000 WHERE id = 5;
+  INSERT INTO a (v) VALUES (13);
+  BEGIN;
+  INSERT INTO a VALUES (6100, 14);
+  INSERT INTO a (v) VALUES (15);
+  ROLLBACK;
+  INSERT INTO a (v) VALUES (16);
+  SELECT * FROM a ORDER BY id;
+  ALTER TABLE a AUTO_INCREMENT= 7000;
+  INSERT INTO a (v) VALUES (17);
+  --echo # A number that is too low does nothing
+  ALTER TABLE a AUTO_INCREMENT= 10;
+  INSERT INTO a (v) VALUES (18);
+  ALTER TABLE a AUTO_INCREMENT= 8000, ADD COLUMN w INT;
+  INSERT INTO a (v) VALUES (19);
+  SELECT id, v FROM a WHERE id > 6500 ORDER BY id;
+  TRUNCATE TABLE a;
+  INSERT INTO a (v) VALUES (1);
+  SELECT id, v FROM a;
+  DROP TABLE a;
+  eval CREATE TABLE a (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=$e;
+  INSERT INTO a VALUES (9000000000000000000, 1);
+  INSERT INTO a (v) VALUES (2);
+  INSERT INTO a VALUES (9223372036854775000, 1);
+  BEGIN;
+  INSERT INTO a VALUES (5, 5);
+  INSERT INTO a (v) VALUES (3), (4);
+  COMMIT;
+  SELECT id FROM a ORDER BY id;
+  DROP TABLE a;
+  eval CREATE TABLE a (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=$e;
+  INSERT INTO a (v) VALUES (1);
+  INSERT INTO a VALUES (10000000000000000000, 2);
+  INSERT INTO a (v) VALUES (3), (4);
+  INSERT INTO a (v) VALUES (5);
+  SELECT id FROM a ORDER BY id;
+  DROP TABLE a;
+  eval CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=$e;
+  INSERT INTO a (v) VALUES (1);
+  SET INSERT_ID= 5;
+  INSERT INTO a (v) VALUES (2);
+  INSERT INTO a (v) VALUES (3);
+  INSERT INTO a SELECT seq * 10, seq FROM seq_1_to_5;
+  INSERT INTO a (v) VALUES (4);
+  SELECT id FROM a ORDER BY id;
+  DROP TABLE a;
+  --echo # Up to the last id of the column
+  eval CREATE TABLE a (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=$e;
+  INSERT INTO a VALUES (122, 0);
+  INSERT INTO a (v) SELECT seq FROM seq_1_to_5;
+  SELECT * FROM a ORDER BY id;
+  DROP TABLE a;
+  let $e= InnoDB;
+  dec $n;
+}
+
+--echo #
+--echo # Ids given by another session, by DuckDB itself and before a crash
+--echo #
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a (v) VALUES (1);
+connect (other,localhost,root,,);
+BEGIN;
+INSERT INTO a VALUES (300, 2);
+connection default;
+INSERT INTO a (v) VALUES (3);
+connection other;
+COMMIT;
+disconnect other;
+connection default;
+FLUSH TABLES;
+--disable_result_log
+SELECT run_in_duckdb('INSERT INTO test.a VALUES (4000, 4)');
+--enable_result_log
+FLUSH TABLES;
+INSERT INTO a (v) VALUES (5);
+connect (other,localhost,root,,);
+BEGIN;
+INSERT INTO a VALUES (4500, 55);
+connection default;
+FLUSH TABLES;
+INSERT INTO a (v) VALUES (56);
+connection other;
+COMMIT;
+disconnect other;
+connection default;
+INSERT INTO a VALUES (10000, 6), (12000, 6);
+DELETE FROM a WHERE id = 12000;
+--source include/kill_and_restart_mysqld.inc
+INSERT INTO a (v) VALUES (7);
+SELECT * FROM a ORDER BY id;
+DROP TABLE a;

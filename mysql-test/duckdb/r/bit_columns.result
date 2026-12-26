@@ -1,0 +1,85 @@
+#
+# Queries that calculate with BIT columns
+#
+create table t (id int primary key, b bit(1), c bit(8), d bit(20)) engine=innodb;
+insert into t values (1,1,65,70000),(2,0,0,1),(3,null,null,null),(4,1,255,3);
+select id, hex(b), hex(c), hex(d), b+0, c+0 from t order by id;
+id	hex(b)	hex(c)	hex(d)	b+0	c+0
+1	1	41	11170	1	65
+2	0	0	1	0	0
+3	NULL	NULL	NULL	NULL	NULL
+4	1	FF	3	1	255
+select id from t where b order by id;
+id
+1
+4
+select id from t where b=1 and c>65 order by id;
+id
+4
+select id from t where not b;
+id
+2
+select id from t where b=b'1' order by id;
+id
+1
+4
+select b+0, count(*) from t group by b order by b+0;
+b+0	count(*)
+NULL	1
+0	1
+1	2
+select count(distinct b), count(b), sum(c) from t;
+count(distinct b)	count(b)	sum(c)
+2	3	320
+select x.id, y.id from t x join t y on x.b=y.b where x.id=1 order by 2;
+id	id
+1	1
+1	4
+select id, if(b,'y','n') from t order by id;
+id	if(b,'y','n')
+1	y
+2	n
+3	n
+4	y
+drop table t;
+create table t (id int primary key, b bit(1), c bit(8), d bit(20)) engine=duckdb;
+insert into t values (1,1,65,70000),(2,0,0,1),(3,null,null,null),(4,1,255,3);
+select id, hex(b), hex(c), hex(d), b+0, c+0 from t order by id;
+id	hex(b)	hex(c)	hex(d)	b+0	c+0
+1	1	41	11170	1	65
+2	0	0	1	0	0
+3	NULL	NULL	NULL	NULL	NULL
+4	1	FF	3	1	255
+select id from t where b order by id;
+id
+1
+4
+select id from t where b=1 and c>65 order by id;
+id
+4
+select id from t where not b;
+id
+2
+select id from t where b=b'1' order by id;
+id
+1
+4
+select b+0, count(*) from t group by b order by b+0;
+b+0	count(*)
+NULL	1
+0	1
+1	2
+select count(distinct b), count(b), sum(c) from t;
+count(distinct b)	count(b)	sum(c)
+2	3	320
+select x.id, y.id from t x join t y on x.b=y.b where x.id=1 order by 2;
+id	id
+1	1
+1	4
+select id, if(b,'y','n') from t order by id;
+id	if(b,'y','n')
+1	y
+2	n
+3	n
+4	y
+drop table t;

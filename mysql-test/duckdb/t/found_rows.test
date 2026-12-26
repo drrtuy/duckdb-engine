@@ -1,0 +1,63 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # FOUND_ROWS() after a page. DuckDB counts the rows itself
+--echo #
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval create table t(id int primary key, a int, s varchar(9)) engine=$e;
+  create table o(id int primary key) engine=innodb;
+  insert into t values(1,1,'a'),(2,1,'A'),(3,2,'b'),(4,2,'c'),(5,3,'d'),(6,3,'d'),(7,4,'e');
+  insert into o values(1),(2),(3);
+  let $i= 1;
+  while ($i < 22)
+  {
+    let $q= `SELECT ELT($i,
+      'select sql_calc_found_rows id from t order by id limit 2',
+      'select sql_calc_found_rows id from t order by id limit 2 offset 6',
+      'select sql_calc_found_rows id from t order by id limit 3, 100',
+      'select sql_calc_found_rows id from t order by id limit 5 offset 100',
+      'select sql_calc_found_rows id from t limit 0',
+      'select sql_calc_found_rows id from t order by id limit 7',
+      'select sql_calc_found_rows distinct s from t order by s limit 2',
+      'select sql_calc_found_rows a,count(*) from t group by a having count(*)>1 order by a limit 1',
+      'select sql_calc_found_rows id from t where a>1 order by id desc limit 1',
+      'select sql_calc_found_rows id from t where a>99 limit 1',
+      'select sql_calc_found_rows count(*) from t limit 1',
+      'select sql_calc_found_rows id from t order by id',
+      'select sql_calc_found_rows t.id from t join o on o.id=t.a order by t.id limit 1',
+      'select sql_calc_found_rows id from t union all select a from t order by 1 limit 3',
+      'select sql_calc_found_rows a,sum(id) over (partition by a) from t order by id limit 2',
+      'select id from t order by id limit 2',
+      'select id from t order by id limit 2 offset 3',
+      'select id from t order by id limit 2 offset 50',
+      'select id from t union all select a from t order by 1 limit 2 offset 50',
+      'select s from t union select s from t order by 1 limit 2 offset 50',
+      'select id from t limit 0')`;
+    eval $q;
+    select found_rows();
+    inc $i;
+  }
+  begin;
+  insert into t values(8,5,'f');
+  select sql_calc_found_rows id from t order by id limit 1;
+  select found_rows();
+  rollback;
+  prepare p from 'select sql_calc_found_rows id from t where id>? order by id limit ? offset ?';
+  set @a=1,@b=2,@c=1;
+  execute p using @a,@b,@c;
+  select found_rows();
+  execute p using @a,@b,@c;
+  select found_rows();
+  set sql_select_limit=2;
+  select sql_calc_found_rows id from t order by id;
+  select found_rows();
+  set sql_select_limit=default;
+  drop table t,o;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

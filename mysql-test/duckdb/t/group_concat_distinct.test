@@ -1,0 +1,55 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # GROUP_CONCAT(DISTINCT text) runs in DuckDB and follows the collation
+--echo #
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval create table t(id int primary key, g int, ci varchar(20), b varchar(20) collate utf8mb4_bin, np varchar(20) collate utf8mb4_uca1400_nopad_ai_ci,
+    cs varchar(20) collate utf8mb4_uca1400_as_cs, st enum('z','b','a'), d decimal(10,2), i int, dt date, x text) engine=$e;
+  insert into t values
+    (1,1,'red','red','red','red','z',1.50,3,'2026-01-02','one'),(2,1,'red','Red','red ','Red','a',1.50,3,'2026-01-02','one'),
+    (3,1,'blue','red ','blue','blue','z',2,1,'2025-01-02',null),(4,1,'green','','green','green','b',null,null,null,'two'),
+    (5,2,null,null,null,null,null,null,null,null,null),(6,3,'Straße','Straße','Straße','Straße','b',0,0,'2026-12-24','three'),
+    (7,3,'чай','чай','чай','чай','b',0,0,'2026-12-24','three'),(8,3,'','','','','a',10,10,'2026-12-24','');
+  select group_concat(distinct ci order by ci) from t;
+  select g,group_concat(distinct ci order by ci desc separator ' | ') from t group by g order by g;
+  select g,group_concat(distinct b order by b separator '|') from t group by g order by g;
+  select g,group_concat(distinct np order by np separator '|') from t group by g order by g;
+  select g,group_concat(distinct cs order by cs separator '') from t group by g order by g;
+  select group_concat(distinct st order by st) from t;
+  select group_concat(distinct d order by d),group_concat(distinct i order by i desc),group_concat(distinct dt order by dt) from t;
+  select group_concat(distinct x order by x) from t where id<>8;
+  select group_concat(distinct upper(ci) order by upper(ci)) from t where g=1;
+  select group_concat(distinct ci order by 1 separator '; '),count(distinct ci) from t where g=1;
+  select group_concat(distinct ci) from t where id in (1,2);
+  select group_concat(distinct ci order by ci) from t where id>99;
+  select group_concat(distinct ci order by ci),group_concat(ci order by id),group_concat(distinct b order by b) from t where g<3;
+  select a.g,group_concat(distinct z.ci order by z.ci) from t a join t z on a.g=z.g group by a.g order by a.g;
+  --echo # One of 'a' and 'A' stays
+  select length(group_concat(distinct if(seq%2,'Ab','aB'))) from seq_1_to_10 join t on t.id=1;
+  --echo # Sorted by another value than the distinct one
+  select group_concat(distinct g order by id desc),group_concat(distinct i order by id),group_concat(distinct ci order by id desc) from t;
+  --echo # Several values
+  select group_concat(distinct i,g order by i,g) from t;
+  drop table t;
+  eval create table t(id int primary key, s varchar(20)) engine=$e;
+  insert into t select seq, concat('v', seq%2000) from seq_1_to_100000;
+  select md5(group_concat(distinct s order by s)) from t;
+  select sum(length(v)),md5(group_concat(v order by g)) from (select id%51 g,group_concat(distinct id%537-211 order by id%537-211 separator ' | long delimiter | ') v from t group by g) q;
+  select sum(length(c)),sum(n) from (select id%50 k,group_concat(distinct s order by s) c,count(distinct s) n from t group by k) q;
+  drop table t;
+  eval create table t(id int primary key,g int,n bigint) engine=$e;
+  insert into t values(1,0,0),(2,0,0),(3,0,7),(4,1,null),(5,0,-3),(6,0,-31),(7,0,41),(8,0,-31),(9,0,77),(10,0,12),(11,0,10),(12,0,11),
+    (13,0,-9223372036854775808),(14,0,9223372036854775807),(15,0,null);
+  select g,group_concat(distinct n order by n desc separator ''),group_concat(distinct n order by n),
+    group_concat(distinct n order by n separator ' | ') from t group by g order by g;
+  drop table t;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

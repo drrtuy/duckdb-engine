@@ -1,0 +1,26 @@
+--source ../include/have_duckdb.inc
+--source include/not_embedded.inc
+
+--echo # A sequence that is used again after DuckDB has written its first value to
+--echo # disk for lack of memory
+CREATE TABLE ids (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+--disable_result_log
+SELECT run_in_duckdb("CREATE SEQUENCE test.seq");
+SELECT run_in_duckdb("CREATE TABLE test.t AS SELECT range::INT AS id, range::INT AS v FROM range(1000000)");
+SELECT run_in_duckdb("CHECKPOINT");
+SELECT run_in_duckdb("SET GLOBAL threads = 1");
+SELECT run_in_duckdb("SET GLOBAL memory_limit = '16MB'");
+--enable_result_log
+SELECT run_in_duckdb("BEGIN TRANSACTION; UPDATE test.t SET v = v + 1 WHERE id < 10000; SELECT nextval('test.seq'); UPDATE test.t SET v = v + 1 WHERE id >= 10000; SELECT max(nextval('test.seq')) FROM range(1000); COMMIT; SELECT 'committed'") LIKE '%rror%' AS failed;
+--source include/kill_and_restart_mysqld.inc
+SELECT run_in_duckdb("SELECT nextval('test.seq')");
+SELECT run_in_duckdb("SELECT count(*) FROM test.t WHERE v <> id + 1");
+--disable_result_log
+SELECT run_in_duckdb("DROP TABLE test.t; DROP SEQUENCE test.seq");
+--enable_result_log
+DROP TABLE ids;
+--disable_query_log
+let $MYSQLD_DATADIR= `SELECT @@datadir`;
+--enable_query_log
+--error 0,1
+--rmdir $MYSQLD_DATADIR/duckdb_tmp

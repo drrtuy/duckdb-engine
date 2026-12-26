@@ -207,6 +207,10 @@ Limits:
 - A table whose size cannot be read is logged once and skipped, not guessed. This
   covers a WAL file whose size cannot be read (a missing file is an empty WAL).
 - A table above the row limit is never compacted, however many of its rows are dead.
+- A user table that has the name of such a copy keeps its table from being compacted.
+- Only one online checkpointer can run at a time; the start of another one fails.
+- Online compaction skips a table with a column named `rowid`, with one warning: the
+  copy reads by the row id of DuckDB, which such a column hides.
 - Offline mode runs on the apply thread: data transfer stops while the tables are
   counted and measured and the chosen one is copied.
 
@@ -254,11 +258,16 @@ decline pushdown for:
 - a source that fails lexical preflight or cannot be retained as a SELECT/WITH source tail;
 - any MariaDB view in the statement's resolved table list; views stay in MariaDB
   rather than being expanded into generated CTE text;
+- a query that DuckDB cannot bind or answers differently, see "Left to MariaDB" in
+  [`mariadb-duckdb-incompatibilities.md`](mariadb-duckdb-incompatibilities.md);
+- `SQL_CALC_FOUND_ROWS` with a row limit in a UNION or with a table of another engine;
 - an explicit `FOR SYSTEM_TIME` clause, because DuckDB does not implement
   MariaDB system-versioning syntax;
 - an explicit reference to an invisible column, including references in the
   select list, `WHERE`, `HAVING`, `GROUP BY`, `ORDER BY`, join conditions, and
   window `PARTITION BY` / `ORDER BY` specifications;
+- a DuckDB table with an `INVISIBLE` column, because DuckDB knows no such
+  attribute and `SELECT *` would return the column;
 - an external table where a visible column follows an invisible column, because
   `_mdb_scan` can expose only a visible prefix while preserving MariaDB field
   indexes;
@@ -337,7 +346,9 @@ namespace. The retained AST owns its values before the resolver scope ends.
 
 Lexical preflight is `mariadb_query_has_lexical_mismatch()` (`common/mariadb_lexical_guard.cc` with the THD/charset wrapper in `runtime/duckdb_query.cc`). It uses the actual ANSI_QUOTES/NO_BACKSLASH_ESCAPES flags without compiling per-mode grammars. Refusals include hash/dollar openers, executable/nested or boundary-mismatched comments, unsafe quote boundaries, malformed/NUL SQL source, E-prefixed/charset-introduced literals, and unsupported encoding cases. Double-quoted code tokens require ANSI_QUOTES; eligible quoted UTF-8 source must remain byte-identical under DuckDB normalization. This is not another PEG parse. ASCII scanning is allocation-free; non-ASCII normalization uses an owned string. These source-text checks do not reinterpret bytes inside captured variable values, and do not correct remaining value-semantic differences such as boundary-preserving backslash escapes.
 
-Generated DDL/DML, configuration, appender flushes, internal scans, and `run_in_duckdb()` remain under the base DuckDB dialect. Direct whole-statement UPDATE/DELETE remain text paths with original-source lexical checks before transaction registration/appender flush. Their errors and text execution are not a fallback for SELECT parsing.
+Generated DDL/DML, configuration, appender flushes, internal scans, and `run_in_duckdb()` remain under the base DuckDB dialect. Direct whole-statement UPDATE/DELETE are generated SQL, too: `direct_update_rows_init()` and `direct_delete_rows_init()` (`ha_duckdb.cc`) build it from MariaDB's resolved items, see path 4, and never from the text of the client.
+
+Parameters of a prepared statement are put into the parsed statement as constants by `bind_statement_parameters()` (`runtime/duckdb_query.cc`), for SELECT. In a direct UPDATE or DELETE they are constant items like others. BLOB values, other character sets and `ORDER BY ?` stay in MariaDB.
 
 ### Path 1a: Cross-Engine Queries
 
@@ -353,102 +364,101 @@ ha_duckdb_select_handler::init_scan()
         → mdb_scan_function():
            • creates FiberScanState
            • in fiber: new THD, synthetic SELECT * FROM table WHERE …,
-             mysql_execute_command()
+             run_synthetic_select()
            • MariaDB result rows → DataChunk via select_to_duckdb interceptor
            • yield() when DataChunk is full, continue() for next chunk
 ```
 
 The fiber runs on the same OS thread as DuckDB. TLS (`current_thd`, `my_thread_var`) is swapped around fiber spawn/continue calls. The per-table condition is printed by `COND::print()` in `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`); `build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) build and execute the synthetic query through MariaDB. This fragment channel is distinct from the top-level DuckDB AST handoff.
 
-**Known user-variable defect in the default fiber path:** the AST snapshot does
-not replace `@var` references inside this separately printed WHERE text.
-`FiberScanState::init()` (`runtime/fiber_scan.cc`) creates a background THD and
-copies the parent time zone, but not its user-variable values. An external-table
-predicate such as `WHERE i.id > @cut` can therefore read NULL in the fiber and
-return incorrect rows even though the outer AST contains the correct constant.
-The factories currently can accept this query, so no handler-fallback warning
-is emitted. A local three-row join probe returned 2 for the literal predicate,
-0 for the variable predicate with RYOW OFF, and 2 with RYOW ON. This is a
-correctness gap, not a supported automatic fallback; see the
-[reproducer and scope](mariadb-duckdb-incompatibilities.md#cross-engine-predicate-caveat).
-Workaround when `duckdb_cross_engine_ryow=OFF`: set
-`SET SESSION duckdb_cross_engine_ryow=ON`, so the external table uses
-`_mdb_scan_direct` (`filter_pushdown=false`) and DuckDB applies the predicate
-using the AST snapshot instead of the synthetic fiber query, subject to the
-visibility and access-path tradeoffs below; the probe is not a full certification
-of cross-engine variable semantics.
+**Conditions.** DuckDB keeps every condition of the query and applies it to the
+rows of the scan. The WHERE of the synthetic SELECT only saves reading rows that
+cannot matter, so it must never drop a row that the query needs.
+`external_scan_condition()` (`ha_duckdb_pushdown.cc`) builds it from the WHERE
+and the ON clause of the table's own SELECT. It takes only comparisons, LIKE, IN,
+BETWEEN and arithmetic over constants and columns of that table; everything else
+is left to DuckDB. A WHERE on the inner table of an outer join is used only if it
+rejects NULL. A table that the query reads several times is scanned with the OR
+of its conditions, or without a WHERE if one of the uses has none. Conditions
+outside a derived table or CTE do not reach the tables inside, so such a query
+reads the whole table. `FiberScanState::init()` copies the settings that change
+how the text is read, such as `sql_mode`, from the session.
+
+**Dates without a day or month.** DuckDB has no `0000-00-00` or `2024-01-00`.
+Before a query that reads DATE or DATETIME columns of such a table starts,
+`external_tables_have_incomplete_dates()` (`runtime/cross_engine_scan.cc`) looks
+for one with the same WHERE; if there is one, MariaDB runs the query. The search
+reads the table once more, without converting rows. A date that another session
+adds after it is an error.
+
+The server does not know that the background THD works for the session. The
+session already holds its own locks on the table and keeps it open, so
+`run_synthetic_select()` (`runtime/fiber_scan.cc`) opens it, and the children of a
+MERGE table, with `MDL_SHARED_HIGH_PRIO`, `TL_READ_HIGH_PRIORITY` and
+`MYSQL_OPEN_IGNORE_FLUSH`: it does not queue behind an ALTER or an UPDATE that
+waits for the session, nor wait for the session to close a table that a failed
+ALTER marked as old. KILL and
+`max_statement_time` reach the background THD through
+`DuckdbThdContext::interrupt()`.
+
+
+A text column of an external table compares by its own collation, as a column of
+a DuckDB table does, also a `_bin` or non-UTF-8 one.
+
+**Names.** The registry is keyed by database and table name. DuckDB looks into
+its own catalog first, without case and without knowing MariaDB's temporary
+tables, so `external_name_conflict()` declines pushdown when DuckDB has another
+table with that name, or when two tables of one SELECT go by the same alias. A
+temporary table is always read through the session's own handler, because the
+background THD cannot open it.
+
+A SELECT that is only a part of the statement, such as one arm of a UNION that
+was not pushed down as a whole, is not pushed down.
 
 #### Pushdown modes: `duckdb_cross_engine_ryow`
 
 For an eligible query, the session variable `duckdb_cross_engine_ryow`
 (default `OFF`) selects how external (non-DuckDB) tables are read; an active
 `LOCK TABLES` / prelocked mode (`thd->locked_tables_mode != LTM_NONE`) also
-forces the direct handler scan so the fiber's background THD does not block on
-locks held by the session. The flag is captured by
-`ha_duckdb_select_handler::init_scan()` in `ha_duckdb_pushdown.cc`, which calls
-`register_cross_engine_ryow()`; the replacement scan then redirects to one of
-two table functions. Eligibility is checked first: when the direct scan is used,
-an external table containing any invisible column makes the factory decline
-pushdown rather than select the direct table function. When `init_scan()`
-extracts the per-table `WHERE` via `make_cond_for_table()` and finds a
-subquery, `prune_subqueries_from_cond()` strips the subquery-bearing predicates
-from the fiber's `WHERE` text and `disable_external_filter_pushdown()` selects
-`_mdb_scan_direct` (`filter_pushdown=false`) while keeping the fiber scan, so
-DuckDB evaluates the full filter above the scan without recursive pushdown.
+makes the session read the tables itself, so the fiber's background THD does not
+block on locks held by the session. `is_read_by_session()`
+(`ha_duckdb_pushdown.cc`) decides this per table: temporary tables, the target
+of an `INSERT ... SELECT` in an engine without transactions, and tables of an engine
+that the transaction has already written to are always read this way. The server
+knows the engine only, so a write to one InnoDB table makes the joins with all of
+them read completely until the transaction ends, also after ROLLBACK TO SAVEPOINT. `read_external_tables()` (`runtime/cross_engine_scan.cc`) reads such tables
+completely, on the session's own thread and before DuckDB starts, into a
+`ColumnDataCollection`, which DuckDB can move to disk. DuckDB may scan a table
+from several threads and more often than the query names it, and a handler and its
+transaction allow neither.
+Eligibility is checked first: when the session reads the tables itself, an external table
+containing any invisible column makes the factory decline pushdown.
 
 | Aspect | `duckdb_cross_engine_ryow = OFF` (default) | `duckdb_cross_engine_ryow = ON` |
 |---|---|---|
-| Table function | `_mdb_scan` | `_mdb_scan_direct` |
-| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `mysql_execute_command()` | direct `ha_rnd_init` / `ha_rnd_next` on the parent handler |
+| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `run_synthetic_select()` | `ha_rnd_init` / `ha_rnd_next` on the parent handler, all rows and the used columns before the query starts |
 | Transaction | separate background-THD transaction | parent THD's transaction |
-| Visibility | committed data only — the fiber runs in a *separate transaction* (background THD), so the parent's uncommitted writes are **not** visible (isolation follows the server default) | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
+| Visibility | committed data only — the fiber runs in a *separate transaction* (background THD), with a snapshot of its own: with REPEATABLE READ it also shows what others have committed since the parent's snapshot. After a write of the parent transaction to the engine its tables are read as with `ON` | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
 | MariaDB optimizer for the external table | yes — range/index access, ICP (`idx_cond_push`), range-filter pushdown, index choice | no — plain full table scan |
-| DuckDB `filter_pushdown` | `true` — DuckDB removes the predicates from the plan; the fiber applies them via the WHERE registered by `make_cond_for_table()` | `false` — DuckDB keeps the `Filter` operator above the scan and applies predicates itself |
+| Conditions | DuckDB applies all of them; the fiber's WHERE drops rows early | DuckDB applies all of them |
 | DuckDB `projection_pushdown` | `true` | `true` |
 
-Why `filter_pushdown` differs: `PhysicalTableScan` returns the table function's
-chunk **without re-applying** `table_filters`. When `filter_pushdown = true`
-the optimizer strips those predicates and the scan is solely responsible for
-them. The direct `ha_rnd_next` path does not evaluate DuckDB `input.filters`,
-so `_mdb_scan_direct` sets `filter_pushdown = false` to keep correctness via
-DuckDB's own `Filter` operator. Projection pushdown stays enabled in both modes
-(the direct path honors `column_ids` through the read set).
+`_mdb_scan` sets `filter_pushdown = false`: with `true` DuckDB would take the
+conditions out of the plan and rely on the scan alone, and neither kind of scan
+applies DuckDB's `input.filters`. Projection pushdown is on in both modes; the
+session reads the columns in the table's read set.
 
 Tradeoffs of `ON`: RYOW at the cost of losing the external engine's range/index
 access and `idx_cond_push` for that table (it becomes a full scan). Note that
 `cond_push` (engine condition pushdown) is unavailable for InnoDB/Aria/MyISAM/
 RocksDB regardless of mode — only ICP is, and only in the `OFF` (fiber) path.
 
-#### Future: index access / `idx_cond_push` in the RYOW path
+#### Future: conditions and index access in the RYOW path
 
-The RYOW path currently loses row-count reduction because it does a full
-`ha_rnd_next` scan. This can be improved without giving up RYOW or correctness:
-
-1. `input.filters` (a DuckDB `TableFilterSet`) is already available in
-   `mdb_scan_init_global`. Inspect it for sargable predicates
-   (`CONSTANT_COMPARISON`, `IS NULL`, `IN`) on a key prefix of some index of
-   the external `TABLE`.
-2. Replace `ha_rnd_init` with `ha_index_init(keyno)` + `ha_index_read_map()`
-   and an `end_range`, iterating with `ha_index_next()`. This recovers range
-   access — the larger win — and needs no server `Item` tree.
-3. Optionally, for residual index-column predicates, synthesize an `Item`
-   expression from the `TableFilter`s over the table's `Field*` and call
-   `tbl->file->idx_cond_push(keyno, item)`, so the engine checks them at the
-   index level.
-
-Key constraint: keep `filter_pushdown = false` even after this work. In DuckDB's
-model the function must apply pushed filters *entirely* (no re-check), so a
-partial/best-effort translation would be unsafe. Treating `input.filters` purely
-as a seek/ICP *hint* — while DuckDB's `Filter` stays the source of truth — keeps
-correctness independent of translation quality.
-
-Caveats: `Item` synthesis needs a THD + memory root (use `tbl->in_use`);
-constant/collation coercion between the DuckDB value and the MariaDB `Field`;
-only AND-of-per-column predicates are sargable (OR is not); the parent handler
-is mid-statement (opened and RDLCK-locked), so switch cleanly between rnd/index
-scans and keep a single active scan; InnoDB refuses ICP on indexes with virtual
-columns (`idx_cond_push` returns the condition), leaving a residual that must
-fall back to DuckDB's `Filter`.
+`read_rows_by_session()` reads the whole table. It runs on the session's thread
+with the statement's own `Item` tree at hand, so it could check the conditions
+that `external_scan_condition()` finds and use an index range for them. Keep
+`filter_pushdown = false`: DuckDB must stay the one that applies all conditions.
 
 ### Path 2: DDL via Handler API
 
@@ -469,11 +479,122 @@ commit_inplace_alter_table()
   → all generated operations execute in one explicit DuckDB transaction
 ```
 
+A type changes in place only if every value stays the same (`changes_values()`
+in `ha_duckdb.cc`). For all other types, for names that columns swap, and for
+AUTO_INCREMENT on another column, the server copies the table, so the values are
+those that MariaDB would give, with its errors and `sql_mode`. Other sessions can
+read the table meanwhile but not write to it (`HA_NO_ONLINE_ALTER`), and
+`LOCK=NONE` gives error 1846. An applier asks for a shared lock instead
+(`replace_lock_none()`). With `binlog_alter_two_phase=ON` on the source and several
+applier threads such an ALTER can wait for ever, so leave that option off.
+
 Table partitioning is disabled with `HTON_NO_PARTITION`; both
 `CREATE TABLE ... PARTITION BY` and `ALTER TABLE ... PARTITION BY` are rejected
 before MariaDB creates a partition handler or starts the table-copy protocol.
 
 DROP DATABASE: `duckdb_drop_database()` → `DROP SCHEMA IF EXISTS "db"`.
+
+#### DDL and crash recovery
+
+MariaDB keeps a DDL log of a running statement. After a crash it undoes the
+statement, or finishes it if it is already in the binary log. It closes the log
+before it commits the statement. Changes that waited in DuckDB for that commit
+were lost if the server died in between, and the two catalogs then differed.
+
+DuckDB changes are therefore committed before the DDL log is closed, each group
+in one DuckDB transaction, so readers that go around MariaDB's locks see it as
+one step:
+
+| Statement | Committed in DuckDB |
+|---|---|
+| `CREATE TABLE`, `DROP TABLE`, `DROP DATABASE`, `TRUNCATE TABLE` | each table when the server creates, drops or empties it |
+| `CREATE TABLE ... SELECT` | the table with its rows, in `extra(HA_EXTRA_END_COPY)` |
+| `CREATE OR REPLACE TABLE` | the old table moved aside and the new one created, with its rows for `SELECT`; only the old one moved aside if the new one belongs to another engine |
+| `RENAME TABLE`, `ALTER TABLE ... RENAME` | all renames, with the last DuckDB table |
+| in-place `ALTER TABLE` | all its changes; a RENAME in the same statement follows |
+| `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX` with a table copy | the copy by the server, then the old table moved aside and the new one put in its place |
+
+Recovery has to know how far DuckDB got. Where the catalog alone does not tell,
+the same transaction writes a change log: a table `mdb_change_log_<number>` in
+the DuckDB schema `main`, with a name longer than a MariaDB table name can be. It
+is dropped when the server can no longer undo the statement, or at the next
+start. A row is one of:
+
+| old_name | new_name | done | Meaning |
+|---|---|---|---|
+| a | b | true | renamed; undo renames b back to a |
+| a | b | false | an in-place ALTER is committed, its RENAME is still to come; recovery finishes it |
+| a | | true | an in-place ALTER is committed; `check_version()` then accepts the new definition |
+| a | | false | `DROP DATABASE` left a to the end, because a FOREIGN KEY references it |
+| | a | false | a is about to be replaced; undo must not drop it, it is still the old table |
+| | a | true | the replacement of a is committed; undo drops it |
+
+A rename that is not in the log did not happen in DuckDB and is not undone. The
+exception is a finished table copy (`#sql-alter...`): recovery puts it in the
+place of the old table.
+
+If `DROP DATABASE` stops before its last step, a table that waited for its
+FOREIGN KEY children is dropped at once if those are gone. Otherwise it stays in
+DuckDB, with its row in the change log, until `DROP DATABASE` is repeated or the
+server starts again without the children.
+
+Two gaps are left. If a stored function in `CREATE TABLE ... SELECT` writes to
+another DuckDB table, all of it is committed at the end of the statement as
+before, so that a failure undoes both. And if the server dies after `CREATE
+TABLE` has started and before the engine has refused a name that only DuckDB
+knows, recovery removes that leftover table.
+
+The server empties a table before it writes `TRUNCATE TABLE` to the binary log.
+A crash between the two leaves an empty table and no log entry, as with InnoDB.
+
+#### Table names
+
+DuckDB keeps the case of a name but compares names without it. With
+`lower_case_table_names=0` MariaDB can ask for `orders` when DuckDB has `Orders`.
+`find_in_catalog()` returns the stored name, and only an exact match is dropped,
+in recovery too. Databases that differ only in case share a DuckDB schema, which
+keeps the name of the first one. A match belongs to the other database if
+MariaDB has a DuckDB table of that name there, and is not exact then. While such
+a second database exists, `DROP TABLE` does not touch a table that MariaDB does
+not know in the first one: it may be a table of the second that is being renamed.
+
+`CREATE TABLE`, and `ALTER TABLE` with a table copy, refuse a name that DuckDB
+already has. So rows left over from a crash of an older version do not come back
+in a new table. `DROP TABLE` removes such a table if MariaDB has none of that
+name.
+
+#### AUTO_INCREMENT sequences
+
+An AUTO_INCREMENT column takes its ids from a DuckDB sequence named
+`mdb_autoinc_<table>` when the table is created. The sequence keeps its name when
+the table is renamed, so the engine finds it through the column default. If the
+name is taken by a renamed table, a new table gets a number added to it.
+
+A block of ids is taken in a transaction of its own (`reserve_autoinc_block()`),
+so that it is in DuckDB's log also if the transaction of the user is rolled back.
+Otherwise the ids of deleted rows would be given again after a crash. Only for a
+table that is not committed yet the transaction of the user is used.
+
+A row that brings its own id does not move the sequence. `Duckdb_share` therefore
+remembers the highest id that INSERT or UPDATE gave a row
+(`Duckdb_share::note_given_id()`) and drops cached ids up to it, and
+`ha_duckdb::move_sequence()` moves the sequence with `setval()`, once per
+statement. `reserve_autoinc_block()` compares each new block with that id and with
+`max(id)` of the table, which covers rows from older versions. Rows that DuckDB
+itself writes with explicit ids are noticed only when the cached block
+(`duckdb_autoinc_cache_size`) is used up or the table is reopened. `ALTER TABLE ...
+AUTO_INCREMENT=N` and `TRUNCATE` set the sequence too. An `ALTER TABLE` that
+copies the table gives the copy a sequence of its own, which goes on where the
+old one stood (`ha_duckdb::next_id()`). A sequence ends at
+9223372036854775807; ids above it, in a BIGINT UNSIGNED column, follow `max(id)`.
+
+DuckDB 2.0.1 keeps a pointer to the last value of a sequence in the undo buffer
+of the transaction, also after that block was written to disk for lack of memory.
+A later `nextval()` of the same transaction then wrote into other data, and
+`COMMIT` could crash the server. `runtime/duckdb_sequence_usage.cc` replaces
+`DuckTransaction::PushSequenceUsage()` and keeps the block in memory until the
+transaction ends. Remove it with a DuckDB that has
+[29763](https://github.com/duckdb/duckdb/pull/29763).
 
 ### Path 3: Row-by-Row DML
 
@@ -491,17 +612,86 @@ ha_duckdb::write_row() / update_row() / delete_row()
 
 `UpdateConvertor` / `DeleteConvertor` identify the row by the primary key
 (`DMLConvertor::fill_index_fields_for_where()` in `convertor/dml_convertor.cc`).
-**Tables without a primary key are not reliably supported on this path**
-(reached e.g. when the table has triggers, or when a replica applies row
-events): the WHERE clause then lists every column, and
+If DuckDB does not enforce a primary key (the table has none, or it was created
+with `duckdb_ignore_pk=ON`), the row that MariaDB read is found by its DuckDB row
+id instead (`ha_duckdb::ambiguous_row_id()`), so one of two equal rows can be
+changed. A column named `rowid` hides the row id: such a table without an enforced
+key refuses a row-by-row UPDATE, and DELETE finds its rows by the values of all
+columns, so LIMIT can delete more than one of equal rows. The scan holds the vacuum lock of DuckDB until the transaction ends, or a
+checkpoint could give the rows other ids. It waits while a full checkpoint runs,
+as INSERT and DELETE in DuckDB do. Row events of a table without a declared key read
+their row and change it by its row id, too. With a declared key that DuckDB does not
+enforce they find rows by that key, and change duplicates together. Keep
+`duckdb_require_primary_key=ON` (the default) for tables written by row events.
 
-- a NULL value is emitted as `col = NULL`, which never matches, so the row is
-  not updated or deleted although MariaDB counts it as changed;
-- the NULL flag is read from the new row while the value comes from the old
-  row, so `value → NULL` updates are not applied either;
-- exact duplicate rows are all deleted or updated at once.
+An UPDATE or DELETE reads only rows that can satisfy its condition:
+`ha_duckdb::find_matching_rows()` lets DuckDB check the parts of the condition
+that `build_duckdb_condition()` can translate, and MariaDB checks the whole
+condition on the rows that are left.
 
-Keep `duckdb_require_primary_key=ON` (the default) for such workloads.
+INSERT IGNORE, REPLACE, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA` with
+IGNORE or REPLACE and UPDATE IGNORE must hear about a taken key before DuckDB does,
+because a violated constraint would end the DuckDB transaction. The server announces
+them with `HA_EXTRA_IGNORE_DUP_KEY`, and `find_duplicate()` looks for a row with the
+same unique key before each insert. This costs about a millisecond per row, and more
+for a unique key that is not the primary key: DuckDB has no index for it. Once these
+queries have taken as long as reading all keys of the table would, `fill_key_filter()`
+puts the keys into a Bloom filter, about 10 MB for a million rows and at most 50
+million keys, which `duckdb_memory_limit` does not include. A row whose keys are not in it goes to the batch
+without a query, so a load of new rows is about as fast as a plain INSERT; each row
+that does meet a taken key is still written on its own.
+
+Another transaction can insert the same key at the same time. `KeyLocks`
+(`runtime/duckdb_key_locks.h`) remembers the keys that open transactions have
+inserted. A statement of the kind above waits for them, up to
+`duckdb_lock_wait_timeout` seconds, and then reads with a new snapshot. It does so
+only for its first row and as the first statement of a transaction, so that two
+transactions never wait for each other. If a key is taken all the same, the error is
+1213 and not 1062, for the statement would succeed the next time.
+
+A plain INSERT in a stored program or trigger looks for its primary key first, too:
+from the batch the error would come too late for a handler.
+
+A key that a transaction inserts itself for the second time is found without DuckDB,
+by a table of 64-bit hash values (`InsertedKeys`, up to a million keys).
+
+The rows of a batch are written set by set: first the old keys of the statement
+go, then its new rows come. Rows of row events are valid one after another
+instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
+An UPDATE that gives a row the key of a row it changes only later is refused:
+its row events could not be applied one by one. InnoDB refuses it too, but goes
+in key order, while DuckDB goes in the order in which the rows were written.
+
+INSERTs of one transaction share a batch. If one fails, its rows are taken out
+of the batch again. DuckDB has no savepoints: if a failed statement has already
+changed DuckDB (a batch of more than 204800 rows, `duckdb_dml_in_batch=OFF`, a
+duplicate key, a DuckDB table read row by row while the statement writes), the
+whole DuckDB transaction is undone. Without earlier changes only its snapshot is
+lost then, with a warning. If it had earlier changes, it is marked
+invalid: later statements and COMMIT return an error
+(`DuckdbThdContext::undo_statement()`).
+
+### SAVEPOINT
+
+DuckDB has no savepoints, so `Savepoints` (`runtime/duckdb_savepoints.cc`) keeps
+what is needed to undo later changes. Before a statement after a SAVEPOINT writes,
+the old versions of the rows that it changes and the primary keys that it adds go
+into two temporary tables of the same DuckDB transaction, with the number of the
+last savepoint. ROLLBACK TO takes the oldest entry of each key since the savepoint:
+it deletes the rows that were not there, sets the changed ones back and adds the
+deleted ones again, in the order that FOREIGN KEYs need. If DuckDB joined the
+transaction only after the savepoint, all of its part is rolled back, and its row
+locks go, as in InnoDB. RELEASE only forgets the number. A table without a primary key in
+DuckDB is copied as a whole before each statement that changes it, and refused with
+more than a million rows.
+
+Every statement after a SAVEPOINT has one of its own, so a statement that fails is
+undone alone, with what its triggers and functions have written. For the same reason
+it writes its batch before it ends, looks for taken keys first, as INSERT IGNORE does,
+and changes keys row by row in their order: DuckDB's own error for a duplicate key
+would end the transaction. A FOREIGN KEY error, a write conflict and an error at the limits of a
+type still do, and then ROLLBACK TO returns an error. A statement that writes one row
+takes about a millisecond more; transactions without a SAVEPOINT do not pay for it.
 
 ### Path 3a: Row-Based Replication Apply
 
@@ -520,6 +710,12 @@ Update_rows_log_event::do_exec_row()
       → batch: DeltaAppender::append_row_update()   (delete marker + full row)
         otherwise: UPDATE … WHERE <before-image PK>
 ```
+
+For a table without a primary key the server looks for the row itself: it scans
+the table and compares all columns. `ha_duckdb::find_row_of_event()` lets DuckDB
+find the candidates first, by the columns of simple types. The row is then
+changed by its DuckDB row id, so one event changes one of several equal rows.
+Such events are not batched.
 
 Requirements and limitations:
 
@@ -542,19 +738,101 @@ Requirements and limitations:
   `duckdb_ignore_pk=ON` or before primary key generation (unless a FOREIGN KEY
   child added one) can retain duplicates.
   `slave_exec_mode=STRICT` is therefore not enforced for DuckDB tables.
-- **Not crash-safe.** The replica position (`mysql.gtid_slave_pos`) and the
-  DuckDB data are committed separately.
+- **Several applier threads** can start a transaction before the one before it has
+  committed, in every mode, and rely on the engine to notice if it needs those rows.
+  DuckDB would not notice, see above. So a thread claims the unique keys of each row
+  before it changes the row (`ParallelApply`, `ha_duckdb::claim_applied_row()`). It
+  waits for an earlier transaction that has the same key, and then takes a new
+  snapshot, or the server repeats it if it has changed rows already. A later
+  transaction that has the key is rolled back and repeated. A change without known
+  keys waits until DuckDB has all earlier transactions: a statement event, an UPDATE or
+  DELETE in a table without a primary key, a table with a FOREIGN KEY or with a unique
+  key on a prefix. So does every transaction if `mysql.gtid_slave_pos` is an Aria or
+  MyISAM table, for the server cannot repeat a COMMIT then. A statement event also has
+  all later transactions with claims repeated, and waits until they are rolled back.
+- **Crash-safe with GTID positions.** The position in `mysql.gtid_slave_pos` and
+  the DuckDB data are one transaction, see
+  [Two-phase commit and crash recovery](#two-phase-commit-and-crash-recovery).
+  The position in `relay-log.info` (`MASTER_USE_GTID=no`) is not part of it.
 
 ### Path 4: Direct UPDATE/DELETE (Statement Pushdown)
 
-For single-table statements with simple WHERE (`HA_CAN_DIRECT_UPDATE_AND_DELETE`):
 ```
-ha_duckdb::direct_delete_rows() / direct_update_rows()
-  → flush_appenders()          // ensure DuckDB sees consistent data
-  → take original SQL from thd_query_string()
-  → send entire statement to DuckDB
-  → read affected-row count from result
+ha_duckdb::cond_push(), info_push()              // remember condition and values
+ha_duckdb::direct_update_rows_init() / direct_delete_rows_init()
+  → build_duckdb_condition(), build_duckdb_assignments()
+                                                 (runtime/duckdb_direct_dml.cc)
+  → what they cannot translate: prepare_dml_query()  (ha_duckdb_pushdown.cc)
+  → UPDATE, or with such a query: count the matching rows
+ha_duckdb::direct_update_rows() / direct_delete_rows()
+  → run one statement in DuckDB, return its row count
 ```
+
+The server offers this path for a single-table statement that is not logged row
+by row. At first it is built from MariaDB's items, from parts that give the same
+result in both:
+
+- **Condition:** a column compared with a constant (`=`, `<=>`, `<>`, `<`, `>`,
+  `IN`, `BETWEEN`, `LIKE`, `IS NULL`), or two of the calculations below
+  (`price * qty > 100`, `YEAR(day) = 2020`), with AND and OR. Text is compared by MariaDB's
+  own collation code, through the functions `__mariadb_text_compare()` and
+  `__mariadb_text_like()`. A DATE or DATETIME is compared with the full time of
+  the constant.
+- **Values:** constants that MariaDB has converted to the type of the column
+  without a warning, and calculations with integers and decimals (`NumberBuilder`):
+  `+ - *`, division by a constant, `ROUND()`, `FLOOR()`, `CEIL()`, `MOD()` by a
+  constant, `IF()`, `CASE WHEN`, `IFNULL()`, `COALESCE()`, `GREATEST()`, `LEAST()` and
+  the parts of a DATE or DATETIME (`price * 1.05`, not `price * 1.05e0`). No step may
+  need more than 38 digits, and each is rounded where MariaDB rounds. If one row would
+  be out of range, the statement runs row by row and gives MariaDB's error. MariaDB's
+  note 1265 about cut digits is not given.
+- `ON UPDATE CURRENT_TIMESTAMP` is added. Only rows that change are updated and
+  counted.
+
+If a part has no such translation, the text of the statement is parsed with the
+dialect, and `rows_to_change()` (`runtime/mariadb_statement.cc`) makes the SELECT of
+the new values out of it, with the same WHERE. It has to pass all checks of a
+pushed-down SELECT: `ReadAsSelect` shows them the new values as the select list and
+the condition as WHERE. `ChangeOfRows` then makes the statements from this one syntax
+tree. All of them run with the plan rules of MariaDB, others of the engine do not
+(`AsWritten`).
+
+The first statement of a transaction, so each one with autocommit, runs in one pass
+(`change_in_one_pass()`), whether its parts were translated or parsed: an UPDATE of all
+matching rows. The function `mariadb_store()`, or `mariadb_change()` if there are
+several new values and the condition does not name the whole primary key, around the first one counts the
+rows that change and notes a value that would be stored in another way or not at all
+(`ask_for_value()`): too long, out of range, no label of the ENUM, a time that the
+clocks skip, NULL. If there is one, or an error, the transaction starts again and
+MariaDB updates row by row, with its error or warning. DuckDB could not undo the
+statement alone later in a transaction, and a FOREIGN KEY could refuse the rows that do
+not change. An UPDATE of one row by its whole primary key still needs only one statement
+then (`change_one_row()`): `mariadb_store()`, or for several values `mariadb_takes()` in its
+WHERE, counts the row and leaves it as it is if a value does not fit. If the
+transaction has changes and an integer calculation could overflow, MariaDB reads the
+rows, because an error in DuckDB would end the transaction. Others, and those with a CHECK, take several steps:
+
+1. a query that counts the matching and changed rows and the values that do not fit;
+2. for a CHECK, a query of the rows that violate it with the new values;
+3. the UPDATE or DELETE, for up to 1000 rows by their row ids.
+
+A warning that MariaDB would give while it calculates is an error in a strict
+`sql_mode`. `WarningNotes` (`runtime/mariadb_checks.cc`) puts functions around
+divisors, sums of dates, logarithms and JSON documents that note it, but not where
+MariaDB does not calculate them: `b` in `IF(a, b, c)`, or what follows a false
+condition with AND. Then, too, MariaDB reads the rows.
+
+Row by row (path 3) go: what a SELECT cannot do in DuckDB either, primary key and
+AUTO_INCREMENT columns, a value that reads a column assigned before it (unless it is a
+calculation with constants), generated columns and CHECKs on a changed column that are
+no simple comparison, views, `RAND()`, `UUID()`, user variables next to functions,
+casts that can lose something, comparisons of `FLOAT(M,D)`, tables of other engines in
+a subquery, `IN` lists with more than 100,000 numbers or 1000 other values, ORDER BY
+with LIMIT, LIMIT and IGNORE. For these, and if the changes are logged row by row or
+the table has a trigger, `query_matching_rows()` uses the same query to read only the
+rows that match. A row that already violates a CHECK (written with
+`check_constraint_checks=0`) is not refused when the statement changes other columns
+only.
 
 ### Path 5: Table Scan Fallback (rnd_*)
 
@@ -566,14 +844,14 @@ rnd_init()
   → end any previous scan; register the THD's DuckDB transaction
   → flush pending appenders into that transaction
   → resolve the table and retain its DataTable storage
-  → create per-handler NativeScan / TableScanState and shared checkpoint lock
+  → create per-handler NativeScan / TableScanState
   → DataTable::InitializeScan() over mapped non-system-invisible columns
 rnd_next()
   → check the THD kill state
   → reset the exhausted DataChunk; DataTable::Scan() fetches the next chunk
   → convert one row to MariaDB Field values; return EOF for an empty chunk
 rnd_end() / close()
-  → release the current chunk, cursor, storage reference and checkpoint lock
+  → release the current chunk, cursor and storage reference
 ```
 
 `rnd_init()` and `rnd_next()` call the storage APIs under
@@ -601,6 +879,52 @@ full-result materialization source of OOM, not every possible OOM. The path
 still scans and converts all mapped columns; MariaDB evaluates the remaining
 query logic. It does not add handler index access or analytical filter pushdown,
 and a fallback plan can still request an unsupported row-interface operation.
+
+#### Scans and checkpoints
+
+A checkpoint takes the database checkpoint lock and then, table by table, the
+table lock. An UPDATE, a DDL and a `nextval()` share the database lock until
+their transaction ends. An open scan must therefore not hold a table lock: a
+statement that scans first and writes later would wait for the checkpoint while
+the checkpoint waits for the scan, and `KILL` does not reach either of them.
+
+DuckDB does not change the data under a scan: a checkpoint builds a new row
+group tree and puts it in place of the old one, and a scan keeps the tree it
+started with. But that tree protects only the parts that are already loaded.
+Delete marks and column metadata that are still on disk are read through plain
+pointers, and later checkpoints overwrite those places.
+
+So `open_native_scan()` in `ha_duckdb.cc` holds the table lock only while it
+opens the scan, and loads both for every row group before it lets the lock go.
+It waits for nothing else meanwhile, so it can delay a checkpoint but not
+deadlock with it. The first scan of a big table after a restart starts a little
+later because of this, also with LIMIT; a handler does not repeat it until a
+checkpoint has replaced the tree. DuckDB's own table scans, used by pushed-down queries, take no
+table lock at all (since v1.5, duckdb/duckdb#19867) and do not load the metadata
+in advance.
+
+After an UPDATE, a DDL or a `nextval()` commits, DuckDB keeps its share of the
+database lock until every older transaction has ended. A long SELECT therefore
+still holds checkpoints back once something was updated during it.
+
+#### Key lookups
+
+The server reads a table with a constant key, and some joins, through
+`index_read_map()` even though `index_flags()` offers no index. The engine
+answers only equality on the leading columns of a key, as a scan: integer key
+columns become DuckDB filters, so whole row groups are skipped, and
+`key_cmp_if_same()` checks every row that is left. A lookup by a string key reads
+the whole table. Other index calls still return `HA_ERR_WRONG_COMMAND`.
+
+#### Row positions
+
+A sort with a TEXT column, a join in UPDATE or DELETE and similar plans read a row
+again through `rnd_pos()`. A checkpoint can move rows, so the engine does not use
+the DuckDB row id as an address: `position()` keeps the row in a
+`ColumnDataCollection`, which DuckDB can move to disk, and `reset()` frees them at
+the end of the statement. UPDATE and DELETE with ORDER BY or LIMIT run this way in
+MariaDB, because DuckDB has no such syntax. In a table without a primary key they
+find their rows by row id, see path 3.
 
 #### Fallback warning
 
@@ -650,9 +974,9 @@ builds at DuckDB pin `8d78114e90a5` (v2.0.1):
 
 An earlier four-worker full run failed the `< 5 seconds` `now_ok` comparison
 in `unix_timestamp_time_zone`; isolated reruns and the full repeated run passed
-without changing its expectation. This does not establish the cause of that
-failure or resolve the documented transaction-start versus statement-start
-`UNIX_TIMESTAMP()` difference.
+without changing its expectation. The cause was a real defect, fixed since:
+`UNIX_TIMESTAMP()` returned the time the server started. The documented
+transaction-start versus statement-start difference remains.
 
 The cross-engine variable-predicate probe described above was run separately
 while updating documentation and exposed an untested wrong-result case. The
@@ -676,20 +1000,123 @@ MariaDB THD
   │
   ├─ write_row / update_row / …
   │
-  ├─ duckdb_prepare()
+  ├─ duckdb_prepare()                   // binary log or another engine too
   │    ├─ duckdb_transaction_invalid()  // fail 2PC if DuckDB aborted
-  │    └─ flush_appenders()
+  │    ├─ flush_appenders()
+  │    └─ commit_in_prepare()           // COMMIT in DuckDB, see below
   │
+  ├─ duckdb_prepare_ordered() / duckdb_commit_ordered()
+  │                                     // the order of the binary log
   ├─ duckdb_commit()
-  │    ├─ duckdb_transaction_invalid()  // single-engine path
-  │    ├─ flush_appenders()             // safety net if prepare was skipped
+  │    ├─ end_prepared_commit()         // after commit_in_prepare(), or else:
+  │    ├─ duckdb_transaction_invalid()
+  │    ├─ flush_appenders()
   │    └─ DuckdbThdContext::duckdb_trans_commit()
   │
   └─ duckdb_rollback()
        └─ DuckdbThdContext::duckdb_trans_rollback()
 ```
 
-XA transactions are rejected (`reject_xa_if_active`).
+XA transactions are rejected (`reject_xa_if_active`). See
+[SAVEPOINT](#savepoint).
+
+#### Two-phase commit and crash recovery
+
+DuckDB finds conflicts only in its COMMIT and cannot prepare a transaction. So it
+commits in `prepare()`, before the binary log and the other engines: a conflict
+then rolls back everything. After a crash DuckDB can have transactions that the
+binary log lacks, and they are undone at the next start
+(`runtime/duckdb_commit_order.cc`):
+
+- `CommitOrder` gives each such transaction a ticket. The binary log gets them in
+  the same order, so what it lacks is always at the end of DuckDB's log. MariaDB
+  writes a very large transaction past the queue of the binary log, so one of more
+  than 1 MB waits until all earlier ones are decided.
+- DuckDB would sync its log in each COMMIT and let nobody else commit meanwhile.
+  `LogSync` takes the sync out of the COMMIT, and one sync serves all transactions
+  that have written by then. No transaction goes on to the binary log before its
+  changes are on the disk. If the sync fails, the server stops, as InnoDB does it.
+- Other sessions see the changes before the binary log has them. A transaction that
+  can have seen another one waits until that one is decided, so that the binary log
+  does not put both into one group, whose transactions are applied in parallel.
+  It also waits for one that it has not seen but needed: DuckDB compares keys with
+  what is committed by now (`KeyUse`). Of two transactions of parallel appliers the
+  changed keys are known (`AppliedRows`), so only those that share one wait.
+- Parallel appliers commit in the order of the source. Each one waits until DuckDB has
+  committed the one before it, and not for the binary log, so they share its syncs.
+- The transaction writes its ticket and MariaDB's transaction number to the
+  sequence `main.mdb_commit_order`, which puts them into DuckDB's log.
+- `<database>.commits` says up to which ticket everything is decided, at most a
+  second late. Any other
+  COMMIT in DuckDB (DDL, `run_in_duckdb()`, staged apply) waits for the undecided
+  transactions before it, for it must not be undone with them. So does a
+  checkpoint. DuckDB's own automatic checkpoints are therefore off, and
+  `AutomaticCheckpoints` runs them in a thread.
+- At start `CommitRecovery` reads DuckDB's log before the database is opened. The
+  server asks for the undecided transactions as for prepared ones of InnoDB
+  (`recover()`, `commit_by_xid()`, `rollback_by_xid()`). Then the log is cut before
+  the first transaction that was rolled back, and the database is opened. That
+  happens after the plugins are initialized.
+- The binary log does not have every transaction: it can be off, also for a session,
+  and a target without `log_slave_updates` does not log what it applies. For these
+  the other engines decide. DuckDB is the last to prepare and to commit
+  (`move_to_end()`). So if InnoDB does not list such a transaction as prepared, it
+  has committed it, and DuckDB keeps it. This needs
+  `innodb_flush_log_at_trx_commit=1` if the machine can fail and not only the server.
+
+If the binary log cannot be written after the COMMIT in DuckDB,
+`duckdb_commit_error_action` decides. `WARNING` (default) keeps it in DuckDB only.
+Warning 1196 and a line in the error log name the tables, which need to be loaded
+again. `ABORT_SERVER` stops the server, and the next start undoes the transaction in
+DuckDB. A full disk is not such an
+error at first, for MariaDB waits for free space; killing the session that waits
+is. Errors of the binary log cache are found before the COMMIT.
+
+Other sessions can see the changes in DuckDB a moment before those in InnoDB. DDL,
+the staged apply, Galera and a binary log inside InnoDB (`--binlog-storage-engine`)
+do not commit in `prepare()`. With the last two a crash can leave the engines
+different.
+
+`START TRANSACTION WITH CONSISTENT SNAPSHOT` shows the same moment in DuckDB, in
+InnoDB and in the binary log, also for `mariadb-dump --single-transaction
+--master-data`. The server holds `LOCK_commit_ordered` meanwhile. If DuckDB is ahead
+then, `duckdb_start_consistent_snapshot()` releases the lock, waits for those
+transactions, and starts the snapshots of the other engines again. There are two
+exceptions. With Galera or a binary log inside InnoDB the statement gives a warning.
+And if a transaction reads or writes an Aria table, MariaDB commits it without
+`prepare()`, first in the binary log and then in one engine after the other: a
+snapshot between them can lack its part in DuckDB, and so can DuckDB after a crash.
+
+#### Write conflicts
+
+DuckDB compares two UPDATEs of the same column and two DELETEs of the same row,
+but not an UPDATE with a DELETE, nor UPDATEs of different columns. A change of
+another session could vanish that way. `runtime/duckdb_write_conflicts.cc` wraps
+`DataTable::Update()` and `DataTable::Delete()` at link time and fails with a
+conflict if another transaction has changed one of the rows and the transaction
+does not see it. That holds for every SQL that reaches DuckDB, batched rows
+included. A direct UPDATE or DELETE that is the whole transaction waits for the
+other transaction, up to `duckdb_lock_wait_timeout` seconds, and starts again
+(`repeat_after_conflicts()`). All other statements return the error, and the
+application repeats the transaction. That includes every UPDATE and DELETE while
+the binary log has row events, for MariaDB passes the rows one by one then. After
+a DuckDB bump check the two mangled names in `runtime/CMakeLists.txt`.
+
+Another session can also change the table itself after a transaction has begun.
+The server then uses the new definition, but the snapshot of the transaction
+still has the old table. `register_table()` therefore asks `changed_by_others()`
+(`runtime/duckdb_table_changes.cc`) before each statement of an older
+transaction: a table that it writes to must not have changed at all. One that it
+reads must have the same columns, and the server must not have put another table
+under its name, or altered it, as
+`RENAME`, `CREATE` and `ALTER` do (`note_replaced_table()`). Otherwise the statement gets error 1213. Online
+compaction replaces tables too, but with the same rows, so it does not disturb a
+long read. After `TRUNCATE` a transaction still reads the rows of its snapshot.
+
+What a transaction only reads is not compared. An `INSERT ... SELECT` can copy
+rows as they were before another session changed them, where InnoDB locks the
+rows that it reads. `SELECT ... FOR UPDATE` and `LOCK IN SHARE MODE` are refused
+(inside another statement, such as `INSERT ... SELECT`, they lock nothing), and all isolation levels, also `SERIALIZABLE`, read one snapshot without locks.
 
 ---
 
@@ -716,10 +1143,40 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
 - **Refused** (`ER_ALTER_OPERATION_NOT_SUPPORTED`): actions other than
   RESTRICT / NO ACTION, MATCH FULL / PARTIAL, self-references, parents in
   another database or not in DuckDB, parents whose `PRIMARY KEY` uses a
-  case- or accent-insensitive collation index, `ADD FOREIGN KEY`,
-  copy-ALTER and engine switch of a child or parent, renaming either, and a
-  multi-table `DROP TABLE` that drops a parent before its child or without
-  it.
+  case- or accent-insensitive collation index, `ADD FOREIGN KEY`, engine
+  switch of a child or parent, renaming either, and a multi-table
+  `DROP TABLE` that drops a parent before its child or without it.
+- **ALTER.** DuckDB cannot change, drop or rename a referenced table, nor a
+  FOREIGN KEY. So a parent only gets new columns and defaults in place, and a
+  child does not change the columns of its keys. For all else the server copies
+  the table, and `replace_table()` (`runtime/duckdb_foreign_key_tables.cc`) puts
+  the copy in its place: it creates all tables that depend on it again, with
+  their rows, in one DuckDB transaction. `lock_changed_tables()` waits before it
+  for transactions that write to those tables or to their parents. The copy
+  carries the keys in its comment, so that recovery can finish the statement.
+- **Two sessions.** DuckDB looks for a parent or a child in the index of the
+  other table. It does not notice that another transaction has deleted the
+  parent, nor a child that is not committed yet. `runtime/duckdb_foreign_key_claims.cc`
+  therefore wraps the functions that append rows. A transaction claims the
+  parent rows that its new rows refer to, until it ends, and then checks that
+  nobody has deleted them. A `DELETE` deletes first and looks for claims
+  afterwards, so of two transactions at the same time at least one sees the
+  other and gets error 1213. A claim ends after the commit, when the child is in
+  the index. A direct `UPDATE` or `DELETE` that is the whole transaction waits
+  instead, see [Write conflicts](#write-conflicts). Look up the state of a
+  connection before `claims_mutex` is locked: a new `ParentClaims` locks it while
+  DuckDB's registry of states is locked. DuckDB compiles `src/storage` as one
+  unit, so only calls from outside it can be wrapped: after a DuckDB bump check
+  the mangled names in `runtime/CMakeLists.txt` and who calls `LocalAppend()`.
+- **Parallel DDL.** DuckDB changes the entry of the parent when a child is
+  created, altered or dropped, and two such changes at once are a conflict. So
+  each takes a metadata lock on the parents before its DuckDB transaction
+  begins (`lock_parents()`, `lock_own_parents()`). Do not look up an index in
+  `duckdb_indexes()`: it lists the whole catalog and fails while another session
+  renames any table with an index. Use `myduck::key_index()`.
+- **Limitation.** `foreign_key_checks=0` has no effect: DuckDB always checks. Load
+  parents before their children. `INSERT IGNORE` of a child without a parent
+  fails with error 1452 and does not skip the row.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is
@@ -740,7 +1197,7 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
 Translate MariaDB DDL → DuckDB DDL:
 - Data type mapping (MariaDB types → DuckDB types)
 - Expression defaults (read from `TABLE_SHARE::vcol_defs` binary blob, since the Item tree is invalid at `ha_duckdb::create()` time)
-- PRIMARY KEY → a DuckDB PRIMARY KEY constraint by default; `duckdb_ignore_pk=ON` omits it while retaining column NOT NULL declarations (unless a FOREIGN KEY child adds one, see [FOREIGN KEY constraints](#foreign-key-constraints)). This affects newly created or rebuilt tables, not existing storage. Primary key changes use ALGORITHM=COPY. DuckDB compares PRIMARY KEY values by bytes, so a key with a `NOCASE`/`NOACCENT` column gets a unique index over `lower()`/`strip_accents()` of those columns instead (`pk_index_exprs()` in `convertor/ddl_convertor.cc`). DuckDB refuses most ALTER TABLE operations while an index depends on the table, so `ha_duckdb::rename_table()` and `ha_duckdb::commit_inplace_alter_table()` (`ha_duckdb.cc`) drop the index and create it again in the same DuckDB transaction. DuckDB indexes address columns by position, so it cannot drop a column that stands before an indexed one; `ha_duckdb::check_if_supported_inplace_alter()` sends such a DROP COLUMN to ALGORITHM=COPY, judging by the MariaDB primary key alone.
+- PRIMARY KEY → a DuckDB PRIMARY KEY constraint by default; `duckdb_ignore_pk=ON` omits it while retaining column NOT NULL declarations (unless a FOREIGN KEY child adds one, see [FOREIGN KEY constraints](#foreign-key-constraints)). This affects newly created or rebuilt tables, not existing storage. Primary key changes use ALGORITHM=COPY. DuckDB compares PRIMARY KEY values by bytes, so a key with text that is not of a `_bin` collation gets a unique index over MariaDB's sort keys instead (`pk_index_exprs()` in `convertor/ddl_convertor.cc`). DuckDB refuses most ALTER TABLE operations while an index depends on the table, so `ha_duckdb::rename_table()` and `ha_duckdb::commit_inplace_alter_table()` (`ha_duckdb.cc`) drop the index and create it again in the same DuckDB transaction. DuckDB indexes address columns by position, so it cannot drop a column that stands before an indexed one; `ha_duckdb::check_if_supported_inplace_alter()` sends such a DROP COLUMN to ALGORITHM=COPY, judging by the MariaDB primary key alone.
 - ADD/DROP/CHANGE COLUMN, RENAME TABLE
 
 ### DML Convertors (`convertor/dml_convertor.cc`)
@@ -773,6 +1230,10 @@ storage/duckdb/
 ├── runtime/
 │   ├── duckdb_manager.h/cc       — DuckdbManager singleton, DuckDB instance lifecycle
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
+│   ├── duckdb_autoinc.h/cc       — finds, names and drops AUTO_INCREMENT sequences
+│   ├── duckdb_change_log.h/cc    — what a DDL statement committed, for crash recovery
+│   ├── duckdb_checkpoint.h/cc    — one attempt at a checkpoint, and its turn before new transactions
+│   ├── duckdb_macro.h/cc         — creates the SQL functions at startup, also when column defaults use them
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers

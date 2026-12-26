@@ -27,7 +27,7 @@ SELECT * FROM exams;
 --echo # An orphan row is rejected by its statement
 BEGIN;
 --replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_NO_REFERENCED_ROW_2
 INSERT INTO exams VALUES (2, 2);
 ROLLBACK;
 SELECT count(*) AS exams_rows FROM exams;

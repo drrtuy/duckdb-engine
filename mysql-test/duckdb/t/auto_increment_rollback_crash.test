@@ -1,0 +1,21 @@
+--source ../include/have_duckdb.inc
+--source include/not_embedded.inc
+
+--echo # Ids of deleted rows are not given again after a crash, also if the
+--echo # transaction that took the first id was rolled back
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+BEGIN;
+INSERT INTO t (v) VALUES (1);
+ROLLBACK;
+INSERT INTO t (v) VALUES (2), (3);
+SELECT * FROM t ORDER BY id;
+DELETE FROM t;
+--source include/kill_and_restart_mysqld.inc
+INSERT INTO t (v) VALUES (4);
+SELECT id > 3 AS new_id, v FROM t;
+DROP TABLE t;
+
+--echo # A table that is not committed yet
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY) ENGINE=DuckDB SELECT 1 AS v UNION ALL SELECT 2;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;

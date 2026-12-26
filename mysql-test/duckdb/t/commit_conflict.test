@@ -1,0 +1,57 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # A conflict that DuckDB finds in COMMIT undoes the whole transaction
+--echo #
+
+RESET MASTER;
+CREATE DATABASE db_conflict;
+USE db_conflict;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE t2 LIKE t;
+CREATE TABLE x LIKE t;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+
+--echo # Two sessions insert the same key
+connect (other,localhost,root,,db_conflict);
+BEGIN;
+INSERT INTO t VALUES (1,1);
+INSERT INTO i VALUES (1);
+connection default;
+INSERT INTO t VALUES (1,2);
+connection other;
+--error ER_DUP_ENTRY
+COMMIT;
+SELECT * FROM t;
+SELECT * FROM i;
+
+--echo # The table is replaced during the transaction
+BEGIN;
+SELECT COUNT(*) FROM i;
+SELECT COUNT(*) FROM x;
+INSERT INTO i VALUES (2);
+INSERT INTO t VALUES (2,2);
+connection default;
+SELECT run_in_duckdb("BEGIN; ALTER TABLE db_conflict.t RENAME TO t3; ALTER TABLE db_conflict.t2 RENAME TO t; ALTER TABLE db_conflict.t3 RENAME TO t2; COMMIT") LIKE '%rror%' AS failed;
+connection other;
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM t;
+SELECT * FROM i;
+disconnect other;
+connection default;
+
+--echo # Neither transaction is in the binary log
+FLUSH BINARY LOGS;
+let $datadir= `SELECT @@datadir`;
+let $log= query_get_value(SHOW BINARY LOGS, Log_name, 1);
+--exec $MYSQL_BINLOG -v $datadir/$log > $MYSQLTEST_VARDIR/tmp/commit_conflict.sql
+let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/commit_conflict.sql;
+let SEARCH_PATTERN= INSERT INTO .db_conflict...i.;
+--source include/search_pattern_in_file.inc
+let SEARCH_PATTERN= INSERT INTO .db_conflict...t.;
+--source include/search_pattern_in_file.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/commit_conflict.sql
+
+DROP DATABASE db_conflict;

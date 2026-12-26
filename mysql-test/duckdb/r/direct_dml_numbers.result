@@ -1,0 +1,288 @@
+#
+# UPDATE and DELETE that calculate with exact numbers run in DuckDB as one statement
+#
+# InnoDB
+CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(10,2), b DECIMAL(10,2), q INT, k TINYINT, n BIGINT, u INT UNSIGNED, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,1.05,-2,7,1,9000000000000000000,5,'2024-03-01','2024-03-01 10:20:30','a'),
+(2,-2.45,3,-7,0,-9,0,'2023-12-31','2023-12-31 23:59:59','b'), (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+(4,0.10,0,0,0,0,1,'2020-02-29','2020-02-29 00:00:00',''), (5,99999999.99,0.01,2147483647,127,1,4294967295,'2024-02-29','2024-02-29 00:00:00','z');
+UPDATE t SET a = ROUND(a * 1.05, 2) WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET a = ROUND(a / 1.19, 2), b = b / 3 WHERE s = 'a';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 1
+Warnings:
+Note	1265	Data truncated for column 'b' at row 1
+UPDATE t SET a = q / 7 + a * (1 + 19 / 100) WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 3
+Warnings:
+Note	1265	Data truncated for column 'a' at row 1
+Note	1265	Data truncated for column 'a' at row 2
+Note	1265	Data truncated for column 'a' at row 4
+UPDATE t SET a = IF(s = 'a' AND q > 1, ROUND(a * 1.1, 1), a - 0.005) WHERE id < 5;
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 2
+Warnings:
+Note	1265	Data truncated for column 'a' at row 2
+Note	1265	Data truncated for column 'a' at row 4
+UPDATE t SET b = CASE WHEN s = 'a' THEN b + 1 WHEN b > 0 THEN b - 1 ELSE 0 END;
+affected rows: 4
+info: Rows matched: 5  Changed: 4  Warnings: 0
+UPDATE t SET q = GREATEST(q - 5, 0), a = LEAST(a, b, 1.005) WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET q = IFNULL(q, 0) + 1 WHERE id < 5;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET b = CEIL(b) - 0.01, k = 1 - k WHERE id < 5;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET q = YEAR(d) * 100 + MONTH(d), u = MOD(id, 3);
+affected rows: 5
+info: Rows matched: 5  Changed: 5  Warnings: 0
+UPDATE t SET a = q, q = -a WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET s = 'c' WHERE a * b > 5;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET s = 'q' WHERE q % 2 = 1 OR YEAR(d) = 2020;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET s = 'k' WHERE k;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET s = 'h' WHERE HOUR(dt) = 23 AND a / 3 > 0.5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM t WHERE q > a AND id < 3;
+affected rows: 0
+SELECT * FROM t ORDER BY id;
+id	a	b	q	k	n	u	d	dt	s
+1	202403.00	0.99	-202403	0	9000000000000000000	1	2024-03-01	2024-03-01 10:20:30	c
+2	202312.00	1.99	-202312	1	-9	2	2023-12-31	2023-12-31 23:59:59	h
+3	NULL	-0.01	NULL	NULL	NULL	0	NULL	NULL	NULL
+4	202002.00	-0.01	-202002	1	0	1	2020-02-29	2020-02-29 00:00:00	k
+5	99999999.99	-0.99	202402	127	1	2	2024-02-29	2024-02-29 00:00:00	k
+UPDATE t SET a = ROUND(a * 1.05, 2) + 99999999;
+ERROR 22003: Out of range value for column 'a' at row 1
+UPDATE t SET n = n * 9000000000000000000 + n;
+ERROR 22003: BIGINT value is out of range in '`test`.`t`.`n` * 9000000000000000000'
+SELECT COUNT(*) FROM t;
+COUNT(*)
+5
+DROP TABLE t;
+CREATE TABLE batches (id INT PRIMARY KEY, n INT, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO batches VALUES (1,-2147483648,1,3.55),(2,-6,1,3.55),(3,-1,1,3.55),(4,0,1,3.55),(5,NULL,1,3.55),(6,6,1,3.55),(7,2147483647,1,3.55);
+UPDATE batches SET price=ROUND(price*0.9,1),qty=qty+1 WHERE n % 3 = 0;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE batches SET qty=qty+2 WHERE MOD(n,2) = 0;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE batches SET qty=qty+4 WHERE n % 2147483647 = 0;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+SELECT * FROM batches ORDER BY id;
+id	n	qty	price
+1	-2147483648	3	3.55
+2	-6	4	3.20
+3	-1	1	3.55
+4	0	8	3.20
+5	NULL	1	3.55
+6	6	4	3.20
+7	2147483647	5	3.55
+DROP TABLE batches;
+# After a SELECT, digits that are not shown, and NULL for a NOT NULL column
+CREATE TABLE t (id INT PRIMARY KEY, k INT, f DECIMAL(8,3), n INT NOT NULL, s VARCHAR(9)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0,0.5,1,'a'), (2,0,0,1,'b'), (3,1,1,1,'c'), (4,1,8.9,1,'d'), (5,NULL,NULL,1,'e');
+SELECT * FROM t ORDER BY id;
+id	k	f	n	s
+1	0	0.500	1	a
+2	0	0.000	1	b
+3	1	1.000	1	c
+4	1	8.900	1	d
+5	NULL	NULL	1	e
+UPDATE t SET s = 'x' WHERE ROUND(f / 7, 1) = 0.1;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET s = 'y' WHERE ROUND(f / 7) = k;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET s = 'z' WHERE f / 7 = 0.0714286;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET k = f / 7;
+affected rows: 1
+info: Rows matched: 5  Changed: 1  Warnings: 0
+UPDATE t SET n = k + 1;
+ERROR 23000: Column 'n' cannot be null
+SET sql_mode= '';
+affected rows: 0
+UPDATE t SET n = k + 1;
+affected rows: 2
+info: Rows matched: 5  Changed: 2  Warnings: 1
+Warnings:
+Warning	1048	Column 'n' cannot be null
+SET sql_mode= DEFAULT;
+affected rows: 0
+SELECT * FROM t ORDER BY id;
+id	k	f	n	s
+1	0	0.500	1	z
+2	0	0.000	1	y
+3	0	1.000	1	x
+4	1	8.900	2	y
+5	NULL	NULL	0	e
+# A part of the condition that is always true
+UPDATE t SET s = CONCAT(s, '1') WHERE k > 1000 OR 1 = 1;
+UPDATE t SET s = CONCAT(s, '2') WHERE f * 2 > 100 OR 2 > 1;
+UPDATE t SET s = CONCAT(s, '3') WHERE f > n OR 2 > 1;
+UPDATE t SET s = CONCAT(s, '4') WHERE id = 1 OR (k > 1000 AND 1 = 1);
+DELETE FROM t WHERE k > 1000 OR 2 > 1 ORDER BY id LIMIT 1;
+SELECT * FROM t ORDER BY id;
+id	k	f	n	s
+2	0	0.000	1	y123
+3	0	1.000	1	x123
+4	1	8.900	2	y123
+5	NULL	NULL	0	e123
+DROP TABLE t;
+# DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(10,2), b DECIMAL(10,2), q INT, k TINYINT, n BIGINT, u INT UNSIGNED, d DATE, dt DATETIME, s VARCHAR(9)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,1.05,-2,7,1,9000000000000000000,5,'2024-03-01','2024-03-01 10:20:30','a'),
+(2,-2.45,3,-7,0,-9,0,'2023-12-31','2023-12-31 23:59:59','b'), (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+(4,0.10,0,0,0,0,1,'2020-02-29','2020-02-29 00:00:00',''), (5,99999999.99,0.01,2147483647,127,1,4294967295,'2024-02-29','2024-02-29 00:00:00','z');
+UPDATE t SET a = ROUND(a * 1.05, 2) WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET a = ROUND(a / 1.19, 2), b = b / 3 WHERE s = 'a';
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET a = q / 7 + a * (1 + 19 / 100) WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET a = IF(s = 'a' AND q > 1, ROUND(a * 1.1, 1), a - 0.005) WHERE id < 5;
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 0
+UPDATE t SET b = CASE WHEN s = 'a' THEN b + 1 WHEN b > 0 THEN b - 1 ELSE 0 END;
+affected rows: 4
+info: Rows matched: 5  Changed: 4  Warnings: 0
+UPDATE t SET q = GREATEST(q - 5, 0), a = LEAST(a, b, 1.005) WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET q = IFNULL(q, 0) + 1 WHERE id < 5;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET b = CEIL(b) - 0.01, k = 1 - k WHERE id < 5;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE t SET q = YEAR(d) * 100 + MONTH(d), u = MOD(id, 3);
+affected rows: 5
+info: Rows matched: 5  Changed: 5  Warnings: 0
+UPDATE t SET a = q, q = -a WHERE id < 5;
+affected rows: 3
+info: Rows matched: 4  Changed: 3  Warnings: 0
+UPDATE t SET s = 'c' WHERE a * b > 5;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET s = 'q' WHERE q % 2 = 1 OR YEAR(d) = 2020;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET s = 'k' WHERE k;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET s = 'h' WHERE HOUR(dt) = 23 AND a / 3 > 0.5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DELETE FROM t WHERE q > a AND id < 3;
+affected rows: 0
+SELECT * FROM t ORDER BY id;
+id	a	b	q	k	n	u	d	dt	s
+1	202403.00	0.99	-202403	0	9000000000000000000	1	2024-03-01	2024-03-01 10:20:30	c
+2	202312.00	1.99	-202312	1	-9	2	2023-12-31	2023-12-31 23:59:59	h
+3	NULL	-0.01	NULL	NULL	NULL	0	NULL	NULL	NULL
+4	202002.00	-0.01	-202002	1	0	1	2020-02-29	2020-02-29 00:00:00	k
+5	99999999.99	-0.99	202402	127	1	2	2024-02-29	2024-02-29 00:00:00	k
+UPDATE t SET a = ROUND(a * 1.05, 2) + 99999999;
+ERROR 22003: Out of range value for column 'a' at row 1
+UPDATE t SET n = n * 9000000000000000000 + n;
+ERROR 22003: BIGINT value is out of range in '`test`.`t`.`n` * 9000000000000000000'
+SELECT COUNT(*) FROM t;
+COUNT(*)
+5
+DROP TABLE t;
+CREATE TABLE batches (id INT PRIMARY KEY, n INT, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=DuckDB;
+INSERT INTO batches VALUES (1,-2147483648,1,3.55),(2,-6,1,3.55),(3,-1,1,3.55),(4,0,1,3.55),(5,NULL,1,3.55),(6,6,1,3.55),(7,2147483647,1,3.55);
+UPDATE batches SET price=ROUND(price*0.9,1),qty=qty+1 WHERE n % 3 = 0;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE batches SET qty=qty+2 WHERE MOD(n,2) = 0;
+affected rows: 4
+info: Rows matched: 4  Changed: 4  Warnings: 0
+UPDATE batches SET qty=qty+4 WHERE n % 2147483647 = 0;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+SELECT * FROM batches ORDER BY id;
+id	n	qty	price
+1	-2147483648	3	3.55
+2	-6	4	3.20
+3	-1	1	3.55
+4	0	8	3.20
+5	NULL	1	3.55
+6	6	4	3.20
+7	2147483647	5	3.55
+DROP TABLE batches;
+# After a SELECT, digits that are not shown, and NULL for a NOT NULL column
+CREATE TABLE t (id INT PRIMARY KEY, k INT, f DECIMAL(8,3), n INT NOT NULL, s VARCHAR(9)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,0,0.5,1,'a'), (2,0,0,1,'b'), (3,1,1,1,'c'), (4,1,8.9,1,'d'), (5,NULL,NULL,1,'e');
+SELECT * FROM t ORDER BY id;
+id	k	f	n	s
+1	0	0.500	1	a
+2	0	0.000	1	b
+3	1	1.000	1	c
+4	1	8.900	1	d
+5	NULL	NULL	1	e
+UPDATE t SET s = 'x' WHERE ROUND(f / 7, 1) = 0.1;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t SET s = 'y' WHERE ROUND(f / 7) = k;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t SET s = 'z' WHERE f / 7 = 0.0714286;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t SET k = f / 7;
+affected rows: 1
+info: Rows matched: 5  Changed: 1  Warnings: 0
+UPDATE t SET n = k + 1;
+ERROR 23000: Column 'n' cannot be null
+SET sql_mode= '';
+affected rows: 0
+UPDATE t SET n = k + 1;
+affected rows: 2
+info: Rows matched: 5  Changed: 2  Warnings: 1
+Warnings:
+Warning	1048	Column 'n' cannot be null
+SET sql_mode= DEFAULT;
+affected rows: 0
+SELECT * FROM t ORDER BY id;
+id	k	f	n	s
+1	0	0.500	1	z
+2	0	0.000	1	y
+3	0	1.000	1	x
+4	1	8.900	2	y
+5	NULL	NULL	0	e
+# A part of the condition that is always true
+UPDATE t SET s = CONCAT(s, '1') WHERE k > 1000 OR 1 = 1;
+UPDATE t SET s = CONCAT(s, '2') WHERE f * 2 > 100 OR 2 > 1;
+UPDATE t SET s = CONCAT(s, '3') WHERE f > n OR 2 > 1;
+UPDATE t SET s = CONCAT(s, '4') WHERE id = 1 OR (k > 1000 AND 1 = 1);
+DELETE FROM t WHERE k > 1000 OR 2 > 1 ORDER BY id LIMIT 1;
+SELECT * FROM t ORDER BY id;
+id	k	f	n	s
+2	0	0.000	1	y123
+3	0	1.000	1	x123
+4	1	8.900	2	y123
+5	NULL	NULL	0	e123
+DROP TABLE t;

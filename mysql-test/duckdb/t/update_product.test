@@ -1,0 +1,150 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # UPDATE t SET price = price * 1.05 runs in DuckDB, with the digits of InnoDB
+--echo #
+SET timestamp= 1700000000;
+SET @saved_notes= @@sql_notes, sql_notes= 0;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'DuckDB', 'InnoDB')`;
+  --echo # $e
+  eval CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), p4 DECIMAL(12,4), u DECIMAL(8,2) UNSIGNED, qty INT,
+    s SMALLINT, b BIGINT, bu BIGINT UNSIGNED, total DECIMAL(12,2), wide DECIMAL(38,10), f DOUBLE,
+    changed TIMESTAMP NOT NULL DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP, KEY (price)) ENGINE=$e;
+  INSERT INTO t (id, price, p4, u, qty, s, b, bu, total, wide, f) VALUES
+    (1, 10.10, 1.0050, 0.05, 5, 3, 7, 7, 0, 1.5, 1.5), (2, -10.10, -1.0050, 1.10, -5, -3, -7, 0, 0, -1.5, 0.1),
+    (3, 0.30, 0.0001, 99.99, 0, 32767, 4000000000, 5000000000, 0, 12345678.0000000001, 3), (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+    (5, 12345678.45, 12345678.4567, 123456.70, 2147483647, 1, -4000000000, 1, 0, 0, 0), (6, 0.01, 2.5, 0.01, 1, 5, 1, 1, 1, 1, 1);
+  --enable_info
+  UPDATE t SET price = price * 1.05;
+  UPDATE t SET price = 1.5 * price WHERE id < 4;
+  UPDATE t SET p4 = p4 * 0.5, total = price * qty WHERE id <> 5;
+  UPDATE t SET qty = qty * 1.5 WHERE id <> 5;
+  UPDATE t SET s = s * 0.5, u = u * -0.0, b = b * 2;
+  UPDATE t SET total = total * 1, wide = wide * 1.0000000001;
+  UPDATE t SET total = p4 * p4 WHERE id < 4;
+  UPDATE t SET wide = b * qty WHERE id = 1;
+  UPDATE t SET price = price * 1 WHERE id = 1;
+  UPDATE t SET wide = qty * 3 WHERE id = 3;
+  --echo # A column that was assigned before has its new value
+  UPDATE t SET qty = qty * 2, total = qty * price WHERE id < 4;
+  UPDATE t SET price = price * NULL WHERE id = 2;
+  UPDATE t SET price = price * 1.1e0, total = f * 1.5 WHERE id = 1;
+  UPDATE t SET p4 = p4 * '1.5' WHERE id = 1;
+  --disable_info
+  SELECT * FROM t ORDER BY id;
+  --echo # Out of range: no row changes
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET price = price * 9;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET qty = qty * 2;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET u = price * -1 WHERE id = 1;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET bu = bu * -0.05 WHERE id = 1;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET u = u * -0.1, bu = p4 * -0.001 WHERE id = 1;
+  --error ER_TRUNCATED_WRONG_VALUE
+  UPDATE t SET qty = qty * CAST('2x' AS SIGNED) WHERE id = 1;
+  --error ER_TRUNCATED_WRONG_VALUE
+  UPDATE t SET qty = qty + CAST('2x' AS SIGNED) WHERE id = 1;
+  --replace_regex /'.*'/'...'/
+  --error ER_DATA_OUT_OF_RANGE
+  UPDATE t SET wide = b * b * 1;
+  --replace_regex /'.*'/'...'/
+  --error ER_DATA_OUT_OF_RANGE
+  UPDATE t SET wide = b * b;
+  SET sql_mode= '';
+  UPDATE t SET qty = qty * 2, u = p4 * -1 WHERE id IN (1, 5);
+  SET sql_mode= DEFAULT;
+  SELECT id, price, qty, u, wide FROM t ORDER BY id;
+  DROP TABLE t;
+  eval CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2) CHECK (price < 100)) ENGINE=$e;
+  INSERT INTO t VALUES (1, 10.05), (2, 80);
+  --error ER_CONSTRAINT_FAILED
+  UPDATE t SET price = price * 1.5;
+  UPDATE t SET price = price * 1.1;
+  SELECT * FROM t ORDER BY id;
+  DROP TABLE t;
+  --echo # Many halves
+  eval CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(9,3), b DECIMAL(5,2)) ENGINE=$e;
+  INSERT INTO t SELECT seq, CAST(seq AS SIGNED) * 0.005 - 7.5, (CAST(seq AS SIGNED) % 41 - 20) * 0.05 FROM seq_1_to_3000;
+  UPDATE t SET a = a * 0.1;
+  UPDATE t SET a = a * b;
+  UPDATE t SET b = b * 0.50;
+  SELECT SUM(a), SUM(b), SUM(id * a), MIN(a), MAX(a), BIT_XOR(CRC32(CONCAT(id, ':', a, ':', b))) FROM t;
+  DROP TABLE t;
+  eval CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2)) ENGINE=$e;
+  INSERT INTO t SELECT seq, (CAST(seq AS SIGNED) - 3000) * 0.01 FROM seq_1_to_5000;
+  DELETE FROM t WHERE id % 17 = 0;
+  INSERT INTO t VALUES (5001, NULL), (5002, -99999999.99), (5003, 99999999.99), (5004, 1.99);
+  UPDATE t SET price = FLOOR(price) + 0.99 WHERE id < 5005;
+  SELECT ROW_COUNT();
+  SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+  UPDATE t SET price = 0.99 + FLOOR(price);
+  SELECT ROW_COUNT();
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET price = FLOOR(price) + 1.99;
+  SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
+  DROP TABLE t;
+  eval CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, b BIGINT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=$e;
+  INSERT INTO t VALUES (1,5,1,3.25),(2,2,0,-3.25),(3,0,-2,0.05),
+    (4,-2147483648,-9223372036854775808,0),(5,2147483647,9223372036854775807,99999999.99);
+  UPDATE t SET n=n+1 WHERE id<4;
+  SELECT ROW_COUNT();
+  UPDATE t SET n=n+0;
+  SELECT ROW_COUNT();
+  UPDATE t SET price=ROUND(price*0.9,1),n=n-1 WHERE id%3=0;
+  SELECT ROW_COUNT();
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET n=n+1;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET n=n-1;
+  --replace_regex /'.*'/'...'/
+  --error ER_DATA_OUT_OF_RANGE
+  UPDATE t SET b=b-1;
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  UPDATE t SET n=n-1,price=ROUND(price*1.1,1) WHERE id IN (1,2,5);
+  SELECT * FROM t ORDER BY id;
+  BEGIN;
+  UPDATE t SET price=ROUND(price*0.9,1),n=n+1 WHERE id<4;
+  SELECT ROW_COUNT();
+  ROLLBACK;
+  SET sql_mode='';
+  --disable_warnings
+  UPDATE t SET n=n+1;
+  SELECT ROW_COUNT(),@@warning_count;
+  UPDATE t SET n=n-2,price=ROUND(price*1.1,1);
+  SELECT ROW_COUNT(),@@warning_count;
+  --enable_warnings
+  SET sql_mode=DEFAULT;
+  SELECT * FROM t ORDER BY id;
+  DROP TABLE t;
+  dec $n;
+}
+
+--echo # DuckDB runs them itself
+CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), qty INT, total DECIMAL(12,2)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1, 1, 1), (2, 2, 2, 2);
+let $sql= UPDATE t SET price = price * 1.05;
+let $i= 3;
+while ($i)
+{
+  if ($i == 2) { let $sql= UPDATE t SET total = price * qty; }
+  if ($i == 1) { let $sql= UPDATE t SET price = price * 1.05e0; }
+  let $before= `SELECT variable_value FROM information_schema.global_status WHERE variable_name = 'Handler_update'`;
+  eval $sql;
+  let $rows= `SELECT variable_value - $before FROM information_schema.global_status WHERE variable_name = 'Handler_update'`;
+  --echo Rows that MariaDB updated: $rows
+  dec $i;
+}
+DROP TABLE t;
+SET sql_notes= @saved_notes;
+SET timestamp= DEFAULT;
+--enable_warnings
+--source ../include/restore_test_db.inc

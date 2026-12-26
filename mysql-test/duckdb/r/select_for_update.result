@@ -1,7 +1,68 @@
+# DuckDB has no row locks, so a query that asks for them is refused
 CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
-INSERT INTO t VALUES (1, 1),(2, 2);
-SELECT v FROM t WHERE id=1 FOR UPDATE;
+CREATE TABLE r (id INT PRIMARY KEY, `rowid` INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+INSERT INTO r VALUES (1, 1);
+SELECT v FROM t WHERE id = 1 FOR UPDATE;
 ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
-SELECT v FROM t WHERE id=1 LOCK IN SHARE MODE;
+SELECT v FROM t WHERE id = 1 LOCK IN SHARE MODE;
 ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
-DROP TABLE t;
+SELECT v FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED;
+ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
+SET @x= (SELECT v FROM t WHERE id = 1 FOR UPDATE);
+ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
+DO (SELECT v FROM t WHERE id = 1 LOCK IN SHARE MODE);
+ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
+SET @x= (SELECT v FROM t WHERE id = 1);
+LOCK TABLES t WRITE, r WRITE;
+SELECT v FROM t WHERE id = 1 FOR UPDATE;
+ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
+# Other queries work, also if the table is locked or a function writes to it
+SELECT SUM(v) FROM t;
+SUM(v)
+3
+SELECT SUM(`rowid`) FROM r;
+SUM(`rowid`)
+1
+UNLOCK TABLES;
+CREATE FUNCTION f(x INT) RETURNS INT
+BEGIN
+UPDATE t SET v = v + x WHERE id = 1;
+RETURN (SELECT v FROM t WHERE id = 1);
+END|
+SELECT f(5);
+f(5)
+6
+CREATE FUNCTION g() RETURNS INT
+BEGIN
+IF (SELECT v FROM t WHERE id = 1 FOR UPDATE) > 0 THEN RETURN 1; END IF;
+RETURN 2;
+END|
+SELECT g();
+ERROR 42000: This version of MariaDB doesn't yet support 'locking SELECT'
+DROP FUNCTION g;
+SELECT * FROM t ORDER BY id;
+id	v
+1	6
+2	2
+DROP FUNCTION f;
+# SERIALIZABLE reads one snapshot and locks nothing
+connect  other, localhost, root,,;
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+BEGIN;
+SELECT SUM(v) FROM t;
+SUM(v)
+8
+connection default;
+UPDATE t SET v = 10 WHERE id = 2;
+connection other;
+SELECT SUM(v) FROM t;
+SUM(v)
+8
+COMMIT;
+SELECT SUM(v) FROM t;
+SUM(v)
+16
+disconnect other;
+connection default;
+DROP TABLE t, r;

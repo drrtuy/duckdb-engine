@@ -1,0 +1,30 @@
+# A sequence that is used again after DuckDB has written its first value to
+# disk for lack of memory
+CREATE TABLE ids (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SELECT run_in_duckdb("CREATE SEQUENCE test.seq");
+SELECT run_in_duckdb("CREATE TABLE test.t AS SELECT range::INT AS id, range::INT AS v FROM range(1000000)");
+SELECT run_in_duckdb("CHECKPOINT");
+SELECT run_in_duckdb("SET GLOBAL threads = 1");
+SELECT run_in_duckdb("SET GLOBAL memory_limit = '16MB'");
+SELECT run_in_duckdb("BEGIN TRANSACTION; UPDATE test.t SET v = v + 1 WHERE id < 10000; SELECT nextval('test.seq'); UPDATE test.t SET v = v + 1 WHERE id >= 10000; SELECT max(nextval('test.seq')) FROM range(1000); COMMIT; SELECT 'committed'") LIKE '%rror%' AS failed;
+failed
+0
+# Kill and restart
+SELECT run_in_duckdb("SELECT nextval('test.seq')");
+run_in_duckdb("SELECT nextval('test.seq')")
+nextval('test.seq')	
+BIGINT	
+[ Rows: 1]
+1002
+
+
+SELECT run_in_duckdb("SELECT count(*) FROM test.t WHERE v <> id + 1");
+run_in_duckdb("SELECT count(*) FROM test.t WHERE v <> id + 1")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+
+SELECT run_in_duckdb("DROP TABLE test.t; DROP SEQUENCE test.seq");
+DROP TABLE ids;

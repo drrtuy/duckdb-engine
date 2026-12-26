@@ -1,0 +1,100 @@
+--source ../include/have_duckdb.inc
+--source include/have_case_sensitive_file_system.inc
+
+CREATE DATABASE db_case;
+USE db_case;
+CREATE TABLE Orders (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO Orders VALUES (1);
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+
+--echo # DuckDB has one table for both names, so the second one is refused
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE orders (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+--error ER_TABLE_EXISTS_ERROR
+ALTER TABLE t RENAME orders, ALGORITHM=COPY;
+--error ER_TABLE_EXISTS_ERROR
+ALTER TABLE i RENAME orders, ENGINE=DuckDB;
+--error ER_GET_ERRMSG
+RENAME TABLE t TO orders;
+
+--echo # DROP TABLE of the other name leaves the table alone
+DROP TABLE IF EXISTS orders;
+--error ER_BAD_TABLE_ERROR
+DROP TABLE orders;
+SELECT * FROM Orders;
+SHOW TABLES;
+DROP DATABASE db_case;
+
+--echo # Two databases that share one DuckDB schema
+call mtr.add_suppression("DuckDB: schema 'db_shared' is not dropped");
+call mtr.add_suppression("DuckDB: DROP TABLE of 'db_shared.p' failed");
+CREATE DATABASE Db_shared;
+CREATE DATABASE db_shared;
+CREATE TABLE Db_shared.x (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO db_shared.t VALUES (1);
+ALTER TABLE db_shared.t ADD v INT FIRST, ALGORITHM=COPY;
+SELECT * FROM db_shared.t;
+CREATE OR REPLACE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT * FROM db_shared.t;
+DROP TABLE db_shared.t;
+CREATE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE db_shared.x (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT run_in_duckdb("SELECT table_name FROM duckdb_tables() WHERE lower(schema_name) = 'db_shared' ORDER BY ALL");
+--echo # The other way round: the table is in the database that did not name the schema
+INSERT INTO db_shared.t VALUES (1);
+--error ER_BAD_TABLE_ERROR
+DROP TABLE Db_shared.t;
+DROP TABLE IF EXISTS Db_shared.t;
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE Db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+--error ER_TABLE_EXISTS_ERROR
+ALTER TABLE Db_shared.x RENAME Db_shared.t, ALGORITHM=COPY;
+SELECT * FROM db_shared.t;
+--echo # A table of another engine does not count
+CREATE TABLE Db_shared.t (id INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE db_shared.t;
+CREATE TABLE db_shared.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE Db_shared.t;
+SELECT * FROM db_shared.t;
+
+--echo # A frm file that cannot be read does not give the table away
+let $datadir= `SELECT @@datadir`;
+FLUSH TABLES;
+--copy_file $datadir/db_shared/t.frm $datadir/t.frm.saved
+--remove_file $datadir/db_shared/t.frm
+--write_file $datadir/db_shared/t.frm
+EOF
+DROP TABLE IF EXISTS Db_shared.t;
+--remove_file $datadir/db_shared/t.frm
+--move_file $datadir/t.frm.saved $datadir/db_shared/t.frm
+SELECT * FROM db_shared.t;
+
+--echo # A table that waited for its FOREIGN KEY child belongs to the other database now
+CREATE TABLE db_shared.p (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT run_in_duckdb("CREATE TABLE db_shared.c (pid INT REFERENCES db_shared.p (id))");
+--disable_warnings
+DROP DATABASE db_shared;
+--enable_warnings
+SELECT run_in_duckdb("DROP TABLE db_shared.c");
+SELECT run_in_duckdb("DROP TABLE db_shared.p");
+CREATE TABLE Db_shared.p (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO Db_shared.p VALUES (1);
+CREATE DATABASE db_shared;
+--disable_warnings
+DROP DATABASE db_shared;
+--enable_warnings
+SELECT * FROM Db_shared.p;
+
+--echo # A view of the user in DuckDB takes its name
+SELECT run_in_duckdb("CREATE VIEW db_shared.vv AS SELECT 1 AS id");
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE Db_shared.vv (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT run_in_duckdb("DROP VIEW db_shared.vv");
+CREATE DATABASE db_shared;
+DROP DATABASE db_shared;
+SELECT * FROM Db_shared.x;
+DROP DATABASE Db_shared;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE lower(schema_name) = 'db_shared'");

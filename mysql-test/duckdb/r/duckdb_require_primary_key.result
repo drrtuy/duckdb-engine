@@ -44,6 +44,23 @@ t	CREATE TABLE `t` (
   `b` varchar(10) DEFAULT NULL,
   `c` varchar(10) DEFAULT NULL
 ) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+# Without a key no row can be taken
+CREATE TABLE r (id INT, v INT) ENGINE=DuckDB;
+INSERT INTO r VALUES (1,1),(1,1);
+REPLACE INTO r VALUES (1,1),(2,2);
+INSERT IGNORE INTO r VALUES (1,1),(3,3);
+SELECT * FROM r ORDER BY id;
+id	v
+1	1
+1	1
+1	1
+1	1
+2	2
+3	3
+DROP TABLE r;
+# A key that MariaDB keeps as a hash
+CREATE TABLE r (id INT PRIMARY KEY, v INT, UNIQUE KEY (v) USING HASH) ENGINE=DuckDB;
+ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'UNIQUE KEY that needs a hash'
 #
 # 5) Cleanup
 #

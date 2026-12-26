@@ -1,0 +1,104 @@
+#
+# Strings with backslash escapes and other MariaDB spellings mean the
+# same in both engines
+#
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(50), n INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 'x\\y', 1), (2, 'a\nb', 2), (3, '10%', 3), (4, '100', 4), (5, 'it\'s', 5);
+select id from t where s='x\\y';
+id
+1
+select id from t where s='a\nb';
+id
+2
+select id from t where s like '10\%';
+id
+3
+select id from t where s='it\'s';
+id
+5
+select id, concat(s,'\\') from t where id=1;
+id	concat(s,'\\')
+1	x\y\
+select id from t where s="it's";
+id
+5
+update t set s='c:\\dir' where id=1;
+update t set s='Kid\'s' where s='it\'s';
+update t set n=n^3 where id<3;
+delete from t where s='a\nb';
+delete from t where s like '10\%' and n^3=0;
+select * from t order by id;
+id	s	n
+1	c:\dir	2
+4	100	4
+5	Kid's	5
+set sql_mode='NO_BACKSLASH_ESCAPES';
+insert into t values (7, 'c:\dir', 7);
+select id from t where s='c:\dir' order by id;
+id
+1
+7
+update t set s='c:\new' where s='c:\dir';
+delete from t where s like 'c:\new';
+select id from t where s like 'c:\\new' order by id;
+id
+1
+7
+select * from t order by id;
+id	s	n
+1	c:\new	2
+4	100	4
+5	Kid's	5
+7	c:\new	7
+set sql_mode=default;
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(50), n INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 'x\\y', 1), (2, 'a\nb', 2), (3, '10%', 3), (4, '100', 4), (5, 'it\'s', 5);
+select id from t where s='x\\y';
+id
+1
+select id from t where s='a\nb';
+id
+2
+select id from t where s like '10\%';
+id
+3
+select id from t where s='it\'s';
+id
+5
+select id, concat(s,'\\') from t where id=1;
+id	concat(s,'\\')
+1	x\y\
+select id from t where s="it's";
+id
+5
+update t set s='c:\\dir' where id=1;
+update t set s='Kid\'s' where s='it\'s';
+update t set n=n^3 where id<3;
+delete from t where s='a\nb';
+delete from t where s like '10\%' and n^3=0;
+select * from t order by id;
+id	s	n
+1	c:\dir	2
+4	100	4
+5	Kid's	5
+set sql_mode='NO_BACKSLASH_ESCAPES';
+insert into t values (7, 'c:\dir', 7);
+select id from t where s='c:\dir' order by id;
+id
+1
+7
+update t set s='c:\new' where s='c:\dir';
+delete from t where s like 'c:\new';
+select id from t where s like 'c:\\new' order by id;
+id
+1
+7
+select * from t order by id;
+id	s	n
+1	c:\new	2
+4	100	4
+5	Kid's	5
+7	c:\new	7
+set sql_mode=default;
+DROP TABLE t;

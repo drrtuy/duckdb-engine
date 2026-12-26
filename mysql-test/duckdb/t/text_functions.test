@@ -1,0 +1,60 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Regular expressions, parts of dates and numbers as text
+--echo #
+
+set names utf8mb4;
+set timestamp=1798027200.5;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  set sql_mode='';
+  eval create table n(id int primary key, s varchar(40) collate utf8mb4_general_ci, b varchar(40) collate utf8mb4_bin, d6 datetime(6), dt datetime, tz timestamp null, day date, p decimal(10,2), f float, g double, i int, j varchar(200)) engine=$e;
+  insert into n values(1,'Zoé Café','Zoé Café','2026-12-23 10:00:59.123456','2026-12-23 10:00:00','2026-12-23 10:00:00','2026-12-23',12345.69,1.1,1.1,1,'{"a":{"b":[1,2,"x"]},"n":"x","f":1.5,"t":true}'),(2,'abcabc','abcabc','2026-12-23 10:00:00','2026-12-22 10:00:00',null,'2026-12-24',0.03,2.2,2.2,2,'[1,2]'),(3,'Привет мир','Привет мир',null,null,null,null,99.99,3.5,-2.5,3,'5'),(4,null,null,null,null,null,null,null,null,null,null,null),(5,'xCAFx','xCAFx','2024-02-29 00:00:01.5','2024-02-29 00:00:01','2024-02-29 00:00:01','2024-02-29',19.95,16777216,0,5,'{"n":"y"}');
+  select id,regexp_replace(s,'[abc]','_'),regexp_replace(b,'[abc]','_') from n order by id;
+  select id,regexp_substr(s,'[a-c]+'),regexp_substr(b,'[a-c]+'),regexp_substr(s,'q') from n order by id;
+  select id,regexp_instr(s,'c'),regexp_instr(s,'м'),regexp_instr(b,'c'),regexp_instr(s,s) from n order by id;
+  select id,regexp_replace(s,b,'z'),regexp_replace('abab','B',s) from n order by id;
+  select sum(round(p/1.2,2)),sum(round(p-p/1.2,2)),sum(round(p*0.2/1.2,2)),sum(round(p/1.2+p,2)) from n;
+  select id,round(p-p/1.2,2),floor(p-p/3),ceil(p/1.1-p/2) from n order by id;
+  select id,concat('Avg ',round(i/3,2),' %'),concat(round(i/3)),concat_ws('-',round(p/7,3),round(g,1)),cast(round(p/3,2) as char) from n order by id;
+  select concat(round(100*sum(p)/sum(i),1),'%'),concat(round(avg(p),2)),group_concat(round(p/3,1) order by id) from n;
+  select id,concat(round(g,2)),concat(round(p,1)),concat(round(p/2,i)),concat(floor(p/2)) from n order by id;
+  select id,f*10,f+0,f-1,f/3,f*i,f*f,-f,abs(f),f*1.5 from n order by id;
+  select sum(f*i),avg(f*i),sum(f),round(sum(f*i),3) from n;
+  select id from n where json_extract(j,'$.n')='x' order by id;
+  select id from n where json_value(j,'$.n')='x' order by id;
+  select id,json_contains(j,'5','$.a'),json_contains(j,'1'),json_keys(j) from n order by id;
+  select id,json_array(1,'a'),json_object('a',i) from n order by id;
+  select id,extract(microsecond from d6),microsecond(d6),extract(second from d6),extract(hour from d6) from n order by id;
+  select id,cast(d6 as char),concat(d6),concat(dt),concat(tz),concat(day) from n order by id;
+  select id,cast(b as binary)='abcabc' from n order by id;
+  select id,cast('1.9' as signed),cast(1.9 as signed),cast('-1.5' as signed),cast('12' as signed) from n where id=1;
+  select concat(now())=left(now(),19),length(concat(curdate())),length(concat(current_timestamp)),length(concat(curtime())) from n where id=1;
+  select length(concat(current_timestamp(6)))>19 from n where id=1;
+  select id,insert(s,2,3,'XX'),insert(s,12,2,'_'),insert(s,1,-1,'_'),insert(s,10,1,'_'),insert(s,0,1,'_') from n order by id;
+  select id,date_add(dt,interval 1.5 hour),date_add(dt,interval '1' day),dt+interval i day,dt+interval i+1 hour,dt+interval 90 minute from n order by id;
+  select id,greatest('a','B'),greatest(s,'b'),least(s,b),greatest(i,2) from n order by id;
+  select id,dt-dt,dt-day,day-day from n order by id;
+  select avg(day),avg(dt),sum(day),max(day) from n;
+  set group_concat_max_len=5;
+  select group_concat(s order by id) from n;
+  set group_concat_max_len=default;
+  select id from n where dt<=now() and tz<now() order by id;
+  select id from n where s like '%caf%' order by id;
+  select group_concat(tz order by id),count(distinct concat(tz)) from n;
+  select id from n where concat(tz)='2026-12-23 10:00:00';
+  select id from n where tz like '2026-12-23 10:00:00';
+  select cast('  12abc' as signed),cast('99999999999999999999' as signed),cast('' as signed),cast('1.9' as decimal(3,1)) from n where id=1;
+  drop table n;
+  set sql_mode=default;
+  --enable_warnings
+  dec $n;
+}
+set timestamp=default;
+--source ../include/restore_test_db.inc

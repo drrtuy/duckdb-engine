@@ -1,0 +1,59 @@
+--source ../include/have_duckdb.inc
+--source include/not_embedded.inc
+--source include/have_innodb.inc
+
+--echo # The server is killed after DuckDB has committed and before the transaction
+--echo # is in the binary log: the next start undoes it in DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO i VALUES (1);
+
+let $round= 3;
+while ($round)
+{
+  if ($round == 3)
+  {
+    let $changes= INSERT INTO t VALUES (4, 4);
+    let $committed= SELECT COUNT(*) = 4 FROM t;
+  }
+  if ($round == 2)
+  {
+    let $changes= UPDATE t SET v = v + 10 WHERE id = 1;
+    let $committed= SELECT COUNT(*) = 1 FROM t WHERE v = 11;
+  }
+  if ($round == 1)
+  {
+    let $changes= DELETE FROM t WHERE id > 1;
+    let $committed= SELECT COUNT(*) = 1 FROM t;
+  }
+  dec $round;
+  SET GLOBAL binlog_commit_wait_usec= 100000000, binlog_commit_wait_count= 2;
+  connect (writer, localhost, root,,);
+  BEGIN;
+  eval INSERT INTO u VALUES ($round, 0);
+  eval $changes;
+  eval INSERT INTO i VALUES ($round + 10);
+  --send COMMIT
+  connection default;
+  let $wait_condition= $committed;
+  --source include/wait_condition.inc
+  --source include/kill_and_restart_mysqld.inc
+  disconnect writer;
+  SELECT * FROM t ORDER BY id;
+  SELECT * FROM u;
+  SELECT * FROM i;
+}
+
+--echo # A transaction that has returned stays, and new ones work
+UPDATE t SET v = v + 1;
+BEGIN;
+INSERT INTO u VALUES (1, 1);
+INSERT INTO i VALUES (2);
+COMMIT;
+--source include/kill_and_restart_mysqld.inc
+SELECT * FROM t ORDER BY id;
+SELECT * FROM u;
+SELECT * FROM i;
+DROP TABLE t, u, i;

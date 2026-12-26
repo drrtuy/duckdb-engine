@@ -1,0 +1,76 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Functions that DuckDB calculates in another way
+--echo #
+
+set names utf8mb4;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  eval create table t(id int primary key, i int, b bigint, ub bigint unsigned, ui int unsigned, d2 decimal(12,2), d5 decimal(12,5), d10 decimal(30,10), f double, fl float, s varchar(20), g int, y year, ts datetime, dt date, z int(6) zerofill, vb varbinary(5)) engine=$e;
+  insert into t values(1,10,9007199254740993,18446744073709551615,5,10.00,1.00000,1.0000000000,2.5,0.1,'7',1,1999,'2026-01-02 03:04:05','2026-01-02',5,'ab'),(2,3,-7,1,0,2.01,2.00000,33333333333.3333333333,-2.5,1.5,'abc',1,2001,'2026-02-02 03:04:05','9999-12-31',6,'cd'),(3,-2,5,7,7,-1.50,-0.66667,-123456789.1234567891,1.005,2.5,'Чай',2,1970,null,null,null,null),(4,0,0,0,1,0.00,0.00001,0,3.5,-0.5,'',2,2069,'2000-01-01','2000-02-29',1,''),(5,null,null,null,null,null,null,null,null,null,null,3,null,null,null,null,null),(6,7,9223372036854775807,9223372036854775808,9,99999.99,9999999.99999,99999999999999999999.9999999999,1e15,1e10,'x\n',3,2099,'2026-12-31 23:59:59','2026-12-31',99,'zz');
+  set sql_mode='HIGH_NOT_PRECEDENCE';
+  select id from t where not i between 1 and 2 order by id;
+  set sql_mode=default;
+  set sql_mode='HIGH_NOT_PRECEDENCE';
+  select id from t where not i=0 order by id;
+  set sql_mode=default;
+  select id from t where y=99 order by id;
+  select id from t where y in (99,1) or y between 1 and 70 order by id;
+  select id from t where y>98 order by id;
+  select id from t where y=2001 or y=1970 order by id;
+  select id,upper(s),lower(s),ucase('straße'),lcase('ÀÉ'),upper('ß'),lower('İI'),length(upper('ŉ')) from t order by id;
+  set names utf8mb4 collate utf8mb4_uca1400_turkish_ai_ci;
+  select upper('iı'),lower('Iİ') from t where id=1;
+  set names utf8mb4;
+  select id,concat(round(d2,4)),concat(round(d2,1),'x'),concat(round(d5,7)),concat(round(d2,-1)),concat(round(i,2)) from t order by id;
+  select id,substr(s,-i),substr('hello',i),substr('hello',-i,2),substr('hello',2,i),left('hello',i),right('hello',i),left('hello',-1),right('hello',-1),substr('hello',0),substr('hello',-9),mid('hello',i,2),right(s,2) from t order by id;
+  select id,substr('дом',i-1,1),left('дом',i-1),right('дом',i-1),substr('hello',2,-1) from t order by id;
+  select id,abs(ui-3) from t where id=3;
+  select sum(ui-1) from t where ui>0;
+  select sum(cast(ui as signed)-1) from t;
+  select sum(ui)-100 from t;
+  select id,z,concat(z) from t order by id;
+  select id,concat('a',vb),concat(s,vb) from t order by id;
+  select g,sum(d2) from t group by g with rollup;
+  select g k,s,sum(d2) from t group by k,s with rollup limit 5;
+  select 1,g,sum(d2) from t group by 2 with rollup;
+  select date_format(ts,'%Y') yy,count(*) from t group by yy with rollup;
+  select date_format(ts,'%Y'),count(*) from t group by date_format(ts,'%Y') with rollup;
+  select g,id%2,avg(d2) from t group by g,id%2 with rollup having count(*)>1;
+  select distinct g from t order by i,g limit 2;
+  select distinct g,i from t order by i,g;
+  select distinct g from t order by g desc;
+  select id,pow(i,2),pow(i,3) from t order by id;
+  select exp(1),power(2,10) from t where id=1;
+  select id from t where i>0 and pow(i,0.5)>2 order by id;
+  select id,hex(s) from t where s='чай' or s='X' order by id;
+  select id from t where s like '%ча%' order by id;
+  select id from t where s in ('ЧАЙ') order by id;
+  select id,s=concat('ча','й') from t order by id;
+  select id from t where s regexp 'x$' order by id;
+  select stddev(d2),variance(i),std(f) from t;
+  --echo # An error below 0 and out of range
+  --error ER_DATA_OUT_OF_RANGE
+  select sum(ui-1) from t;
+  --error ER_DATA_OUT_OF_RANGE
+  select max(ui-i) from t where id=1;
+  --error ER_DATA_OUT_OF_RANGE
+  select id,pow(i,0.5) from t order by id;
+  --error ER_DATA_OUT_OF_RANGE
+  select exp(1000) from t where id=1;
+  select id,length(concat(now())),length(concat('at ',now(),' e')),length(upper(now())) from t where id=1;
+  select id,dt+interval 1 day,date_add(dt,interval 1 year),ts-interval 3000 year from t order by id;
+  select id from t where dt+interval 1 day is null order by id;
+  select ~ui&7,~ui from t where id=1;
+  select id,reverse(s) from t order by id;
+  --enable_warnings
+  drop table t;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

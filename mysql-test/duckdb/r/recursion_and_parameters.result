@@ -1,0 +1,235 @@
+#
+# Recursive CTEs, columns that depend on the session, IGNORE as a parameter
+#
+create table t(id int primary key, a int, d int default 7,price decimal(10,2),qty int) engine=innodb;
+insert into t values(1,10,1,10.50,3),(2,20,2,10,3),(3,30,3,7.25,8);
+create table v(id int primary key, dt datetime, d6 datetime(6), c char(5), u bigint as (unix_timestamp(dt)) virtual, ts timestamp as (dt) virtual, d datetime as (d6) virtual, l int as (length(c)) virtual,k int as (id*2) virtual) engine=innodb;
+set time_zone='+00:00';
+insert into v(id,dt,d6,c) values(1,'2024-03-31 02:30:00','2024-03-31 02:30:00.6','ab');
+with recursive c as (select id,price from t where id=1 union all select id+1,price*2 from c where id<3) select * from c order by id;
+id	price
+1	10.50
+2	21.00
+3	42.00
+with recursive c as (select 1 id,cast(1 as decimal(20,6)) p,cast('a' as char(200)) s union all select id+1,p*1.1,concat(s,p/3) from c where id<5) select * from c order by id;
+id	p	s
+1	1.000000	a
+2	1.100000	a0.3333333333
+3	1.210000	a0.33333333330.3666666667
+4	1.331000	a0.33333333330.36666666670.4033333333
+5	1.464100	a0.33333333330.36666666670.40333333330.4436666667
+with recursive a as (select 1 id,cast(1 as decimal(20,6)) p union all select id+1,p*1.1 from a where id<5),b as (select id,p/3 q from a) select concat(q),q from b order by id;
+concat(q)	q
+0.3333333333	0.3333333333
+0.3666666667	0.3666666667
+0.4033333333	0.4033333333
+0.4436666667	0.4436666667
+0.4880333333	0.4880333333
+with recursive c as (select id,price from t union all select id+1,price*2 from c where id<3) select concat(price),concat(price/3) from c order by 1;
+concat(price)	concat(price/3)
+10.00	3.333333
+10.50	3.500000
+20.00	6.666667
+21.00	7.000000
+42.00	14.000000
+7.25	2.416667
+set time_zone='+05:00';
+select u from v;
+u
+1711834200
+set time_zone=default;
+set time_zone='+05:00';
+select ts from v;
+ts
+2024-03-31 02:30:00
+set time_zone=default;
+set sql_mode='TIME_ROUND_FRACTIONAL';
+select d from v;
+d
+2024-03-31 02:30:01
+set sql_mode='PAD_CHAR_TO_FULL_LENGTH';
+select l from v;
+l
+5
+select k from v where k=2;
+k
+2
+select max(concat(price/4)) over() from t;
+max(concat(price/4)) over()
+2.625000
+2.625000
+2.625000
+select first_value(concat(qty/4,'')) over(partition by id) from t order by id;
+first_value(concat(qty/4,'')) over(partition by id)
+0.7500
+0.7500
+2.0000
+select x.id from t x join t y on concat(x.qty/3)='1.0000' and y.id=x.id order by 1;
+id
+1
+2
+select group_concat(price/3 order by id) from t;
+group_concat(price/3 order by id)
+3.500000,3.333333,2.416667
+prepare s from 'update t set a=?, d=? where id>?';
+execute s using ignore,9,1;
+select * from t order by id;
+id	a	d	price	qty
+1	10	1	10.50	3
+2	20	9	10.00	3
+3	30	9	7.25	8
+execute s using 5,default,2;
+select * from t order by id;
+id	a	d	price	qty
+1	10	1	10.50	3
+2	20	9	10.00	3
+3	5	7	7.25	8
+execute s using default,null,2;
+select * from t order by id;
+id	a	d	price	qty
+1	10	1	10.50	3
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+prepare s from 'update t set a=a+? where id=?';
+execute s using 5,1;
+execute s using ignore,1;
+ERROR HY000: Default/ignore value is not supported for such parameter usage
+execute s using default,1;
+ERROR HY000: Default/ignore value is not supported for such parameter usage
+select * from t order by id;
+id	a	d	price	qty
+1	15	1	10.50	3
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+update t set a=a+1 where id=1;
+select * from t order by id;
+id	a	d	price	qty
+1	16	1	10.50	3
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+delete from t where id=1 returning id,a;
+id	a
+1	16
+select * from t order by id;
+id	a	d	price	qty
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+drop table v;
+drop table t;
+set time_zone=default;
+create table t(id int primary key, a int, d int default 7,price decimal(10,2),qty int) engine=duckdb;
+insert into t values(1,10,1,10.50,3),(2,20,2,10,3),(3,30,3,7.25,8);
+create table v(id int primary key, dt datetime, d6 datetime(6), c char(5), u bigint as (unix_timestamp(dt)) virtual, ts timestamp as (dt) virtual, d datetime as (d6) virtual, l int as (length(c)) virtual,k int as (id*2) virtual) engine=duckdb;
+set time_zone='+00:00';
+insert into v(id,dt,d6,c) values(1,'2024-03-31 02:30:00','2024-03-31 02:30:00.6','ab');
+with recursive c as (select id,price from t where id=1 union all select id+1,price*2 from c where id<3) select * from c order by id;
+id	price
+1	10.50
+2	21.00
+3	42.00
+with recursive c as (select 1 id,cast(1 as decimal(20,6)) p,cast('a' as char(200)) s union all select id+1,p*1.1,concat(s,p/3) from c where id<5) select * from c order by id;
+id	p	s
+1	1.000000	a
+2	1.100000	a0.3333333333
+3	1.210000	a0.33333333330.3666666667
+4	1.331000	a0.33333333330.36666666670.4033333333
+5	1.464100	a0.33333333330.36666666670.40333333330.4436666667
+with recursive a as (select 1 id,cast(1 as decimal(20,6)) p union all select id+1,p*1.1 from a where id<5),b as (select id,p/3 q from a) select concat(q),q from b order by id;
+concat(q)	q
+0.3333333333	0.3333333333
+0.3666666667	0.3666666667
+0.4033333333	0.4033333333
+0.4436666667	0.4436666667
+0.4880333333	0.4880333333
+with recursive c as (select id,price from t union all select id+1,price*2 from c where id<3) select concat(price),concat(price/3) from c order by 1;
+concat(price)	concat(price/3)
+10.00	3.333333
+10.50	3.500000
+20.00	6.666667
+21.00	7.000000
+42.00	14.000000
+7.25	2.416667
+set time_zone='+05:00';
+select u from v;
+u
+1711834200
+set time_zone=default;
+set time_zone='+05:00';
+select ts from v;
+ts
+2024-03-31 02:30:00
+set time_zone=default;
+set sql_mode='TIME_ROUND_FRACTIONAL';
+select d from v;
+d
+2024-03-31 02:30:01
+set sql_mode='PAD_CHAR_TO_FULL_LENGTH';
+select l from v;
+l
+5
+select k from v where k=2;
+k
+2
+select max(concat(price/4)) over() from t;
+max(concat(price/4)) over()
+2.625000
+2.625000
+2.625000
+select first_value(concat(qty/4,'')) over(partition by id) from t order by id;
+first_value(concat(qty/4,'')) over(partition by id)
+0.7500
+0.7500
+2.0000
+select x.id from t x join t y on concat(x.qty/3)='1.0000' and y.id=x.id order by 1;
+id
+1
+2
+select group_concat(price/3 order by id) from t;
+group_concat(price/3 order by id)
+3.500000,3.333333,2.416667
+prepare s from 'update t set a=?, d=? where id>?';
+execute s using ignore,9,1;
+select * from t order by id;
+id	a	d	price	qty
+1	10	1	10.50	3
+2	20	9	10.00	3
+3	30	9	7.25	8
+execute s using 5,default,2;
+select * from t order by id;
+id	a	d	price	qty
+1	10	1	10.50	3
+2	20	9	10.00	3
+3	5	7	7.25	8
+execute s using default,null,2;
+select * from t order by id;
+id	a	d	price	qty
+1	10	1	10.50	3
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+prepare s from 'update t set a=a+? where id=?';
+execute s using 5,1;
+execute s using ignore,1;
+ERROR HY000: Default/ignore value is not supported for such parameter usage
+execute s using default,1;
+ERROR HY000: Default/ignore value is not supported for such parameter usage
+select * from t order by id;
+id	a	d	price	qty
+1	15	1	10.50	3
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+update t set a=a+1 where id=1;
+select * from t order by id;
+id	a	d	price	qty
+1	16	1	10.50	3
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+delete from t where id=1 returning id,a;
+id	a
+1	16
+select * from t order by id;
+id	a	d	price	qty
+2	20	9	10.00	3
+3	NULL	NULL	7.25	8
+drop table v;
+drop table t;
+set time_zone=default;

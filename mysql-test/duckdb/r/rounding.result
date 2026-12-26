@@ -1,0 +1,393 @@
+#
+# Quotients and averages round as in InnoDB
+#
+# innodb
+create table t (id int primary key, price decimal(10,2), qty int,
+b bigint, ub bigint unsigned, w decimal(30,10),
+g double, k int) engine=innodb;
+insert into t values
+(1,2.01,3,9000000000000000000,18000000000000000000,12345678901234567890.0123456789,0.1,1),
+(2,-2.01,7,-9000000000000000000,1,-0.0000000001,0.3,1),
+(3,10.05,2,1,2,3.3,2,2),(4,0.35,0,0,0,0,0,2),(5,null,null,null,null,null,null,3);
+select id, round(price/2,2), price/2, price/3, price/qty, qty/7 from t order by id;
+id	round(price/2,2)	price/2	price/3	price/qty	qty/7
+1	1.01	1.005000	0.670000	0.670000	0.4286
+2	-1.01	-1.005000	-0.670000	-0.287143	1.0000
+3	5.03	5.025000	3.350000	5.025000	0.2857
+4	0.18	0.175000	0.116667	NULL	0.0000
+5	NULL	NULL	NULL	NULL	NULL
+Warnings:
+Warning	1365	Division by 0
+select id, b/3, b/ub, price/w, w/w from t order by id;
+id	b/3	b/ub	price/w	w/w
+1	3000000000000000000.0000	0.5000	0.000000	1.00000000000000
+2	-3000000000000000000.0000	-9000000000000000000.0000	20100000000.000000	1.00000000000000
+3	0.3333	0.5000	3.045455	1.00000000000000
+4	0.0000	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL
+Warnings:
+Warning	1365	Division by 0
+Warning	1365	Division by 0
+Warning	1365	Division by 0
+select id, price/3*3, price/3/3, -price/3+1, round(price*qty/1.2,2),
+round((price/1.7)*(price/1.3),6) from t order by id;
+id	price/3*3	price/3/3	-price/3+1	round(price*qty/1.2,2)	round((price/1.7)*(price/1.3),6)
+1	2.010000	0.2233333333	0.330000	5.03	1.828100
+2	-2.010000	-0.2233333333	1.670000	-11.73	1.828100
+3	10.050000	1.1166666667	-2.350000	16.75	45.702489
+4	0.350000	0.0388888887	0.883333	0.00	0.055430
+5	NULL	NULL	NULL	NULL	NULL
+select id, round(price/g,4), round(g/3,4) from t order by id;
+id	round(price/g,4)	round(g/3,4)
+1	20.1000	0.0333
+2	-6.7000	0.1000
+3	5.0250	0.6667
+4	NULL	0.0000
+5	NULL	NULL
+Warnings:
+Warning	1365	Division by 0
+select avg(price), avg(qty), avg(b), avg(ub), avg(w), avg(distinct price) from t;
+avg(price)	avg(qty)	avg(b)	avg(ub)	avg(w)	avg(distinct price)
+2.600000	3.0000	0.2500	4500000000000000000.7500	3086419725308641973.32808641970000	2.600000
+select k, avg(price), round(avg(price),2), avg(qty), sum(price)/count(*),
+round(sum(price)/sum(qty),3) from t group by k order by k;
+k	avg(price)	round(avg(price),2)	avg(qty)	sum(price)/count(*)	round(sum(price)/sum(qty),3)
+1	0.000000	0.00	5.0000	0.000000	0.000
+2	5.200000	5.20	1.0000	5.200000	5.200
+3	NULL	NULL	NULL	NULL	NULL
+select k, avg(price) from t group by k having avg(price)>1 order by avg(price);
+k	avg(price)
+2	5.200000
+select id, avg(price) over (partition by k order by id) a from t order by id;
+id	a
+1	2.010000
+2	0.000000
+3	10.050000
+4	5.200000
+5	NULL
+select round(100*sum(price)/sum(qty),2), round(avg(price)*1.2,2),
+sum(price)/sum(qty)*sum(price)/sum(qty) from t;
+round(100*sum(price)/sum(qty),2)	round(avg(price)*1.2,2)	sum(price)/sum(qty)*sum(price)/sum(qty)
+86.67	3.12	0.751111110533
+select avg(price) from t where id>100;
+avg(price)
+NULL
+select id, floor(price/0.05), ceil(price/0.05), round(100/(price/1.2/7),4)
+from t order by id;
+id	floor(price/0.05)	ceil(price/0.05)	round(100/(price/1.2/7),4)
+1	40	41	417.9104
+2	-41	-40	-417.9104
+3	201	201	83.5821
+4	7	7	2400.0000
+5	NULL	NULL	NULL
+select round(sum(price/2),2), round(sum(if(id>1,round(price/3,0),price)),2)
+from t;
+round(sum(price/2),2)	round(sum(if(id>1,round(price/3,0),price)),2)
+5.20	4.01
+select id, round(g,1), round(g*5), cast(g as decimal(5,1)) from t order by id;
+id	round(g,1)	round(g*5)	cast(g as decimal(5,1))
+1	0.1	0	0.1
+2	0.3	2	0.3
+3	2.0	10	2.0
+4	0.0	0	0.0
+5	NULL	NULL	NULL
+select id, round(price/2), round(qty/2), round(g) from t order by id;
+id	round(price/2)	round(qty/2)	round(g)
+1	1	2	0
+2	-1	4	0
+3	5	1	2
+4	0	0	0
+5	NULL	NULL	NULL
+select round(sum(qty)/2), round(sum(g)) from t;
+round(sum(qty)/2)	round(sum(g))
+6	2
+select floor(1767225600123999/k), ceil(1767225600123001/k),
+round(1767225600123499/k), cast(1767225600123499/k as decimal(20,0))
+from (select k*1000 k from t where id=1) x;
+floor(1767225600123999/k)	ceil(1767225600123001/k)	round(1767225600123499/k)	cast(1767225600123499/k as decimal(20,0))
+1767225600123	1767225600124	1767225600123	1767225600123
+select round(avg(k)), sum(g) from t where id<4 and id<>2;
+round(avg(k))	sum(g)
+2	2.1
+select round(avg(k),0), max(g), round(sum(k/2)) from t where id in (1,3,4);
+round(avg(k),0)	max(g)	round(sum(k/2))
+2	2	3
+select round(x), y from (select avg(k) x, max(g) y from t where id in (1,3)) z;
+round(x)	y
+2	2
+select id, round(case when g>0 then k/2 else 0 end) from t order by id;
+id	round(case when g>0 then k/2 else 0 end)
+1	1
+2	1
+3	1
+4	0
+5	0
+select id, cast(k/2 as signed), cast(price/2 as signed) from t order by id;
+id	cast(k/2 as signed)	cast(price/2 as signed)
+1	1	1
+2	1	-1
+3	1	5
+4	1	0
+5	2	NULL
+select id, cast(g*25 as signed), round(g*25), floor(g*25) from t order by id;
+id	cast(g*25 as signed)	round(g*25)	floor(g*25)
+1	2	2	2
+2	8	8	7
+3	50	50	50
+4	0	0	0
+5	NULL	NULL	NULL
+select round(2.5e0), round(3.5e0) from t where id=1;
+round(2.5e0)	round(3.5e0)
+2	4
+select round(b/4000000,3), round(b/7,3) from
+(select id*8881762 b from t union select 1776440958797666 from t) x order by b;
+round(b/4000000,3)	round(b/7,3)
+2.220	1268823.143
+4.441	2537646.286
+6.661	3806469.429
+8.882	5075292.571
+11.102	6344115.714
+444110239.699	253777279828238.000
+select id from t where price/2=1.005 or price/3>3.3499 order by id;
+id
+1
+3
+create table u (id int primary key) engine=innodb
+as select id, price/7 a from t;
+Warnings:
+Note	1265	Data truncated for column 'a' at row 1
+Note	1265	Data truncated for column 'a' at row 2
+Note	1265	Data truncated for column 'a' at row 3
+insert into u select id+10, price/7 from t;
+Warnings:
+Note	1265	Data truncated for column 'a' at row 1
+Note	1265	Data truncated for column 'a' at row 2
+Note	1265	Data truncated for column 'a' at row 3
+update t set price=price/2;
+Warnings:
+Note	1265	Data truncated for column 'price' at row 1
+Note	1265	Data truncated for column 'price' at row 2
+Note	1265	Data truncated for column 'price' at row 3
+Note	1265	Data truncated for column 'price' at row 4
+select id, price from t order by id;
+id	price
+1	1.01
+2	-1.01
+3	5.03
+4	0.18
+5	NULL
+select * from u order by id;
+id	a
+1	0.287143
+2	-0.287143
+3	1.435714
+4	0.050000
+5	NULL
+11	0.287143
+12	-0.287143
+13	1.435714
+14	0.050000
+15	NULL
+drop table t,u;
+# More digits than a DOUBLE has, and constants that become longer
+create table t (id int primary key, b bigint, p decimal(20,4)) engine=innodb;
+insert into t values (1,9007199254740993,9007199254740993.5),(2,-9007199254740993,-9007199254740993.5);
+select id, floor(p), ceil(p), coalesce(b,ceil(p)), coalesce(null,ceil(p)) from t order by id;
+id	floor(p)	ceil(p)	coalesce(b,ceil(p))	coalesce(null,ceil(p))
+1	9007199254740993	9007199254740994	9007199254740993	9007199254740994
+2	-9007199254740994	-9007199254740993	-9007199254740993	-9007199254740993
+select id, if(id>0,round(1000,1),0.5), coalesce(truncate(1000,2),p) from t order by id;
+id	if(id>0,round(1000,1),0.5)	coalesce(truncate(1000,2),p)
+1	1000.0	1000.0000
+2	1000.0	1000.0000
+drop table t;
+# duckdb
+create table t (id int primary key, price decimal(10,2), qty int,
+b bigint, ub bigint unsigned, w decimal(30,10),
+g double, k int) engine=duckdb;
+insert into t values
+(1,2.01,3,9000000000000000000,18000000000000000000,12345678901234567890.0123456789,0.1,1),
+(2,-2.01,7,-9000000000000000000,1,-0.0000000001,0.3,1),
+(3,10.05,2,1,2,3.3,2,2),(4,0.35,0,0,0,0,0,2),(5,null,null,null,null,null,null,3);
+select id, round(price/2,2), price/2, price/3, price/qty, qty/7 from t order by id;
+id	round(price/2,2)	price/2	price/3	price/qty	qty/7
+1	1.01	1.005000	0.670000	0.670000	0.4286
+2	-1.01	-1.005000	-0.670000	-0.287143	1.0000
+3	5.03	5.025000	3.350000	5.025000	0.2857
+4	0.18	0.175000	0.116667	NULL	0.0000
+5	NULL	NULL	NULL	NULL	NULL
+select id, b/3, b/ub, price/w, w/w from t order by id;
+id	b/3	b/ub	price/w	w/w
+1	3000000000000000000.0000	0.5000	0.000000	1.00000000000000
+2	-3000000000000000000.0000	-9000000000000000000.0000	20100000000.000000	1.00000000000000
+3	0.3333	0.5000	3.045455	1.00000000000000
+4	0.0000	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL
+select id, price/3*3, price/3/3, -price/3+1, round(price*qty/1.2,2),
+round((price/1.7)*(price/1.3),6) from t order by id;
+id	price/3*3	price/3/3	-price/3+1	round(price*qty/1.2,2)	round((price/1.7)*(price/1.3),6)
+1	2.010000	0.2233333333	0.330000	5.03	1.828100
+2	-2.010000	-0.2233333333	1.670000	-11.73	1.828100
+3	10.050000	1.1166666667	-2.350000	16.75	45.702489
+4	0.350000	0.0388888887	0.883333	0.00	0.055430
+5	NULL	NULL	NULL	NULL	NULL
+select id, round(price/g,4), round(g/3,4) from t order by id;
+id	round(price/g,4)	round(g/3,4)
+1	20.1000	0.0333
+2	-6.7000	0.1000
+3	5.0250	0.6667
+4	NULL	0.0000
+5	NULL	NULL
+select avg(price), avg(qty), avg(b), avg(ub), avg(w), avg(distinct price) from t;
+avg(price)	avg(qty)	avg(b)	avg(ub)	avg(w)	avg(distinct price)
+2.600000	3.0000	0.2500	4500000000000000000.7500	3086419725308641973.32808641970000	2.600000
+select k, avg(price), round(avg(price),2), avg(qty), sum(price)/count(*),
+round(sum(price)/sum(qty),3) from t group by k order by k;
+k	avg(price)	round(avg(price),2)	avg(qty)	sum(price)/count(*)	round(sum(price)/sum(qty),3)
+1	0.000000	0.00	5.0000	0.000000	0.000
+2	5.200000	5.20	1.0000	5.200000	5.200
+3	NULL	NULL	NULL	NULL	NULL
+select k, avg(price) from t group by k having avg(price)>1 order by avg(price);
+k	avg(price)
+2	5.200000
+select id, avg(price) over (partition by k order by id) a from t order by id;
+id	a
+1	2.010000
+2	0.000000
+3	10.050000
+4	5.200000
+5	NULL
+select round(100*sum(price)/sum(qty),2), round(avg(price)*1.2,2),
+sum(price)/sum(qty)*sum(price)/sum(qty) from t;
+round(100*sum(price)/sum(qty),2)	round(avg(price)*1.2,2)	sum(price)/sum(qty)*sum(price)/sum(qty)
+86.67	3.12	0.751111110533
+select avg(price) from t where id>100;
+avg(price)
+NULL
+select id, floor(price/0.05), ceil(price/0.05), round(100/(price/1.2/7),4)
+from t order by id;
+id	floor(price/0.05)	ceil(price/0.05)	round(100/(price/1.2/7),4)
+1	40	41	417.9104
+2	-41	-40	-417.9104
+3	201	201	83.5821
+4	7	7	2400.0000
+5	NULL	NULL	NULL
+select round(sum(price/2),2), round(sum(if(id>1,round(price/3,0),price)),2)
+from t;
+round(sum(price/2),2)	round(sum(if(id>1,round(price/3,0),price)),2)
+5.20	4.01
+select id, round(g,1), round(g*5), cast(g as decimal(5,1)) from t order by id;
+id	round(g,1)	round(g*5)	cast(g as decimal(5,1))
+1	0.1	0	0.1
+2	0.3	2	0.3
+3	2.0	10	2.0
+4	0.0	0	0.0
+5	NULL	NULL	NULL
+select id, round(price/2), round(qty/2), round(g) from t order by id;
+id	round(price/2)	round(qty/2)	round(g)
+1	1	2	0
+2	-1	4	0
+3	5	1	2
+4	0	0	0
+5	NULL	NULL	NULL
+select round(sum(qty)/2), round(sum(g)) from t;
+round(sum(qty)/2)	round(sum(g))
+6	2
+select floor(1767225600123999/k), ceil(1767225600123001/k),
+round(1767225600123499/k), cast(1767225600123499/k as decimal(20,0))
+from (select k*1000 k from t where id=1) x;
+floor(1767225600123999/k)	ceil(1767225600123001/k)	round(1767225600123499/k)	cast(1767225600123499/k as decimal(20,0))
+1767225600123	1767225600124	1767225600123	1767225600123
+select round(avg(k)), sum(g) from t where id<4 and id<>2;
+round(avg(k))	sum(g)
+2	2.1
+select round(avg(k),0), max(g), round(sum(k/2)) from t where id in (1,3,4);
+round(avg(k),0)	max(g)	round(sum(k/2))
+2	2	3
+select round(x), y from (select avg(k) x, max(g) y from t where id in (1,3)) z;
+round(x)	y
+2	2
+select id, round(case when g>0 then k/2 else 0 end) from t order by id;
+id	round(case when g>0 then k/2 else 0 end)
+1	1
+2	1
+3	1
+4	0
+5	0
+select id, cast(k/2 as signed), cast(price/2 as signed) from t order by id;
+id	cast(k/2 as signed)	cast(price/2 as signed)
+1	1	1
+2	1	-1
+3	1	5
+4	1	0
+5	2	NULL
+select id, cast(g*25 as signed), round(g*25), floor(g*25) from t order by id;
+id	cast(g*25 as signed)	round(g*25)	floor(g*25)
+1	2	2	2
+2	8	8	7
+3	50	50	50
+4	0	0	0
+5	NULL	NULL	NULL
+select round(2.5e0), round(3.5e0) from t where id=1;
+round(2.5e0)	round(3.5e0)
+2	4
+select round(b/4000000,3), round(b/7,3) from
+(select id*8881762 b from t union select 1776440958797666 from t) x order by b;
+round(b/4000000,3)	round(b/7,3)
+2.220	1268823.143
+4.441	2537646.286
+6.661	3806469.429
+8.882	5075292.571
+11.102	6344115.714
+444110239.699	253777279828238.000
+select id from t where price/2=1.005 or price/3>3.3499 order by id;
+id
+1
+3
+create table u (id int primary key) engine=duckdb
+as select id, price/7 a from t;
+Warnings:
+Note	1265	Data truncated for column 'a' at row 1
+Note	1265	Data truncated for column 'a' at row 2
+Note	1265	Data truncated for column 'a' at row 3
+insert into u select id+10, price/7 from t;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+Note	1265	Data truncated for column 'a' at row 1
+Note	1265	Data truncated for column 'a' at row 2
+Note	1265	Data truncated for column 'a' at row 3
+update t set price=price/2;
+select id, price from t order by id;
+id	price
+1	1.01
+2	-1.01
+3	5.03
+4	0.18
+5	NULL
+select * from u order by id;
+id	a
+1	0.287143
+2	-0.287143
+3	1.435714
+4	0.050000
+5	NULL
+11	0.287143
+12	-0.287143
+13	1.435714
+14	0.050000
+15	NULL
+drop table t,u;
+# More digits than a DOUBLE has, and constants that become longer
+create table t (id int primary key, b bigint, p decimal(20,4)) engine=duckdb;
+insert into t values (1,9007199254740993,9007199254740993.5),(2,-9007199254740993,-9007199254740993.5);
+select id, floor(p), ceil(p), coalesce(b,ceil(p)), coalesce(null,ceil(p)) from t order by id;
+id	floor(p)	ceil(p)	coalesce(b,ceil(p))	coalesce(null,ceil(p))
+1	9007199254740993	9007199254740994	9007199254740993	9007199254740994
+2	-9007199254740994	-9007199254740993	-9007199254740993	-9007199254740993
+select id, if(id>0,round(1000,1),0.5), coalesce(truncate(1000,2),p) from t order by id;
+id	if(id>0,round(1000,1),0.5)	coalesce(truncate(1000,2),p)
+1	1000.0	1000.0000
+2	1000.0	1000.0000
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+drop table t;

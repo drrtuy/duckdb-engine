@@ -69,6 +69,9 @@ eval SELECT $q_head, "SELECT name FROM qs.t WHERE id = 2", "', token => 'alice:p
 eval SELECT $e_head, "SELECT 1", "', token => 'alice:wrong", $e_tail LIKE '%Authentication failed%' AS r;
 eval SELECT $e_head, "SELECT 1", "', token => 'nobody:pw", $e_tail LIKE '%Authentication failed%' AS r;
 
+--echo # A function that the engine gives another name
+eval SELECT $q_head, "SELECT bit_or(id) + bit_and(id) FROM qs.t", "', token => 'alice:pw", $q_tail AS r;
+
 --echo # Locked, expired, REQUIRE X509: refused, and accepted once fixed
 eval SELECT $e_head, "SELECT 1", "', token => 'locked:pw", $e_tail LIKE '%Authentication failed%' AS r;
 --let $quack_log_pattern= Quack login refused for 'locked' from 127.0.0.1: account locked
@@ -107,6 +110,10 @@ eval SELECT $q_head, "SELECT count(*) FROM qs.t", "', token => 'alice:pw", $q_ta
 eval SELECT $q_head, "SELECT name FROM qs.t WHERE id = 1", "', token => 'colin:pw", $q_tail AS r;
 eval SELECT $e_head, "SELECT secret FROM qs.t", "', token => 'colin:pw", $e_tail LIKE '%Access denied%' AS r;
 eval SELECT $e_head, "SELECT * FROM qs.hidden", "', token => 'alice:pw", $e_tail LIKE '%Access denied%' AS r;
+
+--echo # Functions that follow MariaDB
+eval SELECT $q_head, "SELECT concat_ws(chr(44), week(d), yearweek(d), week(d, 3), dayofweek(d), weekday(d)) FROM (SELECT DATE ''2024-12-31'' d FROM qs.t LIMIT 1)", "', token => 'alice:pw", $q_tail AS r;
+eval SELECT $q_head, "SELECT concat_ws(chr(44), greatest(id, 5), least(id, 0), sqrt(id * 16), log(2, 8), ln(1), log2(8), log10(100)) FROM qs.t WHERE id = 1", "', token => 'alice:pw", $q_tail AS r;
 
 --echo # Default role applies; an explicit role must be granted
 eval SELECT $q_head, "SELECT name FROM qs.t WHERE id = 1", "', token => 'rolly:pw", $q_tail AS r;

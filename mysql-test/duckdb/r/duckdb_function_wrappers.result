@@ -283,6 +283,18 @@ COUNT(*)
 DROP TABLE big;
 SET GLOBAL duckdb_allow_run_in_duckdb= @saved_run;
 #
+# An INSERT after a load does not get an id that the file has
+#
+CREATE TABLE ids (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO ids (v) VALUES (1);
+loaded
+2
+INSERT INTO ids (v) VALUES (4), (5);
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(v), MAX(v) FROM ids;
+COUNT(*)	COUNT(DISTINCT id)	MIN(v)	MAX(v)
+5	5	1	30
+DROP TABLE ids;
+#
 # 11) Cleanup
 #
 DROP USER 'wr_nofile'@'localhost';

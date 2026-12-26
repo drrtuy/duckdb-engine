@@ -1,0 +1,66 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+CREATE DATABASE db_snapshot;
+USE db_snapshot;
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO d VALUES (1, 1);
+INSERT INTO i VALUES (1, 1);
+
+--echo # DuckDB and InnoDB show the same moment
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+connect (other, localhost, root,, db_snapshot);
+BEGIN;
+UPDATE i SET v = 2;
+UPDATE d SET v = 2;
+COMMIT;
+UPDATE d SET v = 3;
+connection default;
+SELECT * FROM d;
+SELECT * FROM i;
+
+--echo # A savepoint without changes before it does not end the snapshot
+SAVEPOINT s;
+SELECT * FROM d;
+ROLLBACK TO SAVEPOINT s;
+SELECT * FROM d;
+COMMIT;
+SELECT * FROM d;
+
+--echo # What came after it is undone
+BEGIN;
+SELECT * FROM d;
+UPDATE i SET v = 10;
+SAVEPOINT s;
+UPDATE i SET v = 20;
+INSERT INTO d VALUES (2, 2);
+ROLLBACK TO SAVEPOINT s;
+SELECT * FROM d;
+INSERT INTO d VALUES (4, 4);
+SAVEPOINT s2;
+INSERT INTO d VALUES (5, 5);
+ROLLBACK TO SAVEPOINT s2;
+RELEASE SAVEPOINT s;
+COMMIT;
+SELECT * FROM d ORDER BY id;
+SELECT * FROM i;
+
+--echo # Tables read after a savepoint are free again after the rollback to it
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SAVEPOINT s;
+SELECT COUNT(*) FROM i;
+SELECT COUNT(*) FROM d;
+ROLLBACK TO SAVEPOINT s;
+connection other;
+SET STATEMENT lock_wait_timeout= 2 FOR ALTER TABLE i ADD COLUMN w INT;
+SET STATEMENT lock_wait_timeout= 2 FOR ALTER TABLE d ADD COLUMN w INT;
+connection default;
+COMMIT;
+
+--echo # mariadb-dump
+--exec $MYSQL_DUMP --single-transaction --skip-comments --compact --no-create-info db_snapshot | grep -v -E "AUTOCOMMIT|^COMMIT"
+disconnect other;
+DROP DATABASE db_snapshot;
+--source ../include/restore_test_db.inc

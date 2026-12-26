@@ -1,0 +1,48 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Text from bytes, digits of large numbers, and a query that fails in a
+--echo # transaction, as in MariaDB
+--echo #
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'DuckDB', 'InnoDB')`;
+  --echo # $e
+  eval CREATE TABLE t (id INT PRIMARY KEY, b VARBINARY(9), c BLOB, n BIGINT, u BIGINT UNSIGNED, f FLOAT, i INT, d DECIMAL(12,2)) ENGINE=$e;
+  INSERT INTO t VALUES
+    (1, 'a\0b', x'00FF', 9007199254740993, 18446744073709551615, 1.5, 123456789, 123456789.12),
+    (2, 'q', 'q', -9223372036854775807, 1, NULL, NULL, NULL),
+    (3, NULL, '', NULL, 9223372036854775809, 0.1, 7, 0.07);
+  --echo # Text from bytes
+  SELECT id, HEX(CONCAT(b)), HEX(CONCAT(id, b, 'x')), HEX(CONCAT_WS('-', b, c)) FROM t ORDER BY id;
+  SELECT id FROM t WHERE CONCAT(b, '') = 'a\0b';
+  SELECT HEX(CONCAT(c, 'x')) AS k, COUNT(*) FROM t GROUP BY k ORDER BY k;
+  --echo # Integers above 2^53
+  SELECT id, FLOOR(n), CEIL(n), CEILING(u), FLOOR(u) FROM t ORDER BY id;
+  SELECT id FROM t WHERE FLOOR(n) = 9007199254740993;
+  SELECT MAX(FLOOR(u)), MIN(CEIL(n)) FROM t;
+  --echo # An integer or a DECIMAL next to a FLOAT
+  SELECT id, COALESCE(i, f), COALESCE(d, f), IFNULL(i, f), IF(id = 1, i, f) FROM t WHERE id <> 3 ORDER BY id;
+  --echo # A value out of range ends the query and not the transaction
+  BEGIN;
+  INSERT INTO t (id, n) VALUES (4, 4);
+  --replace_regex /'.*'/'exp()'/
+  --error ER_DATA_OUT_OF_RANGE
+  SELECT id, EXP(i) FROM t ORDER BY id;
+  UPDATE t SET n = 5 WHERE id = 4;
+  COMMIT;
+  SELECT id, n FROM t ORDER BY id;
+  DROP TABLE t;
+  dec $n;
+}
+
+--echo # LOCK TABLES ... WRITE does not make a query lock rows, which a table with a
+--echo # column named rowid could not do
+CREATE TABLE r (id INT PRIMARY KEY, `rowid` INT) ENGINE=DuckDB;
+INSERT INTO r VALUES (1, 1), (2, 2);
+LOCK TABLES r WRITE;
+SELECT SUM(`rowid`) FROM r;
+UNLOCK TABLES;
+DROP TABLE r;

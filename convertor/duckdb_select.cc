@@ -23,6 +23,7 @@
 #include <cctype>
 
 #include <my_global.h>
+#include <cmath>
 #include "my_time.h"
 #include "sql_class.h"
 #include "sql_time.h"
@@ -42,11 +43,27 @@ static void store_field_temporal_value(Field *field, MYSQL_TIME *ltime)
   field->store_time(ltime);
 }
 
+/** GetValue() of a DECIMAL goes through DOUBLE and would lose digits */
+static duckdb::Value whole_number(const duckdb::Value &value)
+{
+  return value.type().id() == duckdb::LogicalTypeId::DECIMAL
+             ? value.DefaultCastAs(duckdb::LogicalType::HUGEINT)
+             : value;
+}
+
 /**
   Convert a DuckDB value to a string for MariaDB string-like fields.
 */
 static duckdb::string duckdb_value_as_string(const duckdb::Value &value)
 {
+  if (value.type().id() == duckdb::LogicalTypeId::BIT)
+  {
+    /* The first byte counts the unused bits of the next one, which are set */
+    auto bits= duckdb::StringValue::Get(value).substr(1);
+    if (!bits.empty())
+      bits[0]&= 0xff >> duckdb::StringValue::Get(value)[0];
+    return bits;
+  }
   if (value.type().InternalType() == duckdb::PhysicalType::VARCHAR)
     return value.GetValueUnsafe<duckdb::string>();
   return value.ToString();
@@ -120,13 +137,23 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       auto str= duckdb_value_as_string(value);
       auto varchar= str.c_str();
       auto varchar_len= str.size();
-      field->store(varchar, varchar_len, &my_charset_bin);
+      field->store(varchar, varchar_len,
+                   field->has_charset() && value.type().id() ==
+                                               duckdb::LogicalTypeId::VARCHAR
+                       ? &my_charset_utf8mb4_general_ci
+                       : &my_charset_bin);
       break;
     }
     case MYSQL_TYPE_VARCHAR:
     case MYSQL_TYPE_STRING:
     case MYSQL_TYPE_VAR_STRING: {
-      if (is_uuid_field(field))
+      if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ)
+      {
+        myduck::store_epoch_us(
+            thd, field, value.GetValueUnsafe<duckdb::timestamp_tz_t>().value);
+        break;
+      }
+      if (is_uuid_field(field) || is_inet_field(field))
       {
         auto str= duckdb_value_as_string(value);
         field->store(str.c_str(), str.size(), system_charset_info);
@@ -138,7 +165,7 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
         auto str= duckdb_value_as_string(value);
         auto varchar= str.c_str();
         auto varchar_len= str.size();
-        field->store(varchar, varchar_len, field->charset());
+        field->store(varchar, varchar_len, &my_charset_utf8mb4_general_ci);
         break;
       }
       else
@@ -161,20 +188,15 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       field->store(varchar, varchar_len, system_charset_info);
       break;
     }
-    case MYSQL_TYPE_TINY: {
-      int64_t v= value.GetValue<int64_t>();
-      field->store(v, field->is_unsigned());
-      break;
-    }
+    case MYSQL_TYPE_TINY:
     case MYSQL_TYPE_YEAR:
-    case MYSQL_TYPE_SHORT: {
-      int64_t v= value.GetValue<int64_t>();
-      field->store(v, field->is_unsigned());
-      break;
-    }
+    case MYSQL_TYPE_SHORT:
     case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG: {
-      int64_t v= value.GetValue<int64_t>();
+      int64_t v= whole_number(value).GetValue<int64_t>();
+      if (v < 0 && field->is_unsigned())
+        throw duckdb::OutOfRangeException(
+            "BIGINT UNSIGNED value is out of range");
       field->store(v, field->is_unsigned());
       break;
     }
@@ -182,11 +204,11 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       int64_t v;
       if (field->is_unsigned())
       {
-        v= value.GetValue<uint64_t>();
+        v= whole_number(value).GetValue<uint64_t>();
       }
       else
       {
-        v= value.GetValue<int64_t>();
+        v= whole_number(value).GetValue<int64_t>();
       }
       field->store(v, field->is_unsigned());
       break;
@@ -197,8 +219,12 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       break;
     }
     case MYSQL_TYPE_DOUBLE: {
-      double v= value.GetValue<double>();
-      field->store(v);
+      /* store() would cut a long number off, and round it before it prints it */
+      const double v= value.GetValue<double>();
+      if (std::isfinite(v))
+        float8store(field->ptr, v);
+      else
+        field->store(v);
       break;
     }
     case MYSQL_TYPE_DATE:
@@ -291,4 +317,154 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       break;
     }
   }
+}
+
+template <class T>
+static T value_at(const duckdb::Vector &vector, size_t row)
+{
+  return duckdb::FlatVector::GetData<T>(vector)[row];
+}
+
+/** An integer of up to 64 bits, also as the digits of a DECIMAL */
+static bool integer_at(const duckdb::Vector &vector, size_t row, int64_t &number)
+{
+  switch (vector.GetType().InternalType())
+  {
+  case duckdb::PhysicalType::INT8:
+    number= value_at<int8_t>(vector, row);
+    return true;
+  case duckdb::PhysicalType::INT16:
+    number= value_at<int16_t>(vector, row);
+    return true;
+  case duckdb::PhysicalType::INT32:
+    number= value_at<int32_t>(vector, row);
+    return true;
+  case duckdb::PhysicalType::INT64:
+    number= value_at<int64_t>(vector, row);
+    return true;
+  case duckdb::PhysicalType::UINT8:
+    number= value_at<uint8_t>(vector, row);
+    return true;
+  case duckdb::PhysicalType::UINT16:
+    number= value_at<uint16_t>(vector, row);
+    return true;
+  case duckdb::PhysicalType::UINT32:
+    number= value_at<uint32_t>(vector, row);
+    return true;
+  default:
+    return false;
+  }
+}
+
+/** @return false for types that only a Value knows to convert */
+static bool store_common_type(Field *field, const duckdb::Vector &vector,
+                              size_t row, THD *thd)
+{
+  using duckdb::LogicalTypeId;
+  const LogicalTypeId type= vector.GetType().id();
+  switch (field->type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+  {
+    int64_t number;
+    if (!vector.GetType().IsIntegral() || !integer_at(vector, row, number) ||
+        (number < 0 && field->is_unsigned()))
+      return false;
+    field->store(number, field->is_unsigned());
+    return true;
+  }
+  case MYSQL_TYPE_NEWDECIMAL:
+  {
+    int64_t number;
+    if (type != LogicalTypeId::DECIMAL || !integer_at(vector, row, number))
+      return false;
+    char text[32], *start= text + sizeof(text);
+    uint64_t digits= number < 0 ? -(uint64_t) number : (uint64_t) number;
+    int scale= duckdb::DecimalType::GetScale(vector.GetType());
+    for (int left= scale; digits || left >= 0; digits/= 10, left--)
+    {
+      if (left == 0 && scale)
+        *--start= '.';
+      *--start= (char) ('0' + digits % 10);
+    }
+    if (number < 0)
+      *--start= '-';
+    field->store(start, text + sizeof(text) - start, system_charset_info);
+    return true;
+  }
+  case MYSQL_TYPE_DOUBLE:
+  {
+    if (type != LogicalTypeId::DOUBLE)
+      return false;
+    const double number= value_at<double>(vector, row);
+    if (!std::isfinite(number))
+      return false;
+    float8store(field->ptr, number);
+    return true;
+  }
+  case MYSQL_TYPE_VARCHAR:
+  case MYSQL_TYPE_STRING:
+  case MYSQL_TYPE_VAR_STRING:
+  case MYSQL_TYPE_TINY_BLOB:
+  case MYSQL_TYPE_MEDIUM_BLOB:
+  case MYSQL_TYPE_LONG_BLOB:
+  case MYSQL_TYPE_BLOB:
+  {
+    if (type != LogicalTypeId::VARCHAR || !field->has_charset() ||
+        field->real_type() == MYSQL_TYPE_ENUM ||
+        field->real_type() == MYSQL_TYPE_SET || is_uuid_field(field) ||
+        is_inet_field(field))
+      return false;
+    const auto &text= duckdb::FlatVector::GetData<duckdb::string_t>(vector)[row];
+    field->store(text.GetData(), text.GetSize(), &my_charset_utf8mb4_general_ci);
+    return true;
+  }
+  case MYSQL_TYPE_DATE:
+  case MYSQL_TYPE_NEWDATE:
+  case MYSQL_TYPE_DATETIME:
+  case MYSQL_TYPE_DATETIME2:
+    if (type == LogicalTypeId::DATE)
+      myduck::store_date_days(thd, field,
+                              value_at<duckdb::date_t>(vector, row).days);
+    else if (type == LogicalTypeId::TIMESTAMP)
+      myduck::store_datetime_micros(
+          thd, field, value_at<duckdb::timestamp_t>(vector, row).value);
+    else
+      return false;
+    return true;
+  case MYSQL_TYPE_TIMESTAMP:
+  case MYSQL_TYPE_TIMESTAMP2:
+    if (type != LogicalTypeId::TIMESTAMP_TZ)
+      return false;
+    myduck::store_epoch_us(
+        thd, field, value_at<duckdb::timestamp_tz_t>(vector, row).value);
+    return true;
+  default:
+    return false;
+  }
+}
+
+void store_duckdb_vector_in_mysql_format(Field *field,
+                                         const duckdb::Vector &vector,
+                                         size_t row, THD *thd)
+{
+  if (vector.GetVectorType() == duckdb::VectorType::FLAT_VECTOR)
+  {
+    if (duckdb::FlatVector::IsNull(vector, row))
+    {
+      field->set_default();
+      if (field->real_maybe_null())
+        field->set_null();
+      return;
+    }
+    field->set_notnull();
+    if (store_common_type(field, vector, row, thd))
+      return;
+  }
+  duckdb::Value value= vector.GetValue(row);
+  store_duckdb_field_in_mysql_format(field, value, thd);
 }

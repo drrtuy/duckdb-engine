@@ -1,0 +1,26 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # A copying ALTER keeps old values that sql_mode does not allow now
+let $e= InnoDB;
+while ($e)
+{
+  SET sql_mode= '';
+  eval CREATE TABLE t (id INT PRIMARY KEY, e ENUM('a','b') NOT NULL, s SET('a','b'), d DATE NOT NULL, dt DATETIME, c CHAR(3)) ENGINE=$e;
+  --disable_warnings
+  INSERT INTO t VALUES (1, 'zz', 'zz', '2026-01-01', NULL, 'a'), (2, 'b', 'a,b', '2026-01-02', NULL, 'b');
+  --enable_warnings
+  SET sql_mode= 'STRICT_ALL_TABLES';
+  ALTER TABLE t ADD COLUMN x INT AFTER id;
+  ALTER TABLE t FORCE, ALGORITHM=COPY;
+  SELECT id, x, e, e + 0, s, d, dt, c FROM t ORDER BY id;
+  SHOW WARNINGS;
+  --error WARN_DATA_TRUNCATED
+  ALTER TABLE t MODIFY e ENUM('c') NOT NULL;
+  if ($e == DuckDB) { let $e= 0; }
+  if ($e == InnoDB) { let $e= DuckDB; }
+  DROP TABLE t;
+}
+SET sql_mode= DEFAULT;
+--source ../include/restore_test_db.inc

@@ -1,0 +1,80 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # DuckDB runs these queries with the results of MariaDB: no warning about the
+--echo # row-by-row execution
+--echo #
+
+let $engine= InnoDB;
+--source ../include/queries_in_duckdb.inc
+let $engine= DuckDB;
+--source ../include/queries_in_duckdb.inc
+
+--echo # Many rows in one transaction, with handlers and triggers
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE l (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TRIGGER tr AFTER INSERT ON a FOR EACH ROW INSERT INTO l (v) VALUES (NEW.id);
+delimiter |;
+CREATE PROCEDURE h(n INT)
+BEGIN
+  DECLARE i, e INT DEFAULT 0;
+  DECLARE CONTINUE HANDLER FOR 1062 SET e= e + 1;
+  START TRANSACTION;
+  WHILE i < n DO INSERT INTO a VALUES (i, i); SET i= i + 1; END WHILE;
+  INSERT INTO a VALUES (5, 1);
+  INSERT INTO a VALUES (n - 1, 1);
+  COMMIT;
+  INSERT INTO a VALUES (7, 1);
+  SELECT e;
+END|
+CREATE PROCEDURE p(n INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  START TRANSACTION;
+  WHILE i < n DO INSERT INTO a VALUES (1000 + i, i); SET i= i + 1; END WHILE;
+  INSERT INTO a VALUES (1000, 1);
+  COMMIT;
+END|
+delimiter ;|
+CALL h(300);
+--error ER_DUP_ENTRY
+CALL p(10);
+ROLLBACK;
+SELECT COUNT(*), SUM(id) FROM a;
+SELECT COUNT(*), SUM(v) FROM l;
+DROP PROCEDURE h;
+DROP PROCEDURE p;
+DROP TABLE a, l;
+
+--echo # The keys that a transaction has given its rows in other ways than INSERT
+CREATE TABLE k (id INT AUTO_INCREMENT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, UNIQUE (a), UNIQUE (g)) ENGINE=DuckDB;
+BEGIN;
+INSERT IGNORE INTO k (id, a) SELECT seq, seq FROM seq_1_to_400;
+--disable_warnings
+INSERT IGNORE INTO k (id, a) SELECT seq, seq FROM seq_1_to_400;
+UPDATE k SET a= 9000 WHERE id = 5;
+UPDATE k SET a= 9100 + SLEEP(0) WHERE id = 6;
+INSERT IGNORE INTO k (id, a) VALUES (500, 9000), (501, 9100), (502, 9200);
+--enable_warnings
+SELECT id, a, g FROM k WHERE a > 400 ORDER BY id;
+COMMIT;
+--echo # SET insert_id gives an id that can exist
+SET insert_id= 1;
+--error ER_DUP_ENTRY
+INSERT INTO k (a) VALUES (77);
+--echo # A CALL within a transaction has its error where it happens
+CREATE PROCEDURE c() INSERT INTO k (id, a) VALUES (1, 7000);
+BEGIN;
+INSERT INTO k (id, a) VALUES (600, 600);
+--error ER_DUP_ENTRY
+CALL c();
+INSERT INTO k (id, a) VALUES (601, 601);
+COMMIT;
+SELECT id FROM k WHERE id > 502 ORDER BY id;
+DROP PROCEDURE c;
+DROP TABLE k;
+
+--source ../include/restore_test_db.inc

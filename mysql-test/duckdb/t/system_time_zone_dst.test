@@ -1,4 +1,5 @@
 --source ../include/have_duckdb.inc
+--source include/have_innodb.inc
 
 # The server runs with TZ=Europe/Paris (CET/CEST), which has summer time.
 # Europe/Paris has the same offsets and DST transitions as MET but, unlike
@@ -26,6 +27,34 @@ let $args = UNIX_TIMESTAMP('2024-03-31 02:30:00') AS gap,
 eval SELECT $args;
 --enable_warnings
 eval SELECT $args FROM t WHERE id = 1;
+
+--echo # Hours count in local time, not in real time
+CREATE TABLE h (id INT PRIMARY KEY, ts TIMESTAMP NULL, dt DATETIME, d DATE) ENGINE = InnoDB;
+INSERT INTO h VALUES (1, '2024-03-29 12:00:00', '2024-03-29 12:00:00', '2024-03-29'),
+  (2, '2024-10-26 12:30:00', '2024-10-26 12:30:00', '2024-10-26'),
+  (3, '2024-03-30 12:30:00', NULL, NULL), (4, NULL, NULL, NULL),
+  (5, '2024-03-30 02:30:00', NULL, NULL), (6, '2037-07-31 12:00:00', NULL, NULL);
+CREATE TABLE hd (PRIMARY KEY (id)) ENGINE = DuckDB AS SELECT * FROM h;
+SET timestamp = UNIX_TIMESTAMP('2024-03-31 12:00:00');
+let $table = h;
+while ($table)
+{
+  --echo # $table
+  eval SELECT id, ts + INTERVAL 48 HOUR, dt + INTERVAL 48 HOUR, DATE_SUB(ts, INTERVAL -2880 MINUTE) AS a,
+    INTERVAL 172800 SECOND + ts, ts + INTERVAL 2 DAY, d + INTERVAL 36 HOUR FROM $table ORDER BY id;
+  eval SELECT id, ts + INTERVAL 1 DAY, ts + INTERVAL 1 YEAR, DATE_ADD(ts, INTERVAL 12 MONTH) AS a, TO_DAYS(ts) - TO_DAYS(dt) FROM $table ORDER BY id;
+  eval SELECT NOW() - INTERVAL 24 HOUR, NOW() - INTERVAL 1 DAY FROM $table WHERE id = 1;
+  eval SELECT id FROM $table WHERE ts > NOW() - INTERVAL 24 HOUR ORDER BY id;
+  if ($table == hd)
+  {
+    let $table = ;
+  }
+  if ($table == h)
+  {
+    let $table = hd;
+  }
+}
+SET timestamp = DEFAULT;
 
 SET time_zone = DEFAULT;
 DROP DATABASE test_duckdb;

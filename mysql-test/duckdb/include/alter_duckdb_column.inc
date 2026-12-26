@@ -277,39 +277,17 @@ eval ALTER TABLE t ADD COLUMN h INT NOT NULL DEFAULT 2 COMMENT 'col h1',
 DROP TABLE t;
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT) ENGINE = DuckDB;
 # INVISIBLE
---error ER_ILLEGAL_HA_CREATE_OPTION
-CREATE TABLE t1(id INT PRIMARY KEY, a INT INVISIBLE) ENGINE = DuckDB;
-if ($copy_ddl == 0)
-{
---error ER_GET_ERRMSG
-eval ALTER TABLE t ADD COLUMN d INT INVISIBLE, ALGORITHM = $algorithm;
-}
-if ($copy_ddl == 1)
-{
---error ER_ILLEGAL_HA_CREATE_OPTION
-eval ALTER TABLE t ADD COLUMN d INT INVISIBLE, ALGORITHM = $algorithm;
-}
 --error ER_PARSE_ERROR
 eval ALTER TABLE t ALTER COLUMN b SET INVISIBLE, ALGORITHM = $algorithm;
 
-# AUTO_INCREMENT is supported by CREATE TABLE only.
-# 'c INT AUTO_INCREMENT KEY' would be rejected by the parser instead (bare KEY
-# means PRIMARY KEY and t already has one), and AUTO_INCREMENT without any key
-# is rejected by the server, so neither would reach the engine.
-# Changing a primary key column needs a table rebuild, so in place the server
-# refuses the statement before the engine sees the AUTO_INCREMENT.
+# AUTO_INCREMENT numbers the rows, which needs a table copy.
 if ($copy_ddl == 0)
 {
 --error ER_ALTER_OPERATION_NOT_SUPPORTED
 eval ALTER TABLE t MODIFY COLUMN id INT AUTO_INCREMENT, ALGORITHM = $algorithm;
-}
-if ($copy_ddl == 1)
-{
---error ER_TABLE_CANT_HANDLE_AUTO_INCREMENT
-eval ALTER TABLE t MODIFY COLUMN id INT AUTO_INCREMENT, ALGORITHM = $algorithm;
-}
---error ER_TABLE_CANT_HANDLE_AUTO_INCREMENT
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
 eval ALTER TABLE t ADD COLUMN d INT AUTO_INCREMENT UNIQUE, ALGORITHM = $algorithm;
+}
 
 # ENGINE_ATTRIBUTE
 --error ER_UNKNOWN_OPTION
@@ -331,15 +309,6 @@ if ($copy_ddl == 0)
   eval ALTER TABLE t MODIFY COLUMN a INT FIRST, ALGORITHM = $algorithm;
 }
 
-# GENERATED COLUMN
---error ER_UNSUPPORTED_ENGINE_FOR_GENERATED_COLUMNS
-CREATE TABLE t1(id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a - 1) STORED) ENGINE = DuckDB;
---error ER_UNSUPPORTED_ENGINE_FOR_GENERATED_COLUMNS
-eval ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (a - 1) STORED, ALGORITHM = $algorithm;
---error ER_UNSUPPORTED_ENGINE_FOR_GENERATED_COLUMNS
-eval ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (b + 1) VIRTUAL, ALGORITHM = $algorithm;
---error ER_UNSUPPORTED_ENGINE_FOR_GENERATED_COLUMNS
-eval ALTER TABLE t MODIFY COLUMN b INT GENERATED ALWAYS AS (a+1) STORED, ALGORITHM = $algorithm;
 
 
 --echo #

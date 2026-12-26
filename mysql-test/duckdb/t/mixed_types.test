@@ -1,0 +1,126 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Text, numbers and dates compared and mixed with each other
+--echo #
+
+set names utf8mb4;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  set sql_mode='';
+  --echo # Text columns
+  eval create table n(id int primary key, s varchar(20), i int, d decimal(5,2), dt datetime, day date) engine=$e;
+  insert into n values(1,'5',5,5,'2026-01-05 00:00:00','2026-01-05'),(2,'5.0',4,1.5,null,null),(3,'05',null,null,'2026-01-05 10:00:00','2026-01-06'),(4,'5abc',0,0,null,null),(5,'abc',1,1,null,null),(6,'',2,2,null,null),(7,null,3,3,null,null),(8,'4.6',6,6,null,null),(9,' 5',7,7,null,null),(10,'1e1',10,10,null,null),(11,'2026-01-05',20260105,1,null,null);
+  select id from n where s=5 order by id;
+  select id from n where s>4 order by id;
+  select id from n where s<>0 order by id;
+  select id from n where s in (5,10) order by id;
+  select id from n where s between 4 and 5 order by id;
+  select id from n where s=5.0 order by id;
+  select id from n where s=i order by id;
+  select id from n where i=s order by id;
+  select a.id,b.id from n a join n b on a.s=b.i order by 1,2;
+  select id from n where s order by id;
+  select id from n where not s order by id;
+  select id,ifnull(s,0),coalesce(s,i),if(i>2,s,0),if(i>2,s,i),case when i>2 then s else 1 end from n order by id;
+  select id,ifnull(i,'x'),ifnull(i,''),if(i>2,i,'-'),coalesce(d,'none') from n order by id;
+  select id,nullif(s,5),nullif(i,'5') from n order by id;
+  select id,greatest(s,3),least(i,s) from n order by id;
+  select id from n where s=true order by id;
+  select id from n where day='2026-01-05' order by id;
+  select id from n where dt=day order by id;
+  select id from n where day=20260105 order by id;
+  select id from n where dt>20260105000000 order by id;
+  select id from n where concat(i)=5 order by id;
+  select id,s=5,s<=>5 from n order by id;
+  select max(s),min(s),count(distinct s) from n;
+  select s from n union select i from n order by 1;
+  select id from n where i in ('5','4','x') order by id;
+  select id from n where s in ('5',10) order by id;
+  select id from n where (s,i)=(5,5) order by id;
+  select id from n where s like 5 order by id;
+  select id from n where s not in (5) order by id;
+  select id,s*1,s+0,s-1,-s,s/2,s%3,round(s),abs(s) from n order by id;
+  select sum(s),avg(s) from n;
+  select id from n where s is true order by id;
+  select id,s>4 and i>1 from n order by id;
+  select id from n where s=(select 5) order by id;
+  select id from n where s in (select i from n) order by id;
+  select id from n where i in (select s from n) order by id;
+  select id,date_format(s,'%Y') from n where id=11;
+  select id,year(s),month(s),date(s) from n where id=11;
+  select id,cast(s as signed),cast(s as decimal(5,1)) from n order by id;
+  select id,cast(i*1000000000 as signed) from n order by id;
+  select cast(3000000000 as signed), cast('3000000000' as signed) from n where id=1;
+  select cast(3000000000 as int), convert(3000000000, signed), convert('12', unsigned integer) from n where id=1;
+  select id,cast(i as unsigned),cast(-i as unsigned),cast(d as unsigned),cast(d as signed),cast(-d as signed),cast(s as unsigned) from n order by id;
+  select id,cast(s as char),cast(i as char(3)),cast(d as decimal(10,1)),cast(s as decimal(30,10)),cast(i as double),cast(dt as date),cast('2026-01-01' as date),cast(s as int) from n order by id;
+  select id,cast(s as signed)+1 from n where cast(s as signed)>4 order by id;
+  select cast(dt as signed) from n where id=1;
+  select cast('12345678901234567890.123' as decimal(30,3)), cast('99999999999' as signed), cast(' -12x' as signed), cast('-' as signed) from n where id=1;
+  select sum(cast(s as signed)),max(cast(s as decimal(10,2))) from n;
+  select cast(1.5 as signed),cast(-1.5 as signed),cast(2.5 as signed),cast(i/3 as signed) from n where id=1;
+  select cast(true as signed), cast(null as signed) from n where id=1;
+  select `cast(i as signed)` from (select cast(i as signed) from n where id=1) q;
+  select cast(i as signed), count(*) from n group by cast(i as signed) order by cast(i as signed);
+  select cast(i as signed) from n group by i order by 1;
+  select id from n where cast(i as signed) in (1,2) order by id;
+  drop table n;
+  --echo # Constants
+  eval create table n(id int primary key, g int, e enum('0','1'), st enum('z','m','a','b','x'), se set('q','c','b'), q int, d decimal(5,2), ts timestamp null, dt datetime, day date, tm time, s varchar(40)) engine=$e charset=utf8mb4 collate=utf8mb4_general_ci;
+  insert into n values (1,1,'0','z','q',1,1.5,'2026-12-22 10:00:00','2026-12-22 10:00:00','2026-12-22','10:00:00','Café'),(2,1,'1','m','c,q',2,2.5,'2026-12-23 00:00:00',null,null,null,'cafe'),(3,2,'1','a','b',null,null,null,'2026-01-01 00:00:00','2026-01-01','23:59:59','Müller GmbH'),(4,2,null,null,'',4,0,null,null,null,null,'ÀÉ x'),(5,3,'0','b','q,c,b',7,7,null,null,null,null,null),(6,3,'0','','c',7,7,null,null,null,null,'éxY');
+  drop table n;
+  --echo # Text and numbers from other columns and queries
+  eval create table n(id int primary key,s varchar(20),i int,ut tinyint unsigned,day date) engine=$e charset=utf8mb4 collate=utf8mb4_general_ci;
+  insert into n values(1,'5',5,1,'2026-01-05'),(2,'x',6,3,'2026-01-06'),(3,'7',7,9,null);
+  eval create table m(id int primary key,s varchar(20),i int) engine=$e charset=utf8mb4 collate=utf8mb4_general_ci;
+  insert into m values(1,'05',5),(2,'y',6);
+  select id from n where s>=5 order by id;
+  select id from n where s<i order by id;
+  select id from n where s between 4 and 6 order by id;
+  select id from n where s in (select i from m) order by id;
+  select id from n where s not in (select i from m) order by id;
+  select id from n where i in (select s from m) order by id;
+  select id from n where i not in (select s from m) order by id;
+  select id from n where i in (select m.s from m where m.id=n.id) order by id;
+  select id from n where i > all (select s from m) order by id;
+  select id from n where s < any (select i from m) order by id;
+  select id from n where s=(select max(i) from m) order by id;
+  select instr('fooBAR','bar'),locate('A','cba'),position('B' in 'abc'),instr('fooBAR',binary 'bar') from n where id=1;
+  select id from n where day=20260105 order by id;
+  select id from n where day=i order by id;
+  select id from n where day=s order by id;
+  select id,ut-1 from n order by id;
+  update n set ut=0 where id=1;
+  --error ER_DATA_OUT_OF_RANGE,ER_GET_ERRMSG
+  select id,ut-1 from n order by id;
+  create table w(id int primary key,v varchar(9)) engine=innodb;
+  set sql_mode='STRICT_TRANS_TABLES';
+  --error ER_TRUNCATED_WRONG_VALUE
+  insert into w select id,s from n where s=5;
+  set sql_mode='';
+  insert into w select id,s from n where s=5;
+  select * from w;
+  delete from w;
+  set sql_mode='STRICT_TRANS_TABLES';
+  insert into w select id,concat(i,'x') from n where concat(i)<>'6';
+  set sql_mode='';
+  select * from w;
+  select id from n where (id,i) in ((1,5),(2,7),(3,7)) order by id;
+  select id from n where (id,i)=(2,6);
+  select a.id,b.id from n a left join n b on (a.day,a.id)=(b.day,b.id) order by 1,2;
+  select id from n where locate(binary 'A','ba') or locate('X',s) order by id;
+  select id,(id,i)=(2,null),(id,i) in ((1,5),(2,null)) from n order by id;
+  select id from n where (id,i) not in ((1,5),(3,null)) order by id;
+  select id from n where locate('A',concat('ba',id)) and locate('B',concat(id,'b')) order by id;
+  drop table n,m,w;
+  set sql_mode=default;
+  --enable_warnings
+  dec $n;
+}
+--source ../include/restore_test_db.inc

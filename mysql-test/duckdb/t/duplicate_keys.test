@@ -1,0 +1,156 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # REPLACE, INSERT IGNORE, ON DUPLICATE KEY UPDATE and UPDATE IGNORE give the
+--echo # same rows in both engines, with and without duckdb_dml_in_batch
+--echo #
+set names utf8mb4;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+let $n= 3;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'InnoDB', 'DuckDB', 'DuckDB')`;
+  eval SET GLOBAL duckdb_dml_in_batch= $n > 2;
+  eval CREATE TABLE t (id INT PRIMARY KEY, i INT) ENGINE=$e;
+  INSERT INTO t VALUES (1, 1), (2, NULL), (3, 0), (4, -3), (5, 2);
+  eval create table a(id int primary key, v int, s text) engine=$e;
+  insert into a values(1,1,'one'),(2,2,'two');
+  replace into a values(1,10,'eins'),(3,30,'drei');
+  select row_count();
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int, s text) engine=$e;
+  insert into a values(1,1,'one');
+  insert ignore into a values(1,10,'x'),(3,30,'y'),(3,31,'z');
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int, s text) engine=$e;
+  insert into a values(1,1,'one'),(2,2,null);
+  insert into a values(1,10,'x'),(3,30,'y'),(2,5,'w') on duplicate key update v=v+values(v), s=concat(s,'-',values(s));
+  select row_count();
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int, u varchar(20), unique(u)) engine=$e;
+  insert into a values(1,1,'one'),(2,2,'two');
+  replace into a values(5,10,'one');
+  replace into a values(1,3,'two');
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int, u varchar(20), unique(u)) engine=$e;
+  insert into a values(1,1,'one'),(2,2,null);
+  insert into a values(7,1,'ONE') on duplicate key update v=v+100;
+  insert into a values(8,2,null) on duplicate key update v=v+100;
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int auto_increment primary key, k varchar(20), n int, unique(k)) engine=$e;
+  insert into a(k,n) values('x',1) on duplicate key update n=n+1;
+  insert into a(k,n) values('x',1) on duplicate key update n=n+1;
+  insert into a(k,n) values('y',1),('x',1) on duplicate key update n=n+1;
+  select k,n from a order by k;
+  drop table a;
+  eval create table a(id int primary key, v int) engine=$e;
+  insert into a select id,i from t;
+  insert into a select id,100 from t where id<3 on duplicate key update v=a.id*7;
+  replace into a select id+2,50 from t;
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int) engine=$e;
+  insert into a values(1,1);
+  begin;
+  insert into a values(2,2);
+  replace into a values(1,5),(2,6),(3,7);
+  insert ignore into a values(3,9),(4,9);
+  insert into a values(5,5);
+  select * from a order by id;
+  rollback;
+  select * from a;
+  drop table a;
+  eval create table a(a int, b varchar(9), c int, primary key(a,b)) engine=$e;
+  insert into a values(1,'x',1),(1,'y',2);
+  replace into a values(1,'X',9);
+  insert ignore into a values(1,'y',3),(2,'y',4);
+  select * from a order by a,b;
+  drop table a;
+  eval create table a(id int primary key, v int) engine=$e;
+  insert into a values(1,1),(2,2),(3,3);
+  update ignore a set id=id+1;
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int) engine=$e;
+  insert into a values(1,1),(2,2);
+  insert into a values(1,5) on duplicate key update id=9;
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int) engine=$e;
+  insert into a values(1,1);
+  insert into a values(1,5),(2,7) on duplicate key update v=5 returning id,v;
+  replace into a values(1,8) returning *;
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int primary key, v int, dt datetime(3), d decimal(20,5), b blob) engine=$e;
+  insert into a values(1,1,'2024-01-01 10:00:00.123',1.5,'\0\x01');
+  insert into a(id) values(1) on duplicate key update v=9;
+  select id,v,dt,d,hex(b) from a;
+  drop table a;
+  eval create table a(id int primary key, v int) engine=$e;
+  create trigger ta before update on a for each row set new.v=new.v*2;
+  create trigger td after delete on a for each row set @del=old.id;
+  insert into a values(1,1);
+  insert into a values(1,1) on duplicate key update v=5;
+  replace into a values(1,3);
+  select *,@del from a;
+  drop table a;
+  eval create table a(id int primary key, v int not null) engine=$e;
+  insert into a values(1,1);
+  prepare p from 'insert into a values(?,?) on duplicate key update v=v+?';
+  execute p using 1,2,3;
+  execute p using 2,2,3;
+  execute p using 2,2,3;
+  select * from a order by id;
+  drop table a;
+  eval create table a(id int auto_increment primary key, sku varchar(20), url varchar(20), x text, unique(sku), unique(url)) engine=$e;
+  insert into a(sku,url,x) values('s1','u1','x'),('s2','u2','yy'),('s3','u3',null);
+  replace into a(sku,url,x) values('s1','u9','new');
+  replace into a(sku,url,x) values('s2','u3','both');
+  select sku,url,x from a order by sku;
+  drop table a;
+  eval create table a(id int auto_increment primary key, k varchar(20), unique(k)) engine=$e;
+  set @d='';
+  create trigger td after delete on a for each row set @d=concat(@d,old.k);
+  insert into a(k) values('s1'),('s2');
+  replace into a(k) values('s1'),('S2');
+  select k,@d from a order by k;
+  drop table a;
+  eval create table a(id int primary key, u int, v varchar(20), unique(u), unique(v)) engine=$e;
+  insert into a select seq,seq,concat('v',seq) from seq_1_to_3000;
+  --disable_warnings
+  insert ignore into a select seq+2000,seq+2500,concat('V',seq+2990) from seq_1_to_3000;
+  --enable_warnings
+  select count(*),sum(id),sum(u),count(distinct v) from a;
+  replace into a select seq*2,seq*2,concat('w',seq div 2) from seq_2901_to_3101;
+  select count(*),sum(id),sum(u),count(distinct v) from a;
+  insert into a select seq,seq,concat('x',seq) from seq_5901_to_6100 on duplicate key update v=concat(values(v),'!');
+  select count(*),sum(id),sum(u),count(distinct v),sum(v like '%!') from a;
+  drop table a;
+  # Keys that DuckDB compares in another way than MariaDB
+  --disable_warnings
+  eval create table a(id int auto_increment primary key, k decimal(60,20), unique(k)) engine=$e;
+  insert into a(k) select seq*1000000000000000000000.5 from seq_1_to_500;
+  insert ignore into a(k) select (seq+300)*1000000000000000000000.5 from seq_1_to_3000;
+  select count(*), count(distinct k) from a;
+  drop table a;
+  eval create table a(k varchar(20) character set utf8mb4 collate utf8mb4_general_ci primary key, v int) engine=$e;
+  insert into a select concat('é',seq),1 from seq_1_to_500;
+  insert ignore into a select concat('E',seq+300),2 from seq_1_to_3000;
+  replace into a select concat('Ê',seq+3000),3 from seq_1_to_500;
+  select v, count(*) from a group by v order by v;
+  drop table a;
+  --enable_warnings
+  DROP TABLE t;
+  dec $n;
+}
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+--source ../include/restore_test_db.inc

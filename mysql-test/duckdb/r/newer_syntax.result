@@ -1,0 +1,45 @@
+# UPDATE ... RETURNING and names for the columns of a derived table
+create table t(id int primary key, a int, b varchar(5)) engine=innodb;
+create table u(id int primary key, c int) engine=innodb;
+insert into t values(1,10,'x'),(2,20,'y');
+insert into u values(1,7),(2,8);
+update t set a=a+1 where id=1 returning id,a;
+id	a
+1	11
+update t set a=a+1, b='z' returning id,a,b;
+id	a	b
+1	12	z
+2	21	z
+update t set a=0 where id=9 returning id;
+id
+select * from t order by id;
+id	a	b
+1	12	z
+2	21	z
+select * from (select * from u join t using(id)) d(p,q,r,s) order by 1;
+p	q	r	s
+1	7	12	z
+2	8	21	z
+drop table t,u;
+create table t(id int primary key, a int, b varchar(5)) engine=duckdb;
+create table u(id int primary key, c int) engine=duckdb;
+insert into t values(1,10,'x'),(2,20,'y');
+insert into u values(1,7),(2,8);
+update t set a=a+1 where id=1 returning id,a;
+id	a
+1	11
+update t set a=a+1, b='z' returning id,a,b;
+id	a	b
+1	12	z
+2	21	z
+update t set a=0 where id=9 returning id;
+id
+select * from t order by id;
+id	a	b
+1	12	z
+2	21	z
+select * from (select * from u join t using(id)) d(p,q,r,s) order by 1;
+p	q	r	s
+1	7	12	z
+2	8	21	z
+drop table t,u;

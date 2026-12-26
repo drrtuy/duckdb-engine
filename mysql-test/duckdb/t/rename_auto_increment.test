@@ -1,0 +1,109 @@
+--source ../include/have_duckdb.inc
+
+CREATE DATABASE db_ren;
+USE db_ren;
+
+--write_file $MYSQL_TMP_DIR/sequences.inc
+  SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+  SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+EOF
+
+--echo # Swap in one statement, write, drop one of the tables
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB AUTO_INCREMENT=5000;
+INSERT INTO a(v) VALUES (1), (2);
+INSERT INTO b(v) VALUES (3);
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+INSERT INTO a(v) VALUES (4);
+INSERT INTO b(v) VALUES (5);
+SELECT * FROM a ORDER BY id;
+SELECT * FROM b ORDER BY id;
+DROP TABLE b;
+INSERT INTO a(v) VALUES (6);
+SELECT * FROM a ORDER BY id;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO b(v) VALUES (7);
+SELECT * FROM b;
+--source $MYSQL_TMP_DIR/sequences.inc
+DROP TABLE a, b;
+--source $MYSQL_TMP_DIR/sequences.inc
+
+--echo # Swap in separate statements
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE a TO tmp;
+RENAME TABLE b TO a;
+RENAME TABLE tmp TO b;
+DROP TABLE a;
+INSERT INTO b(v) VALUES (1);
+SELECT * FROM b;
+DROP TABLE b;
+--source $MYSQL_TMP_DIR/sequences.inc
+
+--echo # The old name is taken again by a new table
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (1);
+RENAME TABLE a TO a_old;
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (2);
+SELECT * FROM a;
+--source $MYSQL_TMP_DIR/sequences.inc
+DROP TABLE a_old;
+CREATE OR REPLACE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (3);
+SELECT * FROM a;
+DROP TABLE a;
+--source $MYSQL_TMP_DIR/sequences.inc
+
+--echo # A quote in the name
+CREATE TABLE `it's "a"` (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE `it's "a"` TO a;
+INSERT INTO a(v) VALUES (1);
+SELECT * FROM a;
+DROP TABLE a;
+--source $MYSQL_TMP_DIR/sequences.inc
+
+--echo # ALTER TABLE removes the attribute or the table from DuckDB
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+ALTER TABLE a MODIFY id INT NOT NULL;
+ALTER TABLE b ENGINE=InnoDB;
+--source $MYSQL_TMP_DIR/sequences.inc
+DROP TABLE a, b;
+
+--echo # The generated ids survive a change of the default
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (1);
+ALTER TABLE a ALTER COLUMN id DROP DEFAULT;
+INSERT INTO a(v) VALUES (2);
+SELECT * FROM a ORDER BY id;
+DROP TABLE a;
+
+--echo # A session with an older snapshot does not leak ids of the other table
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO b(v) VALUES (1), (2), (3);
+connect (old_snapshot,localhost,root,,db_ren);
+START TRANSACTION;
+SELECT COUNT(*) FROM c;
+connection default;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+connection old_snapshot;
+--error ER_LOCK_DEADLOCK
+INSERT INTO a(v) VALUES (4);
+ROLLBACK;
+disconnect old_snapshot;
+connection default;
+INSERT INTO a(v) VALUES (5), (6);
+SELECT COUNT(*), COUNT(DISTINCT id) FROM a;
+DROP TABLE a, b, c;
+
+--echo # DROP DATABASE after a swap
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+DROP DATABASE db_ren;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_schemas() WHERE schema_name = 'db_ren'");
+--remove_file $MYSQL_TMP_DIR/sequences.inc

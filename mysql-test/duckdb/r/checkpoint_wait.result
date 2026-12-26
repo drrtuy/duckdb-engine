@@ -1,0 +1,242 @@
+#
+# duckdb_checkpoint(1) waits for write transactions without blocking them
+#
+SET @saved_cache= @@GLOBAL.duckdb_autoinc_cache_size;
+SET GLOBAL duckdb_autoinc_cache_size= 1;
+CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+connect  writer, localhost, root,,;
+connect  other, localhost, root,,;
+connect  ckpt, localhost, root,,;
+#
+# Two sessions insert into one AUTO_INCREMENT table
+#
+connection writer;
+BEGIN;
+INSERT INTO t (v) VALUES (1);
+connection ckpt;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+connection default;
+connection other;
+INSERT INTO t (v) VALUES (2);
+connection writer;
+INSERT INTO t (v) VALUES (3);
+COMMIT;
+connection ckpt;
+done
+1
+connection default;
+SELECT v FROM t ORDER BY v;
+v
+1
+2
+3
+#
+# DDL next to an open transaction
+#
+connection writer;
+BEGIN;
+INSERT INTO u (v) VALUES (4);
+connection ckpt;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+connection default;
+connection other;
+RENAME TABLE t TO t2, t2 TO t;
+connection writer;
+COMMIT;
+connection ckpt;
+done
+1
+connection writer;
+BEGIN;
+INSERT INTO u (v) VALUES (3);
+connection ckpt;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+connection default;
+connection other;
+ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INPLACE;
+connection writer;
+COMMIT;
+connection ckpt;
+done
+1
+connection writer;
+BEGIN;
+INSERT INTO u (v) VALUES (2);
+connection ckpt;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+connection default;
+connection other;
+DROP TABLE t;
+connection writer;
+COMMIT;
+connection ckpt;
+done
+1
+connection writer;
+BEGIN;
+INSERT INTO u (v) VALUES (1);
+connection ckpt;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+connection default;
+connection other;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+connection writer;
+COMMIT;
+connection ckpt;
+done
+1
+connection default;
+SELECT v FROM u ORDER BY v;
+v
+1
+2
+3
+4
+#
+# A checkpoint gets its turn between overlapping writers
+#
+CREATE PROCEDURE write_rows()
+BEGIN
+WHILE IS_FREE_LOCK('stop') DO
+INSERT INTO u (v) VALUES (100);
+END WHILE;
+END|
+CREATE PROCEDURE write_slowly()
+BEGIN
+WHILE IS_FREE_LOCK('stop') DO
+START TRANSACTION;
+INSERT INTO u (v) VALUES (100);
+DO SLEEP(0.3);
+COMMIT;
+END WHILE;
+END|
+connection writer;
+CALL write_rows();
+connection other;
+CALL write_rows();
+connection default;
+connection ckpt;
+SET lock_wait_timeout= 60;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+done
+1
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+done
+1
+SET lock_wait_timeout= DEFAULT;
+connection default;
+SELECT GET_LOCK('stop', 10);
+GET_LOCK('stop', 10)
+1
+connection writer;
+connection other;
+connection default;
+SELECT RELEASE_LOCK('stop');
+RELEASE_LOCK('stop')
+1
+connection writer;
+CALL write_slowly();
+connection other;
+CALL write_slowly();
+connection default;
+connection ckpt;
+SET lock_wait_timeout= 60;
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+done
+1
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+done
+1
+SET lock_wait_timeout= DEFAULT;
+connection default;
+SELECT GET_LOCK('stop', 10);
+GET_LOCK('stop', 10)
+1
+connection writer;
+connection other;
+connection default;
+SELECT RELEASE_LOCK('stop');
+RELEASE_LOCK('stop')
+1
+SELECT COUNT(*) = COUNT(DISTINCT id) AS ids_unique FROM u;
+ids_unique
+1
+#
+# The wait ends at lock_wait_timeout and at KILL QUERY
+#
+connection writer;
+BEGIN;
+INSERT INTO u (v) VALUES (10);
+connection ckpt;
+SELECT duckdb_checkpoint();
+ERROR HY000: Got error 168 'cannot checkpoint while other write transactions are running, duckdb_checkpoint(1) waits for them' from DuckDB
+SET lock_wait_timeout= 1;
+SELECT duckdb_checkpoint(1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET lock_wait_timeout= DEFAULT;
+SELECT duckdb_checkpoint(1);
+connection default;
+KILL QUERY ID;
+connection ckpt;
+ERROR 70100: Query execution was interrupted
+connection writer;
+COMMIT;
+#
+# A statement cannot wait for its own transaction or locks
+#
+connection default;
+SELECT duckdb_checkpoint(1) FROM u;
+ERROR HY000: Got error 168 'duckdb_checkpoint(1) is not allowed in a statement that uses tables or in a session that holds locks' from DuckDB
+LOCK TABLES u READ;
+SELECT duckdb_checkpoint(1);
+ERROR HY000: Got error 168 'duckdb_checkpoint(1) is not allowed in a statement that uses tables or in a session that holds locks' from DuckDB
+UNLOCK TABLES;
+FLUSH TABLES WITH READ LOCK;
+SELECT duckdb_checkpoint(1);
+ERROR HY000: Got error 168 'duckdb_checkpoint(1) is not allowed in a statement that uses tables or in a session that holds locks' from DuckDB
+UNLOCK TABLES;
+CREATE TABLE inno (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO inno VALUES (1);
+SELECT duckdb_checkpoint(1) FROM inno;
+ERROR HY000: Got error 168 'duckdb_checkpoint(1) is not allowed in a statement that uses tables or in a session that holds locks' from DuckDB
+HANDLER inno OPEN;
+SELECT duckdb_checkpoint(1);
+ERROR HY000: Got error 168 'duckdb_checkpoint(1) is not allowed in a statement that uses tables or in a session that holds locks' from DuckDB
+HANDLER inno CLOSE;
+SELECT GET_LOCK('mine', 0);
+GET_LOCK('mine', 0)
+1
+SELECT duckdb_checkpoint(1);
+ERROR HY000: Got error 168 'duckdb_checkpoint(1) is not allowed in a statement that uses tables or in a session that holds locks' from DuckDB
+SELECT RELEASE_LOCK('mine');
+RELEASE_LOCK('mine')
+1
+CREATE PROCEDURE do_checkpoint()
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+CALL do_checkpoint();
+done
+1
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+done
+1
+#
+# FORCE CHECKPOINT would stop the engine until all writers are gone
+#
+SELECT run_in_duckdb('FORCE CHECKPOINT');
+ERROR HY000: Got error 168 'FORCE CHECKPOINT is not allowed, use duckdb_checkpoint(1)' from DuckDB
+SELECT run_in_duckdb('SELECT 1; CALL Force_Checkpoint()');
+ERROR HY000: Got error 168 'FORCE CHECKPOINT is not allowed, use duckdb_checkpoint(1)' from DuckDB
+SELECT run_in_duckdb('FORCE CHECKPOINT; not a statement (');
+ERROR HY000: Got error 168 'FORCE CHECKPOINT is not allowed, use duckdb_checkpoint(1)' from DuckDB
+SELECT run_in_duckdb('SELECT ''force a checkpoint'' IS NULL AS x') LIKE '%false%' AS allowed;
+allowed
+1
+disconnect writer;
+disconnect other;
+disconnect ckpt;
+DROP PROCEDURE write_rows;
+DROP PROCEDURE write_slowly;
+DROP PROCEDURE do_checkpoint;
+DROP TABLE t, u, inno;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;

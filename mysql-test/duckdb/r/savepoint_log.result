@@ -1,0 +1,116 @@
+#
+# An UPDATE that fails after a SAVEPOINT is neither in the binary log nor in
+# InnoDB tables
+#
+RESET MASTER;
+SET SESSION binlog_format=ROW;
+CREATE DATABASE db_log;
+USE db_log;
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO d VALUES (3, 3), (2, 2), (1, 1);
+INSERT INTO i VALUES (1, 1);
+BEGIN;
+INSERT INTO d VALUES (9, 9);
+SAVEPOINT a;
+UPDATE d SET id = 2 WHERE id = 1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE d, i SET d.id = 2, i.v = 7 WHERE d.id = 1 AND i.id = 1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE i, d SET d.id = 2, i.v = 8 WHERE d.id = i.id;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE d SET id = id + 1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE d SET id = id - 1;
+INSERT INTO d VALUES (4, 4);
+COMMIT;
+SELECT * FROM d ORDER BY id;
+id	v
+0	1
+1	2
+2	3
+4	4
+8	9
+SELECT * FROM i;
+id	v
+1	1
+FLUSH LOGS;
+DROP DATABASE db_log;
+SELECT * FROM db_log.d ORDER BY id;
+id	v
+0	1
+1	2
+2	3
+4	4
+8	9
+SELECT * FROM db_log.i;
+id	v
+1	1
+DROP DATABASE db_log;
+USE test;
+RESET MASTER;
+SET SESSION binlog_format=STATEMENT;
+CREATE DATABASE db_log;
+USE db_log;
+CREATE TABLE d (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO d VALUES (3, 3), (2, 2), (1, 1);
+INSERT INTO i VALUES (1, 1);
+BEGIN;
+INSERT INTO d VALUES (9, 9);
+SAVEPOINT a;
+UPDATE d SET id = 2 WHERE id = 1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE d, i SET d.id = 2, i.v = 7 WHERE d.id = 1 AND i.id = 1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE i, d SET d.id = 2, i.v = 8 WHERE d.id = i.id;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE d SET id = id + 1;
+ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+UPDATE d SET id = id - 1;
+INSERT INTO d VALUES (4, 4);
+COMMIT;
+SELECT * FROM d ORDER BY id;
+id	v
+0	1
+1	2
+2	3
+4	4
+8	9
+SELECT * FROM i;
+id	v
+1	1
+FLUSH LOGS;
+DROP DATABASE db_log;
+SELECT * FROM db_log.d ORDER BY id;
+id	v
+0	1
+1	2
+2	3
+4	4
+8	9
+SELECT * FROM db_log.i;
+id	v
+1	1
+DROP DATABASE db_log;
+USE test;
+# DuckDB only reads after the savepoint
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO d VALUES (1);
+BEGIN;
+INSERT INTO i VALUES (1);
+SAVEPOINT s;
+SELECT * FROM d;
+id
+1
+INSERT INTO i VALUES (2);
+ROLLBACK TO SAVEPOINT s;
+SELECT * FROM d;
+id
+1
+COMMIT;
+SELECT * FROM i;
+id
+1
+DROP TABLE d, i;

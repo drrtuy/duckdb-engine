@@ -1,0 +1,68 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+--echo # The target runs an ALTER with LOCK=NONE that has to copy a DuckDB table
+--connection master
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+INSERT INTO t VALUES (1, 1), (2, 2);
+--sync_slave_with_master
+ALTER TABLE t ENGINE=DuckDB;
+--connection master
+ALTER TABLE t ADD COLUMN b INT DEFAULT 5 AFTER id, ALGORITHM=COPY, LOCK=NONE;
+ALTER ONLINE TABLE t MODIFY a BIGINT FIRST;
+UPDATE t SET a = 7 WHERE id = 1;
+--sync_slave_with_master
+SHOW CREATE TABLE t;
+SELECT * FROM t ORDER BY id;
+
+--echo # It waits for a session of the target that has changed the table
+connect (writer, localhost, root,, test, $SLAVE_MYPORT, $SLAVE_MYSOCK);
+SET SESSION sql_log_bin= 0;
+BEGIN;
+DELETE FROM t WHERE id = 2;
+INSERT INTO t VALUES (3, 3, 3);
+--connection master
+ALTER TABLE t MODIFY b INT FIRST, LOCK=NONE;
+--source include/save_master_gtid.inc
+--connection slave
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = 'Waiting for table metadata lock';
+--source include/wait_condition.inc
+--connection writer
+COMMIT;
+--disconnect writer
+--connection slave
+--source include/sync_with_master_gtid.inc
+SELECT * FROM t ORDER BY id;
+
+--echo # A session that writes during the copy waits
+--connection master
+CREATE TABLE u (a INT, b INT) ENGINE=InnoDB;
+INSERT INTO u SELECT seq, seq FROM seq_1_to_300000;
+--sync_slave_with_master
+SET GLOBAL duckdb_require_primary_key= OFF;
+SET GLOBAL duckdb_dml_in_batch= ON;
+ALTER TABLE u ENGINE=DuckDB;
+connect (writer, localhost, root,, test, $SLAVE_MYPORT, $SLAVE_MYSOCK);
+SET SESSION sql_log_bin= 0;
+--connection master
+ALTER TABLE u MODIFY b BIGINT FIRST, ALGORITHM=COPY, LOCK=NONE;
+--source include/save_master_gtid.inc
+--connection writer
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = 'copy to tmp table';
+--source include/wait_condition.inc
+DELETE FROM u WHERE a <= 10;
+UPDATE u SET b = 0 WHERE a = 11;
+--disconnect writer
+--connection slave
+--source include/sync_with_master_gtid.inc
+SELECT COUNT(*), MIN(a), MIN(b) FROM u;
+SET GLOBAL duckdb_require_primary_key= DEFAULT;
+SET GLOBAL duckdb_dml_in_batch= OFF;
+
+--connection master
+DROP TABLE t, u;
+--sync_slave_with_master
+--source include/rpl_end.inc

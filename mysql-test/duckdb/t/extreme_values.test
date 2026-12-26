@@ -1,0 +1,70 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # A value outside DuckDB's own range must not stop the engine: DuckDB
+--echo # shuts the database down after an unexpected error in an expression.
+--echo # Both engines must give the same answers.
+--echo #
+let $e= DuckDB;
+let $n= 2;
+while ($n)
+{
+  eval CREATE TABLE t (id INT PRIMARY KEY, x TIME, y TIME(6)) ENGINE=$e;
+  INSERT INTO t VALUES (1, '10:00:00', '01:02:03.5'),
+    (2, '-12:30:00', '-00:00:01.5'), (3, '838:59:59', '838:59:59'),
+    (4, '-838:59:59', '25:00:00');
+  SELECT * FROM t ORDER BY id;
+  SELECT CONCAT(x, '') FROM t ORDER BY id;
+  SELECT CAST(x AS CHAR) FROM t ORDER BY id;
+  SELECT GROUP_CONCAT(x ORDER BY id) FROM t;
+  SELECT JSON_OBJECT('a', x) FROM t ORDER BY id;
+  SELECT id FROM t WHERE x = '-12:30:00';
+  SELECT id FROM t WHERE x < '-12:30:00';
+  SELECT id FROM t WHERE x BETWEEN '-13:00:00' AND '25:00:00' ORDER BY id;
+  SELECT id, COALESCE(x, '-01:00:00') FROM t ORDER BY id;
+  SELECT GREATEST(x, '-30:00:00') FROM t ORDER BY id;
+  SELECT TIME_TO_SEC(x) FROM t ORDER BY id;
+  SELECT ADDTIME(x, '01:00:00'), SUBTIME(x, '01:00:00') FROM t ORDER BY id;
+  SELECT HOUR(x), MINUTE(x), SECOND(x), MICROSECOND(y) FROM t ORDER BY id;
+  SELECT MICROSECOND(CAST('1960-01-01 10:00:01.25' AS DATETIME(6))), MICROSECOND(CAST('2024-01-01 10:00:01.25' AS DATETIME(6))) FROM t LIMIT 1;
+  SELECT OCT(SUM(id)), OCT(SUM(-id)), OCT(-id) FROM t WHERE id < 3 GROUP BY id ORDER BY id;
+  SELECT OCT(SUM(9223372036854775807)) FROM t;
+  SELECT MIN(x), MAX(x) FROM t;
+  SELECT DISTINCT x FROM t ORDER BY x;
+  UPDATE t SET x = '-01:00:00' WHERE id = 1;
+  UPDATE t SET x = '30:00:00' WHERE x = '-12:30:00';
+  UPDATE t SET y = x WHERE id = 2;
+  DELETE FROM t WHERE x = '838:59:59';
+  SELECT * FROM t ORDER BY id;
+  DROP TABLE t;
+  let $e= InnoDB;
+  dec $n;
+}
+
+--echo # Dates that fit neither a TIMESTAMP nor MariaDB
+CREATE TABLE t (id INT PRIMARY KEY, dt DATE) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, '2024-12-31'), (2, '2024-12-31'), (3, '2024-12-31');
+SELECT id, DAYOFWEEK(IF(id = 1, CAST('300000-01-01' AS DATE), dt)) FROM t ORDER BY id;
+SELECT id, WEEK(IF(id = 1, CAST('infinity' AS DATE), dt)) FROM t ORDER BY id;
+SELECT id, YEARWEEK(IF(id = 1, CAST('-infinity' AS DATE), dt), 3) FROM t ORDER BY id;
+SELECT id, UNIX_TIMESTAMP(IF(id = 1, CAST('infinity' AS DATE), dt)) > 0 FROM t ORDER BY id;
+--disable_result_log
+--error 0,1296
+SELECT id, TO_DAYS(IF(id = 1, CAST('infinity' AS DATE), dt)) FROM t ORDER BY id;
+--error 0,1296
+SELECT id, WEEK(IF(id = 1, CAST('infinity' AS DATETIME), dt), 3) FROM t ORDER BY id;
+--error 0,1296
+SELECT id, ADDTIME(IF(id = 1, CAST('infinity' AS DATETIME), dt), '01:00:00') FROM t ORDER BY id;
+--error 0,1296
+SELECT id, IF(id = 1, CAST('infinity' AS DATE), dt) + 1 FROM t ORDER BY id;
+--error 0,1296
+SELECT id, CONVERT_TZ(IF(id = 1, CAST('infinity' AS DATETIME), dt), '+00:00', '+01:00') FROM t ORDER BY id;
+--error 0,1296
+SELECT id, REGEXP_REPLACE('abc', IF(id = 1, '([', 'a'), 'x') FROM t ORDER BY id;
+--error 0,1296
+SELECT LENGTH(CONCAT(REPEAT(id, 2200000000), REPEAT(id, 2200000000))) FROM t;
+--enable_result_log
+SELECT COUNT(*) FROM t;
+DROP TABLE t;

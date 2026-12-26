@@ -1,0 +1,41 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Strings with backslash escapes and other MariaDB spellings mean the
+--echo # same in both engines
+--echo #
+let $e= DuckDB;
+let $n= 2;
+while ($n)
+{
+  --disable_warnings
+  eval CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(50), n INT) ENGINE=$e;
+  INSERT INTO t VALUES (1, 'x\\y', 1), (2, 'a\nb', 2), (3, '10%', 3), (4, '100', 4), (5, 'it\'s', 5);
+  select id from t where s='x\\y';
+  select id from t where s='a\nb';
+  select id from t where s like '10\%';
+  select id from t where s='it\'s';
+  select id, concat(s,'\\') from t where id=1;
+  select id from t where s="it's";
+  update t set s='c:\\dir' where id=1;
+  update t set s='Kid\'s' where s='it\'s';
+  update t set n=n^3 where id<3;
+  delete from t where s='a\nb';
+  delete from t where s like '10\%' and n^3=0;
+  select * from t order by id;
+  set sql_mode='NO_BACKSLASH_ESCAPES';
+  insert into t values (7, 'c:\dir', 7);
+  select id from t where s='c:\dir' order by id;
+  update t set s='c:\new' where s='c:\dir';
+  delete from t where s like 'c:\new';
+  select id from t where s like 'c:\\new' order by id;
+  select * from t order by id;
+  set sql_mode=default;
+  DROP TABLE t;
+  --enable_warnings
+  let $e= InnoDB;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

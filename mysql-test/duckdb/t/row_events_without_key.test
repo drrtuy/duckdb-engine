@@ -1,0 +1,87 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # Row events of a table without a primary key change one of equal rows
+--disable_query_log
+call mtr.add_suppression("this change needs a primary key in DuckDB");
+--enable_query_log
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+let $MYSQLD_DATADIR= `SELECT @@datadir`;
+let $i= 2;
+while ($i)
+{
+  let $key= ;
+  if ($i == 1) { let $key= , KEY (a); }
+  RESET MASTER;
+  eval CREATE TABLE t (a INT, b VARCHAR(20), c DOUBLE, d TEXT, e ENUM('x','y'), f DATETIME(3), g BIT(3) $key) ENGINE=InnoDB;
+  FLUSH BINARY LOGS;
+  INSERT INTO t VALUES (1, 'a', 0.1, 'text', 'x', '2026-01-02 03:04:05.678', b'101'), (NULL, NULL, NULL, NULL, NULL, NULL, NULL), (2, '', 1, '', 'y', NULL, NULL);
+  INSERT INTO t SELECT * FROM t;
+  INSERT INTO t SELECT * FROM t;
+  UPDATE t SET b = 'changed' WHERE a = 1 LIMIT 1;
+  UPDATE t SET c = 7 WHERE a IS NULL LIMIT 2;
+  BEGIN;
+  UPDATE t SET a = 3 WHERE b = 'changed';
+  UPDATE t SET a = 4 WHERE b = 'changed';
+  DELETE FROM t WHERE a = 1 LIMIT 2;
+  INSERT INTO t (a) VALUES (5), (5), (5);
+  DELETE FROM t WHERE a = 5 LIMIT 2;
+  COMMIT;
+  DELETE FROM t WHERE c = 7 LIMIT 1;
+  FLUSH BINARY LOGS;
+  RENAME TABLE t TO source;
+  eval CREATE TABLE t (a INT, b VARCHAR(20), c DOUBLE, d TEXT, e ENUM('x','y'), f DATETIME(3), g BIT(3) $key) ENGINE=DuckDB;
+  --exec $MYSQL_BINLOG $MYSQLD_DATADIR/mysqld-bin.000002 | $MYSQL --binary-mode test
+  --sorted_result
+  SELECT a, b, c, d, e, f, HEX(g) FROM t;
+  --disable_warnings
+  SELECT (SELECT COUNT(*) FROM (SELECT a, b, c, d, e, f, g, COUNT(*) FROM source GROUP BY 1, 2, 3, 4, 5, 6, 7 EXCEPT SELECT a, b, c, d, e, f, g, COUNT(*) FROM t GROUP BY 1, 2, 3, 4, 5, 6, 7) x) AS different;
+  --enable_warnings
+  DROP TABLE t, source;
+  dec $i;
+}
+
+--echo # Changes of another table are batched meanwhile
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+RESET MASTER;
+CREATE TABLE t (a INT, b INT) ENGINE=InnoDB;
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+FLUSH BINARY LOGS;
+INSERT INTO t VALUES (1, 1), (1, 1);
+INSERT INTO u VALUES (1, 1), (2, 2);
+BEGIN;
+UPDATE u SET v = 9;
+INSERT INTO t VALUES (5, 5);
+DELETE FROM u WHERE id = 1;
+UPDATE t SET b = 8 LIMIT 1;
+COMMIT;
+FLUSH BINARY LOGS;
+DROP TABLE t, u;
+CREATE TABLE t (a INT, b INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+--exec $MYSQL_BINLOG $MYSQLD_DATADIR/mysqld-bin.000002 | $MYSQL --binary-mode test
+--sorted_result
+SELECT * FROM t;
+SELECT * FROM u;
+DROP TABLE t, u;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+
+--echo # The row cannot be named if a column has the name of the row id
+RESET MASTER;
+CREATE TABLE t (rowid INT) ENGINE=InnoDB;
+FLUSH BINARY LOGS;
+INSERT INTO t VALUES (1), (1);
+DELETE FROM t LIMIT 1;
+FLUSH BINARY LOGS;
+DROP TABLE t;
+CREATE TABLE t (rowid INT) ENGINE=DuckDB;
+--error 1
+--exec $MYSQL_BINLOG $MYSQLD_DATADIR/mysqld-bin.000002 | $MYSQL --binary-mode test > /dev/null 2>&1
+SELECT * FROM t;
+DROP TABLE t;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+--source ../include/restore_test_db.inc

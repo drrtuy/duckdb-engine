@@ -1,0 +1,1973 @@
+#
+# Text is equal and sorts as the collation of MariaDB says
+#
+set names utf8mb4;
+create table o(id int primary key, l varchar(20) charset latin1, u varchar(20) charset utf8mb3 collate utf8mb3_general_ci) engine=innodb;
+insert into o values(1,'straße','ss'),(2,'SS','É'),(3,'a ','A '),(4,'É','ß'),(5,null,null);
+create table t(id int primary key, a varchar(20) collate utf8mb4_uca1400_ai_ci, g varchar(20) collate utf8mb4_general_ci, s varchar(20) collate utf8mb4_uca1400_as_cs, b varchar(20) collate utf8mb4_bin, n varchar(20) collate utf8mb4_nopad_bin) engine=innodb;
+insert into t(id,a) values(1,'a'),(2,'A '),(3,'ä'),(4,'ß'),(5,'ss'),(6,'SS'),(7,'s'),(8,'æ'),(9,'ae'),(10,'a_b'),(11,'a:b'),(12,'a b'),(13,'ab'),(14,'a\tb'),(15,'a\t'),(16,''),(17,' '),(18,null),(19,'ﬁ'),(20,'fi'),(21,'й'),(22,'и'),(23,'😀'),(24,'😁'),(25,'straße'),(26,'STRASSE'),(27,'É'),(28,'e');
+update t set g=a,s=a,b=a,n=a;
+select group_concat(id order by a,id) from t where id<>18;
+group_concat(id order by a,id)
+16,17,23,24,15,14,1,2,3,12,10,11,13,8,9,27,28,19,20,7,4,5,6,25,26,22,21
+select id from t order by a desc,id limit 9;
+id
+21
+22
+25
+26
+4
+5
+6
+7
+19
+select count(*),min(id) i from t group by a having count(*)>1 order by i;
+count(*)	i
+3	1
+3	4
+2	8
+2	16
+2	19
+2	25
+2	27
+select count(distinct a) d,hex(max(a)),hex(min(a)) from t where id<>18 and id>9;
+d	hex(max(a))	hex(min(a))
+14	D0B9	
+select id,rank() over(order by a) r,hex(max(a) over(partition by id%5)) m from t order by id;
+id	r	m
+1	8	D0B9
+2	8	D0B8
+3	8	65
+4	22	C39F
+5	22	73747261C39F65
+6	22	D0B9
+7	21	D0B8
+8	15	65
+9	15	C39F
+10	12	73747261C39F65
+11	13	D0B9
+12	11	D0B8
+13	14	65
+14	7	C39F
+15	6	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	65
+19	19	C39F
+20	19	73747261C39F65
+21	28	D0B9
+22	27	D0B8
+23	4	65
+24	5	C39F
+25	25	73747261C39F65
+26	25	D0B9
+27	17	D0B8
+28	17	65
+select id from t where a='SS' or a='æ' order by id;
+id
+4
+5
+6
+8
+9
+select id from t where a<'a' order by id;
+id
+14
+15
+16
+17
+23
+24
+select id from t where a>='a' and a<='a b' order by id;
+id
+1
+2
+3
+12
+select id from t where a between 'ae' and 'ss' order by id;
+id
+4
+5
+6
+7
+8
+9
+19
+20
+27
+28
+select id from t where a in ('ß','E','fi') order by id;
+id
+4
+5
+6
+19
+20
+27
+28
+select id from t where a like 'S%' or a like '_e' order by id;
+id
+5
+6
+7
+9
+25
+26
+select id,locate('S',a),locate('É',a),locate('b',a,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',a)	locate('É',a)	locate('b',a,2)
+4	0	0	0
+5	1	0	0
+6	1	0	0
+13	0	0	2
+25	1	0	0
+26	1	0	0
+27	0	1	0
+select id,case a when 'ss' then 1 when 'e' then 2 else 0 end c,if(a='ß',1,0) i,field('ss',a) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	1	1	1
+5	1	1	1
+6	1	1	1
+27	2	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.a=y.a and x.id<y.id order by 1,2;
+id	id
+1	2
+1	3
+2	3
+4	5
+4	6
+5	6
+8	9
+16	17
+19	20
+25	26
+27	28
+select x.id,y.id from t x join t y on x.a=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where a in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.a=x.a) c from t x order by id;
+id	c
+1	3
+2	3
+3	3
+4	3
+5	3
+6	3
+7	1
+8	2
+9	2
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	2
+20	2
+21	1
+22	1
+23	1
+24	1
+25	2
+26	2
+27	2
+28	2
+select id from t x where exists(select 1 from t y where y.a=x.a and y.id<>x.id) order by id;
+id
+1
+2
+3
+4
+5
+6
+8
+9
+16
+17
+19
+20
+25
+26
+27
+28
+select t.id,o.id from t join o on t.a=o.l order by 1,2;
+id	id
+1	3
+2	3
+3	3
+4	2
+5	2
+6	2
+25	1
+26	1
+27	4
+28	4
+select t.id,o.id from t join o on t.a=o.u order by 1,2;
+id	id
+1	3
+2	3
+3	3
+4	1
+4	4
+5	1
+5	4
+6	1
+6	4
+27	2
+28	2
+select count(*) from (select a from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by g,id) from t where id<>18;
+group_concat(id order by g,id)
+16,17,15,14,1,2,3,12,11,13,9,10,27,28,20,4,7,5,6,25,26,8,22,21,19,23,24
+select id from t order by g desc,id limit 9;
+id
+23
+24
+19
+21
+22
+8
+26
+25
+5
+select count(*),min(id) i from t group by g having count(*)>1 order by i;
+count(*)	i
+3	1
+2	4
+2	5
+2	16
+2	23
+2	27
+select count(distinct g) d,hex(max(g)),hex(min(g)) from t where id<>18 and id>9;
+d	hex(max(g))	hex(min(g))
+15	F09F9880	
+select id,rank() over(order by g) r,hex(max(g) over(partition by id%5)) m from t order by id;
+id	r	m
+1	6	D0B9
+2	6	D0B8
+3	6	F09F9880
+4	17	F09F9881
+5	19	73747261C39F65
+6	19	D0B9
+7	17	D0B8
+8	23	F09F9880
+9	12	F09F9881
+10	13	73747261C39F65
+11	10	D0B9
+12	9	D0B8
+13	11	F09F9880
+14	5	F09F9881
+15	4	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	F09F9880
+19	26	F09F9881
+20	16	73747261C39F65
+21	25	D0B9
+22	24	D0B8
+23	27	F09F9880
+24	27	F09F9881
+25	21	73747261C39F65
+26	22	D0B9
+27	14	D0B8
+28	14	F09F9880
+select id from t where g='SS' or g='æ' order by id;
+id
+5
+6
+8
+select id from t where g<'a' order by id;
+id
+14
+15
+16
+17
+select id from t where g>='a' and g<='a b' order by id;
+id
+1
+2
+3
+12
+select id from t where g between 'ae' and 'ss' order by id;
+id
+4
+5
+6
+7
+9
+10
+20
+27
+28
+select id from t where g in ('ß','E','fi') order by id;
+id
+4
+7
+20
+27
+28
+select id from t where g like 'S%' or g like '_e' order by id;
+id
+4
+5
+6
+7
+9
+25
+26
+select id,locate('S',g),locate('É',g),locate('b',g,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',g)	locate('É',g)	locate('b',g,2)
+4	0	0	0
+5	1	0	0
+6	1	0	0
+13	0	0	2
+25	1	0	0
+26	1	0	0
+27	0	1	0
+select id,case g when 'ss' then 1 when 'e' then 2 else 0 end c,if(g='ß',1,0) i,field('ss',g) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	1	0	1
+27	2	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.g=y.g and x.id<y.id order by 1,2;
+id	id
+1	2
+1	3
+2	3
+4	7
+5	6
+16	17
+23	24
+27	28
+select x.id,y.id from t x join t y on x.g=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where g in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.g=x.g) c from t x order by id;
+id	c
+1	3
+2	3
+3	3
+4	2
+5	2
+6	2
+7	2
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	1
+20	1
+21	1
+22	1
+23	2
+24	2
+25	1
+26	1
+27	2
+28	2
+select id from t x where exists(select 1 from t y where y.g=x.g and y.id<>x.id) order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+16
+17
+23
+24
+27
+28
+select t.id,o.id from t join o on t.g=o.l order by 1,2;
+id	id
+1	3
+2	3
+3	3
+5	2
+6	2
+25	1
+27	4
+28	4
+select t.id,o.id from t join o on t.g=o.u order by 1,2;
+id	id
+1	3
+2	3
+3	3
+4	4
+5	1
+6	1
+7	4
+27	2
+28	2
+select count(*) from (select g from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by s,id) from t where id<>18;
+group_concat(id order by s,id)
+16,17,23,24,15,14,1,2,3,12,10,11,13,9,8,28,27,20,19,7,5,6,4,26,25,22,21
+select id from t order by s desc,id limit 9;
+id
+21
+22
+25
+26
+4
+6
+5
+7
+19
+select count(*),min(id) i from t group by s having count(*)>1 order by i;
+count(*)	i
+2	16
+select count(distinct s) d,hex(max(s)),hex(min(s)) from t where id<>18 and id>9;
+d	hex(max(s))	hex(min(s))
+17	D0B9	
+select id,rank() over(order by s) r,hex(max(s) over(partition by id%5)) m from t order by id;
+id	r	m
+1	8	D0B9
+2	9	D0B8
+3	10	65
+4	24	C39F
+5	22	73747261C39F65
+6	23	D0B9
+7	21	D0B8
+8	16	65
+9	15	C39F
+10	12	73747261C39F65
+11	13	D0B9
+12	11	D0B8
+13	14	65
+14	7	C39F
+15	6	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	65
+19	20	C39F
+20	19	73747261C39F65
+21	28	D0B9
+22	27	D0B8
+23	4	65
+24	5	C39F
+25	26	73747261C39F65
+26	25	D0B9
+27	18	D0B8
+28	17	65
+select id from t where s='SS' or s='æ' order by id;
+id
+6
+8
+select id from t where s<'a' order by id;
+id
+14
+15
+16
+17
+23
+24
+select id from t where s>='a' and s<='a b' order by id;
+id
+1
+2
+3
+12
+select id from t where s between 'ae' and 'ss' order by id;
+id
+5
+7
+8
+9
+19
+20
+27
+28
+select id from t where s in ('ß','E','fi') order by id;
+id
+4
+20
+select id from t where s like 'S%' or s like '_e' order by id;
+id
+6
+9
+26
+select id,locate('S',s),locate('É',s),locate('b',s,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',s)	locate('É',s)	locate('b',s,2)
+4	0	0	0
+5	0	0	0
+6	1	0	0
+13	0	0	2
+25	0	0	0
+26	1	0	0
+27	0	1	0
+select id,case s when 'ss' then 1 when 'e' then 2 else 0 end c,if(s='ß',1,0) i,field('ss',s) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	0	0	0
+27	0	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.s=y.s and x.id<y.id order by 1,2;
+id	id
+16	17
+select x.id,y.id from t x join t y on x.s=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where s in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.s=x.s) c from t x order by id;
+id	c
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	1
+20	1
+21	1
+22	1
+23	1
+24	1
+25	1
+26	1
+27	1
+28	1
+select id from t x where exists(select 1 from t y where y.s=x.s and y.id<>x.id) order by id;
+id
+16
+17
+select t.id,o.id from t join o on t.s=o.l order by 1,2;
+id	id
+1	3
+6	2
+25	1
+27	4
+select t.id,o.id from t join o on t.s=o.u order by 1,2;
+id	id
+2	3
+4	4
+5	1
+27	2
+select count(*) from (select s from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by b,id) from t where id<>18;
+group_concat(id order by b,id)
+16,17,2,6,26,15,14,1,12,11,10,13,9,28,20,7,5,25,27,4,3,8,22,21,19,23,24
+select id from t order by b desc,id limit 9;
+id
+24
+23
+19
+21
+22
+8
+3
+4
+27
+select count(*),min(id) i from t group by b having count(*)>1 order by i;
+count(*)	i
+2	16
+select count(distinct b) d,hex(max(b)),hex(min(b)) from t where id<>18 and id>9;
+d	hex(max(b))	hex(min(b))
+17	F09F9881	
+select id,rank() over(order by b) r,hex(max(b) over(partition by id%5)) m from t order by id;
+id	r	m
+1	9	D0B9
+2	4	D0B8
+3	22	F09F9880
+4	21	F09F9881
+5	18	73747261C39F65
+6	5	D0B9
+7	17	D0B8
+8	23	F09F9880
+9	14	F09F9881
+10	12	73747261C39F65
+11	11	D0B9
+12	10	D0B8
+13	13	F09F9880
+14	8	F09F9881
+15	7	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	F09F9880
+19	26	F09F9881
+20	16	73747261C39F65
+21	25	D0B9
+22	24	D0B8
+23	27	F09F9880
+24	28	F09F9881
+25	19	73747261C39F65
+26	6	D0B9
+27	20	D0B8
+28	15	F09F9880
+select id from t where b='SS' or b='æ' order by id;
+id
+6
+8
+select id from t where b<'a' order by id;
+id
+2
+6
+14
+15
+16
+17
+26
+select id from t where b>='a' and b<='a b' order by id;
+id
+1
+12
+select id from t where b between 'ae' and 'ss' order by id;
+id
+5
+7
+9
+20
+28
+select id from t where b in ('ß','E','fi') order by id;
+id
+4
+20
+select id from t where b like 'S%' or b like '_e' order by id;
+id
+6
+9
+26
+select id,locate('S',b),locate('É',b),locate('b',b,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',b)	locate('É',b)	locate('b',b,2)
+4	0	0	0
+5	0	0	0
+6	1	0	0
+13	0	0	2
+25	0	0	0
+26	1	0	0
+27	0	1	0
+select id,case b when 'ss' then 1 when 'e' then 2 else 0 end c,if(b='ß',1,0) i,field('ss',b) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	0	0	0
+27	0	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.b=y.b and x.id<y.id order by 1,2;
+id	id
+16	17
+select x.id,y.id from t x join t y on x.b=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where b in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.b=x.b) c from t x order by id;
+id	c
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	1
+20	1
+21	1
+22	1
+23	1
+24	1
+25	1
+26	1
+27	1
+28	1
+select id from t x where exists(select 1 from t y where y.b=x.b and y.id<>x.id) order by id;
+id
+16
+17
+select t.id,o.id from t join o on t.b=o.l order by 1,2;
+id	id
+1	3
+6	2
+25	1
+27	4
+select t.id,o.id from t join o on t.b=o.u order by 1,2;
+id	id
+2	3
+4	4
+5	1
+27	2
+select count(*) from (select b from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by n,id) from t where id<>18;
+group_concat(id order by n,id)
+16,17,2,6,26,1,15,14,12,11,10,13,9,28,20,7,5,25,27,4,3,8,22,21,19,23,24
+select id from t order by n desc,id limit 9;
+id
+24
+23
+19
+21
+22
+8
+3
+4
+27
+select count(*),min(id) i from t group by n having count(*)>1 order by i;
+count(*)	i
+select count(distinct n) d,hex(max(n)),hex(min(n)) from t where id<>18 and id>9;
+d	hex(max(n))	hex(min(n))
+18	F09F9881	
+select id,rank() over(order by n) r,hex(max(n) over(partition by id%5)) m from t order by id;
+id	r	m
+1	7	D0B9
+2	4	D0B8
+3	22	F09F9880
+4	21	F09F9881
+5	18	73747261C39F65
+6	5	D0B9
+7	17	D0B8
+8	23	F09F9880
+9	14	F09F9881
+10	12	73747261C39F65
+11	11	D0B9
+12	10	D0B8
+13	13	F09F9880
+14	9	F09F9881
+15	8	73747261C39F65
+16	2	D0B9
+17	3	D0B8
+18	1	F09F9880
+19	26	F09F9881
+20	16	73747261C39F65
+21	25	D0B9
+22	24	D0B8
+23	27	F09F9880
+24	28	F09F9881
+25	19	73747261C39F65
+26	6	D0B9
+27	20	D0B8
+28	15	F09F9880
+select id from t where n='SS' or n='æ' order by id;
+id
+6
+8
+select id from t where n<'a' order by id;
+id
+2
+6
+16
+17
+26
+select id from t where n>='a' and n<='a b' order by id;
+id
+1
+12
+14
+15
+select id from t where n between 'ae' and 'ss' order by id;
+id
+5
+7
+9
+20
+28
+select id from t where n in ('ß','E','fi') order by id;
+id
+4
+20
+select id from t where n like 'S%' or n like '_e' order by id;
+id
+6
+9
+26
+select id,locate('S',n),locate('É',n),locate('b',n,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',n)	locate('É',n)	locate('b',n,2)
+4	0	0	0
+5	0	0	0
+6	1	0	0
+13	0	0	2
+25	0	0	0
+26	1	0	0
+27	0	1	0
+select id,case n when 'ss' then 1 when 'e' then 2 else 0 end c,if(n='ß',1,0) i,field('ss',n) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	0	0	0
+27	0	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.n=y.n and x.id<y.id order by 1,2;
+id	id
+select x.id,y.id from t x join t y on x.n=y.n and x.id<>y.id order by 1,2;
+id	id
+select id from t where n in (select n from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.n=x.n) c from t x order by id;
+id	c
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	1
+17	1
+18	0
+19	1
+20	1
+21	1
+22	1
+23	1
+24	1
+25	1
+26	1
+27	1
+28	1
+select id from t x where exists(select 1 from t y where y.n=x.n and y.id<>x.id) order by id;
+id
+select t.id,o.id from t join o on t.n=o.l order by 1,2;
+id	id
+6	2
+25	1
+27	4
+select t.id,o.id from t join o on t.n=o.u order by 1,2;
+id	id
+2	3
+4	4
+5	1
+27	2
+select count(*) from (select n from t union select n from t) q;
+count(*)
+28
+# Letters that DuckDB has as another letter with an accent
+select id from t where a='й' or a='и ' order by id;
+id
+21
+22
+select id from t where g in ('й') or g like '%Й%' order by id;
+id
+21
+select id,g=concat('','й') from t where id in (21,22);
+id	g=concat('','й')
+21	1
+22	0
+select id,upper(a),lower(a) from t where id in (4,19,25,27) order by id;
+id	upper(a)	lower(a)
+4	ß	ß
+19	ﬁ	ﬁ
+25	STRAßE	straße
+27	É	é
+select t.id,o.id,upper(o.l),lower(o.l) from t join o on t.a=o.l where o.l between 'a' and 'st' order by 1,2;
+id	id	upper(o.l)	lower(o.l)
+1	3	A 	a 
+2	3	A 	a 
+3	3	A 	a 
+4	2	SS	ss
+5	2	SS	ss
+6	2	SS	ss
+27	4	É	é
+28	4	É	é
+select a.id from t a where a.g not in (select b from t where id in (5,21)) order by id;
+id
+1
+2
+3
+4
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+19
+20
+22
+23
+24
+25
+26
+27
+28
+select id from t where cast(b as char)='SS' order by id;
+id
+4
+5
+6
+set names utf8mb4 collate utf8mb4_bin;
+select 'ss'='SS','a'='a ',id from t where id=1;
+'ss'='SS'	'a'='a '	id
+0	1	1
+set names utf8mb4 collate utf8mb4_nopad_bin;
+select 'ss'='SS','a'='a ',id from t where id=1;
+'ss'='SS'	'a'='a '	id
+0	0	1
+set names utf8mb4 collate utf8mb4_uca1400_ai_ci;
+select 'ß'='SS','a'='a ',date_format('2020-01-01','%b')='JAN',id from t where id=1;
+'ß'='SS'	'a'='a '	date_format('2020-01-01','%b')='JAN'	id
+1	1	1	1
+set names utf8mb4;
+select id from t where a='ß' and id<9;
+id
+4
+5
+6
+show warnings;
+Level	Code	Message
+drop table t;
+create table t(id int primary key, a varchar(20) collate utf8mb4_uca1400_ai_ci, g varchar(20) collate utf8mb4_general_ci, s varchar(20) collate utf8mb4_uca1400_as_cs, b varchar(20) collate utf8mb4_bin, n varchar(20) collate utf8mb4_nopad_bin) engine=duckdb;
+insert into t(id,a) values(1,'a'),(2,'A '),(3,'ä'),(4,'ß'),(5,'ss'),(6,'SS'),(7,'s'),(8,'æ'),(9,'ae'),(10,'a_b'),(11,'a:b'),(12,'a b'),(13,'ab'),(14,'a\tb'),(15,'a\t'),(16,''),(17,' '),(18,null),(19,'ﬁ'),(20,'fi'),(21,'й'),(22,'и'),(23,'😀'),(24,'😁'),(25,'straße'),(26,'STRASSE'),(27,'É'),(28,'e');
+update t set g=a,s=a,b=a,n=a;
+select group_concat(id order by a,id) from t where id<>18;
+group_concat(id order by a,id)
+16,17,23,24,15,14,1,2,3,12,10,11,13,8,9,27,28,19,20,7,4,5,6,25,26,22,21
+select id from t order by a desc,id limit 9;
+id
+21
+22
+25
+26
+4
+5
+6
+7
+19
+select count(*),min(id) i from t group by a having count(*)>1 order by i;
+count(*)	i
+3	1
+3	4
+2	8
+2	16
+2	19
+2	25
+2	27
+select count(distinct a) d,hex(max(a)),hex(min(a)) from t where id<>18 and id>9;
+d	hex(max(a))	hex(min(a))
+14	D0B9	
+select id,rank() over(order by a) r,hex(max(a) over(partition by id%5)) m from t order by id;
+id	r	m
+1	8	D0B9
+2	8	D0B8
+3	8	65
+4	22	C39F
+5	22	73747261C39F65
+6	22	D0B9
+7	21	D0B8
+8	15	65
+9	15	C39F
+10	12	73747261C39F65
+11	13	D0B9
+12	11	D0B8
+13	14	65
+14	7	C39F
+15	6	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	65
+19	19	C39F
+20	19	73747261C39F65
+21	28	D0B9
+22	27	D0B8
+23	4	65
+24	5	C39F
+25	25	73747261C39F65
+26	25	D0B9
+27	17	D0B8
+28	17	65
+select id from t where a='SS' or a='æ' order by id;
+id
+4
+5
+6
+8
+9
+select id from t where a<'a' order by id;
+id
+14
+15
+16
+17
+23
+24
+select id from t where a>='a' and a<='a b' order by id;
+id
+1
+2
+3
+12
+select id from t where a between 'ae' and 'ss' order by id;
+id
+4
+5
+6
+7
+8
+9
+19
+20
+27
+28
+select id from t where a in ('ß','E','fi') order by id;
+id
+4
+5
+6
+19
+20
+27
+28
+select id from t where a like 'S%' or a like '_e' order by id;
+id
+5
+6
+7
+9
+25
+26
+select id,locate('S',a),locate('É',a),locate('b',a,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',a)	locate('É',a)	locate('b',a,2)
+4	0	0	0
+5	1	0	0
+6	1	0	0
+13	0	0	2
+25	1	0	0
+26	1	0	0
+27	0	1	0
+select id,case a when 'ss' then 1 when 'e' then 2 else 0 end c,if(a='ß',1,0) i,field('ss',a) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	1	1	1
+5	1	1	1
+6	1	1	1
+27	2	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.a=y.a and x.id<y.id order by 1,2;
+id	id
+1	2
+1	3
+2	3
+4	5
+4	6
+5	6
+8	9
+16	17
+19	20
+25	26
+27	28
+select x.id,y.id from t x join t y on x.a=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where a in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.a=x.a) c from t x order by id;
+id	c
+1	3
+2	3
+3	3
+4	3
+5	3
+6	3
+7	1
+8	2
+9	2
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	2
+20	2
+21	1
+22	1
+23	1
+24	1
+25	2
+26	2
+27	2
+28	2
+select id from t x where exists(select 1 from t y where y.a=x.a and y.id<>x.id) order by id;
+id
+1
+2
+3
+4
+5
+6
+8
+9
+16
+17
+19
+20
+25
+26
+27
+28
+select t.id,o.id from t join o on t.a=o.l order by 1,2;
+id	id
+1	3
+2	3
+3	3
+4	2
+5	2
+6	2
+25	1
+26	1
+27	4
+28	4
+select t.id,o.id from t join o on t.a=o.u order by 1,2;
+id	id
+1	3
+2	3
+3	3
+4	1
+4	4
+5	1
+5	4
+6	1
+6	4
+27	2
+28	2
+select count(*) from (select a from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by g,id) from t where id<>18;
+group_concat(id order by g,id)
+16,17,15,14,1,2,3,12,11,13,9,10,27,28,20,4,7,5,6,25,26,8,22,21,19,23,24
+select id from t order by g desc,id limit 9;
+id
+23
+24
+19
+21
+22
+8
+26
+25
+5
+select count(*),min(id) i from t group by g having count(*)>1 order by i;
+count(*)	i
+3	1
+2	4
+2	5
+2	16
+2	23
+2	27
+select count(distinct g) d,hex(max(g)),hex(min(g)) from t where id<>18 and id>9;
+d	hex(max(g))	hex(min(g))
+15	F09F9880	
+select id,rank() over(order by g) r,hex(max(g) over(partition by id%5)) m from t order by id;
+id	r	m
+1	6	D0B9
+2	6	D0B8
+3	6	F09F9880
+4	17	F09F9881
+5	19	73747261C39F65
+6	19	D0B9
+7	17	D0B8
+8	23	F09F9880
+9	12	F09F9881
+10	13	73747261C39F65
+11	10	D0B9
+12	9	D0B8
+13	11	F09F9880
+14	5	F09F9881
+15	4	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	F09F9880
+19	26	F09F9881
+20	16	73747261C39F65
+21	25	D0B9
+22	24	D0B8
+23	27	F09F9880
+24	27	F09F9881
+25	21	73747261C39F65
+26	22	D0B9
+27	14	D0B8
+28	14	F09F9880
+select id from t where g='SS' or g='æ' order by id;
+id
+5
+6
+8
+select id from t where g<'a' order by id;
+id
+14
+15
+16
+17
+select id from t where g>='a' and g<='a b' order by id;
+id
+1
+2
+3
+12
+select id from t where g between 'ae' and 'ss' order by id;
+id
+4
+5
+6
+7
+9
+10
+20
+27
+28
+select id from t where g in ('ß','E','fi') order by id;
+id
+4
+7
+20
+27
+28
+select id from t where g like 'S%' or g like '_e' order by id;
+id
+4
+5
+6
+7
+9
+25
+26
+select id,locate('S',g),locate('É',g),locate('b',g,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',g)	locate('É',g)	locate('b',g,2)
+4	0	0	0
+5	1	0	0
+6	1	0	0
+13	0	0	2
+25	1	0	0
+26	1	0	0
+27	0	1	0
+select id,case g when 'ss' then 1 when 'e' then 2 else 0 end c,if(g='ß',1,0) i,field('ss',g) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	1	0	1
+27	2	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.g=y.g and x.id<y.id order by 1,2;
+id	id
+1	2
+1	3
+2	3
+4	7
+5	6
+16	17
+23	24
+27	28
+select x.id,y.id from t x join t y on x.g=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where g in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.g=x.g) c from t x order by id;
+id	c
+1	3
+2	3
+3	3
+4	2
+5	2
+6	2
+7	2
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	1
+20	1
+21	1
+22	1
+23	2
+24	2
+25	1
+26	1
+27	2
+28	2
+select id from t x where exists(select 1 from t y where y.g=x.g and y.id<>x.id) order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+16
+17
+23
+24
+27
+28
+select t.id,o.id from t join o on t.g=o.l order by 1,2;
+id	id
+1	3
+2	3
+3	3
+5	2
+6	2
+25	1
+27	4
+28	4
+select t.id,o.id from t join o on t.g=o.u order by 1,2;
+id	id
+1	3
+2	3
+3	3
+4	4
+5	1
+6	1
+7	4
+27	2
+28	2
+select count(*) from (select g from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by s,id) from t where id<>18;
+group_concat(id order by s,id)
+16,17,23,24,15,14,1,2,3,12,10,11,13,9,8,28,27,20,19,7,5,6,4,26,25,22,21
+select id from t order by s desc,id limit 9;
+id
+21
+22
+25
+26
+4
+6
+5
+7
+19
+select count(*),min(id) i from t group by s having count(*)>1 order by i;
+count(*)	i
+2	16
+select count(distinct s) d,hex(max(s)),hex(min(s)) from t where id<>18 and id>9;
+d	hex(max(s))	hex(min(s))
+17	D0B9	
+select id,rank() over(order by s) r,hex(max(s) over(partition by id%5)) m from t order by id;
+id	r	m
+1	8	D0B9
+2	9	D0B8
+3	10	65
+4	24	C39F
+5	22	73747261C39F65
+6	23	D0B9
+7	21	D0B8
+8	16	65
+9	15	C39F
+10	12	73747261C39F65
+11	13	D0B9
+12	11	D0B8
+13	14	65
+14	7	C39F
+15	6	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	65
+19	20	C39F
+20	19	73747261C39F65
+21	28	D0B9
+22	27	D0B8
+23	4	65
+24	5	C39F
+25	26	73747261C39F65
+26	25	D0B9
+27	18	D0B8
+28	17	65
+select id from t where s='SS' or s='æ' order by id;
+id
+6
+8
+select id from t where s<'a' order by id;
+id
+14
+15
+16
+17
+23
+24
+select id from t where s>='a' and s<='a b' order by id;
+id
+1
+2
+3
+12
+select id from t where s between 'ae' and 'ss' order by id;
+id
+5
+7
+8
+9
+19
+20
+27
+28
+select id from t where s in ('ß','E','fi') order by id;
+id
+4
+20
+select id from t where s like 'S%' or s like '_e' order by id;
+id
+6
+9
+26
+select id,locate('S',s),locate('É',s),locate('b',s,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',s)	locate('É',s)	locate('b',s,2)
+4	0	0	0
+5	0	0	0
+6	1	0	0
+13	0	0	2
+25	0	0	0
+26	1	0	0
+27	0	1	0
+select id,case s when 'ss' then 1 when 'e' then 2 else 0 end c,if(s='ß',1,0) i,field('ss',s) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	0	0	0
+27	0	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.s=y.s and x.id<y.id order by 1,2;
+id	id
+16	17
+select x.id,y.id from t x join t y on x.s=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where s in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.s=x.s) c from t x order by id;
+id	c
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	1
+20	1
+21	1
+22	1
+23	1
+24	1
+25	1
+26	1
+27	1
+28	1
+select id from t x where exists(select 1 from t y where y.s=x.s and y.id<>x.id) order by id;
+id
+16
+17
+select t.id,o.id from t join o on t.s=o.l order by 1,2;
+id	id
+1	3
+6	2
+25	1
+27	4
+select t.id,o.id from t join o on t.s=o.u order by 1,2;
+id	id
+2	3
+4	4
+5	1
+27	2
+select count(*) from (select s from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by b,id) from t where id<>18;
+group_concat(id order by b,id)
+16,17,2,6,26,15,14,1,12,11,10,13,9,28,20,7,5,25,27,4,3,8,22,21,19,23,24
+select id from t order by b desc,id limit 9;
+id
+24
+23
+19
+21
+22
+8
+3
+4
+27
+select count(*),min(id) i from t group by b having count(*)>1 order by i;
+count(*)	i
+2	16
+select count(distinct b) d,hex(max(b)),hex(min(b)) from t where id<>18 and id>9;
+d	hex(max(b))	hex(min(b))
+17	F09F9881	
+select id,rank() over(order by b) r,hex(max(b) over(partition by id%5)) m from t order by id;
+id	r	m
+1	9	D0B9
+2	4	D0B8
+3	22	F09F9880
+4	21	F09F9881
+5	18	73747261C39F65
+6	5	D0B9
+7	17	D0B8
+8	23	F09F9880
+9	14	F09F9881
+10	12	73747261C39F65
+11	11	D0B9
+12	10	D0B8
+13	13	F09F9880
+14	8	F09F9881
+15	7	73747261C39F65
+16	2	D0B9
+17	2	D0B8
+18	1	F09F9880
+19	26	F09F9881
+20	16	73747261C39F65
+21	25	D0B9
+22	24	D0B8
+23	27	F09F9880
+24	28	F09F9881
+25	19	73747261C39F65
+26	6	D0B9
+27	20	D0B8
+28	15	F09F9880
+select id from t where b='SS' or b='æ' order by id;
+id
+6
+8
+select id from t where b<'a' order by id;
+id
+2
+6
+14
+15
+16
+17
+26
+select id from t where b>='a' and b<='a b' order by id;
+id
+1
+12
+select id from t where b between 'ae' and 'ss' order by id;
+id
+5
+7
+9
+20
+28
+select id from t where b in ('ß','E','fi') order by id;
+id
+4
+20
+select id from t where b like 'S%' or b like '_e' order by id;
+id
+6
+9
+26
+select id,locate('S',b),locate('É',b),locate('b',b,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',b)	locate('É',b)	locate('b',b,2)
+4	0	0	0
+5	0	0	0
+6	1	0	0
+13	0	0	2
+25	0	0	0
+26	1	0	0
+27	0	1	0
+select id,case b when 'ss' then 1 when 'e' then 2 else 0 end c,if(b='ß',1,0) i,field('ss',b) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	0	0	0
+27	0	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.b=y.b and x.id<y.id order by 1,2;
+id	id
+16	17
+select x.id,y.id from t x join t y on x.b=y.b and x.id<>y.id order by 1,2;
+id	id
+16	17
+17	16
+select id from t where b in (select b from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.b=x.b) c from t x order by id;
+id	c
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	2
+17	2
+18	0
+19	1
+20	1
+21	1
+22	1
+23	1
+24	1
+25	1
+26	1
+27	1
+28	1
+select id from t x where exists(select 1 from t y where y.b=x.b and y.id<>x.id) order by id;
+id
+16
+17
+select t.id,o.id from t join o on t.b=o.l order by 1,2;
+id	id
+1	3
+6	2
+25	1
+27	4
+select t.id,o.id from t join o on t.b=o.u order by 1,2;
+id	id
+2	3
+4	4
+5	1
+27	2
+select count(*) from (select b from t union select b from t) q;
+count(*)
+27
+select group_concat(id order by n,id) from t where id<>18;
+group_concat(id order by n,id)
+16,17,2,6,26,1,15,14,12,11,10,13,9,28,20,7,5,25,27,4,3,8,22,21,19,23,24
+select id from t order by n desc,id limit 9;
+id
+24
+23
+19
+21
+22
+8
+3
+4
+27
+select count(*),min(id) i from t group by n having count(*)>1 order by i;
+count(*)	i
+select count(distinct n) d,hex(max(n)),hex(min(n)) from t where id<>18 and id>9;
+d	hex(max(n))	hex(min(n))
+18	F09F9881	
+select id,rank() over(order by n) r,hex(max(n) over(partition by id%5)) m from t order by id;
+id	r	m
+1	7	D0B9
+2	4	D0B8
+3	22	F09F9880
+4	21	F09F9881
+5	18	73747261C39F65
+6	5	D0B9
+7	17	D0B8
+8	23	F09F9880
+9	14	F09F9881
+10	12	73747261C39F65
+11	11	D0B9
+12	10	D0B8
+13	13	F09F9880
+14	9	F09F9881
+15	8	73747261C39F65
+16	2	D0B9
+17	3	D0B8
+18	1	F09F9880
+19	26	F09F9881
+20	16	73747261C39F65
+21	25	D0B9
+22	24	D0B8
+23	27	F09F9880
+24	28	F09F9881
+25	19	73747261C39F65
+26	6	D0B9
+27	20	D0B8
+28	15	F09F9880
+select id from t where n='SS' or n='æ' order by id;
+id
+6
+8
+select id from t where n<'a' order by id;
+id
+2
+6
+16
+17
+26
+select id from t where n>='a' and n<='a b' order by id;
+id
+1
+12
+14
+15
+select id from t where n between 'ae' and 'ss' order by id;
+id
+5
+7
+9
+20
+28
+select id from t where n in ('ß','E','fi') order by id;
+id
+4
+20
+select id from t where n like 'S%' or n like '_e' order by id;
+id
+6
+9
+26
+select id,locate('S',n),locate('É',n),locate('b',n,2) from t where id in (4,5,6,13,25,26,27) order by id;
+id	locate('S',n)	locate('É',n)	locate('b',n,2)
+4	0	0	0
+5	0	0	0
+6	1	0	0
+13	0	0	2
+25	0	0	0
+26	1	0	0
+27	0	1	0
+select id,case n when 'ss' then 1 when 'e' then 2 else 0 end c,if(n='ß',1,0) i,field('ss',n) f from t where id in (4,5,6,27,28) order by id;
+id	c	i	f
+4	0	1	0
+5	1	0	1
+6	0	0	0
+27	0	0	0
+28	2	0	0
+select x.id,y.id from t x join t y on x.n=y.n and x.id<y.id order by 1,2;
+id	id
+select x.id,y.id from t x join t y on x.n=y.n and x.id<>y.id order by 1,2;
+id	id
+select id from t where n in (select n from t where id in (1,5,28)) order by id;
+id
+1
+5
+28
+select id,(select count(*) from t y where y.n=x.n) c from t x order by id;
+id	c
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+13	1
+14	1
+15	1
+16	1
+17	1
+18	0
+19	1
+20	1
+21	1
+22	1
+23	1
+24	1
+25	1
+26	1
+27	1
+28	1
+select id from t x where exists(select 1 from t y where y.n=x.n and y.id<>x.id) order by id;
+id
+select t.id,o.id from t join o on t.n=o.l order by 1,2;
+id	id
+6	2
+25	1
+27	4
+select t.id,o.id from t join o on t.n=o.u order by 1,2;
+id	id
+2	3
+4	4
+5	1
+27	2
+select count(*) from (select n from t union select n from t) q;
+count(*)
+28
+# Letters that DuckDB has as another letter with an accent
+select id from t where a='й' or a='и ' order by id;
+id
+21
+22
+select id from t where g in ('й') or g like '%Й%' order by id;
+id
+21
+select id,g=concat('','й') from t where id in (21,22);
+id	g=concat('','й')
+21	1
+22	0
+select id,upper(a),lower(a) from t where id in (4,19,25,27) order by id;
+id	upper(a)	lower(a)
+4	ß	ß
+19	ﬁ	ﬁ
+25	STRAßE	straße
+27	É	é
+select t.id,o.id,upper(o.l),lower(o.l) from t join o on t.a=o.l where o.l between 'a' and 'st' order by 1,2;
+id	id	upper(o.l)	lower(o.l)
+1	3	A 	a 
+2	3	A 	a 
+3	3	A 	a 
+4	2	SS	ss
+5	2	SS	ss
+6	2	SS	ss
+27	4	É	é
+28	4	É	é
+select a.id from t a where a.g not in (select b from t where id in (5,21)) order by id;
+id
+1
+2
+3
+4
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+19
+20
+22
+23
+24
+25
+26
+27
+28
+select id from t where cast(b as char)='SS' order by id;
+id
+4
+5
+6
+set names utf8mb4 collate utf8mb4_bin;
+select 'ss'='SS','a'='a ',id from t where id=1;
+'ss'='SS'	'a'='a '	id
+0	1	1
+set names utf8mb4 collate utf8mb4_nopad_bin;
+select 'ss'='SS','a'='a ',id from t where id=1;
+'ss'='SS'	'a'='a '	id
+0	0	1
+set names utf8mb4 collate utf8mb4_uca1400_ai_ci;
+select 'ß'='SS','a'='a ',date_format('2020-01-01','%b')='JAN',id from t where id=1;
+'ß'='SS'	'a'='a '	date_format('2020-01-01','%b')='JAN'	id
+1	1	1	1
+set names utf8mb4;
+select id from t where a='ß' and id<9;
+id
+4
+5
+6
+show warnings;
+Level	Code	Message
+drop table t;
+drop table o;

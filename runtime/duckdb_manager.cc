@@ -31,8 +31,17 @@
 
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
+#include "duckdb_macro.h"
+#include "duckdb_commit_order.h"
+#include "duckdb_log_sync.h"
+#include "duckdb_null_order.h"
+#include "duckdb_time_cast.h"
 #include "duckdb_mariadb_tz.h"
+#include "duckdb_direct_dml.h"
 #include "mariadb_dialect.h"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "quack_guard/quack_guard.hpp"
 
@@ -87,6 +96,35 @@ uint64_t innodb_reserved_memory(uint64_t phys_mem)
     bp_max=
         read_global_ull_sysvar(STRING_WITH_LEN("innodb_buffer_pool_size"));
   return bp_max;
+}
+
+duckdb::DuckDB *open_database(const std::string &path,
+                              duckdb::DBConfig &config)
+{
+  auto empty= duckdb::DuckDB::CreateEmpty(&config);
+  auto &instance= *empty->instance;
+  register_mariadb_compat_functions(instance);
+  register_mariadb_time_zone_functions(instance);
+  register_text_comparison(instance);
+  register_null_order_optimizer(instance);
+  register_mariadb_casts(instance);
+  watch_commits(instance);
+
+  auto &manager= duckdb::DatabaseManager::Get(instance);
+  duckdb::Connection con(instance);
+  duckdb::AttachInfo info;
+  info.name= duckdb::Identifier(duckdb::AttachedDatabase::ExtractDatabaseName(
+      path, duckdb::FileSystem::GetFileSystem(instance)));
+  info.path= path;
+  duckdb::AttachOptions options(instance.config.options);
+  options.options= instance.config.options.main_database_options;
+  options.is_main_database= true;
+  con.BeginTransaction();
+  manager.AttachDatabase(*con.context, info, options);
+  con.Commit();
+  manager.SetDefaultDatabase(info.name);
+  manager.FinalizeStartup();
+  return new duckdb::DuckDB(instance);
 }
 
 } // anonymous namespace
@@ -162,7 +200,8 @@ bool DuckdbManager::Initialize()
   if (global_max_temp_directory_size != 0)
     config.options.maximum_swap_space= global_max_temp_directory_size;
 
-  config.options.checkpoint_wal_size= checkpoint_threshold;
+  /* The engine starts them, see CommitOrder::run_checkpoint() */
+  config.options.checkpoint_wal_size= duckdb::NumericLimits<duckdb::idx_t>::Maximum();
 
   /* Temp directory: user-specified or default (data directory) */
   {
@@ -196,7 +235,7 @@ bool DuckdbManager::Initialize()
   try
   {
     register_mariadb_dialect(config);
-    m_database= new duckdb::DuckDB(path, &config);
+    m_database= open_database(path, config);
   }
   catch (const std::exception &e)
   {
@@ -219,6 +258,8 @@ bool DuckdbManager::Initialize()
     /* Enable autoloading of statically-linked extensions (core_functions etc.) */
     auto con= std::make_shared<duckdb::Connection>(*m_database);
     parse_mariadb_statement(*con, "SELECT 1");
+    create_commit_marker(*con);
+    commit_order.start(m_recovery.last_ticket(), &m_recovery.file());
     auto init_query= [&con](const std::string &sql) {
       auto result= con->Query(sql);
       if (!result)
@@ -237,6 +278,8 @@ bool DuckdbManager::Initialize()
     init_query("SET allow_community_extensions=false");
     /* MariaDB returns NULL (with a warning) for x DIV 0 and x MOD 0. */
     init_query("SET GLOBAL error_on_division_by_zero=false");
+    init_query("SET GLOBAL ieee_floating_point_ops=false");
+    init_query("SET GLOBAL default_null_order='nulls_first_on_asc_last_on_desc'");
 
     /*
       Register MariaDB-compatible SQL macros for functions that DuckDB
@@ -245,47 +288,56 @@ bool DuckdbManager::Initialize()
     /* addtime/subtime registered as C++ UDFs */
     /* curdate/curtime — MariaDB aliases */
     /* datediff(d1, d2) — MariaDB returns days, DuckDB needs 3-arg form */
-    init_query("CREATE OR REPLACE MACRO datediff(d1, d2) AS "
+    create_macro(*con, "datediff", "(d1, d2) AS "
                "date_diff('day', d2::DATE, d1::DATE)");
-    init_query("CREATE OR REPLACE MACRO curdate() AS current_date");
-    init_query("CREATE OR REPLACE MACRO curtime(fsp := 0) AS current_time");
+    create_macro(*con, "curdate", "() AS current_date");
+    create_macro(*con, "curtime", "(fsp := 0) AS current_time");
     /* utc_time/utc_timestamp/utc_date — UTC wall-clock; fsp ignored */
-    init_query("CREATE OR REPLACE MACRO utc_timestamp(fsp := 0) AS "
+    create_macro(*con, "utc_timestamp", "(fsp := 0) AS "
                "timezone('UTC', now())::TIMESTAMP");
-    init_query("CREATE OR REPLACE MACRO utc_time(fsp := 0) AS "
+    create_macro(*con, "utc_time", "(fsp := 0) AS "
                "timezone('UTC', now())::TIME");
-    init_query("CREATE OR REPLACE MACRO utc_date() AS "
+    create_macro(*con, "utc_date", "() AS "
                "timezone('UTC', now())::DATE");
     /* time_to_sec(t) — seconds since midnight */
-    init_query("CREATE OR REPLACE MACRO time_to_sec(t) AS "
+    create_macro(*con, "time_to_sec", "(t) AS "
                "(date_part('hour', t)*3600 + date_part('minute', t)*60 "
                "+ date_part('second', t))::BIGINT");
-    init_query("CREATE OR REPLACE MACRO insert(str, pos, len, newstr) AS "
-               "CASE WHEN pos < 1 OR pos > length(str) THEN str "
-               "ELSE substr(str, 1, pos - 1) || newstr || "
-               "substr(str, pos + len) END");
+    create_macro(*con, "insert", "(str, pos, len, newstr) AS "
+               "CASE WHEN pos < 1 OR pos > char_length(str) THEN str "
+               "ELSE concat(substr(str, 1, pos - 1), newstr, "
+               "CASE WHEN len < 0 THEN '' ELSE substr(str, pos + len) END) "
+               "END");
     /* to_base64 / from_base64 — DuckDB uses base64()/from_base64() */
-    init_query("CREATE OR REPLACE MACRO to_base64(x) AS "
+    create_macro(*con, "to_base64", "(x) AS "
                "base64(encode(x))");
-    /* substring_index(str, delim, count) */
-    init_query("CREATE OR REPLACE MACRO substring_index(s, d, c) AS "
-               "CASE WHEN c > 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), 1, c), d) "
-               "WHEN c < 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), c, NULL), d) "
-               "ELSE '' END");
-    /* strcmp(s1, s2) — returns 0, -1 or 1 */
-    init_query("CREATE OR REPLACE MACRO strcmp(a, b) AS "
-               "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 ELSE 1 END");
-    /* MID() registered as C++ UDF in register_mariadb_compat_functions() */
+    create_macro(*con, "substring_index", "(s, d, c) AS "
+               "mariadb_substring_index(s, d, c)");
+    create_macro(*con, "instr", "(str, substr) AS locate(substr, str)");
+    create_macro(*con, "position", "(str, substr) AS locate(substr, str)");
+    /* strcmp(s1, s2) — returns 0, -1 or 1, for numbers as text, too */
+    create_macro(*con, "strcmp", "(a, b) AS "
+               "CASE WHEN a::VARCHAR = b::VARCHAR THEN 0 "
+               "WHEN a::VARCHAR < b::VARCHAR THEN -1 "
+               "WHEN a::VARCHAR > b::VARCHAR THEN 1 END");
+    create_macro(*con, "mid", "(s, p) AS substr(s, p), "
+               "(s, p, n) AS substr(s, p, n)");
     /* oct, bin, hex, locate are now registered as native C++ scalar functions
        in register_mariadb_compat_functions() -- no SQL macros needed. */
-    /* Register MySQL-compatible function overloads */
-    register_mariadb_compat_functions(*m_database->instance);
-    register_mariadb_time_zone_functions(*m_database->instance);
-    init_query("CREATE OR REPLACE MACRO adddate(d, i) AS duckdb_native_add(d, i)");
-    init_query("CREATE OR REPLACE MACRO subdate(d, i) AS duckdb_native_subtract(d, i)");
-    /* unix_timestamp([ts]) — epoch seconds; no arg = now().
+    /* 64 bits without a sign; without rows not NULL but these */
+    create_macro(*con, "bit_and", "(x) AS "
+               "coalesce(system.main.bit_and(mariadb_bits(x)), "
+               "18446744073709551615::UBIGINT)");
+    create_macro(*con, "bit_or", "(x) AS "
+               "coalesce(system.main.bit_or(mariadb_bits(x)), 0::UBIGINT)");
+    create_macro(*con, "bit_xor", "(x) AS "
+               "coalesce(system.main.bit_xor(mariadb_bits(x)), 0::UBIGINT)");
+    /* A procedure variable in the text of a statement */
+    create_macro(*con, "name_const", "(name, value) AS value");
+    create_macro(*con, "adddate", "(d, i) AS duckdb_native_add(d, i)");
+    create_macro(*con, "subdate", "(d, i) AS duckdb_native_subtract(d, i)");
+    /* unix_timestamp([ts]) — epoch seconds; no arg = now(). Not a
+       default argument: its value would be fixed when the server starts.
        mariadb_datetime() (duckdb_mysql_compat.cc) turns numbers,
        strings, TIME and DATE into a naive TIMESTAMP the way MariaDB
        does; TIMESTAMP columns and now() stay TIMESTAMPTZ.
@@ -295,11 +347,35 @@ bool DuckdbManager::Initialize()
        DuckdbThdContext::config_duckdb_timezone()) with MariaDB's DST
        rules, and returns NULL outside the TIMESTAMP range.
        Created after both are registered: macros bind here. */
-    init_query("CREATE OR REPLACE MACRO unix_timestamp(ts := now()) AS "
+    create_macro(*con, "unix_timestamp", "() AS "
+               "mariadb_unix_timestamp(mariadb_datetime(now(), current_date)), "
+               "(ts) AS "
                "mariadb_unix_timestamp(mariadb_datetime(ts, current_date))");
+    create_macro(*con, "dayofweek", "(d) AS system.main.dayofweek("
+                 "mariadb_datetime(d, current_date)::TIMESTAMP)");
+    create_macro(*con, "weekday", "(d) AS system.main.weekday("
+                 "mariadb_datetime(d, current_date)::TIMESTAMP)");
+    create_macro(*con, "week", "(d) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "mariadb_week_format()), "
+               "(d, m) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
+    create_macro(*con, "yearweek", "(d) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, 0), "
+               "(d, m) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
+    create_macro(*con, "date_format", "(d, format) AS "
+               "mariadb_date_format("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, format)");
+    create_macro(*con, "from_unixtime", "(ts) AS mariadb_from_unixtime(ts), "
+               "(ts, format) AS "
+               "mariadb_date_format(mariadb_from_unixtime(ts), format)");
+    create_macro(*con, "date_sub", "(d, i) AS d - i");
     /* convert_tz(ts, from_tz, to_tz) — MariaDB zone names and DST rules,
        see mariadb_convert_tz() in duckdb_mariadb_tz.cc */
-    init_query("CREATE OR REPLACE MACRO convert_tz(ts, from_tz, to_tz) AS "
+    create_macro(*con, "convert_tz", "(ts, from_tz, to_tz) AS "
                "mariadb_convert_tz(mariadb_datetime(ts, current_date), "
                "from_tz, to_tz)");
 
@@ -327,12 +403,13 @@ bool DuckdbManager::Initialize()
     init_query("SET allowed_configs=["
                "'memory_limit', 'max_temp_directory_size', 'threads', "
                "'async_threads', 'scheduler_process_partial', "
-               "'allocator_flush_threshold', 'checkpoint_threshold', "
+               "'allocator_flush_threshold', "
                "'TimeZone', 'default_collation', 'merge_join_threshold', "
                "'disabled_optimizers', 'explain_output']");
     init_query("SET lock_configuration=true");
 
-    sql_print_information("DuckDB: DuckdbManager::Initialize succeed, path=%s",
+    automatic_checkpoints.start();
+  sql_print_information("DuckDB: DuckdbManager::Initialize succeed, path=%s",
                           path);
     return false;
   }
@@ -369,9 +446,21 @@ bool DuckdbManager::CreateInstance()
     return true;
   }
 
+  char path[FN_REFLEN];
+  fn_format(path, DUCKDB_FILE_NAME, mysql_real_data_home, "", MYF(0));
+  bool failed= m_instance->m_recovery.read(path);
+  if (!failed && !m_instance->m_recovery.undecided().empty())
+  {
+    if (!mysqld_server_started)
+      return false; /* FinishRecovery() opens the database */
+    sql_print_warning("DuckDB: keeping %zu transactions of a crashed server "
+                      "that may be missing in the binary log",
+                      m_instance->m_recovery.undecided().size());
+  }
+
   /* Eagerly initialize DuckDB so that errors are caught during plugin init
      rather than later when the first query arrives. */
-  if (m_instance->Initialize())
+  if (failed || m_instance->m_recovery.finish() || m_instance->Initialize())
   {
     sql_print_error("DuckDB: DuckdbManager::Initialize failed during "
                     "CreateInstance");
@@ -381,6 +470,12 @@ bool DuckdbManager::CreateInstance()
   }
 
   return false;
+}
+
+bool DuckdbManager::FinishRecovery()
+{
+  return m_instance && !m_instance->m_database &&
+         (m_instance->m_recovery.finish() || m_instance->Initialize());
 }
 
 DuckdbManager::~DuckdbManager()
@@ -406,6 +501,12 @@ void DuckdbManager::Cleanup()
 {
   if (m_instance == nullptr)
     return;
+  if (IsInitialized())
+  {
+    automatic_checkpoints.stop();
+    commit_order.store_all_decided();
+    log_sync.close();
+  }
   delete m_instance;
   m_instance= nullptr;
 }

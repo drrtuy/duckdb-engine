@@ -1,0 +1,145 @@
+# The server is killed in the middle of a statement that copies rows into a
+# new table. The next start finishes an ALTER whose copy is complete and undoes
+# the others. MariaDB and DuckDB agree, and no copy is left.
+CREATE DATABASE db_ddl_crash;
+USE db_ddl_crash;
+CREATE TABLE src (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO src VALUES (5), (6);
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10), (2, 20);
+connect  ddl, localhost, root,, db_ddl_crash;
+connect  reader, localhost, root,, db_ddl_crash;
+BEGIN;
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+connection ddl;
+ALTER TABLE t MODIFY v VARCHAR(20), ADD w INT DEFAULT 7, ALGORITHM=COPY;
+connection default;
+# Kill and restart
+disconnect ddl;
+disconnect reader;
+USE db_ddl_crash;
+SHOW TABLES;
+Tables_in_db_ddl_crash
+src
+t
+SELECT run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL");
+run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL")
+table_name	column_count	
+VARCHAR	BIGINT	
+[ Rows: 1]
+t	3
+
+
+SELECT * FROM t ORDER BY id;
+id	v	w
+1	10	7
+2	20	7
+INSERT INTO t (id) VALUES (3);
+INSERT INTO t (id) VALUES (1);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10), (2, 20);
+connect  ddl, localhost, root,, db_ddl_crash;
+connect  reader, localhost, root,, db_ddl_crash;
+BEGIN;
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+connection ddl;
+ALTER TABLE t ENGINE=InnoDB;
+connection default;
+# Kill and restart
+disconnect ddl;
+disconnect reader;
+USE db_ddl_crash;
+SHOW TABLES;
+Tables_in_db_ddl_crash
+src
+t
+SELECT run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL");
+run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL")
+table_name	column_count	
+VARCHAR	BIGINT	
+[ Rows: 1]
+t	2
+
+
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+INSERT INTO t (id) VALUES (3);
+INSERT INTO t (id) VALUES (1);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10), (2, 20);
+connect  ddl, localhost, root,, db_ddl_crash;
+connect  reader, localhost, root,, db_ddl_crash;
+connection ddl;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, z INT) ENGINE=DuckDB SELECT id, SLEEP(IF(id = 6, 100, 0)) AS z FROM src;
+connection default;
+# Kill and restart
+disconnect ddl;
+disconnect reader;
+USE db_ddl_crash;
+SHOW TABLES;
+Tables_in_db_ddl_crash
+src
+t
+SELECT run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL");
+run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL")
+table_name	column_count	
+VARCHAR	BIGINT	
+[ Rows: 1]
+t	2
+
+
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+INSERT INTO t (id) VALUES (3);
+INSERT INTO t (id) VALUES (1);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10), (2, 20);
+connect  ddl, localhost, root,, db_ddl_crash;
+connect  reader, localhost, root,, db_ddl_crash;
+connection ddl;
+CREATE TABLE n (id INT PRIMARY KEY, z INT) ENGINE=DuckDB SELECT id, SLEEP(IF(id = 6, 100, 0)) AS z FROM src;
+connection default;
+# Kill and restart
+disconnect ddl;
+disconnect reader;
+USE db_ddl_crash;
+SHOW TABLES;
+Tables_in_db_ddl_crash
+src
+t
+SELECT run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL");
+run_in_duckdb("SELECT table_name, column_count FROM duckdb_tables() WHERE schema_name = 'db_ddl_crash' ORDER BY ALL")
+table_name	column_count	
+VARCHAR	BIGINT	
+[ Rows: 1]
+t	2
+
+
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+INSERT INTO t (id) VALUES (3);
+INSERT INTO t (id) VALUES (1);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+# The statements that were undone work now
+CREATE TABLE n (id INT PRIMARY KEY, z INT) ENGINE=DuckDB SELECT id, 0 AS z FROM src;
+CREATE OR REPLACE TABLE t (id INT PRIMARY KEY, z INT) ENGINE=DuckDB SELECT * FROM n;
+SELECT * FROM t ORDER BY id;
+id	z
+5	0
+6	0
+DROP DATABASE db_ddl_crash;

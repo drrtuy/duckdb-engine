@@ -372,7 +372,7 @@ static void test_registration(bool benchmark)
   config.options.async_threads= 1;
   myduck::register_mariadb_dialect(config);
   duckdb::DuckDB database(nullptr, &config);
-  myduck::register_mariadb_xor_function(*database.instance);
+  myduck::register_mariadb_dialect_functions(*database.instance);
   duckdb::Connection connection(database);
   auto dialect= duckdb::ExtensionCallbackManager::Get(*connection.context)
                     .GetDialectExtension("mariadb");

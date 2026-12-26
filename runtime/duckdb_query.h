@@ -30,6 +30,10 @@
 
 class THD;
 
+#include "duckdb_mariadb_enum.h"
+#include "duckdb_plan_bounds.h"
+#include "mariadb_names.h"
+
 namespace myduck
 {
 
@@ -46,7 +50,9 @@ enum class SqlRegionType
 SqlRegionType scan_sql_region(const std::string &sql, size_t start,
                               bool backslash_escapes, size_t &end);
 
-bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query, size_t length);
+bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query,
+                                        size_t length,
+                                        bool standard_strings= false);
 
 /*
   Blocking: runs the query to completion and returns the retained
@@ -54,6 +60,13 @@ bool mariadb_query_has_lexical_mismatch(THD *thd, const char *query, size_t leng
 */
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(duckdb::Connection &connection, const std::string &query);
+
+/**
+  The COMMIT statement without its parser and planner, for no other session can
+  commit meanwhile. It runs in this thread.
+  @return true on error
+*/
+bool commit_transaction(duckdb::Connection &connection, std::string &error);
 
 /*
   Submits the query and opens a chunk stream on it, so rows are produced
@@ -66,6 +79,34 @@ duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &q
 
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(THD *thd, const std::string &query, bool need_config= true);
+
+/** What is known of a query after it was bound */
+struct BoundQuery
+{
+  duckdb::vector<duckdb::LogicalType> types;
+  DecimalPlan decimals;
+};
+
+/**
+  @param changed_rows  set if the query finds the rows of an UPDATE or DELETE,
+                       where no warning of MariaDB may be lost
+*/
+bool duckdb_can_bind(THD *thd, const std::string &query,
+                     duckdb::unique_ptr<duckdb::SQLStatement> &statement,
+                     const StatementNames &names, const EnumColumns &enums,
+                     size_t enum_sort_keys, std::string &error,
+                     BoundQuery *changed_rows, bool has_external_tables);
+
+/** Whether DuckDB can bind another statement made of the parts of such a query */
+bool duckdb_can_bind(THD *thd, const duckdb::SQLStatement &statement);
+
+/** The next statement to run is this one and has these DECIMALs */
+void use_decimals(const duckdb::SQLStatement &statement,
+                  const DecimalPlan &decimals);
+
+bool bind_statement_parameters(duckdb::QueryNode &node,
+                               duckdb::SQLStatement &statement,
+                               const std::vector<duckdb::Value> &parameters);
 
 /*
   Also opens the THD's interruptible window (DuckdbThdContext::

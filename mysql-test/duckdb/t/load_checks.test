@@ -1,0 +1,39 @@
+--source ../include/have_duckdb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # duckdb_load_csv() writes without MariaDB, so it refuses tables whose values
+--echo # only MariaDB can check or compute
+SET @saved_file_io= @@GLOBAL.duckdb_allow_file_io;
+SET GLOBAL duckdb_allow_file_io= ON;
+let $csv= $MYSQLTEST_VARDIR/tmp/load_checks.csv;
+--write_file $csv
+50,x
+EOF
+let $i= 6;
+while ($i)
+{
+  if ($i == 6) { let $columns= id INT PRIMARY KEY, a VARCHAR(9), CHECK (id < 10); }
+  if ($i == 5) { let $columns= id INT PRIMARY KEY CHECK (id < 10), a VARCHAR(9); }
+  if ($i == 4) { let $columns= id INT PRIMARY KEY, a ENUM('y', 'z'); }
+  if ($i == 3) { let $columns= id INT PRIMARY KEY, a SET('y', 'z'); }
+  if ($i == 2) { let $columns= id INT PRIMARY KEY, a VARCHAR(9), g INT AS (id + 1) VIRTUAL; }
+  if ($i == 1) { let $columns= id INT PRIMARY KEY, a VARCHAR(9); }
+  eval CREATE TABLE t ($columns) ENGINE=DuckDB;
+  if ($i > 1)
+  {
+    --replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+    --error ER_GET_ERRMSG
+    eval SELECT duckdb_load_csv('t', '$csv');
+  }
+  if ($i == 1)
+  {
+    --replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+    eval SELECT duckdb_load_csv('t', '$csv');
+  }
+  SELECT * FROM t;
+  DROP TABLE t;
+  dec $i;
+}
+--remove_file $csv
+SET GLOBAL duckdb_allow_file_io= @saved_file_io;
+--source ../include/restore_test_db.inc

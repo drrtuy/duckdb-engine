@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "duckdb_commit_order.h"
 #include "quack_guard/quack_guard.hpp"
 
 #include "duckdb.hpp"
@@ -39,12 +40,24 @@ public:
   DuckdbManager(const DuckdbManager &)= delete;
   DuckdbManager &operator=(const DuckdbManager &)= delete;
 
+  /**
+    Opens the database, unless a crash left transactions whose fate only
+    MariaDB knows: then FinishRecovery() opens it.
+  */
   static bool CreateInstance();
+  static bool FinishRecovery();
+  static CommitRecovery *Recovery()
+  {
+    return m_instance ? &m_instance->m_recovery : nullptr;
+  }
   static void Cleanup();
   static inline DuckdbManager &Get();
   static std::shared_ptr<duckdb::Connection> CreateConnection();
   /** False before the engine initialised or after it was cleaned up. */
-  static bool IsInitialized() { return m_instance != nullptr; }
+  static bool IsInitialized()
+  {
+    return m_instance != nullptr && m_instance->m_database != nullptr;
+  }
 
   /* Quack (MDEV-41383): start the listener with `authorizer`; false and a
      logged reason on failure (nothing listens then). */
@@ -67,6 +80,7 @@ private:
   void StopQuackListener();
 
   duckdb::DuckDB *m_database= nullptr;
+  CommitRecovery m_recovery;
   std::mutex m_mutex;
   /* The database's Quack guard, and the listener while it runs; the
      listener is stopped before the database is destroyed */

@@ -1,0 +1,86 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # Keys of up to 3072 bytes, as in InnoDB
+--echo #
+
+set names utf8mb4;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  eval create table a(k varchar(768) character set utf8mb4 collate utf8mb4_bin primary key,v int) engine=$e;
+  insert into a values(repeat('é',768),1),(concat(repeat('é',767),'z'),2);
+  --error ER_DUP_ENTRY
+  insert into a values(repeat('é',768),3);
+  update a set v=9 where k=repeat('é',768);
+  select length(k),v from a order by v;
+  replace into a values(repeat('é',768),5);
+  select length(k),v from a order by v;
+  delete from a where k=repeat('é',768);
+  select count(*) from a;
+  drop table a;
+  eval create table b(k varchar(768) character set utf8mb4 collate utf8mb4_uca1400_ai_ci primary key,v int) engine=$e;
+  insert into b values(repeat('é',768),1),(concat(repeat('é',767),'z'),2);
+  --error ER_DUP_ENTRY
+  insert into b values(repeat('E',768),3);
+  update b set v=9 where k=repeat('e',768);
+  select length(k),v from b order by v;
+  replace into b values(repeat('E',768),5);
+  select length(k),v from b order by v;
+  insert into b values(repeat('e',768),1) on duplicate key update v=v+1;
+  select k=repeat('e',768),v from b order by v;
+  delete from b where k=repeat('é',768);
+  select count(*) from b;
+  drop table b;
+  --error ER_TOO_LONG_KEY
+  eval create table c(k varchar(769) character set utf8mb4 primary key,v int) engine=$e;
+  eval create table c(a varchar(500) character set utf8mb4 collate utf8mb4_general_ci,b varchar(268) character set utf8mb4 collate utf8mb4_bin,v int,primary key(a,b)) engine=$e;
+  insert into c values(repeat('ж',500),repeat('Ж',268),1),(repeat('ж',500),repeat('ж',268),2);
+  --error ER_DUP_ENTRY
+  insert into c values(repeat('Ж',500),repeat('Ж',268),3);
+  update c set v=v+10 where a=repeat('Ж',500) and b=repeat('ж',268);
+  select char_length(a),char_length(b),v from c order by v;
+  replace into c values(repeat('Ж',500),repeat('Ж',268),7);
+  select left(a,1),left(b,1),v from c order by v;
+  drop table c;
+  --error ER_TOO_LONG_KEY
+  eval create table d(a varchar(500) character set utf8mb4,b varchar(269) character set utf8mb4,primary key(a,b)) engine=$e;
+  eval create table e(a int primary key,b varchar(768) character set utf8mb4,c varchar(200) character set utf8mb4,unique(b),key(c),unique(c,a)) engine=$e;
+  insert into e values(1,repeat('q',768),'x'),(2,repeat('w',768),'y');
+  replace into e values(3,repeat('Q',768),'z');
+  select a,left(b,2),c from e order by a;
+  select a from e where b=repeat('W',768);
+  drop table e;
+  eval create table f(k varbinary(3072) primary key,v int) engine=$e;
+  insert into f values(repeat(x'ff',3072),1),(repeat(x'00',3072),2);
+  --error ER_DUP_ENTRY
+  insert into f values(repeat(x'ff',3072),1);
+  select length(k),v from f order by v;
+  update f set v=5 where k=repeat(x'00',3072);
+  select length(k),v from f order by v;
+  drop table f;
+  --error ER_TOO_LONG_KEY
+  eval create table g(k varbinary(3073) primary key,v int) engine=$e;
+  eval create table h(k varchar(200) character set utf8mb4 primary key,v int) engine=$e;
+  insert into h select concat('Key ',seq),seq from seq_1_to_3000;
+  update h set k=concat('KEY ',v) where v<100;
+  select count(*),sum(v) from h where k like 'key 1%';
+  alter table h add x int;
+  eval alter table h engine=$e,force;
+  --error ER_DUP_ENTRY
+  insert into h values('key 5',1,1);
+  select * from h where k='kEY 7';
+  drop table h;
+  eval create table i(k char(255) character set utf8mb4 collate utf8mb4_general_ci primary key,v int) engine=$e;
+  insert into i values(repeat('я',255),1);
+  --error ER_DUP_ENTRY
+  insert into i values(repeat('Я',255),1);
+  select char_length(k),v from i;
+  drop table i;
+  --enable_warnings
+  dec $n;
+}

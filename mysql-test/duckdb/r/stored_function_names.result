@@ -1,0 +1,123 @@
+#
+# A stored function is called, also if DuckDB has a function with its name
+#
+create function levenshtein(a varchar(50), b varchar(50)) returns int deterministic return 777;
+create function split_part(a varchar(50), b varchar(5), c int) returns varchar(50) deterministic return 'mine';
+create function url_encode(a varchar(50)) returns varchar(50) deterministic return 'mine';
+create function even(a int) returns int deterministic return a+1;
+create aggregate function product(x int) returns int
+begin
+declare p int default 0;
+declare continue handler for not found return p;
+loop
+fetch group next row;
+set p= p + 100;
+end loop;
+end|
+# innodb
+create table t(id int primary key, name varchar(30)) engine=innodb;
+insert into t values(1,'Ann X'),(2,'Bob');
+select levenshtein(name,'Ann') from t;
+levenshtein(name,'Ann')
+777
+777
+select id from t where levenshtein(name,'Ann')>100 order by id;
+id
+1
+2
+select split_part(name,'n',1) from t;
+split_part(name,'n',1)
+mine
+mine
+select url_encode(name) from t;
+url_encode(name)
+mine
+mine
+select id from t order by even(id);
+id
+1
+2
+select sum(even(id)) from t group by even(id)>0;
+sum(even(id))
+5
+select row_number() over(order by even(-id)) r,id from t order by id;
+r	id
+2	1
+1	2
+select a.id from t a join t b on b.id=even(a.id);
+id
+1
+select (select max(even(id)) from t) m from t;
+m
+3
+3
+select product(id) from t;
+product(id)
+200
+drop table t;
+# duckdb
+create table t(id int primary key, name varchar(30)) engine=duckdb;
+insert into t values(1,'Ann X'),(2,'Bob');
+select levenshtein(name,'Ann') from t;
+levenshtein(name,'Ann')
+777
+777
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id from t where levenshtein(name,'Ann')>100 order by id;
+id
+1
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select split_part(name,'n',1) from t;
+split_part(name,'n',1)
+mine
+mine
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select url_encode(name) from t;
+url_encode(name)
+mine
+mine
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select id from t order by even(id);
+id
+1
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select sum(even(id)) from t group by even(id)>0;
+sum(even(id))
+5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select row_number() over(order by even(-id)) r,id from t order by id;
+r	id
+2	1
+1	2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select a.id from t a join t b on b.id=even(a.id);
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select (select max(even(id)) from t) m from t;
+m
+3
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+select product(id) from t;
+product(id)
+200
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
+drop table t;
+drop function levenshtein;
+drop function split_part;
+drop function url_encode;
+drop function even;
+drop function product;

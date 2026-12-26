@@ -1,11 +1,61 @@
 --source ../include/have_duckdb.inc
 
+--echo # DuckDB has no row locks, so a query that asks for them is refused
 CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
-INSERT INTO t VALUES (1, 1),(2, 2);
-
+CREATE TABLE r (id INT PRIMARY KEY, `rowid` INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+INSERT INTO r VALUES (1, 1);
 --error ER_NOT_SUPPORTED_YET
-SELECT v FROM t WHERE id=1 FOR UPDATE;
-
+SELECT v FROM t WHERE id = 1 FOR UPDATE;
 --error ER_NOT_SUPPORTED_YET
-SELECT v FROM t WHERE id=1 LOCK IN SHARE MODE;
-DROP TABLE t;
+SELECT v FROM t WHERE id = 1 LOCK IN SHARE MODE;
+--error ER_NOT_SUPPORTED_YET
+SELECT v FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED;
+--error ER_NOT_SUPPORTED_YET
+SET @x= (SELECT v FROM t WHERE id = 1 FOR UPDATE);
+--error ER_NOT_SUPPORTED_YET
+DO (SELECT v FROM t WHERE id = 1 LOCK IN SHARE MODE);
+SET @x= (SELECT v FROM t WHERE id = 1);
+LOCK TABLES t WRITE, r WRITE;
+--error ER_NOT_SUPPORTED_YET
+SELECT v FROM t WHERE id = 1 FOR UPDATE;
+
+--echo # Other queries work, also if the table is locked or a function writes to it
+SELECT SUM(v) FROM t;
+SELECT SUM(`rowid`) FROM r;
+UNLOCK TABLES;
+DELIMITER |;
+CREATE FUNCTION f(x INT) RETURNS INT
+BEGIN
+  UPDATE t SET v = v + x WHERE id = 1;
+  RETURN (SELECT v FROM t WHERE id = 1);
+END|
+DELIMITER ;|
+SELECT f(5);
+DELIMITER |;
+CREATE FUNCTION g() RETURNS INT
+BEGIN
+  IF (SELECT v FROM t WHERE id = 1 FOR UPDATE) > 0 THEN RETURN 1; END IF;
+  RETURN 2;
+END|
+DELIMITER ;|
+--error ER_NOT_SUPPORTED_YET
+SELECT g();
+DROP FUNCTION g;
+SELECT * FROM t ORDER BY id;
+DROP FUNCTION f;
+
+--echo # SERIALIZABLE reads one snapshot and locks nothing
+connect (other, localhost, root,,);
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+BEGIN;
+SELECT SUM(v) FROM t;
+connection default;
+UPDATE t SET v = 10 WHERE id = 2;
+connection other;
+SELECT SUM(v) FROM t;
+COMMIT;
+SELECT SUM(v) FROM t;
+disconnect other;
+connection default;
+DROP TABLE t, r;

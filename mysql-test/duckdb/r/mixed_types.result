@@ -1,0 +1,1022 @@
+#
+# Text, numbers and dates compared and mixed with each other
+#
+set names utf8mb4;
+set sql_mode='';
+# Text columns
+create table n(id int primary key, s varchar(20), i int, d decimal(5,2), dt datetime, day date) engine=innodb;
+insert into n values(1,'5',5,5,'2026-01-05 00:00:00','2026-01-05'),(2,'5.0',4,1.5,null,null),(3,'05',null,null,'2026-01-05 10:00:00','2026-01-06'),(4,'5abc',0,0,null,null),(5,'abc',1,1,null,null),(6,'',2,2,null,null),(7,null,3,3,null,null),(8,'4.6',6,6,null,null),(9,' 5',7,7,null,null),(10,'1e1',10,10,null,null),(11,'2026-01-05',20260105,1,null,null);
+select id from n where s=5 order by id;
+id
+1
+2
+3
+4
+9
+select id from n where s>4 order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id from n where s<>0 order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id from n where s in (5,10) order by id;
+id
+1
+2
+3
+4
+9
+10
+select id from n where s between 4 and 5 order by id;
+id
+1
+2
+3
+4
+8
+9
+select id from n where s=5.0 order by id;
+id
+1
+2
+3
+4
+9
+select id from n where s=i order by id;
+id
+1
+10
+select id from n where i=s order by id;
+id
+1
+10
+select a.id,b.id from n a join n b on a.s=b.i order by 1,2;
+id	id
+1	1
+2	1
+3	1
+4	1
+5	4
+6	4
+9	1
+10	10
+select id from n where s order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id from n where not s order by id;
+id
+5
+6
+select id,ifnull(s,0),coalesce(s,i),if(i>2,s,0),if(i>2,s,i),case when i>2 then s else 1 end from n order by id;
+id	ifnull(s,0)	coalesce(s,i)	if(i>2,s,0)	if(i>2,s,i)	case when i>2 then s else 1 end
+1	5	5	5	5	5
+2	5.0	5.0	5.0	5.0	5.0
+3	05	05	0	NULL	1
+4	5abc	5abc	0	0	1
+5	abc	abc	0	1	1
+6			0	2	1
+7	0	3	NULL	NULL	NULL
+8	4.6	4.6	4.6	4.6	4.6
+9	 5	 5	 5	 5	 5
+10	1e1	1e1	1e1	1e1	1e1
+11	2026-01-05	2026-01-05	2026-01-05	2026-01-05	2026-01-05
+select id,ifnull(i,'x'),ifnull(i,''),if(i>2,i,'-'),coalesce(d,'none') from n order by id;
+id	ifnull(i,'x')	ifnull(i,'')	if(i>2,i,'-')	coalesce(d,'none')
+1	5	5	5	5.00
+2	4	4	4	1.50
+3	x		-	none
+4	0	0	-	0.00
+5	1	1	-	1.00
+6	2	2	-	2.00
+7	3	3	3	3.00
+8	6	6	6	6.00
+9	7	7	7	7.00
+10	10	10	10	10.00
+11	20260105	20260105	20260105	1.00
+select id,nullif(s,5),nullif(i,'5') from n order by id;
+id	nullif(s,5)	nullif(i,'5')
+1	NULL	NULL
+2	NULL	4
+3	NULL	NULL
+4	NULL	0
+5	abc	1
+6		2
+7	NULL	3
+8	4.6	6
+9	NULL	7
+10	1e1	10
+11	2026-01-05	20260105
+select id,greatest(s,3),least(i,s) from n order by id;
+id	greatest(s,3)	least(i,s)
+1	5	5
+2	5	4
+3	5	NULL
+4	5	0
+5	3	0
+6	3	0
+7	NULL	NULL
+8	4.6	4.6
+9	5	5
+10	10	10
+11	2026	2026
+select id from n where s=true order by id;
+id
+select id from n where day='2026-01-05' order by id;
+id
+1
+select id from n where dt=day order by id;
+id
+1
+select id from n where day=20260105 order by id;
+id
+1
+select id from n where dt>20260105000000 order by id;
+id
+3
+select id from n where concat(i)=5 order by id;
+id
+1
+select id,s=5,s<=>5 from n order by id;
+id	s=5	s<=>5
+1	1	1
+2	1	1
+3	1	1
+4	1	1
+5	0	0
+6	0	0
+7	NULL	0
+8	0	0
+9	1	1
+10	0	0
+11	0	0
+select max(s),min(s),count(distinct s) from n;
+max(s)	min(s)	count(distinct s)
+abc		10
+select s from n union select i from n order by 1;
+s
+NULL
+
+ 5
+0
+05
+1
+10
+1e1
+2
+2026-01-05
+20260105
+3
+4
+4.6
+5
+5.0
+5abc
+6
+7
+abc
+select id from n where i in ('5','4','x') order by id;
+id
+1
+2
+4
+select id from n where s in ('5',10) order by id;
+id
+1
+10
+select id from n where (s,i)=(5,5) order by id;
+id
+1
+select id from n where s like 5 order by id;
+id
+1
+select id from n where s not in (5) order by id;
+id
+5
+6
+8
+10
+11
+select id,s*1,s+0,s-1,-s,s/2,s%3,round(s),abs(s) from n order by id;
+id	s*1	s+0	s-1	-s	s/2	s%3	round(s)	abs(s)
+1	5	5	4	-5	2.5	2	5	5
+2	5	5	4	-5	2.5	2	5	5
+3	5	5	4	-5	2.5	2	5	5
+4	5	5	4	-5	2.5	2	5	5
+5	0	0	-1	0	0	0	0	0
+6	0	0	-1	0	0	0	0	0
+7	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+8	4.6	4.6	3.5999999999999996	-4.6	2.3	1.5999999999999996	5	4.6
+9	5	5	4	-5	2.5	2	5	5
+10	10	10	9	-10	5	1	10	10
+11	2026	2026	2025	-2026	1013	1	2026	2026
+select sum(s),avg(s) from n;
+sum(s)	avg(s)
+2065.6	206.56
+select id from n where s is true order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id,s>4 and i>1 from n order by id;
+id	s>4 and i>1
+1	1
+2	1
+3	NULL
+4	0
+5	0
+6	0
+7	NULL
+8	1
+9	1
+10	1
+11	1
+select id from n where s=(select 5) order by id;
+id
+1
+2
+3
+4
+9
+select id from n where s in (select i from n) order by id;
+id
+1
+2
+3
+4
+5
+6
+9
+10
+select id from n where i in (select s from n) order by id;
+id
+1
+4
+10
+select id,date_format(s,'%Y') from n where id=11;
+id	date_format(s,'%Y')
+11	2026
+select id,year(s),month(s),date(s) from n where id=11;
+id	year(s)	month(s)	date(s)
+11	2026	1	2026-01-05
+select id,cast(s as signed),cast(s as decimal(5,1)) from n order by id;
+id	cast(s as signed)	cast(s as decimal(5,1))
+1	5	5.0
+2	5	5.0
+3	5	5.0
+4	5	5.0
+5	0	0.0
+6	0	0.0
+7	NULL	NULL
+8	4	4.6
+9	5	5.0
+10	1	10.0
+11	2026	2026.0
+select id,cast(i*1000000000 as signed) from n order by id;
+id	cast(i*1000000000 as signed)
+1	5000000000
+2	4000000000
+3	NULL
+4	0
+5	1000000000
+6	2000000000
+7	3000000000
+8	6000000000
+9	7000000000
+10	10000000000
+11	20260105000000000
+select cast(3000000000 as signed), cast('3000000000' as signed) from n where id=1;
+cast(3000000000 as signed)	cast('3000000000' as signed)
+3000000000	3000000000
+select cast(3000000000 as int), convert(3000000000, signed), convert('12', unsigned integer) from n where id=1;
+cast(3000000000 as int)	convert(3000000000, signed)	convert('12', unsigned integer)
+3000000000	3000000000	12
+select id,cast(i as unsigned),cast(-i as unsigned),cast(d as unsigned),cast(d as signed),cast(-d as signed),cast(s as unsigned) from n order by id;
+id	cast(i as unsigned)	cast(-i as unsigned)	cast(d as unsigned)	cast(d as signed)	cast(-d as signed)	cast(s as unsigned)
+1	5	18446744073709551611	5	5	-5	5
+2	4	18446744073709551612	2	2	-2	5
+3	NULL	NULL	NULL	NULL	NULL	5
+4	0	0	0	0	0	5
+5	1	18446744073709551615	1	1	-1	0
+6	2	18446744073709551614	2	2	-2	0
+7	3	18446744073709551613	3	3	-3	NULL
+8	6	18446744073709551610	6	6	-6	4
+9	7	18446744073709551609	7	7	-7	5
+10	10	18446744073709551606	10	10	-10	1
+11	20260105	18446744073689291511	1	1	-1	2026
+select id,cast(s as char),cast(i as char(3)),cast(d as decimal(10,1)),cast(s as decimal(30,10)),cast(i as double),cast(dt as date),cast('2026-01-01' as date),cast(s as int) from n order by id;
+id	cast(s as char)	cast(i as char(3))	cast(d as decimal(10,1))	cast(s as decimal(30,10))	cast(i as double)	cast(dt as date)	cast('2026-01-01' as date)	cast(s as int)
+1	5	5	5.0	5.0000000000	5	2026-01-05	2026-01-01	5
+2	5.0	4	1.5	5.0000000000	4	NULL	2026-01-01	5
+3	05	NULL	NULL	5.0000000000	NULL	2026-01-05	2026-01-01	5
+4	5abc	0	0.0	5.0000000000	0	NULL	2026-01-01	5
+5	abc	1	1.0	0.0000000000	1	NULL	2026-01-01	0
+6		2	2.0	0.0000000000	2	NULL	2026-01-01	0
+7	NULL	3	3.0	NULL	3	NULL	2026-01-01	NULL
+8	4.6	6	6.0	4.6000000000	6	NULL	2026-01-01	4
+9	 5	7	7.0	5.0000000000	7	NULL	2026-01-01	5
+10	1e1	10	10.0	10.0000000000	10	NULL	2026-01-01	1
+11	2026-01-05	202	1.0	2026.0000000000	20260105	NULL	2026-01-01	2026
+select id,cast(s as signed)+1 from n where cast(s as signed)>4 order by id;
+id	cast(s as signed)+1
+1	6
+2	6
+3	6
+4	6
+9	6
+11	2027
+select cast(dt as signed) from n where id=1;
+cast(dt as signed)
+20260105000000
+select cast('12345678901234567890.123' as decimal(30,3)), cast('99999999999' as signed), cast(' -12x' as signed), cast('-' as signed) from n where id=1;
+cast('12345678901234567890.123' as decimal(30,3))	cast('99999999999' as signed)	cast(' -12x' as signed)	cast('-' as signed)
+12345678901234567890.123	99999999999	-12	0
+select sum(cast(s as signed)),max(cast(s as decimal(10,2))) from n;
+sum(cast(s as signed))	max(cast(s as decimal(10,2)))
+2056	2026.00
+select cast(1.5 as signed),cast(-1.5 as signed),cast(2.5 as signed),cast(i/3 as signed) from n where id=1;
+cast(1.5 as signed)	cast(-1.5 as signed)	cast(2.5 as signed)	cast(i/3 as signed)
+2	-2	3	2
+select cast(true as signed), cast(null as signed) from n where id=1;
+cast(true as signed)	cast(null as signed)
+1	NULL
+select `cast(i as signed)` from (select cast(i as signed) from n where id=1) q;
+cast(i as signed)
+5
+select cast(i as signed), count(*) from n group by cast(i as signed) order by cast(i as signed);
+cast(i as signed)	count(*)
+NULL	1
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+10	1
+20260105	1
+select cast(i as signed) from n group by i order by 1;
+cast(i as signed)
+NULL
+0
+1
+2
+3
+4
+5
+6
+7
+10
+20260105
+select id from n where cast(i as signed) in (1,2) order by id;
+id
+5
+6
+drop table n;
+# Constants
+create table n(id int primary key, g int, e enum('0','1'), st enum('z','m','a','b','x'), se set('q','c','b'), q int, d decimal(5,2), ts timestamp null, dt datetime, day date, tm time, s varchar(40)) engine=innodb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values (1,1,'0','z','q',1,1.5,'2026-12-22 10:00:00','2026-12-22 10:00:00','2026-12-22','10:00:00','Café'),(2,1,'1','m','c,q',2,2.5,'2026-12-23 00:00:00',null,null,null,'cafe'),(3,2,'1','a','b',null,null,null,'2026-01-01 00:00:00','2026-01-01','23:59:59','Müller GmbH'),(4,2,null,null,'',4,0,null,null,null,null,'ÀÉ x'),(5,3,'0','b','q,c,b',7,7,null,null,null,null,null),(6,3,'0','','c',7,7,null,null,null,null,'éxY');
+drop table n;
+# Text and numbers from other columns and queries
+create table n(id int primary key,s varchar(20),i int,ut tinyint unsigned,day date) engine=innodb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values(1,'5',5,1,'2026-01-05'),(2,'x',6,3,'2026-01-06'),(3,'7',7,9,null);
+create table m(id int primary key,s varchar(20),i int) engine=innodb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into m values(1,'05',5),(2,'y',6);
+select id from n where s>=5 order by id;
+id
+1
+3
+select id from n where s<i order by id;
+id
+2
+select id from n where s between 4 and 6 order by id;
+id
+1
+select id from n where s in (select i from m) order by id;
+id
+1
+select id from n where s not in (select i from m) order by id;
+id
+2
+3
+select id from n where i in (select s from m) order by id;
+id
+1
+select id from n where i not in (select s from m) order by id;
+id
+2
+3
+select id from n where i in (select m.s from m where m.id=n.id) order by id;
+id
+1
+select id from n where i > all (select s from m) order by id;
+id
+1
+2
+3
+select id from n where s < any (select i from m) order by id;
+id
+1
+2
+select id from n where s=(select max(i) from m) order by id;
+id
+select instr('fooBAR','bar'),locate('A','cba'),position('B' in 'abc'),instr('fooBAR',binary 'bar') from n where id=1;
+instr('fooBAR','bar')	locate('A','cba')	position('B' in 'abc')	instr('fooBAR',binary 'bar')
+4	3	2	0
+select id from n where day=20260105 order by id;
+id
+1
+select id from n where day=i order by id;
+id
+select id from n where day=s order by id;
+id
+select id,ut-1 from n order by id;
+id	ut-1
+1	0
+2	2
+3	8
+update n set ut=0 where id=1;
+select id,ut-1 from n order by id;
+Got one of the listed errors
+create table w(id int primary key,v varchar(9)) engine=innodb;
+set sql_mode='STRICT_TRANS_TABLES';
+insert into w select id,s from n where s=5;
+ERROR 22007: Truncated incorrect DECIMAL value: 'x'
+set sql_mode='';
+insert into w select id,s from n where s=5;
+select * from w;
+id	v
+1	5
+delete from w;
+set sql_mode='STRICT_TRANS_TABLES';
+insert into w select id,concat(i,'x') from n where concat(i)<>'6';
+set sql_mode='';
+select * from w;
+id	v
+1	5x
+3	7x
+select id from n where (id,i) in ((1,5),(2,7),(3,7)) order by id;
+id
+1
+3
+select id from n where (id,i)=(2,6);
+id
+2
+select a.id,b.id from n a left join n b on (a.day,a.id)=(b.day,b.id) order by 1,2;
+id	id
+1	1
+2	2
+3	NULL
+select id from n where locate(binary 'A','ba') or locate('X',s) order by id;
+id
+2
+select id,(id,i)=(2,null),(id,i) in ((1,5),(2,null)) from n order by id;
+id	(id,i)=(2,null)	(id,i) in ((1,5),(2,null))
+1	0	1
+2	NULL	NULL
+3	0	0
+select id from n where (id,i) not in ((1,5),(3,null)) order by id;
+id
+2
+select id from n where locate('A',concat('ba',id)) and locate('B',concat(id,'b')) order by id;
+id
+1
+2
+3
+drop table n,m,w;
+set sql_mode=default;
+set sql_mode='';
+# Text columns
+create table n(id int primary key, s varchar(20), i int, d decimal(5,2), dt datetime, day date) engine=duckdb;
+insert into n values(1,'5',5,5,'2026-01-05 00:00:00','2026-01-05'),(2,'5.0',4,1.5,null,null),(3,'05',null,null,'2026-01-05 10:00:00','2026-01-06'),(4,'5abc',0,0,null,null),(5,'abc',1,1,null,null),(6,'',2,2,null,null),(7,null,3,3,null,null),(8,'4.6',6,6,null,null),(9,' 5',7,7,null,null),(10,'1e1',10,10,null,null),(11,'2026-01-05',20260105,1,null,null);
+select id from n where s=5 order by id;
+id
+1
+2
+3
+4
+9
+select id from n where s>4 order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id from n where s<>0 order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id from n where s in (5,10) order by id;
+id
+1
+2
+3
+4
+9
+10
+select id from n where s between 4 and 5 order by id;
+id
+1
+2
+3
+4
+8
+9
+select id from n where s=5.0 order by id;
+id
+1
+2
+3
+4
+9
+select id from n where s=i order by id;
+id
+1
+10
+select id from n where i=s order by id;
+id
+1
+10
+select a.id,b.id from n a join n b on a.s=b.i order by 1,2;
+id	id
+1	1
+2	1
+3	1
+4	1
+5	4
+6	4
+9	1
+10	10
+select id from n where s order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id from n where not s order by id;
+id
+5
+6
+select id,ifnull(s,0),coalesce(s,i),if(i>2,s,0),if(i>2,s,i),case when i>2 then s else 1 end from n order by id;
+id	ifnull(s,0)	coalesce(s,i)	if(i>2,s,0)	if(i>2,s,i)	case when i>2 then s else 1 end
+1	5	5	5	5	5
+2	5.0	5.0	5.0	5.0	5.0
+3	05	05	0	NULL	1
+4	5abc	5abc	0	0	1
+5	abc	abc	0	1	1
+6			0	2	1
+7	0	3	NULL	NULL	NULL
+8	4.6	4.6	4.6	4.6	4.6
+9	 5	 5	 5	 5	 5
+10	1e1	1e1	1e1	1e1	1e1
+11	2026-01-05	2026-01-05	2026-01-05	2026-01-05	2026-01-05
+select id,ifnull(i,'x'),ifnull(i,''),if(i>2,i,'-'),coalesce(d,'none') from n order by id;
+id	ifnull(i,'x')	ifnull(i,'')	if(i>2,i,'-')	coalesce(d,'none')
+1	5	5	5	5.00
+2	4	4	4	1.50
+3	x		-	none
+4	0	0	-	0.00
+5	1	1	-	1.00
+6	2	2	-	2.00
+7	3	3	3	3.00
+8	6	6	6	6.00
+9	7	7	7	7.00
+10	10	10	10	10.00
+11	20260105	20260105	20260105	1.00
+select id,nullif(s,5),nullif(i,'5') from n order by id;
+id	nullif(s,5)	nullif(i,'5')
+1	NULL	NULL
+2	NULL	4
+3	NULL	NULL
+4	NULL	0
+5	abc	1
+6		2
+7	NULL	3
+8	4.6	6
+9	NULL	7
+10	1e1	10
+11	2026-01-05	20260105
+select id,greatest(s,3),least(i,s) from n order by id;
+id	greatest(s,3)	least(i,s)
+1	5	5
+2	5	4
+3	5	NULL
+4	5	0
+5	3	0
+6	3	0
+7	NULL	NULL
+8	4.6	4.6
+9	5	5
+10	10	10
+11	2026	2026
+select id from n where s=true order by id;
+id
+select id from n where day='2026-01-05' order by id;
+id
+1
+select id from n where dt=day order by id;
+id
+1
+select id from n where day=20260105 order by id;
+id
+1
+select id from n where dt>20260105000000 order by id;
+id
+3
+select id from n where concat(i)=5 order by id;
+id
+1
+select id,s=5,s<=>5 from n order by id;
+id	s=5	s<=>5
+1	1	1
+2	1	1
+3	1	1
+4	1	1
+5	0	0
+6	0	0
+7	NULL	0
+8	0	0
+9	1	1
+10	0	0
+11	0	0
+select max(s),min(s),count(distinct s) from n;
+max(s)	min(s)	count(distinct s)
+abc		10
+select s from n union select i from n order by 1;
+s
+NULL
+
+ 5
+0
+05
+1
+10
+1e1
+2
+2026-01-05
+20260105
+3
+4
+4.6
+5
+5.0
+5abc
+6
+7
+abc
+select id from n where i in ('5','4','x') order by id;
+id
+1
+2
+4
+select id from n where s in ('5',10) order by id;
+id
+1
+10
+select id from n where (s,i)=(5,5) order by id;
+id
+1
+select id from n where s like 5 order by id;
+id
+1
+select id from n where s not in (5) order by id;
+id
+5
+6
+8
+10
+11
+select id,s*1,s+0,s-1,-s,s/2,s%3,round(s),abs(s) from n order by id;
+id	s*1	s+0	s-1	-s	s/2	s%3	round(s)	abs(s)
+1	5	5	4	-5	2.5	2	5	5
+2	5	5	4	-5	2.5	2	5	5
+3	5	5	4	-5	2.5	2	5	5
+4	5	5	4	-5	2.5	2	5	5
+5	0	0	-1	0	0	0	0	0
+6	0	0	-1	0	0	0	0	0
+7	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+8	4.6	4.6	3.5999999999999996	-4.6	2.3	1.5999999999999996	5	4.6
+9	5	5	4	-5	2.5	2	5	5
+10	10	10	9	-10	5	1	10	10
+11	2026	2026	2025	-2026	1013	1	2026	2026
+select sum(s),avg(s) from n;
+sum(s)	avg(s)
+2065.6	206.56
+select id from n where s is true order by id;
+id
+1
+2
+3
+4
+8
+9
+10
+11
+select id,s>4 and i>1 from n order by id;
+id	s>4 and i>1
+1	1
+2	1
+3	NULL
+4	0
+5	0
+6	0
+7	NULL
+8	1
+9	1
+10	1
+11	1
+select id from n where s=(select 5) order by id;
+id
+1
+2
+3
+4
+9
+select id from n where s in (select i from n) order by id;
+id
+1
+2
+3
+4
+5
+6
+9
+10
+select id from n where i in (select s from n) order by id;
+id
+1
+4
+10
+select id,date_format(s,'%Y') from n where id=11;
+id	date_format(s,'%Y')
+11	2026
+select id,year(s),month(s),date(s) from n where id=11;
+id	year(s)	month(s)	date(s)
+11	2026	1	2026-01-05
+select id,cast(s as signed),cast(s as decimal(5,1)) from n order by id;
+id	cast(s as signed)	cast(s as decimal(5,1))
+1	5	5.0
+2	5	5.0
+3	5	5.0
+4	5	5.0
+5	0	0.0
+6	0	0.0
+7	NULL	NULL
+8	4	4.6
+9	5	5.0
+10	1	10.0
+11	2026	2026.0
+select id,cast(i*1000000000 as signed) from n order by id;
+id	cast(i*1000000000 as signed)
+1	5000000000
+2	4000000000
+3	NULL
+4	0
+5	1000000000
+6	2000000000
+7	3000000000
+8	6000000000
+9	7000000000
+10	10000000000
+11	20260105000000000
+select cast(3000000000 as signed), cast('3000000000' as signed) from n where id=1;
+cast(3000000000 as signed)	cast('3000000000' as signed)
+3000000000	3000000000
+select cast(3000000000 as int), convert(3000000000, signed), convert('12', unsigned integer) from n where id=1;
+cast(3000000000 as int)	convert(3000000000, signed)	convert('12', unsigned integer)
+3000000000	3000000000	12
+select id,cast(i as unsigned),cast(-i as unsigned),cast(d as unsigned),cast(d as signed),cast(-d as signed),cast(s as unsigned) from n order by id;
+id	cast(i as unsigned)	cast(-i as unsigned)	cast(d as unsigned)	cast(d as signed)	cast(-d as signed)	cast(s as unsigned)
+1	5	18446744073709551611	5	5	-5	5
+2	4	18446744073709551612	2	2	-2	5
+3	NULL	NULL	NULL	NULL	NULL	5
+4	0	0	0	0	0	5
+5	1	18446744073709551615	1	1	-1	0
+6	2	18446744073709551614	2	2	-2	0
+7	3	18446744073709551613	3	3	-3	NULL
+8	6	18446744073709551610	6	6	-6	4
+9	7	18446744073709551609	7	7	-7	5
+10	10	18446744073709551606	10	10	-10	1
+11	20260105	18446744073689291511	1	1	-1	2026
+select id,cast(s as char),cast(i as char(3)),cast(d as decimal(10,1)),cast(s as decimal(30,10)),cast(i as double),cast(dt as date),cast('2026-01-01' as date),cast(s as int) from n order by id;
+id	cast(s as char)	cast(i as char(3))	cast(d as decimal(10,1))	cast(s as decimal(30,10))	cast(i as double)	cast(dt as date)	cast('2026-01-01' as date)	cast(s as int)
+1	5	5	5.0	5.0000000000	5	2026-01-05	2026-01-01	5
+2	5.0	4	1.5	5.0000000000	4	NULL	2026-01-01	5
+3	05	NULL	NULL	5.0000000000	NULL	2026-01-05	2026-01-01	5
+4	5abc	0	0.0	5.0000000000	0	NULL	2026-01-01	5
+5	abc	1	1.0	0.0000000000	1	NULL	2026-01-01	0
+6		2	2.0	0.0000000000	2	NULL	2026-01-01	0
+7	NULL	3	3.0	NULL	3	NULL	2026-01-01	NULL
+8	4.6	6	6.0	4.6000000000	6	NULL	2026-01-01	4
+9	 5	7	7.0	5.0000000000	7	NULL	2026-01-01	5
+10	1e1	10	10.0	10.0000000000	10	NULL	2026-01-01	1
+11	2026-01-05	202	1.0	2026.0000000000	20260105	NULL	2026-01-01	2026
+select id,cast(s as signed)+1 from n where cast(s as signed)>4 order by id;
+id	cast(s as signed)+1
+1	6
+2	6
+3	6
+4	6
+9	6
+11	2027
+select cast(dt as signed) from n where id=1;
+cast(dt as signed)
+20260105000000
+select cast('12345678901234567890.123' as decimal(30,3)), cast('99999999999' as signed), cast(' -12x' as signed), cast('-' as signed) from n where id=1;
+cast('12345678901234567890.123' as decimal(30,3))	cast('99999999999' as signed)	cast(' -12x' as signed)	cast('-' as signed)
+12345678901234567890.123	99999999999	-12	0
+select sum(cast(s as signed)),max(cast(s as decimal(10,2))) from n;
+sum(cast(s as signed))	max(cast(s as decimal(10,2)))
+2056	2026.00
+select cast(1.5 as signed),cast(-1.5 as signed),cast(2.5 as signed),cast(i/3 as signed) from n where id=1;
+cast(1.5 as signed)	cast(-1.5 as signed)	cast(2.5 as signed)	cast(i/3 as signed)
+2	-2	3	2
+select cast(true as signed), cast(null as signed) from n where id=1;
+cast(true as signed)	cast(null as signed)
+1	NULL
+select `cast(i as signed)` from (select cast(i as signed) from n where id=1) q;
+cast(i as signed)
+5
+select cast(i as signed), count(*) from n group by cast(i as signed) order by cast(i as signed);
+cast(i as signed)	count(*)
+NULL	1
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+10	1
+20260105	1
+select cast(i as signed) from n group by i order by 1;
+cast(i as signed)
+NULL
+0
+1
+2
+3
+4
+5
+6
+7
+10
+20260105
+select id from n where cast(i as signed) in (1,2) order by id;
+id
+5
+6
+drop table n;
+# Constants
+create table n(id int primary key, g int, e enum('0','1'), st enum('z','m','a','b','x'), se set('q','c','b'), q int, d decimal(5,2), ts timestamp null, dt datetime, day date, tm time, s varchar(40)) engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values (1,1,'0','z','q',1,1.5,'2026-12-22 10:00:00','2026-12-22 10:00:00','2026-12-22','10:00:00','Café'),(2,1,'1','m','c,q',2,2.5,'2026-12-23 00:00:00',null,null,null,'cafe'),(3,2,'1','a','b',null,null,null,'2026-01-01 00:00:00','2026-01-01','23:59:59','Müller GmbH'),(4,2,null,null,'',4,0,null,null,null,null,'ÀÉ x'),(5,3,'0','b','q,c,b',7,7,null,null,null,null,null),(6,3,'0','','c',7,7,null,null,null,null,'éxY');
+drop table n;
+# Text and numbers from other columns and queries
+create table n(id int primary key,s varchar(20),i int,ut tinyint unsigned,day date) engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into n values(1,'5',5,1,'2026-01-05'),(2,'x',6,3,'2026-01-06'),(3,'7',7,9,null);
+create table m(id int primary key,s varchar(20),i int) engine=duckdb charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into m values(1,'05',5),(2,'y',6);
+select id from n where s>=5 order by id;
+id
+1
+3
+select id from n where s<i order by id;
+id
+2
+select id from n where s between 4 and 6 order by id;
+id
+1
+select id from n where s in (select i from m) order by id;
+id
+1
+select id from n where s not in (select i from m) order by id;
+id
+2
+3
+select id from n where i in (select s from m) order by id;
+id
+1
+select id from n where i not in (select s from m) order by id;
+id
+2
+3
+select id from n where i in (select m.s from m where m.id=n.id) order by id;
+id
+1
+select id from n where i > all (select s from m) order by id;
+id
+1
+2
+3
+select id from n where s < any (select i from m) order by id;
+id
+1
+2
+select id from n where s=(select max(i) from m) order by id;
+id
+select instr('fooBAR','bar'),locate('A','cba'),position('B' in 'abc'),instr('fooBAR',binary 'bar') from n where id=1;
+instr('fooBAR','bar')	locate('A','cba')	position('B' in 'abc')	instr('fooBAR',binary 'bar')
+4	3	2	0
+select id from n where day=20260105 order by id;
+id
+1
+select id from n where day=i order by id;
+id
+select id from n where day=s order by id;
+id
+select id,ut-1 from n order by id;
+id	ut-1
+1	0
+2	2
+3	8
+update n set ut=0 where id=1;
+select id,ut-1 from n order by id;
+Got one of the listed errors
+create table w(id int primary key,v varchar(9)) engine=innodb;
+set sql_mode='STRICT_TRANS_TABLES';
+insert into w select id,s from n where s=5;
+ERROR 22007: Truncated incorrect DECIMAL value: 'x'
+set sql_mode='';
+insert into w select id,s from n where s=5;
+select * from w;
+id	v
+1	5
+delete from w;
+set sql_mode='STRICT_TRANS_TABLES';
+insert into w select id,concat(i,'x') from n where concat(i)<>'6';
+set sql_mode='';
+select * from w;
+id	v
+1	5x
+3	7x
+select id from n where (id,i) in ((1,5),(2,7),(3,7)) order by id;
+id
+1
+3
+select id from n where (id,i)=(2,6);
+id
+2
+select a.id,b.id from n a left join n b on (a.day,a.id)=(b.day,b.id) order by 1,2;
+id	id
+1	1
+2	2
+3	NULL
+select id from n where locate(binary 'A','ba') or locate('X',s) order by id;
+id
+2
+select id,(id,i)=(2,null),(id,i) in ((1,5),(2,null)) from n order by id;
+id	(id,i)=(2,null)	(id,i) in ((1,5),(2,null))
+1	0	1
+2	NULL	NULL
+3	0	0
+select id from n where (id,i) not in ((1,5),(3,null)) order by id;
+id
+2
+select id from n where locate('A',concat('ba',id)) and locate('B',concat(id,'b')) order by id;
+id
+1
+2
+3
+drop table n,m,w;
+set sql_mode=default;

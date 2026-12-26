@@ -1,0 +1,17 @@
+#
+# ALTER checks old rows against a new CHECK
+#
+CREATE TABLE t (id INT PRIMARY KEY, a INT, s VARCHAR(50)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 7, '{}'), (2, 3, 'zz');
+ALTER TABLE t ADD CHECK (a > 5);
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t`
+ALTER TABLE t MODIFY s JSON;
+ERROR 23000: CONSTRAINT `t.s` failed for `test`.`t`
+ALTER TABLE t ADD CHECK (a > 2);
+INSERT INTO t VALUES (3, 1, NULL);
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t`
+SELECT * FROM t ORDER BY id;
+id	a	s
+1	7	{}
+2	3	zz
+DROP TABLE t;

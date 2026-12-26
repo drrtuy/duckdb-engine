@@ -34,8 +34,8 @@ SELECT id, str_to_date(s, '%d/%m/%Y'), str_to_date(s, '%Y-%m-%d %H:%i:%s'), str_
 SELECT id, str_to_date(s, '%d/%m/%Y'), str_to_date(s, '%Y-%m-%d %H:%i:%s'), str_to_date(s, '%H:%i:%s') FROM i ORDER BY id;
 SELECT id, str_to_date(s, f) FROM d WHERE id <> 5 ORDER BY id;
 SELECT id, str_to_date(s, f) FROM i WHERE id <> 5 ORDER BY id;
---error ER_GET_ERRMSG
 SELECT id, str_to_date(s, f) FROM d ORDER BY id;
+SELECT id, str_to_date(s, f) FROM i ORDER BY id;
 SELECT id, str_to_date(s, '%Y-%m-%d %H:%i'), str_to_date(s, '%Y-%m-%d %H'), str_to_date(s, '%Y-%m-%d %T') FROM d ORDER BY id;
 SELECT id, str_to_date(s, '%Y-%m-%d %H:%i'), str_to_date(s, '%Y-%m-%d %H'), str_to_date(s, '%Y-%m-%d %T') FROM i ORDER BY id;
 
@@ -47,16 +47,13 @@ SELECT id, str_to_date(s, '%y-%m-%d'), str_to_date(s, '%Y-%m-%d') FROM d2 WHERE 
 SELECT id, str_to_date(s, '%y-%m-%d'), str_to_date(s, '%Y-%m-%d') FROM i2 WHERE id <= 3 ORDER BY id;
 SELECT id, str_to_date(s, '%h:%i:%s %p') FROM d2 WHERE id >= 4 ORDER BY id;
 SELECT id, str_to_date(s, '%h:%i:%s %p') FROM i2 WHERE id >= 4 ORDER BY id;
---error ER_GET_ERRMSG
 SELECT id, str_to_date(s, concat('%U', '')) FROM d2 ORDER BY id;
 
 --echo #
 --echo # Date plus a number is numeric as in MariaDB; comparing it with a date
---echo # is refused by DuckDB instead of returning different rows
+--echo # is left to MariaDB instead of returning different rows
 --echo #
---error ER_GET_ERRMSG
 SELECT count(*) FROM d WHERE ts BETWEEN str_to_date('2023-11-01','%Y-%m-%d') AND (str_to_date('2023-11-01','%Y-%m-%d') + 60);
---error ER_GET_ERRMSG
 SELECT id FROM d WHERE date(ts) + dur < str_to_date('2024-01-01','%Y-%m-%d') ORDER BY id;
 SELECT count(*) FROM d WHERE ts BETWEEN str_to_date('2023-11-01','%Y-%m-%d') AND str_to_date('2023-12-31','%Y-%m-%d');
 SELECT count(*) FROM i WHERE ts BETWEEN str_to_date('2023-11-01','%Y-%m-%d') AND str_to_date('2023-12-31','%Y-%m-%d');

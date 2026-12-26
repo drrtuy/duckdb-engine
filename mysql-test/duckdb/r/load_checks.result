@@ -1,0 +1,43 @@
+# duckdb_load_csv() writes without MariaDB, so it refuses tables whose values
+# only MariaDB can check or compute
+SET @saved_file_io= @@GLOBAL.duckdb_allow_file_io;
+SET GLOBAL duckdb_allow_file_io= ON;
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(9), CHECK (id < 10)) ENGINE=DuckDB;
+SELECT duckdb_load_csv('t', 'MYSQLTEST_VARDIR/tmp/load_checks.csv');
+ERROR HY000: Got error 168 'a table with CHECK, ENUM, SET or generated columns cannot be loaded this way, use LOAD DATA' from DuckDB
+SELECT * FROM t;
+id	a
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY CHECK (id < 10), a VARCHAR(9)) ENGINE=DuckDB;
+SELECT duckdb_load_csv('t', 'MYSQLTEST_VARDIR/tmp/load_checks.csv');
+ERROR HY000: Got error 168 'a table with CHECK, ENUM, SET or generated columns cannot be loaded this way, use LOAD DATA' from DuckDB
+SELECT * FROM t;
+id	a
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, a ENUM('y', 'z')) ENGINE=DuckDB;
+SELECT duckdb_load_csv('t', 'MYSQLTEST_VARDIR/tmp/load_checks.csv');
+ERROR HY000: Got error 168 'a table with CHECK, ENUM, SET or generated columns cannot be loaded this way, use LOAD DATA' from DuckDB
+SELECT * FROM t;
+id	a
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, a SET('y', 'z')) ENGINE=DuckDB;
+SELECT duckdb_load_csv('t', 'MYSQLTEST_VARDIR/tmp/load_checks.csv');
+ERROR HY000: Got error 168 'a table with CHECK, ENUM, SET or generated columns cannot be loaded this way, use LOAD DATA' from DuckDB
+SELECT * FROM t;
+id	a
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(9), g INT AS (id + 1) VIRTUAL) ENGINE=DuckDB;
+SELECT duckdb_load_csv('t', 'MYSQLTEST_VARDIR/tmp/load_checks.csv');
+ERROR HY000: Got error 168 'a table with CHECK, ENUM, SET or generated columns cannot be loaded this way, use LOAD DATA' from DuckDB
+SELECT * FROM t;
+id	a	g
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(9)) ENGINE=DuckDB;
+SELECT duckdb_load_csv('t', 'MYSQLTEST_VARDIR/tmp/load_checks.csv');
+duckdb_load_csv('t', 'MYSQLTEST_VARDIR/tmp/load_checks.csv')
+1
+SELECT * FROM t;
+id	a
+50	x
+DROP TABLE t;
+SET GLOBAL duckdb_allow_file_io= @saved_file_io;

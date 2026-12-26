@@ -25,24 +25,17 @@
 #include <string>
 
 struct TABLE;
+struct charset_info_st;
+class THD;
 
 namespace duckdb
 {
 class DatabaseInstance;
+class LogicalGet;
 }
 
 namespace myduck
 {
-
-/**
-  Describes a non-DuckDB table that participates in a cross-engine query.
-  Populated by the select_handler before executing the DuckDB query.
-*/
-struct ExternalTableInfo
-{
-  TABLE *table;           /* opened MariaDB TABLE with valid handler */
-  std::string table_name; /* unqualified table name */
-};
 
 /**
   Thread-local registry of external tables available for the current query.
@@ -50,28 +43,27 @@ struct ExternalTableInfo
   The replacement scan callback reads this to decide which tables to redirect
   to the _mdb_scan table function.
 */
-void register_external_table(const std::string &name, TABLE *table);
-void register_external_where(const std::string &name,
-                             const std::string &where_sql);
-std::string find_external_where(const std::string &name);
-void disable_external_filter_pushdown(const std::string &name);
+std::string external_table_key(const std::string &db, const std::string &name);
+void set_external_default_db(const std::string &db);
+void register_external_table(TABLE *table, const std::string &where_sql,
+                             bool read_by_session);
 void clear_external_tables();
-TABLE *find_external_table(const std::string &name);
 
 /**
-  Per-query Read-Your-Own-Writes toggle for cross-engine scans.
-  When enabled, external tables are read via a direct handler scan in the
-  parent transaction (RYOW), instead of a fiber running a synthetic SELECT
-  in a separate background transaction.  Set once per query in init_scan.
+  Reads the tables registered with read_by_session through their own handlers.
+  The other tables are read by a fiber running a synthetic SELECT in a separate
+  background transaction.  Called on the session's thread before the query.
+  @return true on error, with its text in @p error.
 */
-void register_cross_engine_ryow(bool enabled);
-bool cross_engine_ryow_enabled();
+bool read_external_tables(THD *thd, std::string &error);
+
+bool external_tables_have_incomplete_dates(THD *thd);
 
 /**
   DuckDB replacement scan callback.
   When DuckDB cannot find a table in its catalog, this callback checks the
   thread-local registry.  If the table is registered, it returns a
-  TableFunctionRef pointing to _mdb_scan('table_name').
+  TableFunctionRef pointing to _mdb_scan('db.table').
 */
 duckdb::unique_ptr<duckdb::TableRef> mariadb_replacement_scan(
     duckdb::ClientContext &context, duckdb::ReplacementScanInput &input,
@@ -82,5 +74,9 @@ duckdb::unique_ptr<duckdb::TableRef> mariadb_replacement_scan(
   with the DuckDB instance.  Called once during DuckdbManager::Initialize().
 */
 void register_cross_engine_scan(duckdb::DatabaseInstance &db);
+
+/* The collation of a text column of such a table, or nullptr */
+const charset_info_st *external_collation(const duckdb::LogicalGet &get,
+                                          size_t column);
 
 } /* namespace myduck */

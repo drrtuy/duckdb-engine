@@ -1,0 +1,53 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+--let $rpl_server_skip_log_bin= 1
+--source include/master-slave.inc
+
+--echo # A target without a binary log applies with several threads: a change that
+--echo # finds no row does not get in front of the transaction before it
+--connection master
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+--sync_slave_with_master
+SELECT @@log_bin;
+ALTER TABLE t ENGINE=DuckDB;
+--source include/stop_slave.inc
+SET @saved_threads= @@GLOBAL.slave_parallel_threads;
+SET @saved_mode= @@GLOBAL.slave_parallel_mode;
+SET GLOBAL slave_parallel_threads= 4;
+let $run= 3;
+while ($run)
+{
+  let $mode= `SELECT ELT($run, 'minimal', 'optimistic', 'conservative')`;
+  eval SET GLOBAL slave_parallel_mode= '$mode';
+  --connection master
+  --disable_query_log
+  let $i= 40;
+  while ($i)
+  {
+    eval INSERT INTO t VALUES ($i, 1), (100 + $i, 1);
+    eval UPDATE t SET v = v + 1 WHERE id = $i;
+    eval DELETE FROM t WHERE id = 100 + $i;
+    dec $i;
+  }
+  --enable_query_log
+  SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+  --source include/save_master_gtid.inc
+  --connection slave
+  --source include/start_slave.inc
+  --source include/sync_with_master_gtid.inc
+  SELECT COUNT(*), SUM(v), MAX(id) FROM t;
+  --source include/stop_slave.inc
+  --connection master
+  DELETE FROM t;
+  --connection slave
+  dec $run;
+}
+
+SET GLOBAL slave_parallel_threads= @saved_threads;
+SET GLOBAL slave_parallel_mode= @saved_mode;
+--source include/start_slave.inc
+--connection master
+DROP TABLE t;
+--sync_slave_with_master
+--source include/rpl_end.inc

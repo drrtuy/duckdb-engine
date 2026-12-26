@@ -1,0 +1,49 @@
+# The binary log refuses a transaction that DuckDB has committed: the server
+# goes on, and a warning names the tables that have rows too many
+call mtr.add_suppression("DuckDB has committed the changes of a transaction");
+call mtr.add_suppression("Error writing file .mysqld-bin. .errno: 1950");
+SELECT @@GLOBAL.duckdb_commit_error_action;
+@@GLOBAL.duckdb_commit_error_action
+WARNING
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE e (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+SET @saved_strict= @@GLOBAL.gtid_strict_mode, @saved_count= @@GLOBAL.binlog_commit_wait_count, @saved_usec= @@GLOBAL.binlog_commit_wait_usec;
+SET GLOBAL gtid_strict_mode= ON, binlog_commit_wait_count= 2, binlog_commit_wait_usec= 20000000;
+connect  first, localhost, root,,;
+SET SESSION gtid_seq_no= 2000;
+INSERT INTO i VALUES (1);
+connection default;
+SET SESSION gtid_seq_no= 1000;
+BEGIN;
+INSERT INTO d VALUES (1);
+INSERT INTO e VALUES (1);
+INSERT INTO i VALUES (2);
+COMMIT;
+ERROR HY000: An attempt was made to binlog GTID which would create an out-of-order sequence number with existing GTID, and gtid strict mode is enabled
+SHOW WARNINGS;
+Level	Code	Message
+Error	1950	An attempt was made to binlog GTID which would create an out-of-order sequence number with existing GTID, and gtid strict mode is enabled
+Error	1026	Error writing file 'mysqld-bin' (errno: 1950 "Unknown error 1950")
+Warning	1196	DuckDB has committed the changes of a transaction that is rolled back in the binary log and in other engines. Load these tables again: test.d, test.e
+connection first;
+disconnect first;
+connection default;
+SET GLOBAL gtid_strict_mode= @saved_strict, binlog_commit_wait_count= @saved_count, binlog_commit_wait_usec= @saved_usec;
+SELECT * FROM i;
+id
+1
+SELECT * FROM d;
+id
+1
+SELECT * FROM e;
+id
+1
+SET SESSION gtid_seq_no= 0;
+INSERT INTO d VALUES (2);
+# restart
+SELECT * FROM d ORDER BY id;
+id
+1
+2
+DROP TABLE d, e, i;

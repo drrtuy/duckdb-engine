@@ -138,6 +138,7 @@ private:
   uint64_t swap_rounds_ = 0;
   bool free_warned_ = false;
   std::set<std::string> space_warned_;
+  std::set<std::string> row_id_warned_;
   std::map<std::string, std::string> size_warned_;
   std::map<std::string, std::pair<uint32_t, uint64_t>> swap_failures_;
   void SwapNextTable(CheckpointResult &result);
@@ -168,6 +169,7 @@ private:
   std::string pinned_keys_;
   uint64_t pinned_rows_ = 0;
   std::set<std::string> undropped_;
+  std::string owned_copy_;
   std::string pinned_pk_list_;
   bool pinned_filled_ = false;
   std::shared_ptr<duckdb::Connection> online_connection_;
@@ -187,6 +189,9 @@ private:
   void ReportFailure(const std::string &error);
   void Announce(Phase phase);
   std::string CopyName() const;
+  void OwnCopy();
+  void DisownCopy();
+  void DropLeftoverCopies(duckdb::Connection &connection);
   std::string KeysName(uint64_t round) const;
 };
 

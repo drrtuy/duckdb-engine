@@ -97,8 +97,9 @@ isolation or a total-RSS cap: variable-width chunk payloads and storage pins
 still consume memory. `DuckdbThdContext::warn_select_fallback()`
 (`runtime/duckdb_context.cc`), called by `ha_duckdb::rnd_init()` in
 `ha_duckdb.cc`, emits one warning per actual SELECT/source fallback query, not
-on every factory refusal. A late parse, bind, or execution error after pushdown
-acceptance is returned as an error, with **no fallback**.
+on every factory refusal. Parse and bind errors are found before pushdown is
+accepted (`duckdb_can_bind()`); a later execution error is returned as an error,
+with **no fallback**.
 
 The THD/charset wrapper `mariadb_query_has_lexical_mismatch()` in
 `runtime/duckdb_query.cc` and its bounded preflight in
@@ -116,10 +117,11 @@ retain the existing parity policy.
 
 ### Other SQL paths are not the SELECT AST handoff
 
-- `ha_duckdb::direct_update_rows()` / `direct_delete_rows()` (`ha_duckdb.cc`)
-  reject original-source lexical mismatches **before** transaction registration
-  or appender flush. They still use the text `duckdb_query()` wrappers and
-  `backticks_to_double_quotes()` (`runtime/duckdb_query.cc`).
+- `ha_duckdb::direct_update_rows_init()` / `direct_delete_rows_init()`
+  (`ha_duckdb.cc`) never give the text of the client to DuckDB. They build their SQL
+  from the resolved items of MariaDB with `build_duckdb_condition()` and
+  `build_duckdb_assignments()` (`runtime/duckdb_direct_dml.cc`), which quote every
+  name and constant. What these cannot translate runs row by row in MariaDB.
 - Cross-engine per-table WHERE conditions are printed with `COND::print()` in
   `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`).
   `build_synthetic_select()` (`runtime/fiber_scan.cc`) incorporates them into a
@@ -311,7 +313,7 @@ fixed DuckDB statement from validated arguments:
 | `duckdb_load_parquet/csv/json(table, path)` | `duckdb_allow_file_io=ON`, global `FILE`, table `INSERT` |
 | `duckdb_export_parquet/csv/json(table, path)` | `duckdb_allow_file_io=ON`, global `FILE`, table `SELECT` |
 | `duckdb_export_database(dir)` | `duckdb_allow_file_io=ON`, `FILE`, `SUPER` |
-| `duckdb_checkpoint([force])`, `duckdb_file_size()`, `duckdb_setting(name)`, `duckdb_loaded_extensions()`, `duckdb_analyze()` | `SUPER` |
+| `duckdb_checkpoint([wait])`, `duckdb_file_size()`, `duckdb_setting(name)`, `duckdb_loaded_extensions()`, `duckdb_analyze()` | `SUPER` |
 | `duckdb_analyze(table)` | table `SELECT` and `INSERT` |
 
 **Tables.** The target of a load, export or `duckdb_analyze(table)` must be an
@@ -322,7 +324,9 @@ SQL. The wrappers take the metadata locks a normal statement would take
 shared-read), so they wait for `LOCK TABLES`, `ALTER`/`DROP TABLE` and, for
 loads, `FLUSH TABLES WITH READ LOCK` / `BACKUP STAGE` in other sessions, up to
 `lock_wait_timeout`. They are refused under the caller's own `LOCK TABLES`.
-Loads honour `read_only` and read-only transactions.
+Loads honour `read_only` and read-only transactions. They write to DuckDB without
+MariaDB's checks, so a table with CHECK, ENUM, SET or generated columns is refused;
+the length of a VARCHAR and the range of a MEDIUMINT are not checked.
 
 **Statements.** Every wrapper except the read-only `duckdb_setting()`,
 `duckdb_file_size()` and `duckdb_loaded_extensions()` is refused inside an
@@ -373,16 +377,20 @@ exist only in DuckDB, without MariaDB table definitions.
   AUTO_INCREMENT bookkeeping.
 - Loads and inserts enforce primary-key uniqueness only when the physical
   DuckDB table has that constraint (or the unique index that replaces it
-  for case-insensitive keys). New or rebuilt tables include it by
+  for text keys that are not `_bin`). New or rebuilt tables include it by
   default (`duckdb_ignore_pk=OFF`), as does the parent of a FOREIGN KEY
   ([details](architecture.md#foreign-key-constraints)); tables created with
   `ON` or before this DDL support do not acquire a constraint merely by
   changing the setting.
 - With `duckdb_log_options` query logging enabled, statements are written to
   the error log in full, including presigned URLs, which carry credentials.
-- `duckdb_checkpoint(1)` runs `FORCE CHECKPOINT`, which aborts every running
-  DuckDB transaction, including other users'. `duckdb_checkpoint()` runs a
-  plain `CHECKPOINT`, which fails instead.
+- `duckdb_checkpoint()` fails while a transaction with an UPDATE, a DDL or a
+  new AUTO_INCREMENT block is open. `duckdb_checkpoint(1)` waits for a moment
+  without one, up to `lock_wait_timeout`. Neither aborts transactions of other
+  users. Statements that write wait while the checkpoint itself runs.
+- `run_in_duckdb()` refuses `FORCE CHECKPOINT`: while it waits it stops every
+  new DuckDB transaction, and neither `KILL` nor a shutdown ends it. Use
+  `duckdb_checkpoint(1)`.
 
 ## References
 

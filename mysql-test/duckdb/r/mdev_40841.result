@@ -51,11 +51,15 @@ Warning	1264	Out of range value for column 'c2' at row 1
 SET SESSION duckdb_cross_engine_ryow = 0;
 SELECT c1, HEX(c2) FROM (SELECT * FROM t1 WHERE EXISTS (SELECT 1) UNION SELECT * FROM t2) u;
 c1	HEX(c2)
-0	3FFFFFFF
+0	31303733373431383233
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB has INET4, INET6 and BIT columns in another form)
 SET SESSION duckdb_cross_engine_ryow = 1;
 SELECT c1, HEX(c2) FROM (SELECT * FROM t1 WHERE EXISTS (SELECT 1) UNION SELECT * FROM t2) u;
 c1	HEX(c2)
-0	3FFFFFFF
+0	31303733373431383233
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB has INET4, INET6 and BIT columns in another form)
 SET SESSION duckdb_cross_engine_ryow = DEFAULT;
 CREATE TABLE d_bit (id INT PRIMARY KEY, x BIT(30)) ENGINE=DuckDB;
 CREATE TABLE i_bit (id INT PRIMARY KEY, x BIT(30)) ENGINE=InnoDB;
@@ -65,6 +69,16 @@ SELECT id, HEX(x) FROM d_bit UNION ALL SELECT id, HEX(x) FROM i_bit;
 id	HEX(x)
 1	3FFFFFFF
 2	3FFFFFFF
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB has INET4, INET6 and BIT columns in another form)
+SELECT d.id, i.id FROM d_bit d JOIN i_bit i ON d.x=i.x;
+id	id
+1	2
+SET SESSION duckdb_cross_engine_ryow = 1;
+SELECT d.id, i.id FROM d_bit d JOIN i_bit i ON d.x=i.x;
+id	id
+1	2
+SET SESSION duckdb_cross_engine_ryow = DEFAULT;
 SET sql_mode=DEFAULT;
 
 # Fixed-length BINARY(4) (MYSQL_TYPE_STRING) with NUL padding and 0xFF.

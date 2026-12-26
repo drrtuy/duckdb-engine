@@ -1,0 +1,3 @@
+--disable_query_log
+--eval ALTER DATABASE test COLLATE $test_db_collation
+--enable_query_log

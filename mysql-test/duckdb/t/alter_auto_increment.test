@@ -1,0 +1,117 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo # ALTER of a table with AUTO_INCREMENT, compared with InnoDB. The ids that a
+--echo # refused ALTER, or one that adds the column, leaves unused may differ.
+
+--disable_query_log
+SET NAMES utf8mb4;
+CREATE DATABASE alter_ai CHARACTER SET utf8mb4;
+USE alter_ai;
+--enable_query_log
+
+let $i= 1;
+while ($i <= 15)
+{
+  if ($i == 1) { let $change= MODIFY a BIGINT, ALGORITHM=COPY; }
+  if ($i == 2) { let $change= MODIFY a INT AFTER b; }
+  if ($i == 3) { let $change= ADD COLUMN z INT FIRST; }
+  if ($i == 4) { let $change= CHANGE id nid BIGINT AUTO_INCREMENT; }
+  if ($i == 5) { let $change= RENAME COLUMN id TO z; }
+  if ($i == 6) { let $change= RENAME COLUMN a TO b, RENAME COLUMN b TO a; }
+  if ($i == 7) { let $change= DROP COLUMN a, CHANGE b a VARCHAR(20); }
+  if ($i == 8) { let $change= DROP COLUMN a, ADD COLUMN a VARCHAR(5) DEFAULT 'n'; }
+  if ($i == 9) { let $change= MODIFY id INT; }
+  if ($i == 10) { let $change= DROP COLUMN id, ADD COLUMN n INT AUTO_INCREMENT PRIMARY KEY; }
+  if ($i == 11) { let $change= AUTO_INCREMENT=100, ALGORITHM=COPY; }
+  if ($i == 12) { let $change= AUTO_INCREMENT=2, ALGORITHM=COPY; }
+  if ($i == 13) { let $change= MODIFY a DECIMAL(4,1), MODIFY d INT, MODIFY b VARCHAR(30); }
+  if ($i == 14) { let $change= MODIFY a INT NOT NULL; }
+  if ($i == 15) { let $change= MODIFY b VARCHAR(3); }
+  echo;
+  echo # $change;
+  let $strict= 1;
+  while ($strict >= 0)
+  {
+    let $e= InnoDB;
+    while ($e)
+    {
+      --disable_query_log
+      --disable_warnings
+      eval CREATE TABLE $e (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b VARCHAR(20) DEFAULT 'x', d DECIMAL(6,2)) ENGINE=$e AUTO_INCREMENT=20;
+      eval INSERT INTO $e VALUES (1, 1, 'one', 1.25), (2, NULL, 'two', -3.75), (5, 7, 'a longer text', 2.5);
+      eval INSERT INTO $e (a) VALUES (8);
+      eval DELETE FROM $e WHERE id = 20;
+      SET sql_mode= '';
+      if ($strict) { SET sql_mode= 'STRICT_ALL_TABLES'; }
+      --error 0,1062,1265,1364
+      eval ALTER TABLE $e $change;
+      let $errno= $mysql_errno;
+      SET sql_mode= '';
+      if ($i != 9) { eval INSERT INTO $e (d) VALUES (9), (10); }
+      --enable_warnings
+      --enable_query_log
+      if ($e == DuckDB)
+      {
+        --disable_query_log
+        --disable_warnings
+        --sorted_result
+        SELECT * FROM DuckDB;
+        eval SELECT $strict AS strict, $innodb_errno AS innodb, $errno AS duckdb, (SELECT count(*) FROM (SELECT * FROM InnoDB EXCEPT SELECT * FROM DuckDB) x) + (SELECT count(*) FROM (SELECT * FROM DuckDB EXCEPT SELECT * FROM InnoDB) y) AS different;
+        DROP TABLE InnoDB, DuckDB;
+        --enable_warnings
+        --enable_query_log
+        let $e= 0;
+      }
+      if ($e == InnoDB)
+      {
+        let $e= DuckDB;
+        let $innodb_errno= $errno;
+      }
+    }
+    dec $strict;
+  }
+  inc $i;
+}
+SET sql_mode= DEFAULT;
+
+--echo # The sequence of the old table is gone
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t (a) VALUES (1), (2);
+ALTER TABLE t FORCE, ALGORITHM=COPY;
+ALTER TABLE t FORCE, ALGORITHM=COPY;
+INSERT INTO t (a) VALUES (3);
+SELECT * FROM t ORDER BY id;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name = 'alter_ai'");
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t MODIFY a VARCHAR(5), ALGORITHM=INPLACE;
+ALTER TABLE t ENGINE=InnoDB;
+INSERT INTO t (a) VALUES (4);
+ALTER TABLE t ENGINE=DuckDB;
+INSERT INTO t (a) VALUES (5);
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+
+--echo # AUTO_INCREMENT for a table that had none
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (7, 1);
+ALTER TABLE t MODIFY id INT AUTO_INCREMENT;
+INSERT INTO t (a) VALUES (2);
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+
+--echo # The ids of a small column are not lost with the cached block
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t (a) VALUES (1);
+FLUSH TABLES;
+INSERT INTO t (a) VALUES (2);
+FLUSH TABLES;
+INSERT INTO t VALUES (126, 3);
+INSERT INTO t (a) VALUES (4);
+SELECT * FROM t ORDER BY id;
+--error HA_ERR_AUTOINC_ERANGE,ER_AUTOINC_READ_FAILED,ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t (a) VALUES (5);
+SELECT count(*) FROM t;
+DROP TABLE t;
+
+DROP DATABASE alter_ai;

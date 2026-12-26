@@ -1,0 +1,120 @@
+#
+# UPDATE of a primary key, written row by row
+#
+SELECT @@binlog_format;
+@@binlog_format
+ROW
+CREATE DATABASE db_update_key;
+USE db_update_key;
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three'),(4,'four');
+# A new key that another row still has is refused, as in InnoDB
+UPDATE t SET id = id + 1;
+Got one of the listed errors
+UPDATE t SET id = 5 - id;
+Got one of the listed errors
+UPDATE t SET id = 2 WHERE id = 1;
+Got one of the listed errors
+UPDATE t SET id = 7;
+Got one of the listed errors
+SELECT * FROM t ORDER BY id;
+id	v
+1	one
+2	two
+3	three
+4	four
+# Free keys, and keys that an earlier row of the statement gave up
+UPDATE t SET id = id + 10, v = CONCAT(v, '!') WHERE id > 2;
+UPDATE t SET v = 'TWO' WHERE id = 2;
+UPDATE t SET id = id - 1;
+SELECT * FROM t ORDER BY id;
+id	v
+0	one
+1	TWO
+12	three!
+13	four!
+# INSERT of a taken key after an UPDATE in the same transaction
+BEGIN;
+UPDATE t SET v = 'x' WHERE id = 0;
+INSERT INTO t VALUES (12,'dup');
+COMMIT;
+Got one of the listed errors
+SELECT * FROM t ORDER BY id;
+id	v
+0	one
+1	TWO
+12	three!
+13	four!
+# The order of the keys counts, not the one in which the rows are stored
+CREATE TABLE o (a INT, b VARCHAR(5), v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO o VALUES (4,'x',4),(2,'x',2),(3,'x',3),(1,'x',1);
+UPDATE o SET a = a - 1;
+UPDATE o SET a = a + 1 ORDER BY a DESC;
+UPDATE o SET a = a + 1;
+Got one of the listed errors
+UPDATE o SET a = a - 1 ORDER BY a DESC;
+Got one of the listed errors
+SELECT * FROM o ORDER BY a;
+a	b	v
+1	x	1
+2	x	2
+3	x	3
+4	x	4
+DROP TABLE o;
+# Several statements on the same rows
+BEGIN;
+INSERT INTO t VALUES (20,'new');
+UPDATE t SET id = 21 WHERE id = 20;
+DELETE FROM t WHERE id = 0;
+INSERT INTO t VALUES (0,'again');
+UPDATE t SET v = 'last' WHERE id = 0;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+0	last
+1	TWO
+12	three!
+13	four!
+21	new
+# Without batches, and with a table that has no key in DuckDB
+SET GLOBAL duckdb_ignore_pk = ON;
+CREATE TABLE n (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk = DEFAULT;
+INSERT INTO n VALUES (1,'one'),(2,'two'),(3,'three');
+UPDATE n SET id = id + 1;
+Got one of the listed errors
+SET GLOBAL duckdb_dml_in_batch = OFF;
+UPDATE n SET id = id + 1;
+Got one of the listed errors
+UPDATE t SET id = id + 1 WHERE id = 12;
+Got one of the listed errors
+UPDATE n SET id = id - 1;
+SET GLOBAL duckdb_dml_in_batch = ON;
+SELECT * FROM n ORDER BY id;
+id	v
+0	one
+1	two
+2	three
+SELECT * FROM t ORDER BY id;
+id	v
+0	last
+1	TWO
+12	three!
+13	four!
+21	new
+# Only the case of a text key changes
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE c (id VARCHAR(9) PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+INSERT INTO p VALUES (1);
+INSERT INTO c VALUES ('e',1),('f',1);
+UPDATE c SET id = 'E' WHERE id = 'e';
+UPDATE c SET id = 'F' WHERE id = 'E';
+Got one of the listed errors
+SELECT * FROM c ORDER BY id;
+id	pid
+E	1
+f	1
+DROP TABLE c, p;
+DROP DATABASE db_update_key;

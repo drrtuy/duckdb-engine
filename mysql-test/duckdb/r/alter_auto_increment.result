@@ -1,0 +1,333 @@
+# ALTER of a table with AUTO_INCREMENT, compared with InnoDB. The ids that a
+# refused ALTER, or one that adds the column, leaves unused may differ.
+
+# MODIFY a BIGINT, ALGORITHM=COPY
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# MODIFY a INT AFTER b
+id	b	a	d
+1	one	1	1.25
+2	two	NULL	-3.75
+21	x	NULL	9.00
+22	x	NULL	10.00
+5	a longer text	7	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+id	b	a	d
+1	one	1	1.25
+2	two	NULL	-3.75
+21	x	NULL	9.00
+22	x	NULL	10.00
+5	a longer text	7	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# ADD COLUMN z INT FIRST
+z	id	a	b	d
+NULL	1	1	one	1.25
+NULL	2	NULL	two	-3.75
+NULL	21	NULL	x	9.00
+NULL	22	NULL	x	10.00
+NULL	5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+z	id	a	b	d
+NULL	1	1	one	1.25
+NULL	2	NULL	two	-3.75
+NULL	21	NULL	x	9.00
+NULL	22	NULL	x	10.00
+NULL	5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# CHANGE id nid BIGINT AUTO_INCREMENT
+nid	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+nid	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# RENAME COLUMN id TO z
+z	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+z	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# RENAME COLUMN a TO b, RENAME COLUMN b TO a
+id	b	a	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+id	b	a	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# DROP COLUMN a, CHANGE b a VARCHAR(20)
+id	a	d
+1	one	1.25
+2	two	-3.75
+21	NULL	9.00
+22	NULL	10.00
+5	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+id	a	d
+1	one	1.25
+2	two	-3.75
+21	NULL	9.00
+22	NULL	10.00
+5	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# DROP COLUMN a, ADD COLUMN a VARCHAR(5) DEFAULT 'n'
+id	b	d	a
+1	one	1.25	n
+2	two	-3.75	n
+21	x	9.00	n
+22	x	10.00	n
+5	a longer text	2.50	n
+strict	innodb	duckdb	different
+1	0	0	0
+id	b	d	a
+1	one	1.25	n
+2	two	-3.75	n
+21	x	9.00	n
+22	x	10.00	n
+5	a longer text	2.50	n
+strict	innodb	duckdb	different
+0	0	0	0
+
+# MODIFY id INT
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# DROP COLUMN id, ADD COLUMN n INT AUTO_INCREMENT PRIMARY KEY
+a	b	d	n
+1	one	1.25	1
+7	a longer text	2.50	3
+NULL	two	-3.75	2
+NULL	x	10.00	12
+NULL	x	9.00	11
+strict	innodb	duckdb	different
+1	0	0	4
+a	b	d	n
+1	one	1.25	1
+7	a longer text	2.50	3
+NULL	two	-3.75	2
+NULL	x	10.00	12
+NULL	x	9.00	11
+strict	innodb	duckdb	different
+0	0	0	4
+
+# AUTO_INCREMENT=100, ALGORITHM=COPY
+id	a	b	d
+1	1	one	1.25
+100	NULL	x	9.00
+101	NULL	x	10.00
+2	NULL	two	-3.75
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	0	0	0
+id	a	b	d
+1	1	one	1.25
+100	NULL	x	9.00
+101	NULL	x	10.00
+2	NULL	two	-3.75
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# AUTO_INCREMENT=2, ALGORITHM=COPY
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+5	7	a longer text	2.50
+6	NULL	x	9.00
+7	NULL	x	10.00
+strict	innodb	duckdb	different
+1	0	0	0
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+5	7	a longer text	2.50
+6	NULL	x	9.00
+7	NULL	x	10.00
+strict	innodb	duckdb	different
+0	0	0	0
+
+# MODIFY a DECIMAL(4,1), MODIFY d INT, MODIFY b VARCHAR(30)
+id	a	b	d
+1	1.0	one	1
+2	NULL	two	-4
+21	NULL	NULL	9
+22	NULL	NULL	10
+5	7.0	a longer text	3
+strict	innodb	duckdb	different
+1	0	0	0
+id	a	b	d
+1	1.0	one	1
+2	NULL	two	-4
+21	NULL	NULL	9
+22	NULL	NULL	10
+5	7.0	a longer text	3
+strict	innodb	duckdb	different
+0	0	0	0
+
+# MODIFY a INT NOT NULL
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	1265	1265	0
+id	a	b	d
+1	1	one	1.25
+2	0	two	-3.75
+21	0	x	9.00
+22	0	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+
+# MODIFY b VARCHAR(3)
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	x	9.00
+22	NULL	x	10.00
+5	7	a longer text	2.50
+strict	innodb	duckdb	different
+1	1265	1265	0
+id	a	b	d
+1	1	one	1.25
+2	NULL	two	-3.75
+21	NULL	NULL	9.00
+22	NULL	NULL	10.00
+5	7	a l	2.50
+strict	innodb	duckdb	different
+0	0	0	0
+SET sql_mode= DEFAULT;
+# The sequence of the old table is gone
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t (a) VALUES (1), (2);
+ALTER TABLE t FORCE, ALGORITHM=COPY;
+ALTER TABLE t FORCE, ALGORITHM=COPY;
+INSERT INTO t (a) VALUES (3);
+SELECT * FROM t ORDER BY id;
+id	a
+1	1
+2	2
+3	3
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name = 'alter_ai'");
+run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name = 'alter_ai'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+1
+
+
+ALTER TABLE t MODIFY a VARCHAR(5), ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+ALTER TABLE t ENGINE=InnoDB;
+INSERT INTO t (a) VALUES (4);
+ALTER TABLE t ENGINE=DuckDB;
+INSERT INTO t (a) VALUES (5);
+SELECT * FROM t ORDER BY id;
+id	a
+1	1
+2	2
+3	3
+4	4
+5	5
+DROP TABLE t;
+# AUTO_INCREMENT for a table that had none
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (7, 1);
+ALTER TABLE t MODIFY id INT AUTO_INCREMENT;
+INSERT INTO t (a) VALUES (2);
+SELECT * FROM t ORDER BY id;
+id	a
+7	1
+8	2
+DROP TABLE t;
+# The ids of a small column are not lost with the cached block
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t (a) VALUES (1);
+FLUSH TABLES;
+INSERT INTO t (a) VALUES (2);
+FLUSH TABLES;
+INSERT INTO t VALUES (126, 3);
+INSERT INTO t (a) VALUES (4);
+SELECT * FROM t ORDER BY id;
+id	a
+1	1
+2	2
+126	3
+127	4
+INSERT INTO t (a) VALUES (5);
+Got one of the listed errors
+SELECT count(*) FROM t;
+count(*)
+4
+DROP TABLE t;
+DROP DATABASE alter_ai;

@@ -1,0 +1,456 @@
+# ALTER that copies a table with FOREIGN KEYs, as parent, as child and as
+# both, keeps the rows and the keys
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT, d DATETIME) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, a_id INT, t VARCHAR(20) DEFAULT 'x', FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'b' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+CREATE TABLE c (id INT PRIMARY KEY, b_id INT, a_id INT, FOREIGN KEY (b_id) REFERENCES b (id), FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+CREATE TABLE d (code VARCHAR(10) PRIMARY KEY, c_id INT, FOREIGN KEY (c_id) REFERENCES c (id)) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'd' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+INSERT INTO a (v, d) VALUES (10, '2026-06-01 12:00:00'), (20, NULL), (30, '2026-12-01 12:00:00');
+INSERT INTO b (a_id, t) VALUES (1, 'one'), (3, 'three'), (NULL, NULL);
+INSERT INTO c VALUES (1, 1, 3), (2, 2, 1);
+INSERT INTO d VALUES ('p', 1), ('q', 2);
+
+ALTER TABLE a FORCE, ALGORITHM=COPY;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(id)']
+b	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(id)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(id)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+id	v	d
+2	20	NULL
+1	10	2026-06-01 12:00:00
+3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+id	a_id	t
+1	1	one
+2	3	three
+3	NULL	NULL
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+code	c_id
+p	1
+q	2
+
+ALTER TABLE a MODIFY v VARCHAR(5), ADD COLUMN w INT NOT NULL DEFAULT 4 FIRST;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(id)']
+b	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(id)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(id)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	id	v	d
+4	2	20	NULL
+4	1	10	2026-06-01 12:00:00
+4	3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+id	a_id	t
+1	1	one
+2	3	three
+3	NULL	NULL
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+code	c_id
+p	1
+q	2
+
+ALTER TABLE a CHANGE id a_key INT AUTO_INCREMENT;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	a_key	v	d
+4	2	20	NULL
+4	1	10	2026-06-01 12:00:00
+4	3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+id	a_id	t
+1	1	one
+2	3	three
+3	NULL	NULL
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+code	c_id
+p	1
+q	2
+
+ALTER TABLE a MODIFY d TIMESTAMP NULL;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	a_key	v	d
+4	2	20	NULL
+4	1	10	2026-06-01 12:00:00
+4	3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+id	a_id	t
+1	1	one
+2	3	three
+3	NULL	NULL
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+code	c_id
+p	1
+q	2
+
+ALTER TABLE b CHANGE a_id parent_id INT FIRST, DROP COLUMN t, ADD COLUMN t2 INT DEFAULT 1;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (parent_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	a_key	v	d
+4	2	20	NULL
+4	1	10	2026-06-01 12:00:00
+4	3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+parent_id	id	t2
+1	1	1
+3	2	1
+NULL	3	1
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+code	c_id
+p	1
+q	2
+
+ALTER TABLE c FORCE, ALGORITHM=COPY;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (parent_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	a_key	v	d
+4	2	20	NULL
+4	1	10	2026-06-01 12:00:00
+4	3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+parent_id	id	t2
+1	1	1
+3	2	1
+NULL	3	1
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+code	c_id
+p	1
+q	2
+
+ALTER TABLE d ADD COLUMN z INT FIRST;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (parent_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	a_key	v	d
+4	2	20	NULL
+4	1	10	2026-06-01 12:00:00
+4	3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+parent_id	id	t2
+1	1	1
+3	2	1
+NULL	3	1
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+z	code	c_id
+NULL	p	1
+NULL	q	2
+
+ALTER TABLE b ADD COLUMN note INT, ALGORITHM=INPLACE;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (parent_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	a_key	v	d
+4	2	20	NULL
+4	1	10	2026-06-01 12:00:00
+4	3	30	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+parent_id	id	t2	note
+1	1	1	NULL
+3	2	1	NULL
+NULL	3	1	NULL
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+z	code	c_id
+NULL	p	1
+NULL	q	2
+
+ALTER TABLE a DROP COLUMN v;
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (parent_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT * FROM a ORDER BY d;
+w	a_key	d
+4	2	NULL
+4	1	2026-06-01 12:00:00
+4	3	2026-12-01 12:00:00
+SELECT * FROM b ORDER BY id;
+parent_id	id	t2	note
+1	1	1	NULL
+3	2	1	NULL
+NULL	3	1	NULL
+SELECT * FROM c ORDER BY id;
+id	b_id	a_id
+1	1	3
+2	2	1
+SELECT * FROM d ORDER BY code;
+z	code	c_id
+NULL	p	1
+NULL	q	2
+# The keys still work
+INSERT INTO b (parent_id) VALUES (99);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("a_key: 99")
+INSERT INTO c VALUES (3, 99, NULL);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("id: 99")
+DELETE FROM a WHERE a_key = 3;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("parent_id: 3")
+INSERT INTO d VALUES (1, 'P', 1);
+ERROR 23000: Duplicate entry 'P' for key 'PRIMARY'
+INSERT INTO a (d) VALUES (NULL);
+INSERT INTO b (parent_id) VALUES (4);
+SELECT * FROM a ORDER BY a_key;
+w	a_key	d
+4	1	2026-06-01 12:00:00
+4	2	NULL
+4	3	2026-12-01 12:00:00
+4	4	NULL
+SELECT * FROM b ORDER BY id;
+parent_id	id	t2	note
+1	1	1	NULL
+3	2	1	NULL
+NULL	3	1	NULL
+4	5	1	NULL
+# Refused changes leave everything as it was
+ALTER TABLE a DROP COLUMN a_key, ADD COLUMN n INT AUTO_INCREMENT PRIMARY KEY;
+ERROR HY000: Cannot drop column 'a_key': a FOREIGN KEY uses it
+ALTER TABLE b DROP COLUMN parent_id;
+ERROR HY000: Cannot drop column 'parent_id': a FOREIGN KEY uses it
+ALTER TABLE a ADD COLUMN y INT NOT NULL, DROP PRIMARY KEY, ADD PRIMARY KEY (a_key, y);
+ERROR HY000: Got error 168 'Binder Error: Failed to create foreign key: referenced table "a" does not have a primary key or unique constraint on the columns a_key' from DuckDB
+ALTER TABLE a MODIFY a_key VARCHAR(10) NOT NULL;
+ERROR HY000: Got error 168 'Binder Error: Failed to create foreign key: there is no primary key or unique constraint for referenced table "a"' from DuckDB
+ALTER TABLE a RENAME TO a2, ALGORITHM=COPY;
+ERROR 0A000: DuckDB: cannot rename 'a': it takes part in a FOREIGN KEY
+SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+k
+table_name	list_sort(list(constraint_text))	
+VARCHAR	VARCHAR[]	
+[ Rows: 4]
+a	['PRIMARY KEY(a_key)']
+b	['FOREIGN KEY (parent_id) REFERENCES alter_fk.a(a_key)', 'PRIMARY KEY(id)']
+c	['FOREIGN KEY (a_id) REFERENCES alter_fk.a(a_key)', 'FOREIGN KEY (b_id) REFERENCES alter_fk.b(id)', 'PRIMARY KEY(id)']
+d	['FOREIGN KEY (c_id) REFERENCES alter_fk.c(id)']
+
+
+SELECT COUNT(*) FROM a;
+COUNT(*)
+4
+SELECT COUNT(*) FROM b;
+COUNT(*)
+4
+SELECT COUNT(*) FROM c;
+COUNT(*)
+2
+SELECT COUNT(*) FROM d;
+COUNT(*)
+2
+SELECT run_in_duckdb("SELECT table_name FROM duckdb_tables() WHERE schema_name='alter_fk' OR temporary ORDER BY 1") AS t;
+t
+table_name	
+VARCHAR	
+[ Rows: 4]
+a
+b
+c
+d
+
+
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name='alter_fk'") AS s;
+s
+count_star()	
+BIGINT	
+[ Rows: 1]
+2
+
+
+# A transaction that writes to a child is waited for
+connect  writer, localhost, root,, alter_fk;
+BEGIN;
+INSERT INTO d VALUES (1, 'r', 1);
+connection default;
+SET lock_wait_timeout= 1;
+ALTER TABLE a FORCE, ALGORITHM=COPY;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET lock_wait_timeout= DEFAULT;
+connection writer;
+COMMIT;
+disconnect writer;
+connection default;
+ALTER TABLE a FORCE, ALGORITHM=COPY;
+SELECT * FROM d ORDER BY code;
+z	code	c_id
+NULL	p	1
+NULL	q	2
+1	r	1
+DROP TABLE d, c, b, a;
+DROP DATABASE alter_fk;
+USE test;
+#
+# Transactions that write to a child or to the parent while the ALTER waits
+#
+CREATE DATABASE alter_fk2;
+USE alter_fk2;
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, a_id INT, w INT, FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'b' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+CREATE TABLE c (id INT PRIMARY KEY, b_id INT, FOREIGN KEY (b_id) REFERENCES b (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+INSERT INTO a VALUES (1, 1), (2, 2);
+INSERT INTO b VALUES (1, 1, 1), (2, 2, 2);
+INSERT INTO c VALUES (1, 1), (2, 2);
+connect  writer, localhost, root,, alter_fk2;
+BEGIN;
+INSERT INTO c VALUES (9, 1);
+DELETE FROM c WHERE id = 2;
+connection default;
+ALTER TABLE a FORCE, ALGORITHM=COPY;
+connection writer;
+COMMIT;
+connection default;
+SELECT * FROM c ORDER BY id;
+id	b_id
+1	1
+9	1
+connection writer;
+BEGIN;
+INSERT INTO a VALUES (7, 7);
+connection default;
+ALTER TABLE b FORCE, ALGORITHM=COPY;
+connection writer;
+COMMIT;
+disconnect writer;
+connection default;
+SELECT * FROM a ORDER BY id;
+id	v
+1	1
+2	2
+7	7
+# Other columns of a child change in place, and the key still works
+DROP TABLE c;
+ALTER TABLE b MODIFY w BIGINT, ADD COLUMN x INT NOT NULL DEFAULT 3, ALGORITHM=INPLACE;
+ALTER TABLE b CHANGE w W2 INT, ALGORITHM=INPLACE;
+ALTER TABLE b DROP COLUMN w2, ALGORITHM=INPLACE;
+ALTER TABLE b MODIFY a_id BIGINT, ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+INSERT INTO b VALUES (3, 99, 1);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("id: 99")
+INSERT INTO b VALUES (3, 7, 1);
+DELETE FROM a WHERE id = 7;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails ("a_id: 7")
+SELECT * FROM b ORDER BY id;
+id	a_id	x
+1	1	3
+2	2	3
+3	7	1
+CREATE INDEX i ON a (v);
+DROP TABLE b, a;
+USE test;
+DROP DATABASE alter_fk2;

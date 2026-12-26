@@ -1,0 +1,401 @@
+#
+# WITH ROLLUP by an alias, an ENUM or a SET runs in DuckDB, in the order of MariaDB
+#
+create table t(id int primary key, d datetime, st enum('z','b','a') collate utf8mb4_uca1400_ai_ci, sb enum('new','Paid','done') collate utf8mb4_bin, se set('y','x','c'), s varchar(9), q int) engine=innodb;
+insert into t values(1,'2026-03-05 10:00:00','z','done','x,y','Bob',1),(2,'2026-01-07 10:00:00','a','new','c','ann',2),
+(3,'2025-12-31 10:00:00','b','Paid','y','bob',4),(4,'2026-01-01 00:00:00',null,null,null,null,8),(5,'2025-12-30 10:00:00','a','done','x','Ann',16);
+select date_format(d,'%Y-%m') d,sum(q) from t group by d with rollup;
+d	sum(q)
+2025-12	16
+2025-12	4
+2026-01	8
+2026-01	2
+2026-03	1
+NULL	31
+Warnings:
+Warning	1052	Column 'd' in GROUP BY is ambiguous
+select year(d) d,sum(q) from t group by d,st with rollup;
+d	sum(q)
+2025	16
+2025	16
+2025	4
+2025	4
+2026	8
+2026	8
+2026	2
+2026	2
+2026	1
+2026	1
+NULL	31
+Warnings:
+Warning	1052	Column 'd' in GROUP BY is ambiguous
+select upper(s) s,sum(q),count(*) from t group by s with rollup;
+s	sum(q)	count(*)
+NULL	8	1
+ANN	18	2
+BOB	5	2
+NULL	31	5
+Warnings:
+Warning	1052	Column 's' in GROUP BY is ambiguous
+select -q q,count(*) from t group by q with rollup;
+q	count(*)
+-1	1
+-2	1
+-4	1
+-8	1
+-16	1
+NULL	5
+Warnings:
+Warning	1052	Column 'q' in GROUP BY is ambiguous
+select st,sum(q) from t group by st with rollup;
+st	sum(q)
+NULL	8
+z	1
+b	4
+a	18
+NULL	31
+select sb,sum(q) from t group by sb with rollup;
+sb	sum(q)
+NULL	8
+new	2
+Paid	4
+done	17
+NULL	31
+select se,sum(q) from t group by se with rollup;
+se	sum(q)
+NULL	8
+y	4
+x	16
+y,x	1
+c	2
+NULL	31
+select st,sb,sum(q) from t group by st,sb with rollup;
+st	sb	sum(q)
+NULL	NULL	8
+NULL	NULL	8
+z	done	1
+z	NULL	1
+b	Paid	4
+b	NULL	4
+a	new	2
+a	done	16
+a	NULL	18
+NULL	NULL	31
+select sb,st,s,sum(q) from t group by sb,st,s with rollup;
+sb	st	s	sum(q)
+NULL	NULL	NULL	8
+NULL	NULL	NULL	8
+NULL	NULL	NULL	8
+new	a	ann	2
+new	a	NULL	2
+new	NULL	NULL	2
+Paid	b	bob	4
+Paid	b	NULL	4
+Paid	NULL	NULL	4
+done	z	Bob	1
+done	z	NULL	1
+done	a	Ann	16
+done	a	NULL	16
+done	NULL	NULL	17
+NULL	NULL	NULL	31
+select st,sum(q) from t group by st with rollup having sum(q)>1;
+st	sum(q)
+NULL	8
+b	4
+a	18
+NULL	31
+select sb,sum(q) from t group by sb with rollup limit 2;
+sb	sum(q)
+NULL	8
+new	2
+select st x,sum(q) from t group by x with rollup;
+x	sum(q)
+NULL	8
+z	1
+b	4
+a	18
+NULL	31
+select concat(st,'!') st,sum(q) from t group by st with rollup;
+st	sum(q)
+NULL	8
+z!	1
+b!	4
+a!	18
+NULL	31
+Warnings:
+Warning	1052	Column 'st' in GROUP BY is ambiguous
+select st,s from t group by st,s order by st,s;
+st	s
+NULL	NULL
+z	Bob
+b	bob
+a	ann
+select * from (select sb,sum(q) n from t group by sb with rollup) r order by n;
+sb	n
+new	2
+Paid	4
+NULL	8
+done	17
+NULL	31
+select * from (select if(sb is null,'total',sb) x,sum(q) n from t group by sb with rollup) r order by x,n;
+x	n
+Paid	4
+done	17
+new	2
+total	8
+total	31
+select x,n,row_number() over (order by x,n) w from (select case when sum(q)>0 then sb end x,sum(q) n from t group by sb with rollup) r order by w;
+x	n	w
+NULL	8	1
+NULL	31	2
+Paid	4	3
+done	17	4
+new	2	5
+with r as (select coalesce(st) x,sum(q) n from t group by st with rollup) select * from r order by x,n;
+x	n
+NULL	8
+NULL	31
+a	18
+b	4
+z	1
+select s x,sum(q) s from t group by 1 with rollup;
+x	s
+NULL	8
+ann	18
+Bob	5
+NULL	31
+select 2 x,q,count(*) from t group by 1,2 with rollup;
+x	q	count(*)
+2	1	1
+2	2	1
+2	4	1
+2	8	1
+2	16	1
+2	NULL	5
+NULL	NULL	5
+create table n(id int, e2 enum('q','c')) engine=innodb;
+insert into n values(1,'q'),(2,'c'),(3,'c'),(4,'q');
+select case when q>3 then 'b' else max(st) end k,q from t join n on n.id=t.id group by q order by k,max(e2),q;
+k	q
+a	2
+b	8
+b	4
+z	1
+select case when z.i is null then 'b' else max(z.st) end k from (select nullif(id,5) i,st,id from t) z join n on n.id<=z.id group by z.i order by k,max(e2);
+k
+NULL
+a
+b
+b
+z
+select distinct st,max(r) m from t join (select k,row_number() over (order by k) r from (select case when i is null then 'b' else max(st) end k from (select nullif(id,5) i,st from t) v group by i) x) y on k=st group by st with rollup;
+st	m
+z	5
+b	4
+a	2
+NULL	5
+drop table n;
+drop table t;
+create table t(id int primary key, d datetime, st enum('z','b','a') collate utf8mb4_uca1400_ai_ci, sb enum('new','Paid','done') collate utf8mb4_bin, se set('y','x','c'), s varchar(9), q int) engine=duckdb;
+insert into t values(1,'2026-03-05 10:00:00','z','done','x,y','Bob',1),(2,'2026-01-07 10:00:00','a','new','c','ann',2),
+(3,'2025-12-31 10:00:00','b','Paid','y','bob',4),(4,'2026-01-01 00:00:00',null,null,null,null,8),(5,'2025-12-30 10:00:00','a','done','x','Ann',16);
+select date_format(d,'%Y-%m') d,sum(q) from t group by d with rollup;
+d	sum(q)
+2025-12	16
+2025-12	4
+2026-01	8
+2026-01	2
+2026-03	1
+NULL	31
+Warnings:
+Warning	1052	Column 'd' in GROUP BY is ambiguous
+select year(d) d,sum(q) from t group by d,st with rollup;
+d	sum(q)
+2025	16
+2025	16
+2025	4
+2025	4
+2026	8
+2026	8
+2026	2
+2026	2
+2026	1
+2026	1
+NULL	31
+Warnings:
+Warning	1052	Column 'd' in GROUP BY is ambiguous
+select upper(s) s,sum(q),count(*) from t group by s with rollup;
+s	sum(q)	count(*)
+NULL	8	1
+ANN	18	2
+BOB	5	2
+NULL	31	5
+Warnings:
+Warning	1052	Column 's' in GROUP BY is ambiguous
+select -q q,count(*) from t group by q with rollup;
+q	count(*)
+-1	1
+-2	1
+-4	1
+-8	1
+-16	1
+NULL	5
+Warnings:
+Warning	1052	Column 'q' in GROUP BY is ambiguous
+select st,sum(q) from t group by st with rollup;
+st	sum(q)
+NULL	8
+z	1
+b	4
+a	18
+NULL	31
+select sb,sum(q) from t group by sb with rollup;
+sb	sum(q)
+NULL	8
+new	2
+Paid	4
+done	17
+NULL	31
+select se,sum(q) from t group by se with rollup;
+se	sum(q)
+NULL	8
+y	4
+x	16
+y,x	1
+c	2
+NULL	31
+select st,sb,sum(q) from t group by st,sb with rollup;
+st	sb	sum(q)
+NULL	NULL	8
+NULL	NULL	8
+z	done	1
+z	NULL	1
+b	Paid	4
+b	NULL	4
+a	new	2
+a	done	16
+a	NULL	18
+NULL	NULL	31
+select sb,st,s,sum(q) from t group by sb,st,s with rollup;
+sb	st	s	sum(q)
+NULL	NULL	NULL	8
+NULL	NULL	NULL	8
+NULL	NULL	NULL	8
+new	a	ann	2
+new	a	NULL	2
+new	NULL	NULL	2
+Paid	b	bob	4
+Paid	b	NULL	4
+Paid	NULL	NULL	4
+done	z	Bob	1
+done	z	NULL	1
+done	a	Ann	16
+done	a	NULL	16
+done	NULL	NULL	17
+NULL	NULL	NULL	31
+select st,sum(q) from t group by st with rollup having sum(q)>1;
+st	sum(q)
+NULL	8
+b	4
+a	18
+NULL	31
+select sb,sum(q) from t group by sb with rollup limit 2;
+sb	sum(q)
+NULL	8
+new	2
+select st x,sum(q) from t group by x with rollup;
+x	sum(q)
+NULL	8
+z	1
+b	4
+a	18
+NULL	31
+select concat(st,'!') st,sum(q) from t group by st with rollup;
+st	sum(q)
+NULL	8
+z!	1
+b!	4
+a!	18
+NULL	31
+Warnings:
+Warning	1052	Column 'st' in GROUP BY is ambiguous
+select st,s from t group by st,s order by st,s;
+st	s
+NULL	NULL
+z	Bob
+b	bob
+a	ann
+select * from (select sb,sum(q) n from t group by sb with rollup) r order by n;
+sb	n
+new	2
+Paid	4
+NULL	8
+done	17
+NULL	31
+select * from (select if(sb is null,'total',sb) x,sum(q) n from t group by sb with rollup) r order by x,n;
+x	n
+Paid	4
+done	17
+new	2
+total	8
+total	31
+select x,n,row_number() over (order by x,n) w from (select case when sum(q)>0 then sb end x,sum(q) n from t group by sb with rollup) r order by w;
+x	n	w
+NULL	8	1
+NULL	31	2
+Paid	4	3
+done	17	4
+new	2	5
+with r as (select coalesce(st) x,sum(q) n from t group by st with rollup) select * from r order by x,n;
+x	n
+NULL	8
+NULL	31
+a	18
+b	4
+z	1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (the query sorts by an ENUM or SET)
+select s x,sum(q) s from t group by 1 with rollup;
+x	s
+NULL	8
+ann	18
+Bob	5
+NULL	31
+select 2 x,q,count(*) from t group by 1,2 with rollup;
+x	q	count(*)
+2	1	1
+2	2	1
+2	4	1
+2	8	1
+2	16	1
+2	NULL	5
+NULL	NULL	5
+create table n(id int, e2 enum('q','c')) engine=innodb;
+insert into n values(1,'q'),(2,'c'),(3,'c'),(4,'q');
+select case when q>3 then 'b' else max(st) end k,q from t join n on n.id=t.id group by q order by k,max(e2),q;
+k	q
+a	2
+b	8
+b	4
+z	1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (the query sorts by an ENUM or SET)
+select case when z.i is null then 'b' else max(z.st) end k from (select nullif(id,5) i,st,id from t) z join n on n.id<=z.id group by z.i order by k,max(e2);
+k
+NULL
+a
+b
+b
+z
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (the query sorts by an ENUM or SET)
+select distinct st,max(r) m from t join (select k,row_number() over (order by k) r from (select case when i is null then 'b' else max(st) end k from (select nullif(id,5) i,st from t) v group by i) x) y on k=st group by st with rollup;
+st	m
+z	5
+b	4
+a	2
+NULL	5
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DISTINCT and WITH ROLLUP without ORDER BY)
+drop table n;
+drop table t;

@@ -613,10 +613,12 @@ BIGINT
 
 SELECT id, hex(B0), hex(B1), hex(B2) FROM t;
 id	hex(B0)	hex(B1)	hex(B2)
-1	00	0000000F	000000000000001F
-2	00	0000000F	000000000000001F
-3	00	00000D05	000000000000001F
-4	00	00000D05	000000000000001F
+1	0	F	1F
+2	0	F	1F
+3	0	D05	1F
+4	0	D05	1F
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB has INET4, INET6 and BIT columns in another form)
 SELECT run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_nullable, data_type, COLUMN_COMMENT FROM information_schema.columns WHERE table_name = 't'");
 run_in_duckdb("SELECT table_schema, table_name, column_name, column_default, is_nullable, data_type, COLUMN_COMMENT FROM information_schema.columns WHERE table_name = 't'")
 table_schema	table_name	column_name	column_default	is_nullable	data_type	COLUMN_COMMENT	
@@ -712,30 +714,14 @@ db_alter_col	t	id	NULL	NO	int
 #
 DROP TABLE t;
 CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT, c INT) ENGINE = DuckDB;
-CREATE TABLE t1(id INT PRIMARY KEY, a INT INVISIBLE) ENGINE = DuckDB;
-ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
-ALTER TABLE t ADD COLUMN d INT INVISIBLE, ALGORITHM = COPY;
-ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
 ALTER TABLE t ALTER COLUMN b SET INVISIBLE, ALGORITHM = COPY;
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'INVISIBLE, ALGORITHM = COPY' at line 1
-ALTER TABLE t MODIFY COLUMN id INT AUTO_INCREMENT, ALGORITHM = COPY;
-ERROR 42000: Storage engine DUCKDB doesn't support AUTO_INCREMENT columns
-ALTER TABLE t ADD COLUMN d INT AUTO_INCREMENT UNIQUE, ALGORITHM = COPY;
-ERROR 42000: Storage engine DUCKDB doesn't support AUTO_INCREMENT columns
 CREATE TABLE t1(id INT PRIMARY KEY, a INT) ENGINE = DuckDB ENGINE_ATTRIBUTE='{"KEY":"VALUE"}';
 ERROR HY000: Unknown option 'ENGINE_ATTRIBUTE'
 ALTER TABLE t ADD COLUMN d INT ENGINE_ATTRIBUTE='{"KEY":"VALUE"}', ALGORITHM = COPY;
 ERROR HY000: Unknown option 'ENGINE_ATTRIBUTE'
 ALTER TABLE t MODIFY COLUMN c INT ENGINE_ATTRIBUTE='{"KEY":"VALUE"}', ALGORITHM = COPY;
 ERROR HY000: Unknown option 'ENGINE_ATTRIBUTE'
-CREATE TABLE t1(id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a - 1) STORED) ENGINE = DuckDB;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (a - 1) STORED, ALGORITHM = COPY;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t ADD COLUMN d INT GENERATED ALWAYS AS (b + 1) VIRTUAL, ALGORITHM = COPY;
-ERROR HY000: DUCKDB storage engine does not support generated columns
-ALTER TABLE t MODIFY COLUMN b INT GENERATED ALWAYS AS (a+1) STORED, ALGORITHM = COPY;
-ERROR HY000: DUCKDB storage engine does not support generated columns
 #
 # 10) Ignore column format, secondary engine attribute, storage, they can be found in DD.
 #

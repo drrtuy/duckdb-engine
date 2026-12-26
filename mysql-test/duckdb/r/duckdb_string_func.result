@@ -29,6 +29,8 @@ SELECT BIN('MySQL'), BIN('数据库'), BIN(123), BIN(col1) FROM t_duckdb;
 BIN('MySQL')	BIN('数据库')	BIN(123)	BIN(col1)
 0	0	1111011	0
 0	0	1111011	0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 --------------------------
 3. BIT_LENGTH()
 --------------------------
@@ -307,6 +309,8 @@ col1 NOT REGEXP col2
 0
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 31. OCT()
@@ -319,6 +323,8 @@ SELECT OCT('MySQL'), OCT(20250328), OCT(col1) FROM t_duckdb;
 OCT('MySQL')	OCT(20250328)	OCT(col1)
 0	115177330	0
 0	115177330	0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 --------------------------
 32. OCTET_LENGTH()
 --------------------------
@@ -341,6 +347,8 @@ SELECT ORD('MySQL'), ORD('数据库'), ORD(col1) FROM t_duckdb;
 ORD('MySQL')	ORD('数据库')	ORD(col1)
 77	15111600	77
 77	15111600	15111600
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a function that DuckDB calculates in another way)
 --------------------------
 34. POSITION()
 --------------------------
@@ -400,6 +408,8 @@ col1 REGEXP col2
 1
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 37. REGEXP_INSTR()
@@ -446,6 +456,8 @@ REGEXP_INSTR(col1, col2)
 8
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 38. REGEXP_LIKE() — skipped, not available in MariaDB 11.4
@@ -479,6 +491,8 @@ X X X
 NULL
 NULL
 NULL
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 40. REGEXP_SUBSTR()
@@ -502,6 +516,8 @@ SELECT REGEXP_SUBSTR(col1, col2) FROM t_regexp;
 REGEXP_SUBSTR(col1, col2)
 b
 abc
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (a string or operator has another meaning in DuckDB)
 DROP TABLE t_regexp;
 --------------------------
 41. REPEAT()

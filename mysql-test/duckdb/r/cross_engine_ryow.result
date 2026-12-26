@@ -1,6 +1,6 @@
 #
-# Cross-engine RYOW: duckdb_cross_engine_ryow toggles visibility of
-# uncommitted parent-transaction writes to non-DuckDB tables
+# Cross-engine RYOW: a transaction sees its own writes to non-DuckDB
+# tables, with and without duckdb_cross_engine_ryow
 #
 DROP DATABASE IF EXISTS cross_engine_ryow;
 CREATE DATABASE cross_engine_ryow CHARACTER SET utf8mb4;
@@ -10,7 +10,7 @@ CREATE TABLE t_inno (id INT PRIMARY KEY, name VARCHAR(50), score INT) ENGINE=Inn
 INSERT INTO t_duck VALUES (1,'alpha'),(2,'beta'),(3,'gamma'),(4,'delta'),(5,'epsilon'),(6,'zeta');
 INSERT INTO t_inno VALUES (1,'Alice',90),(2,'Bob',80),(3,'Carol',70),(4,'Dave',60),(5,'Eve',50);
 
-# (1) RYOW disabled (default): uncommitted writes are NOT visible
+# (1) RYOW disabled (default): uncommitted writes are visible, too
 
 SET SESSION duckdb_cross_engine_ryow=0;
 BEGIN;
@@ -19,10 +19,11 @@ INSERT INTO t_inno VALUES (6,'Frank',100);
 SELECT d.id, i.name, i.score FROM t_duck d JOIN t_inno i ON d.id=i.id;
 id	name	score
 1	Alice	90
-2	Bob	80
+2	Bob	999
 3	Carol	70
 4	Dave	60
 5	Eve	50
+6	Frank	100
 ROLLBACK;
 
 # (2) RYOW enabled: uncommitted writes ARE visible (read own writes)
@@ -130,3 +131,130 @@ DROP TABLE t_versioned;
 DROP TABLE t_trailing_invisible;
 DROP TABLE t_nontrailing_invisible;
 DROP DATABASE cross_engine_ryow;
+#
+# DuckDB scans a table more often than the query names it
+#
+CREATE DATABASE ryow_scans;
+USE ryow_scans;
+CREATE TABLE hd (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO hd SELECT seq FROM seq_1_to_5000;
+CREATE TABLE hj (id INT PRIMARY KEY, id2 INT) ENGINE=InnoDB;
+INSERT INTO hj SELECT seq, seq FROM seq_1_to_5000;
+CREATE TEMPORARY TABLE tj ENGINE=InnoDB SELECT * FROM hj;
+CREATE TEMPORARY TABLE ta ENGINE=Aria SELECT * FROM hj;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
+SET duckdb_cross_engine_ryow= 1;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
+SET duckdb_cross_engine_ryow= DEFAULT;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM tj WHERE tj.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
+SET duckdb_cross_engine_ryow= 1;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM tj WHERE tj.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
+SET duckdb_cross_engine_ryow= DEFAULT;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM ta WHERE ta.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
+SET duckdb_cross_engine_ryow= 1;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM ta WHERE ta.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
+SET duckdb_cross_engine_ryow= DEFAULT;
+LOCK TABLES hd READ, hj READ;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
+UNLOCK TABLES;
+# No column of the table is used
+SELECT COUNT(*) FROM (SELECT id FROM hd WHERE id < 4) x, tj;
+COUNT(*)
+15000
+SELECT (SELECT COUNT(*) FROM tj), (SELECT SUM(id2) FROM tj WHERE id2 > 4990), COUNT(*) FROM hd;
+(SELECT COUNT(*) FROM tj)	(SELECT SUM(id2) FROM tj WHERE id2 > 4990)	COUNT(*)
+5000	49955	5000
+SELECT 1 FROM hd JOIN ta LIMIT 1;
+1
+1
+CREATE TEMPORARY TABLE tz (dt DATETIME, id INT) ENGINE=InnoDB;
+INSERT INTO tz VALUES ('0000-00-00', 1), ('0000-00-00', 2);
+SELECT COUNT(*) FROM hd JOIN tz USING (id);
+COUNT(*)
+2
+DROP TEMPORARY TABLE tz;
+# INSERT into a MERGE table reads its children
+CREATE TABLE m1 (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+CREATE TABLE m2 LIKE m1;
+CREATE TABLE m3 LIKE m1;
+INSERT INTO m2 SELECT seq, 1 FROM seq_1_to_3000;
+DELETE FROM m2 WHERE id = 1500;
+CREATE TABLE mg (id INT NOT NULL, v INT, PRIMARY KEY (id)) ENGINE=MERGE UNION=(m1, m2) INSERT_METHOD=LAST;
+CREATE TABLE mh (id INT NOT NULL, v INT, PRIMARY KEY (id)) ENGINE=MERGE UNION=(m2, m3) INSERT_METHOD=LAST;
+INSERT INTO mg SELECT x.id + 20000, 1 FROM hd JOIN m2 x ON hd.id + 1000 = x.id;
+INSERT INTO mg SELECT x.id + 40000, 1 FROM hd JOIN mh x ON hd.id + 1000 = x.id;
+SELECT COUNT(*) FROM mg;
+COUNT(*)
+6997
+DROP TABLE mg, mh, m1, m2, m3;
+# An INSERT that reads its own target
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=MEMORY;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
+USE test;
+DROP DATABASE ryow_scans;

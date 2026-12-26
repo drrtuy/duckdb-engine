@@ -1,0 +1,193 @@
+#
+# GROUP_CONCAT(DISTINCT text) runs in DuckDB and follows the collation
+#
+create table t(id int primary key, g int, ci varchar(20), b varchar(20) collate utf8mb4_bin, np varchar(20) collate utf8mb4_uca1400_nopad_ai_ci,
+cs varchar(20) collate utf8mb4_uca1400_as_cs, st enum('z','b','a'), d decimal(10,2), i int, dt date, x text) engine=innodb;
+insert into t values
+(1,1,'red','red','red','red','z',1.50,3,'2026-01-02','one'),(2,1,'red','Red','red ','Red','a',1.50,3,'2026-01-02','one'),
+(3,1,'blue','red ','blue','blue','z',2,1,'2025-01-02',null),(4,1,'green','','green','green','b',null,null,null,'two'),
+(5,2,null,null,null,null,null,null,null,null,null),(6,3,'Straße','Straße','Straße','Straße','b',0,0,'2026-12-24','three'),
+(7,3,'чай','чай','чай','чай','b',0,0,'2026-12-24','three'),(8,3,'','','','','a',10,10,'2026-12-24','');
+select group_concat(distinct ci order by ci) from t;
+group_concat(distinct ci order by ci)
+,blue,green,чай,red,Straße
+select g,group_concat(distinct ci order by ci desc separator ' | ') from t group by g order by g;
+g	group_concat(distinct ci order by ci desc separator ' | ')
+1	red | green | blue
+2	NULL
+3	Straße | чай | 
+select g,group_concat(distinct b order by b separator '|') from t group by g order by g;
+g	group_concat(distinct b order by b separator '|')
+1	|Red|red
+2	NULL
+3	|Straße|чай
+select g,group_concat(distinct np order by np separator '|') from t group by g order by g;
+g	group_concat(distinct np order by np separator '|')
+1	blue|green|red|red 
+2	NULL
+3	|чай|Straße
+select g,group_concat(distinct cs order by cs separator '') from t group by g order by g;
+g	group_concat(distinct cs order by cs separator '')
+1	bluegreenredRed
+2	NULL
+3	чайStraße
+select group_concat(distinct st order by st) from t;
+group_concat(distinct st order by st)
+z,b,a
+select group_concat(distinct d order by d),group_concat(distinct i order by i desc),group_concat(distinct dt order by dt) from t;
+group_concat(distinct d order by d)	group_concat(distinct i order by i desc)	group_concat(distinct dt order by dt)
+0.00,1.50,2.00,10.00	10,3,1,0	2025-01-02,2026-01-02,2026-12-24
+select group_concat(distinct x order by x) from t where id<>8;
+group_concat(distinct x order by x)
+one,three,two
+select group_concat(distinct upper(ci) order by upper(ci)) from t where g=1;
+group_concat(distinct upper(ci) order by upper(ci))
+BLUE,GREEN,RED
+select group_concat(distinct ci order by 1 separator '; '),count(distinct ci) from t where g=1;
+group_concat(distinct ci order by 1 separator '; ')	count(distinct ci)
+blue; green; red	3
+select group_concat(distinct ci) from t where id in (1,2);
+group_concat(distinct ci)
+red
+select group_concat(distinct ci order by ci) from t where id>99;
+group_concat(distinct ci order by ci)
+NULL
+select group_concat(distinct ci order by ci),group_concat(ci order by id),group_concat(distinct b order by b) from t where g<3;
+group_concat(distinct ci order by ci)	group_concat(ci order by id)	group_concat(distinct b order by b)
+blue,green,red	red,red,blue,green	,Red,red
+select a.g,group_concat(distinct z.ci order by z.ci) from t a join t z on a.g=z.g group by a.g order by a.g;
+g	group_concat(distinct z.ci order by z.ci)
+1	blue,green,red
+2	NULL
+3	,чай,Straße
+# One of 'a' and 'A' stays
+select length(group_concat(distinct if(seq%2,'Ab','aB'))) from seq_1_to_10 join t on t.id=1;
+length(group_concat(distinct if(seq%2,'Ab','aB')))
+2
+# Sorted by another value than the distinct one
+select group_concat(distinct g order by id desc),group_concat(distinct i order by id),group_concat(distinct ci order by id desc) from t;
+group_concat(distinct g order by id desc)	group_concat(distinct i order by id)	group_concat(distinct ci order by id desc)
+3,2,1	3,1,0,10	,чай,Straße,green,blue,red
+# Several values
+select group_concat(distinct i,g order by i,g) from t;
+group_concat(distinct i,g order by i,g)
+03,11,31,103
+drop table t;
+create table t(id int primary key, s varchar(20)) engine=innodb;
+insert into t select seq, concat('v', seq%2000) from seq_1_to_100000;
+select md5(group_concat(distinct s order by s)) from t;
+md5(group_concat(distinct s order by s))
+e0a17d03478643853644df2c7d30047d
+select sum(length(v)),md5(group_concat(v order by g)) from (select id%51 g,group_concat(distinct id%537-211 order by id%537-211 separator ' | long delimiter | ') v from t group by g) q;
+sum(length(v))	md5(group_concat(v order by g))
+208828	a77988d6ebe5e566e815861af37c4347
+select sum(length(c)),sum(n) from (select id%50 k,group_concat(distinct s order by s) c,count(distinct s) n from t group by k) q;
+sum(length(c))	sum(n)
+10840	2000
+drop table t;
+create table t(id int primary key,g int,n bigint) engine=innodb;
+insert into t values(1,0,0),(2,0,0),(3,0,7),(4,1,null),(5,0,-3),(6,0,-31),(7,0,41),(8,0,-31),(9,0,77),(10,0,12),(11,0,10),(12,0,11),
+(13,0,-9223372036854775808),(14,0,9223372036854775807),(15,0,null);
+select g,group_concat(distinct n order by n desc separator ''),group_concat(distinct n order by n),
+group_concat(distinct n order by n separator ' | ') from t group by g order by g;
+g	group_concat(distinct n order by n desc separator '')	group_concat(distinct n order by n)	group_concat(distinct n order by n separator ' | ')
+0	9223372036854775807774112111070-3-31-9223372036854775808	-9223372036854775808,-31,-3,0,7,10,11,12,41,77,9223372036854775807	-9223372036854775808 | -31 | -3 | 0 | 7 | 10 | 11 | 12 | 41 | 77 | 9223372036854775807
+1	NULL	NULL	NULL
+drop table t;
+create table t(id int primary key, g int, ci varchar(20), b varchar(20) collate utf8mb4_bin, np varchar(20) collate utf8mb4_uca1400_nopad_ai_ci,
+cs varchar(20) collate utf8mb4_uca1400_as_cs, st enum('z','b','a'), d decimal(10,2), i int, dt date, x text) engine=duckdb;
+insert into t values
+(1,1,'red','red','red','red','z',1.50,3,'2026-01-02','one'),(2,1,'red','Red','red ','Red','a',1.50,3,'2026-01-02','one'),
+(3,1,'blue','red ','blue','blue','z',2,1,'2025-01-02',null),(4,1,'green','','green','green','b',null,null,null,'two'),
+(5,2,null,null,null,null,null,null,null,null,null),(6,3,'Straße','Straße','Straße','Straße','b',0,0,'2026-12-24','three'),
+(7,3,'чай','чай','чай','чай','b',0,0,'2026-12-24','three'),(8,3,'','','','','a',10,10,'2026-12-24','');
+select group_concat(distinct ci order by ci) from t;
+group_concat(distinct ci order by ci)
+,blue,green,чай,red,Straße
+select g,group_concat(distinct ci order by ci desc separator ' | ') from t group by g order by g;
+g	group_concat(distinct ci order by ci desc separator ' | ')
+1	red | green | blue
+2	NULL
+3	Straße | чай | 
+select g,group_concat(distinct b order by b separator '|') from t group by g order by g;
+g	group_concat(distinct b order by b separator '|')
+1	|Red|red
+2	NULL
+3	|Straße|чай
+select g,group_concat(distinct np order by np separator '|') from t group by g order by g;
+g	group_concat(distinct np order by np separator '|')
+1	blue|green|red|red 
+2	NULL
+3	|чай|Straße
+select g,group_concat(distinct cs order by cs separator '') from t group by g order by g;
+g	group_concat(distinct cs order by cs separator '')
+1	bluegreenredRed
+2	NULL
+3	чайStraße
+select group_concat(distinct st order by st) from t;
+group_concat(distinct st order by st)
+z,b,a
+select group_concat(distinct d order by d),group_concat(distinct i order by i desc),group_concat(distinct dt order by dt) from t;
+group_concat(distinct d order by d)	group_concat(distinct i order by i desc)	group_concat(distinct dt order by dt)
+0.00,1.50,2.00,10.00	10,3,1,0	2025-01-02,2026-01-02,2026-12-24
+select group_concat(distinct x order by x) from t where id<>8;
+group_concat(distinct x order by x)
+one,three,two
+select group_concat(distinct upper(ci) order by upper(ci)) from t where g=1;
+group_concat(distinct upper(ci) order by upper(ci))
+BLUE,GREEN,RED
+select group_concat(distinct ci order by 1 separator '; '),count(distinct ci) from t where g=1;
+group_concat(distinct ci order by 1 separator '; ')	count(distinct ci)
+blue; green; red	3
+select group_concat(distinct ci) from t where id in (1,2);
+group_concat(distinct ci)
+red
+select group_concat(distinct ci order by ci) from t where id>99;
+group_concat(distinct ci order by ci)
+NULL
+select group_concat(distinct ci order by ci),group_concat(ci order by id),group_concat(distinct b order by b) from t where g<3;
+group_concat(distinct ci order by ci)	group_concat(ci order by id)	group_concat(distinct b order by b)
+blue,green,red	red,red,blue,green	,Red,red
+select a.g,group_concat(distinct z.ci order by z.ci) from t a join t z on a.g=z.g group by a.g order by a.g;
+g	group_concat(distinct z.ci order by z.ci)
+1	blue,green,red
+2	NULL
+3	,чай,Straße
+# One of 'a' and 'A' stays
+select length(group_concat(distinct if(seq%2,'Ab','aB'))) from seq_1_to_10 join t on t.id=1;
+length(group_concat(distinct if(seq%2,'Ab','aB')))
+2
+# Sorted by another value than the distinct one
+select group_concat(distinct g order by id desc),group_concat(distinct i order by id),group_concat(distinct ci order by id desc) from t;
+group_concat(distinct g order by id desc)	group_concat(distinct i order by id)	group_concat(distinct ci order by id desc)
+3,2,1	3,1,0,10	,чай,Straße,green,blue,red
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Parser Error: GROUP_CONCAT(DISTINCT a ORDER BY b) sorts by another value)
+# Several values
+select group_concat(distinct i,g order by i,g) from t;
+group_concat(distinct i,g order by i,g)
+03,11,31,103
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (several DISTINCT values in GROUP_CONCAT)
+drop table t;
+create table t(id int primary key, s varchar(20)) engine=duckdb;
+insert into t select seq, concat('v', seq%2000) from seq_1_to_100000;
+select md5(group_concat(distinct s order by s)) from t;
+md5(group_concat(distinct s order by s))
+e0a17d03478643853644df2c7d30047d
+select sum(length(v)),md5(group_concat(v order by g)) from (select id%51 g,group_concat(distinct id%537-211 order by id%537-211 separator ' | long delimiter | ') v from t group by g) q;
+sum(length(v))	md5(group_concat(v order by g))
+208828	a77988d6ebe5e566e815861af37c4347
+select sum(length(c)),sum(n) from (select id%50 k,group_concat(distinct s order by s) c,count(distinct s) n from t group by k) q;
+sum(length(c))	sum(n)
+10840	2000
+drop table t;
+create table t(id int primary key,g int,n bigint) engine=duckdb;
+insert into t values(1,0,0),(2,0,0),(3,0,7),(4,1,null),(5,0,-3),(6,0,-31),(7,0,41),(8,0,-31),(9,0,77),(10,0,12),(11,0,10),(12,0,11),
+(13,0,-9223372036854775808),(14,0,9223372036854775807),(15,0,null);
+select g,group_concat(distinct n order by n desc separator ''),group_concat(distinct n order by n),
+group_concat(distinct n order by n separator ' | ') from t group by g order by g;
+g	group_concat(distinct n order by n desc separator '')	group_concat(distinct n order by n)	group_concat(distinct n order by n separator ' | ')
+0	9223372036854775807774112111070-3-31-9223372036854775808	-9223372036854775808,-31,-3,0,7,10,11,12,41,77,9223372036854775807	-9223372036854775808 | -31 | -3 | 0 | 7 | 10 | 11 | 12 | 41 | 77 | 9223372036854775807
+1	NULL	NULL	NULL
+drop table t;

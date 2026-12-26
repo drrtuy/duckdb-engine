@@ -79,7 +79,7 @@ USE db_ident_esc;
 DROP TABLE `db"ident_esc`.`t"name`;
 DROP DATABASE `db"ident_esc`;
 #
-# 5) Backslash quote-boundary mismatches disable raw SQL forwarding
+# 5) Backslash quote-boundary mismatches leave the statement to MariaDB
 #
 CREATE TABLE lexical_guard (id INT PRIMARY KEY, v VARCHAR(100)) ENGINE=DuckDB;
 INSERT INTO lexical_guard VALUES (1, 'safe');
@@ -87,30 +87,24 @@ SELECT COUNT(*) FROM lexical_guard
 WHERE v = 'missing\' OR true -- ';
 COUNT(*)
 0
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 UPDATE lexical_guard SET v = 'changed\' WHERE true -- ' WHERE id = 999;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT * FROM lexical_guard;
 id	v
 1	safe
 DELETE FROM lexical_guard WHERE v = 'missing\' OR true -- ';
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT COUNT(*) FROM lexical_guard;
 COUNT(*)
 1
 UPDATE lexical_guard SET v = 'safe\'';
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT * FROM lexical_guard;
 id	v
-1	safe
+1	safe'
 UPDATE /* user's \' comment */ lexical_guard SET v = 'unchanged' WHERE id = 999;
 UPDATE lexical_guard SET v = 'unchanged\n' WHERE id = 999;
 UPDATE lexical_guard SET v = "changed\" WHERE true -- " WHERE id = 999;
-ERROR HY000: Got error 168 'Unsafe MariaDB lexical mismatch in forwarded SQL' from DuckDB
 SELECT * FROM lexical_guard;
 id	v
-1	safe
+1	safe'
 DROP TABLE lexical_guard;
 #
 # 6) Cleanup

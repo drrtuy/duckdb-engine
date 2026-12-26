@@ -482,3 +482,25 @@ DROP DATABASE db_create_col;
 USE test;
 SET GLOBAL duckdb_require_primary_key = @saved_duckdb_require_primary_key;
 --enable_query_log
+
+--echo #
+--echo # Names of internal columns
+--echo #
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t_internal (id INT PRIMARY KEY, `#mdb_row_no` INT) ENGINE=DuckDB;
+--error ER_WRONG_COLUMN_NAME
+CREATE TABLE t_internal (id INT PRIMARY KEY, `#MDB_delete_flag` INT) ENGINE=DuckDB;
+CREATE TABLE t_internal (id INT PRIMARY KEY, `mdb_row_no` INT, `#x` INT) ENGINE=DuckDB;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t_internal ADD COLUMN `#mdb_trx_no` INT;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t_internal RENAME COLUMN `#x` TO `#mdb_x`;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t_internal CHANGE COLUMN `#x` `#mdb_x` INT;
+INSERT INTO t_internal VALUES (1,2,3);
+SELECT * FROM t_internal;
+DROP TABLE t_internal;
+CREATE TABLE t_internal (id INT PRIMARY KEY, `#mdb_x` INT) ENGINE=InnoDB;
+--error ER_WRONG_COLUMN_NAME
+ALTER TABLE t_internal ENGINE=DuckDB;
+DROP TABLE t_internal;

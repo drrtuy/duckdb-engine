@@ -1,0 +1,68 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Text is equal and sorts as the collation of MariaDB says
+--echo #
+
+set names utf8mb4;
+create table o(id int primary key, l varchar(20) charset latin1, u varchar(20) charset utf8mb3 collate utf8mb3_general_ci) engine=innodb;
+insert into o values(1,'straße','ss'),(2,'SS','É'),(3,'a ','A '),(4,'É','ß'),(5,null,null);
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --disable_warnings
+  eval create table t(id int primary key, a varchar(20) collate utf8mb4_uca1400_ai_ci, g varchar(20) collate utf8mb4_general_ci, s varchar(20) collate utf8mb4_uca1400_as_cs, b varchar(20) collate utf8mb4_bin, n varchar(20) collate utf8mb4_nopad_bin) engine=$e;
+  insert into t(id,a) values(1,'a'),(2,'A '),(3,'ä'),(4,'ß'),(5,'ss'),(6,'SS'),(7,'s'),(8,'æ'),(9,'ae'),(10,'a_b'),(11,'a:b'),(12,'a b'),(13,'ab'),(14,'a\tb'),(15,'a\t'),(16,''),(17,' '),(18,null),(19,'ﬁ'),(20,'fi'),(21,'й'),(22,'и'),(23,'😀'),(24,'😁'),(25,'straße'),(26,'STRASSE'),(27,'É'),(28,'e');
+  update t set g=a,s=a,b=a,n=a;
+  let $c= 5;
+  while ($c)
+  {
+    let $x= `SELECT ELT($c, 'n', 'b', 's', 'g', 'a')`;
+    let $y= `SELECT IF($c=1, 'n', 'b')`;
+    eval select group_concat(id order by $x,id) from t where id<>18;
+    eval select id from t order by $x desc,id limit 9;
+    eval select count(*),min(id) i from t group by $x having count(*)>1 order by i;
+    eval select count(distinct $x) d,hex(max($x)),hex(min($x)) from t where id<>18 and id>9;
+    eval select id,rank() over(order by $x) r,hex(max($x) over(partition by id%5)) m from t order by id;
+    eval select id from t where $x='SS' or $x='æ' order by id;
+    eval select id from t where $x<'a' order by id;
+    eval select id from t where $x>='a' and $x<='a b' order by id;
+    eval select id from t where $x between 'ae' and 'ss' order by id;
+    eval select id from t where $x in ('ß','E','fi') order by id;
+    eval select id from t where $x like 'S%' or $x like '_e' order by id;
+    eval select id,locate('S',$x),locate('É',$x),locate('b',$x,2) from t where id in (4,5,6,13,25,26,27) order by id;
+    eval select id,case $x when 'ss' then 1 when 'e' then 2 else 0 end c,if($x='ß',1,0) i,field('ss',$x) f from t where id in (4,5,6,27,28) order by id;
+    eval select x.id,y.id from t x join t y on x.$x=y.$x and x.id<y.id order by 1,2;
+    eval select x.id,y.id from t x join t y on x.$x=y.$y and x.id<>y.id order by 1,2;
+    eval select id from t where $x in (select $y from t where id in (1,5,28)) order by id;
+    eval select id,(select count(*) from t y where y.$x=x.$x) c from t x order by id;
+    eval select id from t x where exists(select 1 from t y where y.$x=x.$x and y.id<>x.id) order by id;
+    eval select t.id,o.id from t join o on t.$x=o.l order by 1,2;
+    eval select t.id,o.id from t join o on t.$x=o.u order by 1,2;
+    eval select count(*) from (select $x from t union select $y from t) q;
+    dec $c;
+  }
+  --echo # Letters that DuckDB has as another letter with an accent
+  select id from t where a='й' or a='и ' order by id;
+  select id from t where g in ('й') or g like '%Й%' order by id;
+  select id,g=concat('','й') from t where id in (21,22);
+  select id,upper(a),lower(a) from t where id in (4,19,25,27) order by id;
+  select t.id,o.id,upper(o.l),lower(o.l) from t join o on t.a=o.l where o.l between 'a' and 'st' order by 1,2;
+  select a.id from t a where a.g not in (select b from t where id in (5,21)) order by id;
+  select id from t where cast(b as char)='SS' order by id;
+  set names utf8mb4 collate utf8mb4_bin;
+  select 'ss'='SS','a'='a ',id from t where id=1;
+  set names utf8mb4 collate utf8mb4_nopad_bin;
+  select 'ss'='SS','a'='a ',id from t where id=1;
+  set names utf8mb4 collate utf8mb4_uca1400_ai_ci;
+  select 'ß'='SS','a'='a ',date_format('2020-01-01','%b')='JAN',id from t where id=1;
+  set names utf8mb4;
+  select id from t where a='ß' and id<9;
+  show warnings;
+  --enable_warnings
+  drop table t;
+  dec $n;
+}
+drop table o;

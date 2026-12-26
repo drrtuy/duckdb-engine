@@ -1,0 +1,23 @@
+--source ../include/have_duckdb.inc
+--source ../include/min_mariadb_13.inc
+--source include/have_innodb.inc
+
+--echo # UPDATE ... RETURNING and names for the columns of a derived table
+--disable_warnings
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  eval create table t(id int primary key, a int, b varchar(5)) engine=$e;
+  eval create table u(id int primary key, c int) engine=$e;
+  insert into t values(1,10,'x'),(2,20,'y');
+  insert into u values(1,7),(2,8);
+  update t set a=a+1 where id=1 returning id,a;
+  update t set a=a+1, b='z' returning id,a,b;
+  update t set a=0 where id=9 returning id;
+  select * from t order by id;
+  select * from (select * from u join t using(id)) d(p,q,r,s) order by 1;
+  drop table t,u;
+  dec $n;
+}
+--enable_warnings

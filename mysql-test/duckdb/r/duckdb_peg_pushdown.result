@@ -1,18 +1,30 @@
 CREATE TABLE peg_t (id INT PRIMARY KEY, v VARCHAR(30)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO peg_t VALUES (1, 'a'), (2, 'b'), (3, 'a');
+SELECT COUNT(*), SUM(id) FROM peg_t WHERE id>1 AND 1=0;
+COUNT(*)	SUM(id)
+0	NULL
+SHOW WARNINGS;
+Level	Code	Message
+SELECT id FROM peg_t WHERE (1=0 AND id=3) OR id=2;
+id
+2
+PREPARE peg_filter FROM 'SELECT COUNT(*) FROM peg_t WHERE id>1 AND ?=0';
+EXECUTE peg_filter USING 1;
+COUNT(*)
+0
+EXECUTE peg_filter USING 0;
+COUNT(*)
+2
+DEALLOCATE PREPARE peg_filter;
 SELECT id, v FROM peg_t WHERE v = "a" ORDER BY id;
 id	v
 1	a
 3	a
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
 SELECT id, v FROM peg_t WHERE v = "a" ORDER BY id;
 id	v
 1	a
 3	a
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SET SESSION sql_mode = '';
 SELECT CONVERT('a,b', CHAR) AS converted FROM peg_t ORDER BY id LIMIT 1;
 converted
@@ -58,10 +70,8 @@ id	v
 1	x
 2	y
 SELECT GROUP_CONCAT(i.v SEPARATOR ':') FROM peg_t d JOIN peg_i i ON d.id=i.id;
-ERROR HY000: Got error 122 'Parser Error: syntax error at or near "SEPARATOR"
-
-LINE 1: SELECT GROUP_CONCAT(i.v SEPARATOR ':') FROM peg_t d JOIN peg_i i ON d.id=i.id
-                                ^^^^^^^^^' from DuckDB
+GROUP_CONCAT(i.v SEPARATOR ':')
+x:y
 SELECT COUNT(*) AS restored_after_error FROM peg_t d JOIN peg_i i ON d.id=i.id;
 restored_after_error
 2
@@ -78,16 +88,18 @@ v
 2
 3
 SELECT CONVERT(v, UNSIGNED) FROM peg_t;
-ERROR HY000: Got error 122 'Catalog Error: Type with name UNSIGNED does not exist!
-Did you mean "PARQUET_VARIANT"?
-
-LINE 1: SELECT CONVERT(v, UNSIGNED) FROM peg_t
-                          ^^^^^^^^' from DuckDB
+CONVERT(v, UNSIGNED)
+0
+0
+0
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: No function matches the given name and argument types 'mariadb_bits(VARCHAR)'. You might need to add explicit type casts.)
+Warning	1292	Truncated incorrect INTEGER value: 'a'
+Warning	1292	Truncated incorrect INTEGER value: 'b'
+Warning	1292	Truncated incorrect INTEGER value: 'a'
 SELECT GROUP_CONCAT(v SEPARATOR ':') FROM peg_t;
-ERROR HY000: Got error 122 'Parser Error: syntax error at or near "SEPARATOR"
-
-LINE 1: SELECT GROUP_CONCAT(v SEPARATOR ':') FROM peg_t
-                              ^^^^^^^^^' from DuckDB
+GROUP_CONCAT(v SEPARATOR ':')
+a:b:a
 ALTER TABLE peg_t ADD COLUMN `after"error` INT DEFAULT 7;
 UPDATE peg_t SET `after"error` = 8 WHERE id = 1;
 SELECT id, `after"error` FROM peg_t ORDER BY id;
@@ -125,8 +137,6 @@ literal
 v
 v
 v
-Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
 SELECT REPEAT('a',5) AS $$ FROM peg_t # $$ WHERE 0 UNION ALL SELECT v FROM peg_t
 ;
 $$
@@ -174,4 +184,53 @@ connection default;
 DROP USER peg_column_user@localhost;
 DROP TABLE peg_dest;
 DROP TABLE peg_i;
+SELECT * FROM peg_t ORDER BY id;
+id	v	after"error	norm space	norm space
+1	a	8	1	2
+2	b	7	1	2
+3	a	7	1	2
+ALTER TABLE peg_t ADD COLUMN added INT NOT NULL DEFAULT 5;
+SELECT * FROM peg_t ORDER BY id;
+id	v	after"error	norm space	norm space	added
+1	a	8	1	2	5
+2	b	7	1	2	5
+3	a	7	1	2	5
+SET @saved_increment=@@div_precision_increment, div_precision_increment=2;
+SELECT id/3 FROM peg_t ORDER BY id;
+id/3
+0.33
+0.67
+1.00
+SET div_precision_increment=5;
+SELECT id/3 FROM peg_t ORDER BY id;
+id/3
+0.33333
+0.66667
+1.00000
+SET div_precision_increment=@saved_increment;
 DROP TABLE peg_t;
+CREATE TABLE peg_nums(id INT PRIMARY KEY, n DECIMAL(18,2), qty INT, st ENUM('z','a')) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO peg_nums VALUES (1, 1.25, 9, 'z'), (2, 7.50, 3, 'a');
+SELECT id,ROUND(n*qty*(1+19/100),2) FROM peg_nums ORDER BY id;
+id	ROUND(n*qty*(1+19/100),2)
+1	13.39
+2	26.78
+INSERT INTO peg_nums VALUES (3,9999999999999999.99,2000000000,'a');
+SELECT id,ROUND(n*qty*(1+19/100),2) FROM peg_nums ORDER BY id;
+id	ROUND(n*qty*(1+19/100),2)
+1	13.39
+2	26.78
+3	23799999999999999976200000.00
+SELECT st FROM peg_nums ORDER BY st;
+st
+z
+a
+a
+SELECT st FROM peg_nums ORDER BY st;
+st
+z
+a
+a
+SHOW WARNINGS;
+Level	Code	Message
+DROP TABLE peg_nums;

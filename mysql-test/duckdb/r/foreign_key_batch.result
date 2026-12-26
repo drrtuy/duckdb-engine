@@ -13,7 +13,7 @@ id	student_id
 # An orphan row is rejected by its statement
 BEGIN;
 INSERT INTO exams VALUES (2, 2);
-ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails ("id: 2")
 ROLLBACK;
 SELECT count(*) AS exams_rows FROM exams;
 exams_rows

@@ -1,0 +1,152 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo # ALTER that copies a table with FOREIGN KEYs, as parent, as child and as
+--echo # both, keeps the rows and the keys
+
+--disable_query_log
+SET NAMES utf8mb4;
+CREATE DATABASE alter_fk CHARACTER SET utf8mb4;
+USE alter_fk;
+--enable_query_log
+
+let $keys= SELECT run_in_duckdb("SELECT table_name, list_sort(list(constraint_text)) FROM duckdb_constraints() WHERE schema_name='alter_fk' AND constraint_type IN ('FOREIGN KEY','PRIMARY KEY') GROUP BY ALL ORDER BY ALL") AS k;
+
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT, d DATETIME) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, a_id INT, t VARCHAR(20) DEFAULT 'x', FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, b_id INT, a_id INT, FOREIGN KEY (b_id) REFERENCES b (id), FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+CREATE TABLE d (code VARCHAR(10) PRIMARY KEY, c_id INT, FOREIGN KEY (c_id) REFERENCES c (id)) ENGINE=DuckDB CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO a (v, d) VALUES (10, '2026-06-01 12:00:00'), (20, NULL), (30, '2026-12-01 12:00:00');
+INSERT INTO b (a_id, t) VALUES (1, 'one'), (3, 'three'), (NULL, NULL);
+INSERT INTO c VALUES (1, 1, 3), (2, 2, 1);
+INSERT INTO d VALUES ('p', 1), ('q', 2);
+
+let $i= 1;
+while ($i <= 9)
+{
+  if ($i == 1) { let $change= ALTER TABLE a FORCE, ALGORITHM=COPY; }
+  if ($i == 2) { let $change= ALTER TABLE a MODIFY v VARCHAR(5), ADD COLUMN w INT NOT NULL DEFAULT 4 FIRST; }
+  if ($i == 3) { let $change= ALTER TABLE a CHANGE id a_key INT AUTO_INCREMENT; }
+  if ($i == 4) { let $change= ALTER TABLE a MODIFY d TIMESTAMP NULL; }
+  if ($i == 5) { let $change= ALTER TABLE b CHANGE a_id parent_id INT FIRST, DROP COLUMN t, ADD COLUMN t2 INT DEFAULT 1; }
+  if ($i == 6) { let $change= ALTER TABLE c FORCE, ALGORITHM=COPY; }
+  if ($i == 7) { let $change= ALTER TABLE d ADD COLUMN z INT FIRST; }
+  if ($i == 8) { let $change= ALTER TABLE b ADD COLUMN note INT, ALGORITHM=INPLACE; }
+  if ($i == 9) { let $change= ALTER TABLE a DROP COLUMN v; }
+  --echo
+  eval $change;
+  eval $keys;
+  SELECT * FROM a ORDER BY d;
+  SELECT * FROM b ORDER BY id;
+  SELECT * FROM c ORDER BY id;
+  SELECT * FROM d ORDER BY code;
+  inc $i;
+}
+
+--echo # The keys still work
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO b (parent_id) VALUES (99);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (3, 99, NULL);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM a WHERE a_key = 3;
+--error ER_DUP_ENTRY
+INSERT INTO d VALUES (1, 'P', 1);
+INSERT INTO a (d) VALUES (NULL);
+INSERT INTO b (parent_id) VALUES (4);
+SELECT * FROM a ORDER BY a_key;
+SELECT * FROM b ORDER BY id;
+
+--echo # Refused changes leave everything as it was
+--error ER_FK_COLUMN_CANNOT_DROP_CHILD
+ALTER TABLE a DROP COLUMN a_key, ADD COLUMN n INT AUTO_INCREMENT PRIMARY KEY;
+--error ER_FK_COLUMN_CANNOT_DROP
+ALTER TABLE b DROP COLUMN parent_id;
+--error ER_GET_ERRMSG
+ALTER TABLE a ADD COLUMN y INT NOT NULL, DROP PRIMARY KEY, ADD PRIMARY KEY (a_key, y);
+--error ER_GET_ERRMSG
+ALTER TABLE a MODIFY a_key VARCHAR(10) NOT NULL;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE a RENAME TO a2, ALGORITHM=COPY;
+eval $keys;
+SELECT COUNT(*) FROM a;
+SELECT COUNT(*) FROM b;
+SELECT COUNT(*) FROM c;
+SELECT COUNT(*) FROM d;
+SELECT run_in_duckdb("SELECT table_name FROM duckdb_tables() WHERE schema_name='alter_fk' OR temporary ORDER BY 1") AS t;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name='alter_fk'") AS s;
+
+--echo # A transaction that writes to a child is waited for
+connect (writer, localhost, root,, alter_fk);
+BEGIN;
+INSERT INTO d VALUES (1, 'r', 1);
+connection default;
+SET lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE a FORCE, ALGORITHM=COPY;
+SET lock_wait_timeout= DEFAULT;
+connection writer;
+COMMIT;
+disconnect writer;
+connection default;
+ALTER TABLE a FORCE, ALGORITHM=COPY;
+SELECT * FROM d ORDER BY code;
+
+DROP TABLE d, c, b, a;
+DROP DATABASE alter_fk;
+USE test;
+
+--echo #
+--echo # Transactions that write to a child or to the parent while the ALTER waits
+--echo #
+CREATE DATABASE alter_fk2;
+USE alter_fk2;
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, a_id INT, w INT, FOREIGN KEY (a_id) REFERENCES a (id)) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, b_id INT, FOREIGN KEY (b_id) REFERENCES b (id)) ENGINE=DuckDB;
+INSERT INTO a VALUES (1, 1), (2, 2);
+INSERT INTO b VALUES (1, 1, 1), (2, 2, 2);
+INSERT INTO c VALUES (1, 1), (2, 2);
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state LIKE 'Waiting for table metadata lock' AND info LIKE 'ALTER%';
+connect (writer, localhost, root,, alter_fk2);
+BEGIN;
+INSERT INTO c VALUES (9, 1);
+DELETE FROM c WHERE id = 2;
+connection default;
+--send ALTER TABLE a FORCE, ALGORITHM=COPY
+connection writer;
+--source include/wait_condition.inc
+COMMIT;
+connection default;
+--reap
+SELECT * FROM c ORDER BY id;
+connection writer;
+BEGIN;
+INSERT INTO a VALUES (7, 7);
+connection default;
+--send ALTER TABLE b FORCE, ALGORITHM=COPY
+connection writer;
+--source include/wait_condition.inc
+COMMIT;
+disconnect writer;
+connection default;
+--reap
+SELECT * FROM a ORDER BY id;
+
+--echo # Other columns of a child change in place, and the key still works
+DROP TABLE c;
+ALTER TABLE b MODIFY w BIGINT, ADD COLUMN x INT NOT NULL DEFAULT 3, ALGORITHM=INPLACE;
+ALTER TABLE b CHANGE w W2 INT, ALGORITHM=INPLACE;
+ALTER TABLE b DROP COLUMN w2, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE b MODIFY a_id BIGINT, ALGORITHM=INPLACE;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO b VALUES (3, 99, 1);
+INSERT INTO b VALUES (3, 7, 1);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM a WHERE id = 7;
+SELECT * FROM b ORDER BY id;
+CREATE INDEX i ON a (v);
+DROP TABLE b, a;
+USE test;
+DROP DATABASE alter_fk2;

@@ -1,0 +1,43 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Joins see the current rows of a table WITH SYSTEM VERSIONING, or those
+--echo # of system_versioning_asof
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key) engine=$e;
+  insert into t values(1),(2),(3);
+  create table v(id int primary key, x int, rs timestamp(6) generated always as row start, re timestamp(6) generated always as row end, period for system_time(rs,re)) engine=innodb with system versioning;
+  create table w(id int primary key, x int) engine=innodb with system versioning;
+  set timestamp=1000000000;
+  insert into v(id,x) values(1,1),(2,20),(3,30);
+  insert into w values(1,1),(2,20),(3,30);
+  set timestamp=1100000000;
+  update v set x=2 where id=1;
+  update w set x=2 where id=1;
+  delete from v where id=3;
+  delete from w where id=3;
+  set timestamp=default;
+  select t.id,v.x from t join v on v.id=t.id order by 1,2;
+  set duckdb_cross_engine_ryow=1;
+  select t.id,v.x from t join v on v.id=t.id order by 1,2;
+  select count(*) from t join v on v.id=t.id;
+  select t.id,w.x from t join w on w.id=t.id order by 1,2;
+  set duckdb_cross_engine_ryow=default;
+  lock tables t read, v read;
+  select t.id,v.x from t join v on v.id=t.id order by 1,2;
+  unlock tables;
+  set system_versioning_asof='2002-01-01';
+  select t.id,v.x from t join v on v.id=t.id order by 1,2;
+  select t.id,w.x from t join w on w.id=t.id order by 1,2;
+  select count(*) from t;
+  set system_versioning_asof=default;
+  drop table t,v,w;
+  dec $n;
+}

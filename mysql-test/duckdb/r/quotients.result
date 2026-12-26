@@ -1,0 +1,1451 @@
+#
+# Quotients keep the digits that MariaDB calculates, and are compared,
+# grouped and returned with those that it shows
+#
+set names utf8mb4;
+create table t(id int primary key,p decimal(10,2),q int,d decimal(12,3),w decimal(38,10),f double,e decimal(12,4)) engine=innodb;
+insert into t select seq,seq/100*7,seq%13,seq/1000*3,seq/7,seq/3,seq*1.2345 from seq_1_to_3000;
+insert into t values(4000,1.00,0,0.375,null,null,null),(4001,12.50,3,0.375,1,1,1200),(4002,119.00,3,0.375,1,1,1200),(4003,0.06,3,0.375,1,1,1200),(4004,0.35,7,0.375,1,1,1200),(4005,0.05,7,0.375,1,1,1200);
+create table e(id int primary key,p decimal(10,2)) engine=innodb;
+insert into e select seq,seq/100*7*5 from seq_1_to_600;
+select count(*) from t where p*(1+19/100) >= 1.19*p;
+count(*)
+3006
+select count(*) from t where p*(1-5/100) = p*0.95;
+count(*)
+3006
+select count(*) from t where p/3*3 = p;
+count(*)
+3006
+select count(*) from t where p/1.19*1.19 >= p;
+count(*)
+3006
+select sum(p/1.19*1.19 >= p),sum(p/3*3=p),sum(p/3*3<=>p),sum(p/3*3<p),sum(p/3*3<>p) from t;
+sum(p/1.19*1.19 >= p)	sum(p/3*3=p)	sum(p/3*3<=>p)	sum(p/3*3<p)	sum(p/3*3<>p)
+3006	3006	3006	0	0
+select count(*) from t join e on e.p=t.p*(5/1);
+count(*)
+601
+select count(*) from t join e on e.p/5*3=t.p*3;
+count(*)
+601
+select count(*) from t where p>=q*(5/100);
+count(*)
+3004
+select id from t where p between q*(5/100) and q*(5/100)+0.01 order by id;
+id
+4004
+select count(*) from t where p/3*3 between p and p+1;
+count(*)
+1001
+select sum(p/3*3 in (p)),sum(p/3*3 in (p,0)),sum(p in (p/3*3,0)),sum(p/3*3 not in (p,1)) from t;
+sum(p/3*3 in (p))	sum(p/3*3 in (p,0))	sum(p in (p/3*3,0))	sum(p/3*3 not in (p,1))
+3006	1001	1001	2005
+select count(*) from t where p/3*3=f;
+count(*)
+0
+select count(*) from t where f*3/3=p/3*3;
+count(*)
+0
+select count(*) from t where p/3>f/10;
+count(*)
+3
+select id,floor(p/1.1*1.1*10),round(p/1.4*0.7,1),floor(p/1.1*1.1) from t where id>=4000 order by id;
+id	floor(p/1.1*1.1*10)	round(p/1.4*0.7,1)	floor(p/1.1*1.1)
+4000	9	0.5	0
+4001	124	6.2	12
+4002	1189	59.5	118
+4003	0	0.0	0
+4004	3	0.2	0
+4005	0	0.0	0
+select sum(floor(p/1.1*1.1*10)),sum(round(p/1.4*0.7,1)),sum(floor(p/1.1*1.1)),sum(ceil(p/1.1*1.1)) from t;
+sum(floor(p/1.1*1.1*10))	sum(round(p/1.4*0.7,1))	sum(floor(p/1.1*1.1))	sum(ceil(p/1.1*1.1))
+3150752	157626.4	313722	316726
+select round(avg(p)*(1+5/100),2),round(avg(p)*1.05,2),avg(p),avg(p)*3 from t where id between 1 and 7;
+round(avg(p)*(1+5/100),2)	round(avg(p)*1.05,2)	avg(p)	avg(p)*3
+0.29	0.29	0.280000	0.840000
+select sum(round(p/1.19*1.19/2,2)),sum(round(p/1.19,2)),sum(round(p*q/100,2)) from t;
+sum(round(p/1.19*1.19/2,2))	sum(round(p/1.19,2))	sum(round(p*q/100,2))
+157612.35	264905.84	18916.96
+select id,round(p*(1+5/60),2),round(d*(1/3)+0,2),round(d/3,2) from t where id>=4000 order by id;
+id	round(p*(1+5/60),2)	round(d*(1/3)+0,2)	round(d/3,2)
+4000	1.08	0.12	0.13
+4001	13.54	0.12	0.13
+4002	128.92	0.12	0.13
+4003	0.06	0.12	0.13
+4004	0.38	0.12	0.13
+4005	0.05	0.12	0.13
+select sum(round(p*(1+5/60),2)),sum(round(d*(1/3)+0,2)) from t;
+sum(round(p*(1+5/60),2))	sum(round(d*(1/3)+0,2))
+341506.53	4500.72
+select id,round(ifnull(5,1/3)*p/10,2),round(coalesce(null,5,1/3)*p/10,2),round(if(1,5,1/3)*p/10,2) from t where id>=4000 order by id;
+id	round(ifnull(5,1/3)*p/10,2)	round(coalesce(null,5,1/3)*p/10,2)	round(if(1,5,1/3)*p/10,2)
+4000	0.50	0.50	0.50
+4001	6.25	6.25	6.25
+4002	59.50	59.50	59.50
+4003	0.03	0.03	0.03
+4004	0.18	0.18	0.18
+4005	0.03	0.03	0.03
+set @rate=5;
+select sum(round(ifnull(@rate,1/3)*p/100,2)) from t;
+sum(round(ifnull(@rate,1/3)*p/100,2))
+15762.65
+select round(sum(q),2)/3,round(sum(q),2)/count(*),round(sum(p),2)/3 from t;
+round(sum(q),2)/3	round(sum(q),2)/count(*)	round(sum(p),2)/3
+6006.000000	5.994012	105079.320000
+select sum(p/3),sum(p*q/100),sum(p/3*3),sum(p/3/7),max(p/3*3),min(p/7*7),avg(p/3),sum(p/3)/count(*) from t;
+sum(p/3)	sum(p*q/100)	sum(p/3*3)	sum(p/3/7)	max(p/3*3)	min(p/7*7)	avg(p/3)	sum(p/3)/count(*)
+105079.319999	18916.592300	315237.959997	15011.3314284281	210.000000	0.050000	34.9565269458	34.9565269458
+select p/3*3 x,count(*) from t group by x order by x limit 8;
+x	count(*)
+0.050000	1
+0.060000	1
+0.070000	1
+0.140000	1
+0.210000	1
+0.280000	1
+0.350000	2
+0.420000	1
+select count(*) from (select distinct p/3*3 x from t) y;
+count(*)
+3004
+select count(distinct p/3*3),count(distinct p/3),count(distinct p*(1+5/100)) from t;
+count(distinct p/3*3)	count(distinct p/3)	count(distinct p*(1+5/100))
+3004	3004	3004
+select x,x*3,x=p from (select p,p/3*3 x from t order by id limit 10) y order by p;
+x	x*3	x=p
+0.070000	0.210000	1
+0.140000	0.420000	1
+0.210000	0.630000	1
+0.280000	0.840000	1
+0.350000	1.050000	1
+0.420000	1.260000	1
+0.490000	1.470000	1
+0.560000	1.680000	1
+0.630000	1.890000	1
+0.700000	2.100000	1
+select sum(x=p) from (select p,p/3*3 x from t) y;
+sum(x=p)
+3006
+select p/3*3 from t where id<9 union select p from t where id<9 order by 1;
+p/3*3
+0.070000
+0.140000
+0.210000
+0.280000
+0.350000
+0.420000
+0.490000
+0.560000
+select id,p/3*3,p/7*q from t order by p/7*q desc,id limit 8;
+id	p/3*3	p/7*q
+2989	209.230000	358.680000
+2976	208.320000	357.120000
+2963	207.410000	355.560000
+2950	206.500000	354.000000
+2937	205.590000	352.440000
+2924	204.680000	350.880000
+2911	203.770000	349.320000
+2898	202.860000	347.760000
+select stddev(p/3),variance(p/3),sqrt(sum(p/3)),pow(p/3,2) from t where id=33;
+stddev(p/3)	variance(p/3)	sqrt(sum(p/3))	pow(p/3,2)
+0.0000000000	0.0000000000	0.8774964387392122	0.5929
+select id,p/3*f,p/3+f,(p/3)*1e0 from t where id<9 order by id;
+id	p/3*f	p/3+f	(p/3)*1e0
+1	0.007777777658888889	0.356666666	0.023333333
+2	0.031111110635555557	0.713333332	0.046666666
+3	0.07	1.07	0.07
+4	0.12444444396888889	1.4266666659999998	0.093333333
+5	0.19444444325555557	1.783333332	0.116666666
+6	0.28	2.14	0.14
+7	0.3811111102788889	2.4966666660000003	0.163333333
+8	0.49777777587555555	2.8533333319999996	0.186666666
+select id,w/3,w/3*3,w*p/3,round(w/3*3,4),w/3*3=w from t where id<9 order by id;
+id	w/3	w/3*3	w*p/3	round(w/3*3,4)	w/3*3=w
+1	0.04761904733333	0.14285714200000	0.0033333333133333	0.1429	1
+2	0.09523809500000	0.28571428500000	0.0133333333000000	0.2857	1
+3	0.14285714266667	0.42857142800000	0.0299999999600000	0.4286	1
+4	0.19047619033333	0.57142857100000	0.0533333332933333	0.5714	1
+5	0.23809523800000	0.71428571400000	0.0833333333000000	0.7143	1
+6	0.28571428566667	0.85714285700000	0.1199999999800000	0.8571	1
+7	0.33333333333333	1.00000000000000	0.1633333333333333	1.0000	1
+8	0.38095238066667	1.14285714200000	0.2133333331733333	1.1429	1
+select sum(w/3),sum(w*q/7),sum(w/3*3) from t;
+sum(w/3)	sum(w*q/7)	sum(w/3*3)
+214358.80952338066667	551391.55101930571428	643076.42857014200000
+select id,e*p*d/3,e*p/1.19*q,round(e*p/1.19*q/7,2),truncate(e/7,3) from t where id<6 or id>=4000 order by id;
+id	e*p*d/3	e*p/1.19*q	round(e*p/1.19*q/7,2)	truncate(e/7,3)
+1	0.0000864150000	0.0726176471	0.01	0.176
+2	0.0006913200000	0.5809411765	0.08	0.352
+3	0.0023332050000	1.9606764706	0.28	0.529
+4	0.0055305600000	4.6475294118	0.66	0.705
+5	0.0108018750000	9.0772058824	1.30	0.881
+4000	NULL	NULL	NULL	NULL
+4001	1875.0000000000000	37815.1260504202	5402.16	171.428
+4002	17850.0000000000000	360000.0000000000	51428.57	171.428
+4003	9.0000000000000	181.5126050420	25.93	171.428
+4004	52.5000000000000	2470.5882352941	352.94	171.428
+4005	7.5000000000000	352.9411764706	50.42	171.428
+select id,mod(p/3,1),(p/3)%2,p/3 div 1 from t where id<9 order by id;
+id	mod(p/3,1)	(p/3)%2	p/3 div 1
+1	0.023333	0.023333	0
+2	0.046667	0.046667	0
+3	0.070000	0.070000	0
+4	0.093333	0.093333	0
+5	0.116667	0.116667	0
+6	0.140000	0.140000	0
+7	0.163333	0.163333	0
+8	0.186667	0.186667	0
+select id,case when q>3 then p/3 else p end,ifnull(p/3,p),greatest(p/3,1.5),least(p/3,p),coalesce(p/3,q) from t where id<9 order by id;
+id	case when q>3 then p/3 else p end	ifnull(p/3,p)	greatest(p/3,1.5)	least(p/3,p)	coalesce(p/3,q)
+1	0.070000	0.023333	1.500000	0.023333	0.023333
+2	0.140000	0.046667	1.500000	0.046667	0.046667
+3	0.210000	0.070000	1.500000	0.070000	0.070000
+4	0.093333	0.093333	1.500000	0.093333	0.093333
+5	0.116667	0.116667	1.500000	0.116667	0.116667
+6	0.140000	0.140000	1.500000	0.140000	0.140000
+7	0.163333	0.163333	1.500000	0.163333	0.163333
+8	0.186667	0.186667	1.500000	0.186667	0.186667
+select id,cast(p/3 as decimal(10,2)),cast(p/3*3 as signed),cast(p/3*3 as decimal(20,10)),cast(p/3 as double) from t where id<9 order by id;
+id	cast(p/3 as decimal(10,2))	cast(p/3*3 as signed)	cast(p/3*3 as decimal(20,10))	cast(p/3 as double)
+1	0.02	0	0.0699999990	0.023333333
+2	0.05	0	0.1399999980	0.046666666
+3	0.07	0	0.2100000000	0.07
+4	0.09	0	0.2799999990	0.093333333
+5	0.12	0	0.3499999980	0.116666666
+6	0.14	0	0.4200000000	0.14
+7	0.16	0	0.4899999990	0.163333333
+8	0.19	1	0.5599999980	0.186666666
+select round(p/3,q),round(p,q) from t where id<9 order by id;
+round(p/3,q)	round(p,q)
+0.000000	0.10
+0.050000	0.14
+0.070000	0.21
+0.093300	0.28
+0.116670	0.35
+0.140000	0.42
+0.163333	0.49
+0.186667	0.56
+select (select sum(p)/3 from t)*3=(select sum(p) from t),(select sum(p)/3 from t)*3;
+(select sum(p)/3 from t)*3=(select sum(p) from t)	(select sum(p)/3 from t)*3
+1	315237.960000
+select id from t where p/3=(select max(p)/3 from t) order by id;
+id
+3000
+select id from t where p in (select p/3*3 from t where id<9) order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+4004
+select q from t group by q having sum(p)/3*3=sum(p) order by q;
+q
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+select id,p from t where id<50 and p/3*3>=p order by p/3 desc;
+id	p
+49	3.43
+48	3.36
+47	3.29
+46	3.22
+45	3.15
+44	3.08
+43	3.01
+42	2.94
+41	2.87
+40	2.80
+39	2.73
+38	2.66
+37	2.59
+36	2.52
+35	2.45
+34	2.38
+33	2.31
+32	2.24
+31	2.17
+30	2.10
+29	2.03
+28	1.96
+27	1.89
+26	1.82
+25	1.75
+24	1.68
+23	1.61
+22	1.54
+21	1.47
+20	1.40
+19	1.33
+18	1.26
+17	1.19
+16	1.12
+15	1.05
+14	0.98
+13	0.91
+12	0.84
+11	0.77
+10	0.70
+9	0.63
+8	0.56
+7	0.49
+6	0.42
+5	0.35
+4	0.28
+3	0.21
+2	0.14
+1	0.07
+select 1/3*3=1,1/3*3,2/3+1/3,(1/3)*(1/3),1/3/3/3/3/3,5/100*100,100/3*3;
+1/3*3=1	1/3*3	2/3+1/3	(1/3)*(1/3)	1/3/3/3/3/3	5/100*100	100/3*3
+1	1.0000	1.0000	0.11111111	0.00411522633333333333	5.0000	100.0000
+select id,format(p/3*3,2),round(p*q/3,1),round(-p/3,2),round(-p*q/8,1) from t where id<9 order by id;
+id	format(p/3*3,2)	round(p*q/3,1)	round(-p/3,2)	round(-p*q/8,1)
+1	0.07	0.0	-0.02	0.0
+2	0.14	0.1	-0.05	0.0
+3	0.21	0.2	-0.07	-0.1
+4	0.28	0.4	-0.09	-0.1
+5	0.35	0.6	-0.12	-0.2
+6	0.42	0.8	-0.14	-0.3
+7	0.49	1.1	-0.16	-0.4
+8	0.56	1.5	-0.19	-0.6
+select a.id from t a join t b on a.p/2=b.p/2 and a.id=b.id where a.id<9 order by 1;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+select a.id,(select count(*) from t b where b.p/3*3=a.p) from t a where a.id<9 order by 1;
+id	(select count(*) from t b where b.p/3*3=a.p)
+1	1
+2	1
+3	1
+4	1
+5	2
+6	1
+7	1
+8	1
+select id from t where q and p/q*q=p and id<9 order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+select sum(e*q*p*0.19),sum(e*e*p),sum(e*e*e),sum(e*e/3) from t;
+sum(e*q*p*0.19)	sum(e*e*p)	sum(e*e*e)	sum(e*e/3)
+887596966.73538675	2161886612589.7143750000	38131703436988.605656250000	4576656989.373375000000
+select p/3,1 from t where id<9 union all select 0.0123456789,q from t where id<4 order by 1,2;
+p/3	1
+0.0123456789	1
+0.0123456789	2
+0.0123456789	3
+0.0233333330	1
+0.0466666660	1
+0.0700000000	1
+0.0933333330	1
+0.1166666660	1
+0.1400000000	1
+0.1633333330	1
+0.1866666660	1
+select p/3 from t where id<9 union select p/3*3/3 from t where id<9 union select p/7 from t where id<5 order by 1;
+p/3
+0.0100000000
+0.0200000000
+0.0233333330
+0.0300000000
+0.0400000000
+0.0466666660
+0.0700000000
+0.0933333330
+0.1166666660
+0.1400000000
+0.1633333330
+0.1866666660
+select p/3 from t where id<9 except select round(p/3,6) from t where id<4 order by 1;
+p/3
+0.093333
+0.116667
+0.140000
+0.163333
+0.186667
+select p from t where id<9 intersect select p/3*3 from t order by 1;
+p
+0.070000
+0.140000
+0.210000
+0.280000
+0.350000
+0.420000
+0.490000
+0.560000
+select round(sum(q),2)/3,round(q,3)/7,round(id,2) from t group by id order by id limit 5;
+round(sum(q),2)/3	round(q,3)/7	round(id,2)
+0.333333	0.1429	1
+0.666667	0.2857	2
+1.000000	0.4286	3
+1.333333	0.5714	4
+1.666667	0.7143	5
+drop table e;
+drop table t;
+# The common type of two DECIMALs keeps the digits of both
+create table t(id int primary key,b decimal(10,3),p3 decimal(10,3),p4 decimal(12,4),q int,w decimal(38,10),d decimal(20,6)) engine=innodb;
+insert into t values(1,1.005,2.675,10.1234,3,1.2345678901,1.555555),(2,2.675,2.675,7.7777,7,99.9999999999,2.444445),(3,null,1.005,1.0005,1,null,null);
+select id, round(p4*q/3,2) z from t union all select id+10, 1.005 from t order by 1;
+id	z
+1	10.120
+2	18.150
+3	0.330
+11	1.005
+12	1.005
+13	1.005
+select sum(z) from (select id, round(p4*q/3,2) z from t union all select id+10, 1.005 from t) x;
+sum(z)
+31.615
+select id,case when id=1 then round(b,2) else p3 end from t order by id;
+id	case when id=1 then round(b,2) else p3 end
+1	1.010
+2	2.675
+3	1.005
+select id,case when id=1 then round(p4/q,2) else p3 end from t order by id;
+id	case when id=1 then round(p4/q,2) else p3 end
+1	3.370
+2	2.675
+3	1.005
+select id,case when id=1 then round(w,2) else p3 end from t order by id;
+id	case when id=1 then round(w,2) else p3 end
+1	1.230
+2	2.675
+3	1.005
+select id,coalesce(round(p4/q,2),p3),coalesce(round(w,2),p3),ifnull(round(w,2),p3),ifnull(round(p4/q,2),p3) from t order by id;
+id	coalesce(round(p4/q,2),p3)	coalesce(round(w,2),p3)	ifnull(round(w,2),p3)	ifnull(round(p4/q,2),p3)
+1	3.370	1.230	1.230	3.370
+2	1.110	100.000	100.000	1.110
+3	1.000	1.005	1.005	1.000
+select id,greatest(round(p4/q,2),p3),least(round(p4/q,2),p3),greatest(round(w,2),p3),least(round(w,2),p3) from t order by id;
+id	greatest(round(p4/q,2),p3)	least(round(p4/q,2),p3)	greatest(round(w,2),p3)	least(round(w,2),p3)
+1	3.370	2.675	2.675	1.230
+2	2.675	1.110	100.000	2.675
+3	1.005	1.000	NULL	NULL
+select id,if(id=1,round(p4/q,2),p3),if(id=1,round(w,2),p3),if(id=1,truncate(w,2),p3),if(id=1,truncate(p4/q,2),p3) from t order by id;
+id	if(id=1,round(p4/q,2),p3)	if(id=1,round(w,2),p3)	if(id=1,truncate(w,2),p3)	if(id=1,truncate(p4/q,2),p3)
+1	3.370	1.230	1.230	3.370
+2	2.675	2.675	2.675	2.675
+3	1.005	1.005	1.005	1.005
+select id,if(id=1,cast(w as decimal(10,2)),p3),if(id=1,cast(p4/q as decimal(10,2)),p3),nullif(round(p4/q,2),p3),nullif(p3,round(w,2)) from t order by id;
+id	if(id=1,cast(w as decimal(10,2)),p3)	if(id=1,cast(p4/q as decimal(10,2)),p3)	nullif(round(p4/q,2),p3)	nullif(p3,round(w,2))
+1	1.230	3.370	3.37	2.675
+2	2.675	2.675	1.11	2.675
+3	1.005	1.005	1.00	1.005
+select id,p3 in(round(p4/q,2),2.675),round(p4/q,2) in (p3,3.37),round(w,2) in (p3,1.23),p3 in (round(w,2),1.005) from t order by id;
+id	p3 in(round(p4/q,2),2.675)	round(p4/q,2) in (p3,3.37)	round(w,2) in (p3,1.23)	p3 in (round(w,2),1.005)
+1	1	1	1	0
+2	1	0	0	0
+3	0	0	NULL	1
+select id,round(p4/q,2)=p3,round(w,2)<p3,round(w,2) between p3 and p3+1,p3 between round(w,2) and round(w,2)+2 from t order by id;
+id	round(p4/q,2)=p3	round(w,2)<p3	round(w,2) between p3 and p3+1	p3 between round(w,2) and round(w,2)+2
+1	0	1	0	1
+2	0	0	0	0
+3	0	NULL	NULL	NULL
+select id,if(id=1,round(w),p3),if(id=1,floor(w),p3),if(id=1,ceil(w),p3),if(id=1,round(w,-1),p3),if(id=1,truncate(w,0),p3) from t order by id;
+id	if(id=1,round(w),p3)	if(id=1,floor(w),p3)	if(id=1,ceil(w),p3)	if(id=1,round(w,-1),p3)	if(id=1,truncate(w,0),p3)
+1	1.000	1.000	2.000	0.000	1.000
+2	2.675	2.675	2.675	2.675	2.675
+3	1.005	1.005	1.005	1.005	1.005
+select id,if(id=1,round(p4/q),p3),if(id=1,floor(p4/q),p3),if(id=1,ceil(p4/q),p3),if(id=1,round(p4/q,-1),p3) from t order by id;
+id	if(id=1,round(p4/q),p3)	if(id=1,floor(p4/q),p3)	if(id=1,ceil(p4/q),p3)	if(id=1,round(p4/q,-1),p3)
+1	3.000	3.000	4.000	0.000
+2	2.675	2.675	2.675	2.675
+3	1.005	1.005	1.005	1.005
+select round(w,2)+p3,round(p4/q,2)*p3,round(w,2)-b,round(w,1)*round(w,2),mod(round(w,2),p3) from t order by id;
+round(w,2)+p3	round(p4/q,2)*p3	round(w,2)-b	round(w,1)*round(w,2)	mod(round(w,2),p3)
+3.905	9.01475	0.225	1.476	1.230
+102.675	2.96925	97.325	10000.000	1.025
+NULL	1.00500	NULL	NULL	NULL
+select sum(round(w,2)),sum(round(p4/q,2)),max(round(w,2)),avg(round(w,2)),sum(if(id=1,round(w,2),p3)) from t;
+sum(round(w,2))	sum(round(p4/q,2))	max(round(w,2))	avg(round(w,2))	sum(if(id=1,round(w,2),p3))
+101.23	5.48	100.00	50.615000	4.910
+select round(w,2),count(*) from t group by 1 union select p3,1 from t order by 1,2;
+round(w,2)	count(*)
+NULL	1
+1.005	1
+1.230	1
+2.675	1
+100.000	1
+select round(w,2),p3 from t union select p3,round(w,2) from t order by 1,2;
+round(w,2)	p3
+NULL	1.005
+1.005	NULL
+1.230	2.675
+2.675	1.230
+2.675	100.000
+100.000	2.675
+select * from (select round(w,2) a from t intersect select p3 from t) x order by 1;
+a
+select id,abs(round(w,2)),-round(w,2),if(id=1,abs(round(w,2)),p3),if(id=1,-round(w,2),p3) from t order by id;
+id	abs(round(w,2))	-round(w,2)	if(id=1,abs(round(w,2)),p3)	if(id=1,-round(w,2),p3)
+1	1.23	-1.23	1.230	-1.230
+2	100.00	-100.00	2.675	2.675
+3	NULL	NULL	1.005	1.005
+select t1.id,t2.id from t t1 join t t2 on round(t1.p4/t1.q,2)=t2.p3 or round(t1.w,2)=t2.p3 order by 1,2;
+id	id
+select id,(select if(t.id=1,round(x.w,2),x.p3) from t x where x.id=t.id) from t order by id;
+id	(select if(t.id=1,round(x.w,2),x.p3) from t x where x.id=t.id)
+1	1.230
+2	2.675
+3	1.005
+with recursive c as (select 1 n,cast(1.5 as decimal(20,4)) v union all select n+1,round(v*1.2345,2) from c where n<4) select * from c;
+n	v
+1	1.5000
+2	1.8500
+3	2.2800
+4	2.8100
+select concat(round(w,2),'x'),concat(round(p4/q,2)),concat(if(id=1,round(w,2),p3)) from t order by id;
+concat(round(w,2),'x')	concat(round(p4/q,2))	concat(if(id=1,round(w,2),p3))
+1.23x	3.37	1.230
+100.00x	1.11	2.675
+NULL	1.00	1.005
+select id,round(d,2),if(id=1,round(d,2),p3),if(id=1,round(d,3),b),if(id=1,truncate(d,2),p3) from t order by id;
+id	round(d,2)	if(id=1,round(d,2),p3)	if(id=1,round(d,3),b)	if(id=1,truncate(d,2),p3)
+1	1.56	1.560	1.556	1.550
+2	2.44	2.675	2.675	2.675
+3	NULL	1.005	NULL	1.005
+select id,round(d/3,2),if(id=1,round(d/3,2),p3),if(id=1,round(sum(d) over(),2),p3) from t order by id;
+id	round(d/3,2)	if(id=1,round(d/3,2),p3)	if(id=1,round(sum(d) over(),2),p3)
+1	0.52	0.520	4.000
+2	0.81	2.675	2.675
+3	NULL	1.005	1.005
+select id, p3*q*b*p4, p3*p3*p3, p3*p3*p3*p3, sum(p3*q*b*p4) from t group by id order by id;
+id	p3*q*b*p4	p3*p3*p3	p3*p3*p3*p3	sum(p3*q*b*p4)
+1	81.6464864250	19.141296875	51.202969140625	81.6464864250
+2	389.5801319375	19.141296875	51.202969140625	389.5801319375
+3	NULL	1.015075125	1.020150500625	NULL
+select 99999.99*100*17.50*1234.5678, sum(99999.99*q*17.50*1234.5678), sum(99999.99*q*17.50*1234.5678*p4) from t;
+99999.99*100*17.50*1234.5678	sum(99999.99*q*17.50*1234.5678)	sum(99999.99*q*17.50*1234.5678*p4)
+216049343395.06350000	23765427773.45698500	185401879837.100162271000
+select id, cast(99999999.99 as decimal(12,2))*q*1000000*p3 from t order by id;
+id	cast(99999999.99 as decimal(12,2))*q*1000000*p3
+1	802499999919750.00000
+2	1872499999812750.00000
+3	100499999989950.00000
+select id, round(cast(99999999.99 as decimal(12,2))*q*1000000*p3,2),cast(99999999.99 as decimal(12,2))*cast(99999999.99 as decimal(12,2)) from t order by id;
+id	round(cast(99999999.99 as decimal(12,2))*q*1000000*p3,2)	cast(99999999.99 as decimal(12,2))*cast(99999999.99 as decimal(12,2))
+1	802499999919750.00	9999999998000000.0001
+2	1872499999812750.00	9999999998000000.0001
+3	100499999989950.00	9999999998000000.0001
+select 9999999999999999999999999999999999999999;
+9999999999999999999999999999999999999999
+9999999999999999999999999999999999999999
+select 9999999999999999999999999999999999999999+1, 99999999999999999999999999999999999999999.5, 1234567890123456789012345678901234567890.123456789;
+9999999999999999999999999999999999999999+1	99999999999999999999999999999999999999999.5	1234567890123456789012345678901234567890.123456789
+10000000000000000000000000000000000000000	99999999999999999999999999999999999999999.5	1234567890123456789012345678901234567890.123456789
+select 68247876849614182309435372225992135.74;
+68247876849614182309435372225992135.74
+68247876849614182309435372225992135.74
+select 68247876849614182309435372225992135.74+0,-68247876849614182309435372225992135.74, 0.12345678901234567890123456789012345678, 0.123456789012345678901234567890123456789012;
+68247876849614182309435372225992135.74+0	-68247876849614182309435372225992135.74	0.12345678901234567890123456789012345678	0.123456789012345678901234567890123456789012
+68247876849614182309435372225992135.74	-68247876849614182309435372225992135.74	0.12345678901234567890123456789012345678	0.123456789012345678901234567890123456789012
+select id from t where w=1000000000000000000000000000000;
+id
+select id from t where w<1000000000000000000000000000000 order by id;
+id
+1
+2
+select id from t where w in (1.2345678901,1000000000000000000000000000000) order by id;
+id
+1
+select id from t where w between -99999999999999999999999999999999999 and 50 order by id;
+id
+1
+select id,w<99999999999999999999999999999999999999.5,p3<1e30,p3<1234567890123456789012345678901.5 from t order by id;
+id	w<99999999999999999999999999999999999999.5	p3<1e30	p3<1234567890123456789012345678901.5
+1	1	1	1
+2	1	1	1
+3	NULL	1	1
+select id,if(id=1,w,1000000000000000000000000000000) from t order by id;
+id	if(id=1,w,1000000000000000000000000000000)
+1	1.2345678901
+2	1000000000000000000000000000000.0000000000
+3	1000000000000000000000000000000.0000000000
+select id from t where p3=1234567890123456789012345678901234567.5;
+id
+select id,ifnull(w,0),ifnull(w,100000),ifnull(p3,0.12345) from t order by id;
+id	ifnull(w,0)	ifnull(w,100000)	ifnull(p3,0.12345)
+1	1.2345678901	1.2345678901	2.67500
+2	99.9999999999	99.9999999999	2.67500
+3	0.0000000000	100000.0000000000	1.00500
+select sum(p3),sum(w),sum(q),if(1,sum(p3),1.23456),coalesce(sum(b),1.123456789012) from t;
+sum(p3)	sum(w)	sum(q)	if(1,sum(p3),1.23456)	coalesce(sum(b),1.123456789012)
+6.355	101.2345678900	11	6.35500	3.680000000000
+select sum(p3) from t union select p4 from t order by 1;
+sum(p3)
+1.0005
+6.3550
+7.7777
+10.1234
+drop table t;
+create table t(id int primary key,price decimal(10,2),qty int,tax decimal(5,2)) engine=innodb;
+insert into t values(1,23.17,7,19.44),(2,12345.67,3,20),(3,-0.03,125,-25.25),(4,0.01,50,1),(5,null,4,5),
+(6,0,0,null),(7,4321,1,-100),(8,1.01,null,999.99),(9,0.01,50,-99);
+select id,1+tax/100,tax/100+1,price*qty*(1+tax/100),round(price*qty*(1+tax/100),2) from t order by id;
+id	1+tax/100	tax/100+1	price*qty*(1+tax/100)	round(price*qty*(1+tax/100),2)
+1	1.194400	1.194400	193.71973600	193.72
+2	1.200000	1.200000	44444.41200000	44444.41
+3	0.747500	0.747500	-2.80312500	-2.80
+4	1.010000	1.010000	0.50500000	0.51
+5	1.050000	1.050000	NULL	NULL
+6	NULL	NULL	NULL	NULL
+7	0.000000	0.000000	0.00000000	0.00
+8	10.999900	10.999900	NULL	NULL
+9	0.010000	0.010000	0.00500000	0.01
+select sum(price*qty*(1+tax/100)),round(sum(price*qty*(1+tax/100)),2),sum(price*(1+tax/300)) from t;
+sum(price*qty*(1+tax/100))	round(sum(price*qty*(1+tax/100)),2)	sum(price*(1+tax/300))
+44635.83861100	44635.84	16078.41863388
+select k.id,(select 0.2*avg(m.tax) from t m where m.id=k.id and m.id<9) a,
+(select avg(distinct m.tax) from t m where m.id%3=k.id%3) b from t k order by k.id;
+id	a	b
+1	3.8880000	-26.520000
+2	4.0000000	341.663333
+3	-5.0500000	-62.125000
+4	0.2000000	-26.520000
+5	1.0000000	341.663333
+6	NULL	-62.125000
+7	-20.0000000	-26.520000
+8	199.9980000	341.663333
+9	NULL	-62.125000
+select k.id,(select avg(m.qty) from t m where m.id%3=k.id%3) a from t k where k.tax is null or k.qty is null order by k.id;
+id	a
+6	58.3333
+8	3.5000
+select id,price+0.000,0.000+price,price+tax/100,tax/100+price,price+qty from t order by id;
+id	price+0.000	0.000+price	price+tax/100	tax/100+price	price+qty
+1	23.170	23.170	23.364400	23.364400	30.17
+2	12345.670	12345.670	12345.870000	12345.870000	12348.67
+3	-0.030	-0.030	-0.282500	-0.282500	124.97
+4	0.010	0.010	0.020000	0.020000	50.01
+5	NULL	NULL	NULL	NULL	NULL
+6	0.000	0.000	NULL	NULL	0.00
+7	4321.000	4321.000	4320.000000	4320.000000	4322.00
+8	1.010	1.010	11.009900	11.009900	NULL
+9	0.010	0.010	-0.980000	-0.980000	50.01
+select id,tax/0,1+tax/(-100),tax/100/100,tax/100+99999999,tax/100+100000000 from t where id<3 order by id;
+id	tax/0	1+tax/(-100)	tax/100/100	tax/100+99999999	tax/100+100000000
+1	NULL	0.805600	0.0019440000	99999999.194400	100000000.194400
+2	NULL	0.800000	0.0020000000	99999999.200000	100000000.200000
+set div_precision_increment=0;
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.19	1.19	193.7197
+2	0.20	1.20	44444.4120
+3	-0.25	0.75	-2.8031
+set div_precision_increment=8;
+select k.id,(select avg(m.tax) from t m where m.id%3=k.id%3) a from t k where k.id<4 order by k.id;
+id	a
+1	-26.5200000000
+2	341.6633333333
+3	-62.1250000000
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.1944000000	1.1944000000	193.719736000000
+2	0.2000000000	1.2000000000	44444.412000000000
+3	-0.2525000000	0.7475000000	-2.803125000000
+set div_precision_increment=default;
+begin;
+insert into t values(10,99999999.99,2147483647,999.99);
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+2362210536627353582.15
+rollback;
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+44635.84
+drop table t;
+create table parts(id int primary key) engine=innodb;
+create table items(pk int primary key,id int,qty decimal(15,2),price decimal(15,2)) engine=innodb;
+insert into parts values(1),(2),(3);
+insert into items values(1,1,0.01,7),(2,1,0.09,7),(3,2,0.00,21),(4,2,0.09,21),(5,3,null,7);
+select sum(price)/7.0 from items i join parts p on p.id=i.id
+where i.qty < (select 0.2*avg(j.qty) from items j where j.id=p.id);
+sum(price)/7.0
+3.000000
+drop table items, parts;
+create table t(id int primary key,n int,q decimal(13,9)) engine=innodb;
+insert into t values(1,2147483647,-0.000000001),(2,-2147483648,0.000000001),(3,-1,-0.000000051),(4,null,null);
+select id,n/100,(n/100)*(n/10),floor(n/100),n/100+1,1+n/100 from t order by id;
+id	n/100	(n/100)*(n/10)	floor(n/100)	n/100+1	1+n/100
+1	21474836.4700	4611686014132420.60900000	21474836	21474837.4700	21474837.4700
+2	-21474836.4800	4611686018427387.90400000	-21474837	-21474835.4800	-21474835.4800
+3	-0.0100	0.00100000	-1	0.9900	0.9900
+4	NULL	NULL	NULL	NULL	NULL
+set div_precision_increment=12;
+select id,(n/100)*(n/10),round(n/100*n/10,3) from t order by id;
+id	(n/100)*(n/10)	round(n/100*n/10,3)
+1	4611686014132420.609000000000000000000000	4611686014132420.609
+2	4611686018427387.904000000000000000000000	4611686018427387.904
+3	0.001000000000000000000000	0.001
+4	NULL	NULL
+select sum(n/100*(n/10)) from t;
+sum(n/100*(n/10))
+9223372032559808.514000000000000000000000
+set div_precision_increment=0;
+select id,q/100,q/100=0,q/(-100) from t order by id;
+id	q/100	q/100=0	q/(-100)
+1	-0.000000000	0	0.000000000
+2	0.000000000	1	-0.000000000
+3	-0.000000000	0	0.000000000
+4	NULL	NULL	NULL
+begin;
+update t set n=n+1 where id=3;
+update t set q=q/100;
+select * from t order by id;
+id	n	q
+1	2147483647	0.000000000
+2	-2147483648	0.000000000
+3	0	0.000000000
+4	NULL	NULL
+rollback;
+set div_precision_increment=default;
+drop table t;
+create table t(id int primary key,p decimal(10,2),q int,d decimal(12,3),w decimal(38,10),f double,e decimal(12,4)) engine=duckdb;
+insert into t select seq,seq/100*7,seq%13,seq/1000*3,seq/7,seq/3,seq*1.2345 from seq_1_to_3000;
+insert into t values(4000,1.00,0,0.375,null,null,null),(4001,12.50,3,0.375,1,1,1200),(4002,119.00,3,0.375,1,1,1200),(4003,0.06,3,0.375,1,1,1200),(4004,0.35,7,0.375,1,1,1200),(4005,0.05,7,0.375,1,1,1200);
+create table e(id int primary key,p decimal(10,2)) engine=duckdb;
+insert into e select seq,seq/100*7*5 from seq_1_to_600;
+select count(*) from t where p*(1+19/100) >= 1.19*p;
+count(*)
+3006
+select count(*) from t where p*(1-5/100) = p*0.95;
+count(*)
+3006
+select count(*) from t where p/3*3 = p;
+count(*)
+3006
+select count(*) from t where p/1.19*1.19 >= p;
+count(*)
+3006
+select sum(p/1.19*1.19 >= p),sum(p/3*3=p),sum(p/3*3<=>p),sum(p/3*3<p),sum(p/3*3<>p) from t;
+sum(p/1.19*1.19 >= p)	sum(p/3*3=p)	sum(p/3*3<=>p)	sum(p/3*3<p)	sum(p/3*3<>p)
+3006	3006	3006	0	0
+select count(*) from t join e on e.p=t.p*(5/1);
+count(*)
+601
+select count(*) from t join e on e.p/5*3=t.p*3;
+count(*)
+601
+select count(*) from t where p>=q*(5/100);
+count(*)
+3004
+select id from t where p between q*(5/100) and q*(5/100)+0.01 order by id;
+id
+4004
+select count(*) from t where p/3*3 between p and p+1;
+count(*)
+1001
+select sum(p/3*3 in (p)),sum(p/3*3 in (p,0)),sum(p in (p/3*3,0)),sum(p/3*3 not in (p,1)) from t;
+sum(p/3*3 in (p))	sum(p/3*3 in (p,0))	sum(p in (p/3*3,0))	sum(p/3*3 not in (p,1))
+3006	1001	1001	2005
+select count(*) from t where p/3*3=f;
+count(*)
+0
+select count(*) from t where f*3/3=p/3*3;
+count(*)
+0
+select count(*) from t where p/3>f/10;
+count(*)
+3
+select id,floor(p/1.1*1.1*10),round(p/1.4*0.7,1),floor(p/1.1*1.1) from t where id>=4000 order by id;
+id	floor(p/1.1*1.1*10)	round(p/1.4*0.7,1)	floor(p/1.1*1.1)
+4000	9	0.5	0
+4001	124	6.2	12
+4002	1189	59.5	118
+4003	0	0.0	0
+4004	3	0.2	0
+4005	0	0.0	0
+select sum(floor(p/1.1*1.1*10)),sum(round(p/1.4*0.7,1)),sum(floor(p/1.1*1.1)),sum(ceil(p/1.1*1.1)) from t;
+sum(floor(p/1.1*1.1*10))	sum(round(p/1.4*0.7,1))	sum(floor(p/1.1*1.1))	sum(ceil(p/1.1*1.1))
+3150752	157626.4	313722	316726
+select round(avg(p)*(1+5/100),2),round(avg(p)*1.05,2),avg(p),avg(p)*3 from t where id between 1 and 7;
+round(avg(p)*(1+5/100),2)	round(avg(p)*1.05,2)	avg(p)	avg(p)*3
+0.29	0.29	0.280000	0.840000
+select sum(round(p/1.19*1.19/2,2)),sum(round(p/1.19,2)),sum(round(p*q/100,2)) from t;
+sum(round(p/1.19*1.19/2,2))	sum(round(p/1.19,2))	sum(round(p*q/100,2))
+157612.35	264905.84	18916.96
+select id,round(p*(1+5/60),2),round(d*(1/3)+0,2),round(d/3,2) from t where id>=4000 order by id;
+id	round(p*(1+5/60),2)	round(d*(1/3)+0,2)	round(d/3,2)
+4000	1.08	0.12	0.13
+4001	13.54	0.12	0.13
+4002	128.92	0.12	0.13
+4003	0.06	0.12	0.13
+4004	0.38	0.12	0.13
+4005	0.05	0.12	0.13
+select sum(round(p*(1+5/60),2)),sum(round(d*(1/3)+0,2)) from t;
+sum(round(p*(1+5/60),2))	sum(round(d*(1/3)+0,2))
+341506.53	4500.72
+select id,round(ifnull(5,1/3)*p/10,2),round(coalesce(null,5,1/3)*p/10,2),round(if(1,5,1/3)*p/10,2) from t where id>=4000 order by id;
+id	round(ifnull(5,1/3)*p/10,2)	round(coalesce(null,5,1/3)*p/10,2)	round(if(1,5,1/3)*p/10,2)
+4000	0.50	0.50	0.50
+4001	6.25	6.25	6.25
+4002	59.50	59.50	59.50
+4003	0.03	0.03	0.03
+4004	0.18	0.18	0.18
+4005	0.03	0.03	0.03
+set @rate=5;
+select sum(round(ifnull(@rate,1/3)*p/100,2)) from t;
+sum(round(ifnull(@rate,1/3)*p/100,2))
+15762.65
+select round(sum(q),2)/3,round(sum(q),2)/count(*),round(sum(p),2)/3 from t;
+round(sum(q),2)/3	round(sum(q),2)/count(*)	round(sum(p),2)/3
+6006.000000	5.994012	105079.320000
+select sum(p/3),sum(p*q/100),sum(p/3*3),sum(p/3/7),max(p/3*3),min(p/7*7),avg(p/3),sum(p/3)/count(*) from t;
+sum(p/3)	sum(p*q/100)	sum(p/3*3)	sum(p/3/7)	max(p/3*3)	min(p/7*7)	avg(p/3)	sum(p/3)/count(*)
+105079.319999	18916.592300	315237.959997	15011.3314284281	210.000000	0.050000	34.9565269458	34.9565269458
+select p/3*3 x,count(*) from t group by x order by x limit 8;
+x	count(*)
+0.050000	1
+0.060000	1
+0.070000	1
+0.140000	1
+0.210000	1
+0.280000	1
+0.350000	2
+0.420000	1
+select count(*) from (select distinct p/3*3 x from t) y;
+count(*)
+3004
+select count(distinct p/3*3),count(distinct p/3),count(distinct p*(1+5/100)) from t;
+count(distinct p/3*3)	count(distinct p/3)	count(distinct p*(1+5/100))
+3004	3004	3004
+select x,x*3,x=p from (select p,p/3*3 x from t order by id limit 10) y order by p;
+x	x*3	x=p
+0.070000	0.210000	1
+0.140000	0.420000	1
+0.210000	0.630000	1
+0.280000	0.840000	1
+0.350000	1.050000	1
+0.420000	1.260000	1
+0.490000	1.470000	1
+0.560000	1.680000	1
+0.630000	1.890000	1
+0.700000	2.100000	1
+select sum(x=p) from (select p,p/3*3 x from t) y;
+sum(x=p)
+3006
+select p/3*3 from t where id<9 union select p from t where id<9 order by 1;
+p/3*3
+0.070000
+0.140000
+0.210000
+0.280000
+0.350000
+0.420000
+0.490000
+0.560000
+select id,p/3*3,p/7*q from t order by p/7*q desc,id limit 8;
+id	p/3*3	p/7*q
+2989	209.230000	358.680000
+2976	208.320000	357.120000
+2963	207.410000	355.560000
+2950	206.500000	354.000000
+2937	205.590000	352.440000
+2924	204.680000	350.880000
+2911	203.770000	349.320000
+2898	202.860000	347.760000
+select stddev(p/3),variance(p/3),sqrt(sum(p/3)),pow(p/3,2) from t where id=33;
+stddev(p/3)	variance(p/3)	sqrt(sum(p/3))	pow(p/3,2)
+0.0000000000	0.0000000000	0.8774964387392122	0.5929
+select id,p/3*f,p/3+f,(p/3)*1e0 from t where id<9 order by id;
+id	p/3*f	p/3+f	(p/3)*1e0
+1	0.007777777658888889	0.356666666	0.023333333
+2	0.031111110635555557	0.713333332	0.046666666
+3	0.07	1.07	0.07
+4	0.12444444396888889	1.4266666659999998	0.093333333
+5	0.19444444325555557	1.783333332	0.116666666
+6	0.28	2.14	0.14
+7	0.3811111102788889	2.4966666660000003	0.163333333
+8	0.49777777587555555	2.8533333319999996	0.186666666
+select id,w/3,w/3*3,w*p/3,round(w/3*3,4),w/3*3=w from t where id<9 order by id;
+id	w/3	w/3*3	w*p/3	round(w/3*3,4)	w/3*3=w
+1	0.04761904733333	0.14285714200000	0.0033333333133333	0.1429	1
+2	0.09523809500000	0.28571428500000	0.0133333333000000	0.2857	1
+3	0.14285714266667	0.42857142800000	0.0299999999600000	0.4286	1
+4	0.19047619033333	0.57142857100000	0.0533333332933333	0.5714	1
+5	0.23809523800000	0.71428571400000	0.0833333333000000	0.7143	1
+6	0.28571428566667	0.85714285700000	0.1199999999800000	0.8571	1
+7	0.33333333333333	1.00000000000000	0.1633333333333333	1.0000	1
+8	0.38095238066667	1.14285714200000	0.2133333331733333	1.1429	1
+select sum(w/3),sum(w*q/7),sum(w/3*3) from t;
+sum(w/3)	sum(w*q/7)	sum(w/3*3)
+214358.80952338066667	551391.55101930571428	643076.42857014200000
+select id,e*p*d/3,e*p/1.19*q,round(e*p/1.19*q/7,2),truncate(e/7,3) from t where id<6 or id>=4000 order by id;
+id	e*p*d/3	e*p/1.19*q	round(e*p/1.19*q/7,2)	truncate(e/7,3)
+1	0.0000864150000	0.0726176471	0.01	0.176
+2	0.0006913200000	0.5809411765	0.08	0.352
+3	0.0023332050000	1.9606764706	0.28	0.529
+4	0.0055305600000	4.6475294118	0.66	0.705
+5	0.0108018750000	9.0772058824	1.30	0.881
+4000	NULL	NULL	NULL	NULL
+4001	1875.0000000000000	37815.1260504202	5402.16	171.428
+4002	17850.0000000000000	360000.0000000000	51428.57	171.428
+4003	9.0000000000000	181.5126050420	25.93	171.428
+4004	52.5000000000000	2470.5882352941	352.94	171.428
+4005	7.5000000000000	352.9411764706	50.42	171.428
+select id,mod(p/3,1),(p/3)%2,p/3 div 1 from t where id<9 order by id;
+id	mod(p/3,1)	(p/3)%2	p/3 div 1
+1	0.023333	0.023333	0
+2	0.046667	0.046667	0
+3	0.070000	0.070000	0
+4	0.093333	0.093333	0
+5	0.116667	0.116667	0
+6	0.140000	0.140000	0
+7	0.163333	0.163333	0
+8	0.186667	0.186667	0
+select id,case when q>3 then p/3 else p end,ifnull(p/3,p),greatest(p/3,1.5),least(p/3,p),coalesce(p/3,q) from t where id<9 order by id;
+id	case when q>3 then p/3 else p end	ifnull(p/3,p)	greatest(p/3,1.5)	least(p/3,p)	coalesce(p/3,q)
+1	0.070000	0.023333	1.500000	0.023333	0.023333
+2	0.140000	0.046667	1.500000	0.046667	0.046667
+3	0.210000	0.070000	1.500000	0.070000	0.070000
+4	0.093333	0.093333	1.500000	0.093333	0.093333
+5	0.116667	0.116667	1.500000	0.116667	0.116667
+6	0.140000	0.140000	1.500000	0.140000	0.140000
+7	0.163333	0.163333	1.500000	0.163333	0.163333
+8	0.186667	0.186667	1.500000	0.186667	0.186667
+select id,cast(p/3 as decimal(10,2)),cast(p/3*3 as signed),cast(p/3*3 as decimal(20,10)),cast(p/3 as double) from t where id<9 order by id;
+id	cast(p/3 as decimal(10,2))	cast(p/3*3 as signed)	cast(p/3*3 as decimal(20,10))	cast(p/3 as double)
+1	0.02	0	0.0699999990	0.023333333
+2	0.05	0	0.1399999980	0.046666666
+3	0.07	0	0.2100000000	0.07
+4	0.09	0	0.2799999990	0.093333333
+5	0.12	0	0.3499999980	0.116666666
+6	0.14	0	0.4200000000	0.14
+7	0.16	0	0.4899999990	0.163333333
+8	0.19	1	0.5599999980	0.186666666
+select round(p/3,q),round(p,q) from t where id<9 order by id;
+round(p/3,q)	round(p,q)
+0.000000	0.10
+0.050000	0.14
+0.070000	0.21
+0.093300	0.28
+0.116670	0.35
+0.140000	0.42
+0.163333	0.49
+0.186667	0.56
+select (select sum(p)/3 from t)*3=(select sum(p) from t),(select sum(p)/3 from t)*3;
+(select sum(p)/3 from t)*3=(select sum(p) from t)	(select sum(p)/3 from t)*3
+1	315237.960000
+select id from t where p/3=(select max(p)/3 from t) order by id;
+id
+3000
+select id from t where p in (select p/3*3 from t where id<9) order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+4004
+select q from t group by q having sum(p)/3*3=sum(p) order by q;
+q
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+select id,p from t where id<50 and p/3*3>=p order by p/3 desc;
+id	p
+49	3.43
+48	3.36
+47	3.29
+46	3.22
+45	3.15
+44	3.08
+43	3.01
+42	2.94
+41	2.87
+40	2.80
+39	2.73
+38	2.66
+37	2.59
+36	2.52
+35	2.45
+34	2.38
+33	2.31
+32	2.24
+31	2.17
+30	2.10
+29	2.03
+28	1.96
+27	1.89
+26	1.82
+25	1.75
+24	1.68
+23	1.61
+22	1.54
+21	1.47
+20	1.40
+19	1.33
+18	1.26
+17	1.19
+16	1.12
+15	1.05
+14	0.98
+13	0.91
+12	0.84
+11	0.77
+10	0.70
+9	0.63
+8	0.56
+7	0.49
+6	0.42
+5	0.35
+4	0.28
+3	0.21
+2	0.14
+1	0.07
+select 1/3*3=1,1/3*3,2/3+1/3,(1/3)*(1/3),1/3/3/3/3/3,5/100*100,100/3*3;
+1/3*3=1	1/3*3	2/3+1/3	(1/3)*(1/3)	1/3/3/3/3/3	5/100*100	100/3*3
+1	1.0000	1.0000	0.11111111	0.00411522633333333333	5.0000	100.0000
+select id,format(p/3*3,2),round(p*q/3,1),round(-p/3,2),round(-p*q/8,1) from t where id<9 order by id;
+id	format(p/3*3,2)	round(p*q/3,1)	round(-p/3,2)	round(-p*q/8,1)
+1	0.07	0.0	-0.02	0.0
+2	0.14	0.1	-0.05	0.0
+3	0.21	0.2	-0.07	-0.1
+4	0.28	0.4	-0.09	-0.1
+5	0.35	0.6	-0.12	-0.2
+6	0.42	0.8	-0.14	-0.3
+7	0.49	1.1	-0.16	-0.4
+8	0.56	1.5	-0.19	-0.6
+select a.id from t a join t b on a.p/2=b.p/2 and a.id=b.id where a.id<9 order by 1;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+select a.id,(select count(*) from t b where b.p/3*3=a.p) from t a where a.id<9 order by 1;
+id	(select count(*) from t b where b.p/3*3=a.p)
+1	1
+2	1
+3	1
+4	1
+5	2
+6	1
+7	1
+8	1
+select id from t where q and p/q*q=p and id<9 order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+select sum(e*q*p*0.19),sum(e*e*p),sum(e*e*e),sum(e*e/3) from t;
+sum(e*q*p*0.19)	sum(e*e*p)	sum(e*e*e)	sum(e*e/3)
+887596966.73538675	2161886612589.7143750000	38131703436988.605656250000	4576656989.373375000000
+select p/3,1 from t where id<9 union all select 0.0123456789,q from t where id<4 order by 1,2;
+p/3	1
+0.0123456789	1
+0.0123456789	2
+0.0123456789	3
+0.0233333330	1
+0.0466666660	1
+0.0700000000	1
+0.0933333330	1
+0.1166666660	1
+0.1400000000	1
+0.1633333330	1
+0.1866666660	1
+select p/3 from t where id<9 union select p/3*3/3 from t where id<9 union select p/7 from t where id<5 order by 1;
+p/3
+0.0100000000
+0.0200000000
+0.0233333330
+0.0300000000
+0.0400000000
+0.0466666660
+0.0700000000
+0.0933333330
+0.1166666660
+0.1400000000
+0.1633333330
+0.1866666660
+select p/3 from t where id<9 except select round(p/3,6) from t where id<4 order by 1;
+p/3
+0.093333
+0.116667
+0.140000
+0.163333
+0.186667
+select p from t where id<9 intersect select p/3*3 from t order by 1;
+p
+0.070000
+0.140000
+0.210000
+0.280000
+0.350000
+0.420000
+0.490000
+0.560000
+select round(sum(q),2)/3,round(q,3)/7,round(id,2) from t group by id order by id limit 5;
+round(sum(q),2)/3	round(q,3)/7	round(id,2)
+0.333333	0.1429	1
+0.666667	0.2857	2
+1.000000	0.4286	3
+1.333333	0.5714	4
+1.666667	0.7143	5
+drop table e;
+drop table t;
+# The common type of two DECIMALs keeps the digits of both
+create table t(id int primary key,b decimal(10,3),p3 decimal(10,3),p4 decimal(12,4),q int,w decimal(38,10),d decimal(20,6)) engine=duckdb;
+insert into t values(1,1.005,2.675,10.1234,3,1.2345678901,1.555555),(2,2.675,2.675,7.7777,7,99.9999999999,2.444445),(3,null,1.005,1.0005,1,null,null);
+select id, round(p4*q/3,2) z from t union all select id+10, 1.005 from t order by 1;
+id	z
+1	10.120
+2	18.150
+3	0.330
+11	1.005
+12	1.005
+13	1.005
+select sum(z) from (select id, round(p4*q/3,2) z from t union all select id+10, 1.005 from t) x;
+sum(z)
+31.615
+select id,case when id=1 then round(b,2) else p3 end from t order by id;
+id	case when id=1 then round(b,2) else p3 end
+1	1.010
+2	2.675
+3	1.005
+select id,case when id=1 then round(p4/q,2) else p3 end from t order by id;
+id	case when id=1 then round(p4/q,2) else p3 end
+1	3.370
+2	2.675
+3	1.005
+select id,case when id=1 then round(w,2) else p3 end from t order by id;
+id	case when id=1 then round(w,2) else p3 end
+1	1.230
+2	2.675
+3	1.005
+select id,coalesce(round(p4/q,2),p3),coalesce(round(w,2),p3),ifnull(round(w,2),p3),ifnull(round(p4/q,2),p3) from t order by id;
+id	coalesce(round(p4/q,2),p3)	coalesce(round(w,2),p3)	ifnull(round(w,2),p3)	ifnull(round(p4/q,2),p3)
+1	3.370	1.230	1.230	3.370
+2	1.110	100.000	100.000	1.110
+3	1.000	1.005	1.005	1.000
+select id,greatest(round(p4/q,2),p3),least(round(p4/q,2),p3),greatest(round(w,2),p3),least(round(w,2),p3) from t order by id;
+id	greatest(round(p4/q,2),p3)	least(round(p4/q,2),p3)	greatest(round(w,2),p3)	least(round(w,2),p3)
+1	3.370	2.675	2.675	1.230
+2	2.675	1.110	100.000	2.675
+3	1.005	1.000	NULL	NULL
+select id,if(id=1,round(p4/q,2),p3),if(id=1,round(w,2),p3),if(id=1,truncate(w,2),p3),if(id=1,truncate(p4/q,2),p3) from t order by id;
+id	if(id=1,round(p4/q,2),p3)	if(id=1,round(w,2),p3)	if(id=1,truncate(w,2),p3)	if(id=1,truncate(p4/q,2),p3)
+1	3.370	1.230	1.230	3.370
+2	2.675	2.675	2.675	2.675
+3	1.005	1.005	1.005	1.005
+select id,if(id=1,cast(w as decimal(10,2)),p3),if(id=1,cast(p4/q as decimal(10,2)),p3),nullif(round(p4/q,2),p3),nullif(p3,round(w,2)) from t order by id;
+id	if(id=1,cast(w as decimal(10,2)),p3)	if(id=1,cast(p4/q as decimal(10,2)),p3)	nullif(round(p4/q,2),p3)	nullif(p3,round(w,2))
+1	1.230	3.370	3.37	2.675
+2	2.675	2.675	1.11	2.675
+3	1.005	1.005	1.00	1.005
+select id,p3 in(round(p4/q,2),2.675),round(p4/q,2) in (p3,3.37),round(w,2) in (p3,1.23),p3 in (round(w,2),1.005) from t order by id;
+id	p3 in(round(p4/q,2),2.675)	round(p4/q,2) in (p3,3.37)	round(w,2) in (p3,1.23)	p3 in (round(w,2),1.005)
+1	1	1	1	0
+2	1	0	0	0
+3	0	0	NULL	1
+select id,round(p4/q,2)=p3,round(w,2)<p3,round(w,2) between p3 and p3+1,p3 between round(w,2) and round(w,2)+2 from t order by id;
+id	round(p4/q,2)=p3	round(w,2)<p3	round(w,2) between p3 and p3+1	p3 between round(w,2) and round(w,2)+2
+1	0	1	0	1
+2	0	0	0	0
+3	0	NULL	NULL	NULL
+select id,if(id=1,round(w),p3),if(id=1,floor(w),p3),if(id=1,ceil(w),p3),if(id=1,round(w,-1),p3),if(id=1,truncate(w,0),p3) from t order by id;
+id	if(id=1,round(w),p3)	if(id=1,floor(w),p3)	if(id=1,ceil(w),p3)	if(id=1,round(w,-1),p3)	if(id=1,truncate(w,0),p3)
+1	1.000	1.000	2.000	0.000	1.000
+2	2.675	2.675	2.675	2.675	2.675
+3	1.005	1.005	1.005	1.005	1.005
+select id,if(id=1,round(p4/q),p3),if(id=1,floor(p4/q),p3),if(id=1,ceil(p4/q),p3),if(id=1,round(p4/q,-1),p3) from t order by id;
+id	if(id=1,round(p4/q),p3)	if(id=1,floor(p4/q),p3)	if(id=1,ceil(p4/q),p3)	if(id=1,round(p4/q,-1),p3)
+1	3.000	3.000	4.000	0.000
+2	2.675	2.675	2.675	2.675
+3	1.005	1.005	1.005	1.005
+select round(w,2)+p3,round(p4/q,2)*p3,round(w,2)-b,round(w,1)*round(w,2),mod(round(w,2),p3) from t order by id;
+round(w,2)+p3	round(p4/q,2)*p3	round(w,2)-b	round(w,1)*round(w,2)	mod(round(w,2),p3)
+3.905	9.01475	0.225	1.476	1.230
+102.675	2.96925	97.325	10000.000	1.025
+NULL	1.00500	NULL	NULL	NULL
+select sum(round(w,2)),sum(round(p4/q,2)),max(round(w,2)),avg(round(w,2)),sum(if(id=1,round(w,2),p3)) from t;
+sum(round(w,2))	sum(round(p4/q,2))	max(round(w,2))	avg(round(w,2))	sum(if(id=1,round(w,2),p3))
+101.23	5.48	100.00	50.615000	4.910
+select round(w,2),count(*) from t group by 1 union select p3,1 from t order by 1,2;
+round(w,2)	count(*)
+NULL	1
+1.005	1
+1.230	1
+2.675	1
+100.000	1
+select round(w,2),p3 from t union select p3,round(w,2) from t order by 1,2;
+round(w,2)	p3
+NULL	1.005
+1.005	NULL
+1.230	2.675
+2.675	1.230
+2.675	100.000
+100.000	2.675
+select * from (select round(w,2) a from t intersect select p3 from t) x order by 1;
+a
+select id,abs(round(w,2)),-round(w,2),if(id=1,abs(round(w,2)),p3),if(id=1,-round(w,2),p3) from t order by id;
+id	abs(round(w,2))	-round(w,2)	if(id=1,abs(round(w,2)),p3)	if(id=1,-round(w,2),p3)
+1	1.23	-1.23	1.230	-1.230
+2	100.00	-100.00	2.675	2.675
+3	NULL	NULL	1.005	1.005
+select t1.id,t2.id from t t1 join t t2 on round(t1.p4/t1.q,2)=t2.p3 or round(t1.w,2)=t2.p3 order by 1,2;
+id	id
+select id,(select if(t.id=1,round(x.w,2),x.p3) from t x where x.id=t.id) from t order by id;
+id	(select if(t.id=1,round(x.w,2),x.p3) from t x where x.id=t.id)
+1	1.230
+2	2.675
+3	1.005
+with recursive c as (select 1 n,cast(1.5 as decimal(20,4)) v union all select n+1,round(v*1.2345,2) from c where n<4) select * from c;
+n	v
+1	1.5000
+2	1.8500
+3	2.2800
+4	2.8100
+select concat(round(w,2),'x'),concat(round(p4/q,2)),concat(if(id=1,round(w,2),p3)) from t order by id;
+concat(round(w,2),'x')	concat(round(p4/q,2))	concat(if(id=1,round(w,2),p3))
+1.23x	3.37	1.230
+100.00x	1.11	2.675
+NULL	1.00	1.005
+select id,round(d,2),if(id=1,round(d,2),p3),if(id=1,round(d,3),b),if(id=1,truncate(d,2),p3) from t order by id;
+id	round(d,2)	if(id=1,round(d,2),p3)	if(id=1,round(d,3),b)	if(id=1,truncate(d,2),p3)
+1	1.56	1.560	1.556	1.550
+2	2.44	2.675	2.675	2.675
+3	NULL	1.005	NULL	1.005
+select id,round(d/3,2),if(id=1,round(d/3,2),p3),if(id=1,round(sum(d) over(),2),p3) from t order by id;
+id	round(d/3,2)	if(id=1,round(d/3,2),p3)	if(id=1,round(sum(d) over(),2),p3)
+1	0.52	0.520	4.000
+2	0.81	2.675	2.675
+3	NULL	1.005	1.005
+select id, p3*q*b*p4, p3*p3*p3, p3*p3*p3*p3, sum(p3*q*b*p4) from t group by id order by id;
+id	p3*q*b*p4	p3*p3*p3	p3*p3*p3*p3	sum(p3*q*b*p4)
+1	81.6464864250	19.141296875	51.202969140625	81.6464864250
+2	389.5801319375	19.141296875	51.202969140625	389.5801319375
+3	NULL	1.015075125	1.020150500625	NULL
+select 99999.99*100*17.50*1234.5678, sum(99999.99*q*17.50*1234.5678), sum(99999.99*q*17.50*1234.5678*p4) from t;
+99999.99*100*17.50*1234.5678	sum(99999.99*q*17.50*1234.5678)	sum(99999.99*q*17.50*1234.5678*p4)
+216049343395.06350000	23765427773.45698500	185401879837.100162271000
+select id, cast(99999999.99 as decimal(12,2))*q*1000000*p3 from t order by id;
+id	cast(99999999.99 as decimal(12,2))*q*1000000*p3
+1	802499999919750.00000
+2	1872499999812750.00000
+3	100499999989950.00000
+select id, round(cast(99999999.99 as decimal(12,2))*q*1000000*p3,2),cast(99999999.99 as decimal(12,2))*cast(99999999.99 as decimal(12,2)) from t order by id;
+id	round(cast(99999999.99 as decimal(12,2))*q*1000000*p3,2)	cast(99999999.99 as decimal(12,2))*cast(99999999.99 as decimal(12,2))
+1	802499999919750.00	9999999998000000.0001
+2	1872499999812750.00	9999999998000000.0001
+3	100499999989950.00	9999999998000000.0001
+select 9999999999999999999999999999999999999999;
+9999999999999999999999999999999999999999
+9999999999999999999999999999999999999999
+select 9999999999999999999999999999999999999999+1, 99999999999999999999999999999999999999999.5, 1234567890123456789012345678901234567890.123456789;
+9999999999999999999999999999999999999999+1	99999999999999999999999999999999999999999.5	1234567890123456789012345678901234567890.123456789
+10000000000000000000000000000000000000000	99999999999999999999999999999999999999999.5	1234567890123456789012345678901234567890.123456789
+select 68247876849614182309435372225992135.74;
+68247876849614182309435372225992135.74
+68247876849614182309435372225992135.74
+select 68247876849614182309435372225992135.74+0,-68247876849614182309435372225992135.74, 0.12345678901234567890123456789012345678, 0.123456789012345678901234567890123456789012;
+68247876849614182309435372225992135.74+0	-68247876849614182309435372225992135.74	0.12345678901234567890123456789012345678	0.123456789012345678901234567890123456789012
+68247876849614182309435372225992135.74	-68247876849614182309435372225992135.74	0.12345678901234567890123456789012345678	0.123456789012345678901234567890123456789012
+select id from t where w=1000000000000000000000000000000;
+id
+select id from t where w<1000000000000000000000000000000 order by id;
+id
+1
+2
+select id from t where w in (1.2345678901,1000000000000000000000000000000) order by id;
+id
+1
+select id from t where w between -99999999999999999999999999999999999 and 50 order by id;
+id
+1
+select id,w<99999999999999999999999999999999999999.5,p3<1e30,p3<1234567890123456789012345678901.5 from t order by id;
+id	w<99999999999999999999999999999999999999.5	p3<1e30	p3<1234567890123456789012345678901.5
+1	1	1	1
+2	1	1	1
+3	NULL	1	1
+select id,if(id=1,w,1000000000000000000000000000000) from t order by id;
+id	if(id=1,w,1000000000000000000000000000000)
+1	1.2345678901
+2	1000000000000000000000000000000.0000000000
+3	1000000000000000000000000000000.0000000000
+select id from t where p3=1234567890123456789012345678901234567.5;
+id
+select id,ifnull(w,0),ifnull(w,100000),ifnull(p3,0.12345) from t order by id;
+id	ifnull(w,0)	ifnull(w,100000)	ifnull(p3,0.12345)
+1	1.2345678901	1.2345678901	2.67500
+2	99.9999999999	99.9999999999	2.67500
+3	0.0000000000	100000.0000000000	1.00500
+select sum(p3),sum(w),sum(q),if(1,sum(p3),1.23456),coalesce(sum(b),1.123456789012) from t;
+sum(p3)	sum(w)	sum(q)	if(1,sum(p3),1.23456)	coalesce(sum(b),1.123456789012)
+6.355	101.2345678900	11	6.35500	3.680000000000
+select sum(p3) from t union select p4 from t order by 1;
+sum(p3)
+1.0005
+6.3550
+7.7777
+10.1234
+drop table t;
+create table t(id int primary key,price decimal(10,2),qty int,tax decimal(5,2)) engine=duckdb;
+insert into t values(1,23.17,7,19.44),(2,12345.67,3,20),(3,-0.03,125,-25.25),(4,0.01,50,1),(5,null,4,5),
+(6,0,0,null),(7,4321,1,-100),(8,1.01,null,999.99),(9,0.01,50,-99);
+select id,1+tax/100,tax/100+1,price*qty*(1+tax/100),round(price*qty*(1+tax/100),2) from t order by id;
+id	1+tax/100	tax/100+1	price*qty*(1+tax/100)	round(price*qty*(1+tax/100),2)
+1	1.194400	1.194400	193.71973600	193.72
+2	1.200000	1.200000	44444.41200000	44444.41
+3	0.747500	0.747500	-2.80312500	-2.80
+4	1.010000	1.010000	0.50500000	0.51
+5	1.050000	1.050000	NULL	NULL
+6	NULL	NULL	NULL	NULL
+7	0.000000	0.000000	0.00000000	0.00
+8	10.999900	10.999900	NULL	NULL
+9	0.010000	0.010000	0.00500000	0.01
+select sum(price*qty*(1+tax/100)),round(sum(price*qty*(1+tax/100)),2),sum(price*(1+tax/300)) from t;
+sum(price*qty*(1+tax/100))	round(sum(price*qty*(1+tax/100)),2)	sum(price*(1+tax/300))
+44635.83861100	44635.84	16078.41863388
+select k.id,(select 0.2*avg(m.tax) from t m where m.id=k.id and m.id<9) a,
+(select avg(distinct m.tax) from t m where m.id%3=k.id%3) b from t k order by k.id;
+id	a	b
+1	3.8880000	-26.520000
+2	4.0000000	341.663333
+3	-5.0500000	-62.125000
+4	0.2000000	-26.520000
+5	1.0000000	341.663333
+6	NULL	-62.125000
+7	-20.0000000	-26.520000
+8	199.9980000	341.663333
+9	NULL	-62.125000
+select k.id,(select avg(m.qty) from t m where m.id%3=k.id%3) a from t k where k.tax is null or k.qty is null order by k.id;
+id	a
+6	58.3333
+8	3.5000
+select id,price+0.000,0.000+price,price+tax/100,tax/100+price,price+qty from t order by id;
+id	price+0.000	0.000+price	price+tax/100	tax/100+price	price+qty
+1	23.170	23.170	23.364400	23.364400	30.17
+2	12345.670	12345.670	12345.870000	12345.870000	12348.67
+3	-0.030	-0.030	-0.282500	-0.282500	124.97
+4	0.010	0.010	0.020000	0.020000	50.01
+5	NULL	NULL	NULL	NULL	NULL
+6	0.000	0.000	NULL	NULL	0.00
+7	4321.000	4321.000	4320.000000	4320.000000	4322.00
+8	1.010	1.010	11.009900	11.009900	NULL
+9	0.010	0.010	-0.980000	-0.980000	50.01
+select id,tax/0,1+tax/(-100),tax/100/100,tax/100+99999999,tax/100+100000000 from t where id<3 order by id;
+id	tax/0	1+tax/(-100)	tax/100/100	tax/100+99999999	tax/100+100000000
+1	NULL	0.805600	0.0019440000	99999999.194400	100000000.194400
+2	NULL	0.800000	0.0020000000	99999999.200000	100000000.200000
+set div_precision_increment=0;
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.19	1.19	193.7197
+2	0.20	1.20	44444.4120
+3	-0.25	0.75	-2.8031
+set div_precision_increment=8;
+select k.id,(select avg(m.tax) from t m where m.id%3=k.id%3) a from t k where k.id<4 order by k.id;
+id	a
+1	-26.5200000000
+2	341.6633333333
+3	-62.1250000000
+select id,tax/100,1+tax/100,price*qty*(1+tax/100) from t where id<4 order by id;
+id	tax/100	1+tax/100	price*qty*(1+tax/100)
+1	0.1944000000	1.1944000000	193.719736000000
+2	0.2000000000	1.2000000000	44444.412000000000
+3	-0.2525000000	0.7475000000	-2.803125000000
+set div_precision_increment=default;
+begin;
+insert into t values(10,99999999.99,2147483647,999.99);
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+2362210536627353582.15
+rollback;
+select round(sum(price*qty*(1+tax/100)),2) from t;
+round(sum(price*qty*(1+tax/100)),2)
+44635.84
+drop table t;
+create table parts(id int primary key) engine=duckdb;
+create table items(pk int primary key,id int,qty decimal(15,2),price decimal(15,2)) engine=duckdb;
+insert into parts values(1),(2),(3);
+insert into items values(1,1,0.01,7),(2,1,0.09,7),(3,2,0.00,21),(4,2,0.09,21),(5,3,null,7);
+select sum(price)/7.0 from items i join parts p on p.id=i.id
+where i.qty < (select 0.2*avg(j.qty) from items j where j.id=p.id);
+sum(price)/7.0
+3.000000
+drop table items, parts;
+create table t(id int primary key,n int,q decimal(13,9)) engine=duckdb;
+insert into t values(1,2147483647,-0.000000001),(2,-2147483648,0.000000001),(3,-1,-0.000000051),(4,null,null);
+select id,n/100,(n/100)*(n/10),floor(n/100),n/100+1,1+n/100 from t order by id;
+id	n/100	(n/100)*(n/10)	floor(n/100)	n/100+1	1+n/100
+1	21474836.4700	4611686014132420.60900000	21474836	21474837.4700	21474837.4700
+2	-21474836.4800	4611686018427387.90400000	-21474837	-21474835.4800	-21474835.4800
+3	-0.0100	0.00100000	-1	0.9900	0.9900
+4	NULL	NULL	NULL	NULL	NULL
+set div_precision_increment=12;
+select id,(n/100)*(n/10),round(n/100*n/10,3) from t order by id;
+id	(n/100)*(n/10)	round(n/100*n/10,3)
+1	4611686014132420.609000000000000000000000	4611686014132420.609
+2	4611686018427387.904000000000000000000000	4611686018427387.904
+3	0.001000000000000000000000	0.001
+4	NULL	NULL
+select sum(n/100*(n/10)) from t;
+sum(n/100*(n/10))
+9223372032559808.514000000000000000000000
+set div_precision_increment=0;
+select id,q/100,q/100=0,q/(-100) from t order by id;
+id	q/100	q/100=0	q/(-100)
+1	-0.000000000	0	0.000000000
+2	0.000000000	1	-0.000000000
+3	-0.000000000	0	0.000000000
+4	NULL	NULL	NULL
+begin;
+update t set n=n+1 where id=3;
+update t set q=q/100;
+select * from t order by id;
+id	n	q
+1	2147483647	0.000000000
+2	-2147483648	0.000000000
+3	0	0.000000000
+4	NULL	NULL
+rollback;
+set div_precision_increment=default;
+drop table t;
