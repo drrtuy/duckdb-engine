@@ -5158,6 +5158,15 @@ static int save_direct_rows(THD *thd, const TABLE *table,
   return HA_DUCKDB_DML_ERROR;
 }
 
+static int flush_before_direct_change(THD *thd)
+{
+  std::string error;
+  if (!get_duckdb_context(thd)->flush_appenders(error))
+    return 0;
+  report_duckdb_error(thd, error, HA_DUCKDB_APPEND_ERROR);
+  return HA_DUCKDB_APPEND_ERROR;
+}
+
 /**
   Run a statement on the rows that a query of an UPDATE or DELETE finds.
   @return HA_ERR_WRONG_COMMAND if MariaDB would give a warning or an error. Then
@@ -5172,6 +5181,8 @@ int ha_duckdb::run_dml_query(
   if (int ret= duckdb_register_trx(thd))
     return ret;
   auto *ctx= get_duckdb_context(thd);
+  if (int ret= flush_before_direct_change(thd))
+    return ret;
   const bool only_reads=
       statement->type == duckdb::StatementType::SELECT_STATEMENT;
   std::string error, undo_error;
@@ -5415,6 +5426,8 @@ int ha_duckdb::change_in_one_pass()
       thd, [&](bool, std::string *conflict) {
         if (int ret= duckdb_register_trx(thd))
           return ret;
+        if (int ret= flush_before_direct_change(thd))
+          return ret;
         note_direct_change();
         myduck::take_counted_changes(context);
         myduck::take_noted_warning(context);
@@ -5435,7 +5448,6 @@ int ha_duckdb::change_in_one_pass()
         else
         {
           const AsWritten as_written(thd);
-          failed= ctx->flush_appenders(error);
           auto result= myduck::duckdb_query(
               ctx->get_connection(), "UPDATE " + qualified_name(table) + " " +
                                          sql + m_direct_condition);

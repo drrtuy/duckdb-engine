@@ -3745,8 +3745,6 @@ bool run_dml_statement(
     bool &has_warnings, std::string &error)
 {
   auto *ctx= myduck::get_thd_context(thd);
-  if (ctx->flush_appenders(error))
-    return true;
   auto &context= *ctx->get_connection().context;
   myduck::take_noted_warning(context);
   {
