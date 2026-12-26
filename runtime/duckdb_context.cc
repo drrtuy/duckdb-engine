@@ -296,7 +296,8 @@ static ZoneCheck duckdb_knows_timezone(duckdb::Connection &con,
   try
   {
     auto res= duckdb_query(con, "SELECT count(*) FROM pg_timezone_names() "
-                                "WHERE lower(name) = lower(" +
+                                "WHERE lower(name) COLLATE POSIX = "
+                                "lower(" +
                                     quote_sql_string(zone) + ")");
     if (!res || res->HasError())
       return ZoneCheck::FAILED;

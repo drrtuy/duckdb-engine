@@ -288,5 +288,32 @@ BIGINT
 1711846800
 
 
+SET time_zone = '+00:00';
+SET NAMES utf8mb4 COLLATE utf8mb4_general_ci;
+INSERT INTO tr VALUES (11, '2024-01-15 12:00:00'), (12, '2024-07-15 12:00:00');
+INSERT INTO rr VALUES (11, '2024-01-15 12:00:00'), (12, '2024-07-15 12:00:00');
+SELECT COUNT(*) FROM tr WHERE id > 10;
+COUNT(*)
+2
+connect  tz_bin,localhost,root,,test_duckdb;
+SET NAMES utf8mb4 COLLATE utf8mb4_bin;
+SET time_zone = 'MET';
+SELECT id, HOUR(ts) FROM tr WHERE id > 10 ORDER BY id;
+id	HOUR(ts)
+11	13
+12	14
+SHOW WARNINGS;
+Level	Code	Message
+SELECT id, HOUR(ts) FROM rr WHERE id > 10 ORDER BY id;
+id	HOUR(ts)
+11	13
+12	14
+CREATE TABLE hours (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO hours SELECT id FROM tr WHERE id > 10 AND HOUR(ts) = 14;
+SELECT id FROM hours;
+id
+12
+disconnect tz_bin;
+connection default;
 SET time_zone = DEFAULT;
 DROP DATABASE test_duckdb;
