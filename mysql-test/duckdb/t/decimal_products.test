@@ -68,6 +68,11 @@ while ($n)
   select 41622557365366414153053553449446836.00001 x,id from t order by id;
   select id from t where w<10000000000000000000000000000000000000000000 order by id;
   drop table n;
+  eval create table amounts(id int primary key, qty int, price decimal(10,2)) engine=$e;
+  insert into amounts values(1,-2147483648,99999999.99),(2,2147483647,99999999.99),(3,null,3.50),(4,0,1.90),(5,-3,1.25);
+  select id,cast(qty as decimal(10,0)),cast(qty as decimal(18,0)),cast(qty as decimal(19,0)),cast(qty as decimal(12,1)),price*qty from amounts order by id;
+  select count(price*qty),sum(price*qty),round(avg(price*qty),3) from amounts;
+  drop table amounts;
   drop table j;
   drop table t;
   dec $n;

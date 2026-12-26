@@ -38,6 +38,7 @@
 
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/function/window_function.hpp"
+#include "duckdb/function/cast/cast_statistics.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -3734,8 +3735,23 @@ private:
         !duckdb::BoundCastExpression::IsCast(expr))
       return;
     auto &cast= expr.Cast<duckdb::BoundFunctionExpression>();
-    if (duckdb::BoundCastExpression::TargetType(cast).id() !=
-        duckdb::LogicalTypeId::TIMESTAMP_TZ)
+    const auto &target= duckdb::BoundCastExpression::TargetType(cast);
+    if (target.id() == duckdb::LogicalTypeId::DECIMAL &&
+        target.InternalType() == duckdb::PhysicalType::INT64 &&
+        !duckdb::DecimalType::GetScale(target) &&
+        duckdb::BoundCastExpression::SourceType(cast) == LogicalType::INTEGER)
+    {
+      auto &info= duckdb::BoundCastExpression::GetBoundCastMutable(cast);
+      info.SetFunction([](duckdb::Vector &source, duckdb::Vector &result,
+                          duckdb::idx_t count, duckdb::CastParameters &) {
+        duckdb::UnaryExecutor::Execute<int32_t, int64_t>(
+            source, result, count, [](int32_t value) { return int64_t(value); });
+        return true;
+      });
+      info.SetStatisticsCallback(duckdb::CastStatistics::Propagate);
+      return;
+    }
+    if (target.id() != duckdb::LogicalTypeId::TIMESTAMP_TZ)
       return;
     switch (duckdb::BoundCastExpression::SourceType(cast).id())
     {
