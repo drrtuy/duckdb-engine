@@ -382,6 +382,59 @@ id	bu	d	f	i	s
 1	5	1.50	1e300	2147483647	x
 2	18446744073709551615	4.00	2	6	z
 DROP TABLE v;
+CREATE TABLE states (id INT PRIMARY KEY, status ENUM('new','paid','done') NOT NULL, label VARCHAR(64) COLLATE utf8mb4_general_ci NOT NULL) ENGINE=InnoDB;
+INSERT INTO states SELECT seq, ELT(1 + seq % 3,'new','paid','done'), IF(seq % 2,'a long text value','') FROM seq_1_to_5000;
+DELETE FROM states WHERE id IN (1,9,2050,4097);
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 1331
+info: Rows matched: 1998  Changed: 1331  Warnings: 0
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 0
+info: Rows matched: 1998  Changed: 0  Warnings: 0
+UPDATE states SET status='paid' WHERE id % 4 = 2;
+affected rows: 1000
+info: Rows matched: 1249  Changed: 1000  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id < 3000;
+affected rows: 1498
+info: Rows matched: 2996  Changed: 1498  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id > 2048;
+affected rows: 1001
+info: Rows matched: 2950  Changed: 1001  Warnings: 0
+UPDATE states SET label='A long text value' WHERE id % 3 = 1;
+affected rows: 1665
+info: Rows matched: 1665  Changed: 1665  Warnings: 0
+BEGIN;
+affected rows: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 1799
+info: Rows matched: 2998  Changed: 1799  Warnings: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 0
+info: Rows matched: 2998  Changed: 0  Warnings: 0
+UPDATE states SET status='new' WHERE id > 2000;
+affected rows: 2998
+info: Rows matched: 2998  Changed: 2998  Warnings: 0
+ROLLBACK;
+affected rows: 0
+SELECT status, COUNT(*), SUM(id), SUM(ASCII(label)) FROM states GROUP BY status ORDER BY status;
+status	COUNT(*)	SUM(id)	SUM(ASCII(label))
+new	748	1869495	72556
+paid	2000	5002454	156688
+done	2248	5624394	202088
+INSERT INTO states VALUES (5001,'new','ß'),(5002,'new','Zoë'),(5003,'paid','AB'),(5004,'paid','ab');
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 0
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+SELECT id, HEX(label) FROM states WHERE id > 5000 ORDER BY id;
+id	HEX(label)
+5001	C39F
+5002	5A4FC38B
+5003	4142
+5004	4142
+DROP TABLE states;
 # ROWNUM counts the changed rows
 SET sql_mode= ORACLE;
 CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=InnoDB;
@@ -774,6 +827,59 @@ id	bu	d	f	i	s
 1	5	1.50	1e300	2147483647	x
 2	18446744073709551615	4.00	2	6	z
 DROP TABLE v;
+CREATE TABLE states (id INT PRIMARY KEY, status ENUM('new','paid','done') NOT NULL, label VARCHAR(64) COLLATE utf8mb4_general_ci NOT NULL) ENGINE=DuckDB;
+INSERT INTO states SELECT seq, ELT(1 + seq % 3,'new','paid','done'), IF(seq % 2,'a long text value','') FROM seq_1_to_5000;
+DELETE FROM states WHERE id IN (1,9,2050,4097);
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 1331
+info: Rows matched: 1998  Changed: 1331  Warnings: 0
+UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+affected rows: 0
+info: Rows matched: 1998  Changed: 0  Warnings: 0
+UPDATE states SET status='paid' WHERE id % 4 = 2;
+affected rows: 1000
+info: Rows matched: 1249  Changed: 1000  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id < 3000;
+affected rows: 1498
+info: Rows matched: 2996  Changed: 1498  Warnings: 0
+UPDATE states SET label='a long text value' WHERE id > 2048;
+affected rows: 1001
+info: Rows matched: 2950  Changed: 1001  Warnings: 0
+UPDATE states SET label='A long text value' WHERE id % 3 = 1;
+affected rows: 1665
+info: Rows matched: 1665  Changed: 1665  Warnings: 0
+BEGIN;
+affected rows: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 1799
+info: Rows matched: 2998  Changed: 1799  Warnings: 0
+UPDATE states SET status='paid' WHERE id > 2000;
+affected rows: 0
+info: Rows matched: 2998  Changed: 0  Warnings: 0
+UPDATE states SET status='new' WHERE id > 2000;
+affected rows: 2998
+info: Rows matched: 2998  Changed: 2998  Warnings: 0
+ROLLBACK;
+affected rows: 0
+SELECT status, COUNT(*), SUM(id), SUM(ASCII(label)) FROM states GROUP BY status ORDER BY status;
+status	COUNT(*)	SUM(id)	SUM(ASCII(label))
+new	748	1869495	72556
+paid	2000	5002454	156688
+done	2248	5624394	202088
+INSERT INTO states VALUES (5001,'new','ß'),(5002,'new','Zoë'),(5003,'paid','AB'),(5004,'paid','ab');
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 2
+info: Rows matched: 4  Changed: 2  Warnings: 0
+UPDATE states SET label=UPPER(label) WHERE id > 5000;
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+SELECT id, HEX(label) FROM states WHERE id > 5000 ORDER BY id;
+id	HEX(label)
+5001	C39F
+5002	5A4FC38B
+5003	4142
+5004	4142
+DROP TABLE states;
 # ROWNUM counts the changed rows
 SET sql_mode= ORACLE;
 CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=DuckDB;

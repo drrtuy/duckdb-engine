@@ -1,5 +1,6 @@
 --source ../include/have_duckdb.inc
 --source include/have_innodb.inc
+--source include/have_sequence.inc
 --source ../include/utf8mb4_test_db.inc
 
 --echo # A change that another session commits meanwhile is never lost
@@ -47,6 +48,23 @@ while ($batch)
   }
 }
 SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+
+CREATE TABLE t (id INT PRIMARY KEY, n INT) ENGINE=DuckDB;
+INSERT INTO t SELECT seq,seq FROM seq_1_to_5000;
+DELETE FROM t WHERE id IN (5,2049,4097);
+connection other;
+BEGIN;
+SELECT COUNT(*) FROM t;
+connection default;
+DELETE FROM t WHERE id=2051;
+connection other;
+UPDATE t SET n=n+7 WHERE id=2050;
+--error ER_LOCK_DEADLOCK
+UPDATE t SET n=n+7 WHERE id BETWEEN 2048 AND 2052;
+ROLLBACK;
+connection default;
+SELECT * FROM t WHERE id BETWEEN 2048 AND 2052 ORDER BY id;
+DROP TABLE t;
 
 --echo #
 --echo # An UPDATE or DELETE that is the whole transaction waits and starts again

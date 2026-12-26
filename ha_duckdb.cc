@@ -39,6 +39,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <thread>
 #include "sql_class.h"
 #include "sql_table.h"
@@ -5401,10 +5402,14 @@ int ha_duckdb::change_in_one_pass()
   auto &context= *ctx->get_connection().context;
   const bool counts_columns= m_direct_update && m_names_one_row &&
                              !m_direct_update->one_row_set.empty();
+  const bool counts_text= m_direct_update && m_direct_update->constant_text &&
+                          !m_direct_query && !m_names_one_row;
   const std::string sql=
-      !m_direct_update ? ""
-                       : "SET " + (counts_columns ? m_direct_update->one_row_set
-                                                  : m_direct_update->counting_set);
+      !m_direct_update
+          ? ""
+          : "SET " + (counts_columns ? m_direct_update->one_row_set
+                      : counts_text  ? m_direct_update->set
+                                     : m_direct_update->counting_set);
   bool has_warnings= false;
   const int ret= repeat_after_conflicts(
       thd, [&](bool, std::string *conflict) {
@@ -5418,6 +5423,9 @@ int ha_duckdb::change_in_one_pass()
           m_direct_found_rows= chunk.GetValue(0, 0).GetValue<uint64_t>();
         };
         bool failed;
+        std::optional<myduck::CountTextChanges> text;
+        if (counts_text)
+          text.emplace(context);
         if (m_direct_query)
           failed= run_dml_statement(
               thd, *m_direct_query,
@@ -5439,9 +5447,14 @@ int ha_duckdb::change_in_one_pass()
           has_warnings= myduck::take_noted_warning(context);
         }
         m_direct_changed_rows= myduck::take_counted_changes(context);
-        if (counts_columns)
+        if (text && !failed)
+          m_direct_changed_rows= text->changes(m_direct_found_rows, has_warnings);
+        else if (m_direct_update && m_direct_update->changes_every_row)
+          m_direct_changed_rows= m_direct_found_rows;
+        else if (counts_columns)
           m_direct_changed_rows=
               std::min(m_direct_changed_rows, m_direct_found_rows);
+        text.reset();
         if (!failed && !has_warnings)
           return 0;
         if (error.find("Error: Conflict on ") != std::string::npos)

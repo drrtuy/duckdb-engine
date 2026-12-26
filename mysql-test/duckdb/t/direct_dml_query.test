@@ -246,6 +246,30 @@ while ($engine)
   UPDATE v SET d = d + 1, i = i + 1 WHERE id = 1;
   SELECT * FROM v ORDER BY id;
   DROP TABLE v;
+  eval CREATE TABLE states (id INT PRIMARY KEY, status ENUM('new','paid','done') NOT NULL, label VARCHAR(64) COLLATE utf8mb4_general_ci NOT NULL) ENGINE=$engine;
+  INSERT INTO states SELECT seq, ELT(1 + seq % 3,'new','paid','done'), IF(seq % 2,'a long text value','') FROM seq_1_to_5000;
+  DELETE FROM states WHERE id IN (1,9,2050,4097);
+  --enable_info
+  UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+  UPDATE states SET status='done' WHERE id % 5 IN (0,2);
+  UPDATE states SET status='paid' WHERE id % 4 = 2;
+  UPDATE states SET label='a long text value' WHERE id < 3000;
+  UPDATE states SET label='a long text value' WHERE id > 2048;
+  UPDATE states SET label='A long text value' WHERE id % 3 = 1;
+  BEGIN;
+  UPDATE states SET status='paid' WHERE id > 2000;
+  UPDATE states SET status='paid' WHERE id > 2000;
+  UPDATE states SET status='new' WHERE id > 2000;
+  ROLLBACK;
+  --disable_info
+  SELECT status, COUNT(*), SUM(id), SUM(ASCII(label)) FROM states GROUP BY status ORDER BY status;
+  INSERT INTO states VALUES (5001,'new','ß'),(5002,'new','Zoë'),(5003,'paid','AB'),(5004,'paid','ab');
+  --enable_info
+  UPDATE states SET label=UPPER(label) WHERE id > 5000;
+  UPDATE states SET label=UPPER(label) WHERE id > 5000;
+  --disable_info
+  SELECT id, HEX(label) FROM states WHERE id > 5000 ORDER BY id;
+  DROP TABLE states;
   --echo # ROWNUM counts the changed rows
   SET sql_mode= ORACLE;
   eval CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=$engine;

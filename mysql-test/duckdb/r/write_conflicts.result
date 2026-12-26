@@ -131,6 +131,28 @@ id	n	m	s
 1	5	5	y
 2	2	2	x
 SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+CREATE TABLE t (id INT PRIMARY KEY, n INT) ENGINE=DuckDB;
+INSERT INTO t SELECT seq,seq FROM seq_1_to_5000;
+DELETE FROM t WHERE id IN (5,2049,4097);
+connection other;
+BEGIN;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+4997
+connection default;
+DELETE FROM t WHERE id=2051;
+connection other;
+UPDATE t SET n=n+7 WHERE id=2050;
+UPDATE t SET n=n+7 WHERE id BETWEEN 2048 AND 2052;
+ERROR 40001: TransactionContext Error: Conflict on update: another transaction has deleted the row; try restarting transaction
+ROLLBACK;
+connection default;
+SELECT * FROM t WHERE id BETWEEN 2048 AND 2052 ORDER BY id;
+id	n
+2048	2048
+2050	2050
+2052	2052
+DROP TABLE t;
 #
 # An UPDATE or DELETE that is the whole transaction waits and starts again
 #

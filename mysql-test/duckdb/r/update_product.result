@@ -140,6 +140,60 @@ SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
 COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
 4710	-21194.09	145031929.96	-99999999.01	99999999.99
 DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, b BIGINT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,5,1,3.25),(2,2,0,-3.25),(3,0,-2,0.05),
+(4,-2147483648,-9223372036854775808,0),(5,2147483647,9223372036854775807,99999999.99);
+UPDATE t SET n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+UPDATE t SET n=n+0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price=ROUND(price*0.9,1),n=n-1 WHERE id%3=0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE t SET n=n+1;
+ERROR 22003: Out of range value for column 'n' at row 5
+UPDATE t SET n=n-1;
+ERROR 22003: Out of range value for column 'n' at row 4
+UPDATE t SET b=b-1;
+ERROR 22003: BIGINT value is out of range in '...'
+UPDATE t SET n=n-1,price=ROUND(price*1.1,1) WHERE id IN (1,2,5);
+ERROR 22003: Out of range value for column 'price' at row 3
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	6	1	3.25
+2	3	0	-3.25
+3	0	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483647	9223372036854775807	99999999.99
+BEGIN;
+UPDATE t SET price=ROUND(price*0.9,1),n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+ROLLBACK;
+SET sql_mode='';
+UPDATE t SET n=n+1;
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+4	1
+UPDATE t SET n=n-2,price=ROUND(price*1.1,1);
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+5	2
+SET sql_mode=DEFAULT;
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	5	1	3.60
+2	2	0	-3.60
+3	-1	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483645	9223372036854775807	99999999.99
+DROP TABLE t;
 # DuckDB
 CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), p4 DECIMAL(12,4), u DECIMAL(8,2) UNSIGNED, qty INT,
 s SMALLINT, b BIGINT, bu BIGINT UNSIGNED, total DECIMAL(12,2), wide DECIMAL(38,10), f DOUBLE,
@@ -276,6 +330,60 @@ ERROR 22003: Out of range value for column 'price' at row 4709
 SELECT COUNT(*), SUM(price), SUM(id * price), MIN(price), MAX(price) FROM t;
 COUNT(*)	SUM(price)	SUM(id * price)	MIN(price)	MAX(price)
 4710	-21194.09	145031929.96	-99999999.01	99999999.99
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, b BIGINT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,5,1,3.25),(2,2,0,-3.25),(3,0,-2,0.05),
+(4,-2147483648,-9223372036854775808,0),(5,2147483647,9223372036854775807,99999999.99);
+UPDATE t SET n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+UPDATE t SET n=n+0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+UPDATE t SET price=ROUND(price*0.9,1),n=n-1 WHERE id%3=0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+UPDATE t SET n=n+1;
+ERROR 22003: Out of range value for column 'n' at row 5
+UPDATE t SET n=n-1;
+ERROR 22003: Out of range value for column 'n' at row 4
+UPDATE t SET b=b-1;
+ERROR 22003: BIGINT value is out of range in '...'
+UPDATE t SET n=n-1,price=ROUND(price*1.1,1) WHERE id IN (1,2,5);
+ERROR 22003: Out of range value for column 'price' at row 3
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	6	1	3.25
+2	3	0	-3.25
+3	0	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483647	9223372036854775807	99999999.99
+BEGIN;
+UPDATE t SET price=ROUND(price*0.9,1),n=n+1 WHERE id<4;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+ROLLBACK;
+SET sql_mode='';
+UPDATE t SET n=n+1;
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+4	1
+UPDATE t SET n=n-2,price=ROUND(price*1.1,1);
+SELECT ROW_COUNT(),@@warning_count;
+ROW_COUNT()	@@warning_count
+5	2
+SET sql_mode=DEFAULT;
+SELECT * FROM t ORDER BY id;
+id	n	b	price
+1	5	1	3.60
+2	2	0	-3.60
+3	-1	-2	0.00
+4	-2147483648	-9223372036854775808	0.00
+5	2147483645	9223372036854775807	99999999.99
 DROP TABLE t;
 # DuckDB runs them itself
 CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(10,2), qty INT, total DECIMAL(12,2)) ENGINE=DuckDB;

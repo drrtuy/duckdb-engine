@@ -24,6 +24,7 @@
 #ifndef DUCKDB_DIRECT_DML_H
 #define DUCKDB_DIRECT_DML_H
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,7 @@ template <class T> class List;
 
 namespace duckdb
 {
+class ClientContext;
 class DatabaseInstance;
 struct LogicalType;
 }
@@ -59,6 +61,16 @@ inline std::string dml_value_name(size_t number)
   return "#mdb_v" + std::to_string(number);
 }
 
+class CountTextChanges
+{
+  duckdb::ClientContext &context;
+
+public:
+  explicit CountTextChanges(duckdb::ClientContext &context);
+  ~CountTextChanges();
+  uint64_t changes(uint64_t found, bool &retry) const;
+};
+
 struct DuckdbAssignments
 {
   std::string set;
@@ -67,6 +79,8 @@ struct DuckdbAssignments
     notes misfits itself, see MARIADB_CHANGE
   */
   std::string counting_set;
+  bool changes_every_row= false;
+  bool constant_text= false;
   /** The same if MARIADB_STORE can do all of it: one column, or empty */
   std::string storing_set;
   /**

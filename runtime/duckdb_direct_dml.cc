@@ -1686,6 +1686,26 @@ static bool can_assign_directly(const Field *field)
   }
 }
 
+static std::string increment_of(TABLE *table, Field *field, Item *value)
+{
+  if (!is_integer(field) || field->is_unsigned() || field->real_maybe_null() ||
+      value->type() != Item::FUNC_ITEM || value->result_type() != INT_RESULT)
+    return {};
+  auto *function= static_cast<Item_func *>(value);
+  const char *op= function->func_name();
+  Item **args= function->arguments();
+  if (function->argument_count() != 2 || (strcmp(op, "+") && strcmp(op, "-")) ||
+      own_field(table, args[0]) != field || !dynamic_cast<Item_int *>(args[1]) ||
+      args[1]->unsigned_flag)
+    return {};
+  const longlong step= args[1]->val_int();
+  if (!step || args[1]->null_value)
+    return {};
+  const std::string operation= *op == '+' ? "add" : "subtract";
+  return "CAST(" + operation + "(" + column_name(field) + ", " +
+         std::to_string(step) + ") AS " + column_type(field) + ")";
+}
+
 bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
                               List<Item> &values, bool can_ask,
                               const std::vector<duckdb::LogicalType> *types,
@@ -1704,7 +1724,7 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
   size_t next_type= 0;
   std::vector<std::pair<std::string, std::string>> casts;
   std::string counted, stored;
-  bool stores_all= true;
+  bool stores_all= true, increments= false, checks_range= true;
   auto add= [&](Field *field, const std::string &value) {
     const std::string column= column_name(field),
                       cast= "CAST(" + value + " AS " + column_type(field) + ")",
@@ -1749,6 +1769,7 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
         break;
       }
       sql= value_literal(field);
+      result.constant_text= is_text(field) && !field->real_maybe_null();
     }
     else if (!build_number(thd, table, &assigned, field, value, sql, misfits,
                            only_range, unscaled))
@@ -1783,8 +1804,16 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
     stores_all= stores_all && !stored.empty();
     result.one_row_set+= (result.one_row_set.empty() ? "" : ", ") + stored;
     add(field, sql);
+    checks_range&= only_range && !field->is_unsigned();
     if (!unscaled.empty())
       casts.back().second= "CAST(" + unscaled + " AS " + column_type(field) + ")";
+    if (only_range)
+      if (const auto increment= increment_of(table, field, value);
+          !increment.empty())
+      {
+        casts.back().second= increment;
+        increments= true;
+      }
     result.changed+= (result.changed.empty() ? "(" : " OR ") +
                      differs(field, sql, "TRY_CAST");
     counted+= (counted.empty() ? "(" : " OR ") + differs(field, sql, "CAST");
@@ -1793,6 +1822,7 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
   }
   result.changed+= ")";
   counted+= ")";
+  result.changes_every_row= increments && checks_range;
   const size_t assignments= casts.size();
 
   for (Field **field= table->field; !by_row && *field; field++)
@@ -1807,15 +1837,21 @@ bool build_duckdb_assignments(THD *thd, TABLE *table, List<Item> &fields,
   for (size_t i= 0; i < casts.size(); i++)
     result.counting_set+=
         (i ? ", " : "") + casts[i].first + " = " +
-        (i >= assignments ? "CASE WHEN " + counted + " THEN " +
+        (result.changes_every_row ? casts[i].second
+         : i >= assignments ? "CASE WHEN " + counted + " THEN " +
                                 casts[i].second + " ELSE " + casts[i].first +
                                 " END"
          : i ? casts[i].second
              : MARIADB_CHANGE "(" + casts[i].second + ", " + counted +
                    ", " + (result.misfits.empty() ? "false" : result.misfits) +
                    ")");
+  result.constant_text&= casts.size() == 1;
   if (casts.size() == 1 && !stored.empty())
-    result.counting_set= result.storing_set= stored;
+  {
+    result.storing_set= stored;
+    if (!result.changes_every_row)
+      result.counting_set= stored;
+  }
   /* With a column ON UPDATE it has to be known whether the row changes */
   if (!stores_all || casts.size() != assignments)
     result.one_row_set.clear();
