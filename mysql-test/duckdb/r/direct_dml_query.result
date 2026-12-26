@@ -450,6 +450,25 @@ id	HEX(label)
 3	NULL
 4	F09F9880
 DROP TABLE titles;
+SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+CREATE TABLE ratios (id INT PRIMARY KEY, n INT, z INT, v INT, w INT) ENGINE=InnoDB;
+INSERT INTO ratios VALUES (1,4,0,10,NULL),(2,5,1,11,NULL),(3,NULL,NULL,12,NULL);
+UPDATE ratios SET v=v+1 WHERE n % 0 = NULL OR id=1;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z <> 3 AND z <> 0;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=COALESCE(n / z = w + NULL, 0);
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z = COALESCE(NULL,NULL) OR id=2;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE z <> 0 AND n % z = 0;
+SELECT id, v FROM ratios ORDER BY id;
+id	v
+1	10
+2	12
+3	12
+DROP TABLE ratios;
+SET sql_mode=DEFAULT;
 # ROWNUM counts the changed rows
 SET sql_mode= ORACLE;
 CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=InnoDB;
@@ -910,6 +929,25 @@ id	HEX(label)
 3	NULL
 4	F09F9880
 DROP TABLE titles;
+SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+CREATE TABLE ratios (id INT PRIMARY KEY, n INT, z INT, v INT, w INT) ENGINE=DuckDB;
+INSERT INTO ratios VALUES (1,4,0,10,NULL),(2,5,1,11,NULL),(3,NULL,NULL,12,NULL);
+UPDATE ratios SET v=v+1 WHERE n % 0 = NULL OR id=1;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z <> 3 AND z <> 0;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=COALESCE(n / z = w + NULL, 0);
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE n % z = COALESCE(NULL,NULL) OR id=2;
+ERROR 22012: Division by 0
+UPDATE ratios SET v=v+1 WHERE z <> 0 AND n % z = 0;
+SELECT id, v FROM ratios ORDER BY id;
+id	v
+1	10
+2	12
+3	12
+DROP TABLE ratios;
+SET sql_mode=DEFAULT;
 # ROWNUM counts the changed rows
 SET sql_mode= ORACLE;
 CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=DuckDB;

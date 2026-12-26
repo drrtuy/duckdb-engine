@@ -278,6 +278,21 @@ while ($engine)
   --disable_info
   SELECT id, HEX(label) FROM titles ORDER BY id;
   DROP TABLE titles;
+  SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+  eval CREATE TABLE ratios (id INT PRIMARY KEY, n INT, z INT, v INT, w INT) ENGINE=$engine;
+  INSERT INTO ratios VALUES (1,4,0,10,NULL),(2,5,1,11,NULL),(3,NULL,NULL,12,NULL);
+  --error ER_DIVISION_BY_ZERO
+  UPDATE ratios SET v=v+1 WHERE n % 0 = NULL OR id=1;
+  --error ER_DIVISION_BY_ZERO
+  UPDATE ratios SET v=v+1 WHERE n % z <> 3 AND z <> 0;
+  --error ER_DIVISION_BY_ZERO
+  UPDATE ratios SET v=COALESCE(n / z = w + NULL, 0);
+  --error ER_DIVISION_BY_ZERO
+  UPDATE ratios SET v=v+1 WHERE n % z = COALESCE(NULL,NULL) OR id=2;
+  UPDATE ratios SET v=v+1 WHERE z <> 0 AND n % z = 0;
+  SELECT id, v FROM ratios ORDER BY id;
+  DROP TABLE ratios;
+  SET sql_mode=DEFAULT;
   --echo # ROWNUM counts the changed rows
   SET sql_mode= ORACLE;
   eval CREATE TABLE w (id INT PRIMARY KEY, n INT) ENGINE=$engine;

@@ -31,6 +31,7 @@
 #include "duckdb_direct_dml.h"
 
 #include "duckdb.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -90,6 +91,25 @@ static void text_like(duckdb::DataChunk &args, duckdb::ExpressionState &,
       });
 }
 
+static const char MULTIPLE[]= "__mariadb_multiple_of";
+
+static void multiple_of(duckdb::DataChunk &args, duckdb::ExpressionState &,
+                        duckdb::Vector &result)
+{
+  if (args.data[1].GetVectorType() != duckdb::VectorType::CONSTANT_VECTOR)
+    throw duckdb::InvalidInputException("Expected a constant divisor");
+  const auto divisor= args.data[1].GetValue(0).GetValue<int32_t>();
+  if (divisor <= 1)
+    throw duckdb::InvalidInputException("Expected a divisor greater than one");
+  const uint64_t factor= UINT64_MAX / divisor + 1;
+  duckdb::UnaryExecutor::Execute<int32_t, bool>(
+      args.data[0], result, args.size(),
+      [factor](int32_t value) {
+        return uint64_t(std::abs(int64_t(value))) * factor < factor;
+      },
+      duckdb::FunctionErrors::CANNOT_ERROR);
+}
+
 void register_text_comparison(duckdb::DatabaseInstance &db)
 {
   using duckdb::LogicalType;
@@ -103,7 +123,13 @@ void register_text_comparison(duckdb::DatabaseInstance &db)
       {LogicalType::VARCHAR, LogicalType::BLOB, LogicalType::INTEGER,
        LogicalType::INTEGER},
       LogicalType::BOOLEAN, text_like));
-  for (auto *set : {&compare, &like})
+  duckdb::ScalarFunctionSet multiple(MULTIPLE);
+  auto fn= duckdb::ScalarFunction(
+      {LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::BOOLEAN,
+      multiple_of);
+  fn.SetFallible();
+  multiple.AddFunction(std::move(fn));
+  for (auto *set : {&compare, &like, &multiple})
   {
     duckdb::CreateScalarFunctionInfo info(std::move(*set));
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
@@ -186,18 +212,19 @@ static bool is_padded(const THD *thd, const Field *field)
   while the statement runs. A user variable can, if a trigger or a stored
   function sets it.
 */
-static bool is_unstable(const TABLE *table, Item *item)
+static bool is_unstable(const TABLE *table, Item *item,
+                        bool check_division= false)
 {
   if (item->type() == Item::CACHE_ITEM)
   {
     Item *original= static_cast<Item_cache *>(item)->get_example();
-    return original && is_unstable(table, original);
+    return original && is_unstable(table, original, check_division);
   }
   if (item->type() == Item::COND_ITEM)
   {
     List_iterator_fast<Item> it(*static_cast<Item_cond *>(item)->argument_list());
     while (Item *part= it++)
-      if (is_unstable(table, part))
+      if (is_unstable(table, part, check_division))
         return true;
     return false;
   }
@@ -205,13 +232,17 @@ static bool is_unstable(const TABLE *table, Item *item)
     return false;
   auto *function= static_cast<Item_func *>(item);
   const LEX_CSTRING name= function->func_name_cstring();
+  if (check_division && (dynamic_cast<Item_func_div *>(item) ||
+                         dynamic_cast<Item_func_int_div *>(item) ||
+                         dynamic_cast<Item_func_mod *>(item)))
+    return true;
   if (function->functype() == Item_func::SUSERVAR_FUNC ||
       std::string(name.str, name.length) == "last_insert_id")
     return true;
   if (function->functype() == Item_func::GUSERVAR_FUNC)
     return table->triggers || table->in_use->lex->uses_stored_routines();
   for (uint i= 0; i < function->argument_count(); i++)
-    if (is_unstable(table, function->arguments()[i]))
+    if (is_unstable(table, function->arguments()[i], check_division))
       return true;
   return false;
 }
@@ -593,10 +624,24 @@ DuckdbCondition ConditionBuilder::build_list(Item_cond *list)
 {
   const bool is_and= list->functype() == Item_func::COND_AND_FUNC;
   DuckdbCondition result;
+  bool keep_order= false;
   List_iterator_fast<Item> it(*list->argument_list());
   while (Item *item= it++)
   {
+    if (keep_order)
+    {
+      auto *cmp= dynamic_cast<Item_bool_func2 *>(item);
+      if (!cmp)
+        break;
+      const Field *key= own_field(table, cmp->arguments()[0]);
+      if (!key || !(key->flags & PRI_KEY_FLAG))
+        break;
+    }
     const DuckdbCondition part= build(item);
+    if (is_and && !part.exact &&
+        is_unstable(table, item, thd->variables.sql_mode &
+                                     MODE_ERROR_FOR_DIVISION_BY_ZERO))
+      keep_order= true;
     result.exact&= part.exact && !part.sql.empty();
     if (part.sql.empty())
     {
@@ -1346,6 +1391,20 @@ bool ConditionBuilder::compare_numbers(Item *left, Item *right,
   if (!builder.misfits.empty() ||
       std::max(a.integer_digits, b.integer_digits) + scale > 38)
     return false;
+  if (auto *mod= dynamic_cast<Item_func_mod *>(left);
+      mod && a.is_bigint && right && !strcmp(op, "=") && b.is_integer &&
+      is_constant(table, right) && !b.largest)
+  {
+    const auto *field= own_field(table, mod->arguments()[0]);
+    const auto divisor= mod->arguments()[1]->val_int();
+    if (field && field->real_type() == MYSQL_TYPE_LONG &&
+        !field->is_unsigned() && divisor > 1 && divisor <= INT32_MAX)
+    {
+      result.sql= std::string(MULTIPLE) + "(" + column_name(field) + ", " +
+                  std::to_string(divisor) + ")";
+      return true;
+    }
+  }
   if (!scale && (a.is_bigint || b.is_bigint) &&
       std::max(a.integer_digits, b.integer_digits) <= 18)
   {

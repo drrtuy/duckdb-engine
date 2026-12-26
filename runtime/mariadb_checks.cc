@@ -347,8 +347,11 @@ public:
   void add(SelectNode &select)
   {
     Conditions skips;
-    visit_expressions(select,
-                      [&](ParsedPtr &expression) { note(expression, skips); });
+    visit_expressions(select, [&](ParsedPtr &expression) {
+      if (m_checks.division)
+        check_divisions(*expression);
+      note(expression, skips);
+    });
   }
 
 private:
@@ -560,6 +563,37 @@ private:
     else
       ParsedExpressionIterator::EnumerateChildren(
           *expression, [&](ParsedPtr &child) { note(child, skips); });
+  }
+
+  struct DivisionCheck
+  {
+    bool divides= false, may_be_null= false, constant= true;
+  };
+
+  DivisionCheck check_divisions(const ParsedExpression &expression)
+  {
+    const auto kind= expression.GetExpressionClass();
+    if (kind == ExpressionClass::CONSTANT)
+    {
+      const auto &literal= expression.Cast<duckdb::ConstantExpression>().GetLiteral();
+      return {false, literal.kind == duckdb::LiteralKind::NULL_LITERAL, true};
+    }
+    DivisionCheck check;
+    check.constant= kind != ExpressionClass::COLUMN_REF;
+    ParsedExpressionIterator::EnumerateChildren(
+        expression, [&](const ParsedExpression &child) {
+          if (kind == ExpressionClass::CONJUNCTION && check.divides)
+            m_refusal= "a later condition could hide division by zero";
+          const auto part= check_divisions(child);
+          check.divides|= part.divides;
+          check.may_be_null|= part.may_be_null;
+          check.constant&= part.constant;
+        });
+    if (check.divides && check.may_be_null)
+      m_refusal= "NULL could hide division by zero";
+    check.may_be_null|= check.constant;
+    check.divides|= is_division(expression);
+    return check;
   }
 
   void note(ParsedPtr &expression, Conditions &skips)

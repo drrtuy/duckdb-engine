@@ -45,6 +45,15 @@ while ($engine)
   SELECT COUNT(*) FROM t;
 
   DROP TABLE t;
+  eval CREATE TABLE batches (id INT PRIMARY KEY, n INT, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL) ENGINE=$engine;
+  INSERT INTO batches VALUES (1,-2147483648,1,3.55),(2,-6,1,3.55),(3,-1,1,3.55),(4,0,1,3.55),(5,NULL,1,3.55),(6,6,1,3.55),(7,2147483647,1,3.55);
+  --enable_info
+  UPDATE batches SET price=ROUND(price*0.9,1),qty=qty+1 WHERE n % 3 = 0;
+  UPDATE batches SET qty=qty+2 WHERE MOD(n,2) = 0;
+  UPDATE batches SET qty=qty+4 WHERE n % 2147483647 = 0;
+  --disable_info
+  SELECT * FROM batches ORDER BY id;
+  DROP TABLE batches;
 
   --echo # After a SELECT, digits that are not shown, and NULL for a NOT NULL column
   eval CREATE TABLE t (id INT PRIMARY KEY, k INT, f DECIMAL(8,3), n INT NOT NULL, s VARCHAR(9)) ENGINE=$engine;
