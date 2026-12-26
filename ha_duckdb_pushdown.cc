@@ -3342,6 +3342,33 @@ static const char *reason_for_mariadb(THD *thd)
   return nullptr;
 }
 
+static bool impossible_condition(Item *condition)
+{
+  if (!condition || !condition->fixed())
+    return false;
+  if (condition->type() == Item::COND_ITEM &&
+      static_cast<Item_cond *>(condition)->functype() == Item_func::COND_AND_FUNC)
+  {
+    List_iterator_fast<Item> parts(
+        *static_cast<Item_cond *>(condition)->argument_list());
+    while (Item *part= parts++)
+      if (impossible_condition(part))
+        return true;
+  }
+  auto integer= [](Item *item) {
+    return item->type() == Item::CONST_ITEM && item->real_item() == item &&
+           dynamic_cast<Item_int *>(item);
+  };
+  if (integer(condition))
+    return !condition->val_bool();
+  if (condition->type() != Item::FUNC_ITEM)
+    return false;
+  auto *cmp= static_cast<Item_func *>(condition);
+  return cmp->functype() == Item_func::EQ_FUNC && cmp->argument_count() == 2 &&
+         integer(cmp->arguments()[0]) && integer(cmp->arguments()[1]) &&
+         !cmp->val_bool();
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -3358,6 +3385,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "SELECT query block is unavailable");
     if (sel_lex != thd->lex->first_select_lex() || sel_lex->next_select())
       return reject_select_pushdown(thd, "part of a larger query");
+    if (thd->lex->sql_command == SQLCOM_SELECT &&
+        impossible_condition(sel_lex->where))
+      return reject_select_pushdown(thd, "constant false WHERE condition");
     if (has_duckdb_insert_target(thd))
       return reject_select_pushdown(
           thd, "INSERT ... SELECT target is not eligible for pushdown");

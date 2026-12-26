@@ -1,5 +1,21 @@
 CREATE TABLE peg_t (id INT PRIMARY KEY, v VARCHAR(30)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO peg_t VALUES (1, 'a'), (2, 'b'), (3, 'a');
+SELECT COUNT(*), SUM(id) FROM peg_t WHERE id>1 AND 1=0;
+COUNT(*)	SUM(id)
+0	NULL
+SHOW WARNINGS;
+Level	Code	Message
+SELECT id FROM peg_t WHERE (1=0 AND id=3) OR id=2;
+id
+2
+PREPARE peg_filter FROM 'SELECT COUNT(*) FROM peg_t WHERE id>1 AND ?=0';
+EXECUTE peg_filter USING 1;
+COUNT(*)
+0
+EXECUTE peg_filter USING 0;
+COUNT(*)
+2
+DEALLOCATE PREPARE peg_filter;
 SELECT id, v FROM peg_t WHERE v = "a" ORDER BY id;
 id	v
 1	a
