@@ -391,9 +391,13 @@ public:
   /** Called by the killing thread with thd->LOCK_thd_data held. */
   void interrupt();
 
+  void add_background_reader(THD *thd, THD *reader);
+  void remove_background_reader(THD *reader);
+
 private:
-  std::shared_ptr<duckdb::Connection> m_con;
   std::mutex m_interrupt_mutex;
+  std::vector<THD *> m_background_readers;
+  std::shared_ptr<duckdb::Connection> m_con;
   /** The connection a kill interrupts; null outside the window */
   duckdb::Connection *m_interruptible= nullptr;
   bool in_copy_ddl= false;
@@ -420,6 +424,8 @@ private:
 
 /** Return the THD's DuckDB context, creating it on first use. */
 DuckdbThdContext *get_thd_context(THD *thd);
+
+void kill_background_reader(THD *reader);
 
 /** Return true (and push ER_XAER_RMFAIL) when THD is inside an XA
     transaction.  DuckDB does not support XA. */

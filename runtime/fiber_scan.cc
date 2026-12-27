@@ -21,10 +21,14 @@
 #include "item.h"
 #include "sql_parse.h"
 #include "sql_lex.h"
+#include "sql_base.h"
+#include "sql_select.h"
+#include "transaction.h"
 
 #undef UNKNOWN
 
 #include "fiber_scan.h"
+#include "duckdb_context.h"
 #include "duckdb_log.h"
 #include "duckdb_timezone.h"
 #include "tztime.h"
@@ -327,7 +331,7 @@ void select_to_duckdb::abort_result_set()
 int FiberScanState::init(TABLE *tbl,
                          const duckdb::vector<duckdb::idx_t> &col_ids,
                          const duckdb::vector<duckdb::LogicalType> &col_types,
-                         const std::string &where_sql)
+                         const std::string &where_sql, DuckdbThdContext *context)
 {
   try
   {
@@ -377,7 +381,19 @@ int FiberScanState::init(TABLE *tbl,
     read them in the user's time_zone, not the global default.
   */
   if (tbl->in_use)
-    fiber_thd->variables.time_zone= tbl->in_use->variables.time_zone;
+  {
+    const auto &variables= tbl->in_use->variables;
+    fiber_thd->variables.time_zone= variables.time_zone;
+    fiber_thd->variables.lock_wait_timeout= variables.lock_wait_timeout;
+    fiber_thd->variables.option_bits|= OPTION_BIG_SELECTS | OPTION_AUTOCOMMIT;
+    fiber_thd->variables.option_bits&= ~OPTION_NOT_AUTOCOMMIT;
+    fiber_thd->server_status|= SERVER_STATUS_AUTOCOMMIT;
+    fiber_thd->variables.tx_isolation= variables.tx_isolation;
+    fiber_thd->tx_isolation= tbl->in_use->tx_isolation;
+    this->session= tbl->in_use;
+    this->session_ctx= context;
+    session_ctx->add_background_reader(session, fiber_thd);
+  }
 
   return 0;
 }
@@ -423,6 +439,8 @@ FiberScanState::~FiberScanState()
 
   if (fiber_thd)
   {
+    if (session_ctx)
+      session_ctx->remove_background_reader(fiber_thd);
     THD *saved= _current_thd();
     set_current_thd(nullptr);
     destroy_background_thd(fiber_thd);
@@ -491,6 +509,60 @@ static std::string build_synthetic_select(FiberScanState *state)
   return sql;
 }
 
+/*
+  Runs the parsed SELECT without queuing behind waiting statements. The session
+  that the scan works for has the table open and locked, so a statement that
+  waits for that session must not hold up the scan.
+*/
+static void run_synthetic_select(THD *thd)
+{
+  LEX *lex= thd->lex;
+  TABLE_LIST *tables= lex->query_tables;
+  for (TABLE_LIST *table= tables; table; table= table->next_global)
+    table->lock_type= TL_READ_HIGH_PRIORITY;
+
+  if (!open_and_lock_tables(thd, tables, true,
+                            MYSQL_OPEN_FORCE_SHARED_HIGH_PRIO_MDL |
+                                MYSQL_OPEN_IGNORE_FLUSH))
+    handle_select(thd, lex, lex->result, 0);
+
+  lex->unit.cleanup();
+  if (thd->killed && !thd->is_error())
+    my_error(ER_QUERY_INTERRUPTED, MYF(0));
+  if (thd->is_error())
+    trans_rollback_stmt(thd);
+  else
+  {
+    thd->get_stmt_da()->set_overwrite_status(true);
+    trans_commit_stmt(thd);
+    thd->get_stmt_da()->set_overwrite_status(false);
+  }
+  close_thread_tables(thd);
+  thd->release_transactional_locks();
+}
+
+/*
+  The background THD has all privileges. The user's own are checked for the
+  table only, so the SELECT must not contain anything else.
+*/
+static bool reads_one_table(THD *thd)
+{
+  LEX *lex= thd->lex;
+  if (lex->sql_command == SQLCOM_SELECT && lex->query_tables &&
+      !lex->query_tables->next_global && lex->all_selects_list &&
+      !lex->all_selects_list->next_select_in_list() && !lex->exchange)
+    return true;
+  my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+           "unexpected condition on another table", "DuckDB");
+  return false;
+}
+
+static bool is_kill(THD *thd)
+{
+  return thd->is_error() &&
+         thd->get_stmt_da()->sql_errno() == ER_QUERY_INTERRUPTED;
+}
+
 /* ----------------------------------------------------------------
    Fiber entry point
    ---------------------------------------------------------------- */
@@ -544,12 +616,15 @@ void fiber_scan_func(void *arg)
     Parser_state parser_state;
     if (parser_state.init(thd, buf, len) ||
         parse_sql(thd, &parser_state, NULL) ||
-        thd->is_error())
+        thd->is_error() || !reads_one_table(thd))
     {
-      sql_print_error("FIBER: parse/init error for: %s", sql.c_str());
+      if (!is_kill(thd))
+        sql_print_error("FIBER: parse/init error for: %s", sql.c_str());
       if (thd->is_error())
       {
-        sql_print_error("FIBER: THD error: %s", thd->get_stmt_da()->message());
+        if (!is_kill(thd))
+          sql_print_error("FIBER: THD error: %s",
+                          thd->get_stmt_da()->message());
         state->error_msg= thd->get_stmt_da()->message();
       }
       state->error= true;
@@ -564,15 +639,16 @@ void fiber_scan_func(void *arg)
     thd->lex->result= state->result;
 
     /* Execute — send_data() will yield when DataChunk is full */
-    mysql_execute_command(thd);
+    run_synthetic_select(thd);
 
     /* Prevent end_statement() from deleting our result interceptor */
     thd->lex->result= NULL;
 
     if (thd->is_error())
     {
-      sql_print_error("FIBER: execution error: %s",
-                      thd->get_stmt_da()->message());
+      if (!is_kill(thd))
+        sql_print_error("FIBER: execution error: %s",
+                        thd->get_stmt_da()->message());
       state->error_msg= thd->get_stmt_da()->message();
       state->error= true;
     }

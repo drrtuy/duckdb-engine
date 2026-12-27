@@ -349,10 +349,23 @@ static bool has_duckdb_insert_target(THD *thd)
   return !target || !target->table || target->table->file->ht == duckdb_hton;
 }
 
+static bool reads_locked_insert_target(THD *thd)
+{
+  const TABLE_LIST *target= thd->lex->query_tables;
+  if (!target || !target->table || target->table->file->has_transactions())
+    return false;
+  for (const TABLE_LIST *read= target->next_global; read;
+       read= read->next_global)
+    if (read->table && !read->derived && read->table->s == target->table->s)
+      return true;
+  return false;
+}
+
 static bool has_unsupported_insert_select_clauses(THD *thd)
 {
   return thd->lex->sql_command == SQLCOM_INSERT_SELECT &&
-         (thd->lex->duplicates == DUP_UPDATE || thd->lex->has_returning());
+         (thd->lex->duplicates == DUP_UPDATE || thd->lex->has_returning() ||
+          reads_locked_insert_target(thd));
 }
 
 template <typename ItemType>
@@ -815,8 +828,8 @@ static select_handler *reject_select_pushdown(THD *thd, const char *reason)
 /*
   MDEV-43128: under LOCK TABLES (or prelocked mode) the session holds the
   locks on the external table, so the fiber scan's background THD would wait
-  for a metadata/table lock the session never releases, and KILL on the
-  session would not reach that THD.  Use the direct (RYOW) scan instead,
+  for a metadata/table lock the session never releases.  Use the direct
+  (RYOW) scan instead,
   reading the external table through the session's own locked handler.
 */
 static bool use_direct_cross_engine_scan(THD *thd)

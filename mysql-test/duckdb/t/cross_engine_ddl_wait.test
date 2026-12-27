@@ -1,0 +1,142 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # A query that joins a DuckDB table with another table must not wait for
+--echo # a statement that itself waits for this session
+--echo #
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO d VALUES (1), (2);
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO i VALUES (1, 1), (2, 2);
+CREATE TABLE a (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+INSERT INTO a SELECT seq, seq FROM seq_1_to_1000;
+CREATE TABLE m (id INT PRIMARY KEY) ENGINE=MyISAM;
+INSERT INTO m VALUES (1), (2);
+CREATE TABLE mg (id INT PRIMARY KEY) ENGINE=MERGE UNION=(m);
+
+connect (other,localhost,root,,);
+let $n= 3;
+while ($n)
+{
+  let $table= `SELECT ELT($n, 'mg', 'a', 'i')`;
+  let $altered= `SELECT ELT($n, 'm', 'a', 'i')`;
+  connection default;
+  BEGIN;
+  eval SELECT COUNT(*) FROM $table;
+  connection other;
+  send_eval ALTER TABLE $altered ADD COLUMN z INT;
+  connection default;
+  let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+    WHERE state = 'Waiting for table metadata lock';
+  --source include/wait_condition.inc
+  eval SELECT COUNT(*) FROM d JOIN $table ON d.id = $table.id;
+  COMMIT;
+  connection other;
+  reap;
+  dec $n;
+}
+
+--echo # A failed online ALTER marks the table as old while this query has it open
+connection default;
+CREATE TABLE f (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO f VALUES (1, 1), (2, 1);
+let $id= `SELECT CONNECTION_ID()`;
+send SELECT COUNT(*) FROM f WHERE id >
+  (SELECT MIN(d.id) - 1 FROM d JOIN seq_1_to_4000000 s ON d.id = s.seq
+   WHERE s.seq % 7 < 9);
+connection other;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $id AND state = 'Executing';
+--source include/wait_condition.inc
+--error ER_DUP_ENTRY
+ALTER TABLE f ADD UNIQUE u (v), ALGORITHM=COPY, LOCK=NONE;
+connection default;
+reap;
+DROP TABLE f;
+
+--echo # The reader ignores server-wide limits that the session does not have
+SET GLOBAL max_statement_time= 0.001, GLOBAL sql_big_selects= 0,
+  GLOBAL max_join_size= 10, GLOBAL sql_select_limit= 5;
+SELECT COUNT(*) FROM d JOIN seq_1_to_3000000 s ON d.id = s.seq WHERE s.seq % 7 < 9;
+SET GLOBAL max_statement_time= DEFAULT, GLOBAL sql_big_selects= DEFAULT,
+  GLOBAL max_join_size= DEFAULT, GLOBAL sql_select_limit= DEFAULT;
+
+--echo # sql_select_limit does not cut the rows the join reads
+CREATE TABLE d3 (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO d3 VALUES (90), (100);
+CREATE TABLE r (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO r SELECT seq FROM seq_1_to_100;
+SET GLOBAL sql_select_limit= 5;
+SELECT COUNT(*) FROM d3 JOIN r ON d3.id = r.id;
+SET GLOBAL sql_select_limit= DEFAULT;
+DROP TABLE d3, r;
+
+--echo # INSERT into a table without transactions that the join reads
+CREATE TABLE h (id INT PRIMARY KEY) ENGINE=MEMORY;
+INSERT INTO h VALUES (1), (2);
+INSERT INTO h SELECT d.id + 10 FROM d JOIN h ON d.id = h.id;
+SELECT * FROM h ORDER BY id;
+DROP TABLE h;
+
+--echo # The reader takes the isolation level of the session
+connection other;
+BEGIN;
+UPDATE i SET v= 9 WHERE id = 1;
+connection default;
+SET SESSION transaction_isolation= 'READ-UNCOMMITTED';
+SELECT d.id, i.v FROM d JOIN i ON d.id = i.id ORDER BY d.id;
+SET SESSION transaction_isolation= DEFAULT;
+SELECT d.id, i.v FROM d JOIN i ON d.id = i.id ORDER BY d.id;
+connection other;
+ROLLBACK;
+
+--echo # Table locks of another session
+LOCK TABLES i READ;
+connection default;
+SELECT COUNT(*) FROM d JOIN i ON d.id = i.id;
+connection other;
+UNLOCK TABLES;
+LOCK TABLES i WRITE;
+connection default;
+let $id= `SELECT CONNECTION_ID()`;
+send SELECT COUNT(*) FROM d JOIN i ON d.id = i.id;
+connection other;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $id AND state LIKE 'Waiting for table%';
+--source include/wait_condition.inc
+--replace_result $id ID
+eval KILL QUERY $id;
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+connection other;
+UNLOCK TABLES;
+connection default;
+SELECT COUNT(*) FROM d JOIN i ON d.id = i.id;
+
+--echo # max_statement_time stops the scan of the other table
+SET max_statement_time= 1;
+--disable_result_log
+--error ER_STATEMENT_TIMEOUT
+SELECT COUNT(*) FROM d JOIN seq_1_to_100000000000 s ON d.id = s.seq
+  WHERE s.seq + 0 = -1;
+--enable_result_log
+SET max_statement_time= DEFAULT;
+
+--echo # KILL stops the scan of the other table
+send SELECT COUNT(*) FROM d JOIN seq_1_to_100000000000 s ON d.id = s.seq
+  WHERE s.seq + 0 = -1;
+connection other;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $id AND state = 'Executing' AND time_ms > 200;
+--source include/wait_condition.inc
+--replace_result $id ID
+eval KILL QUERY $id;
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+
+disconnect other;
+DROP TABLE d, i, a, mg, m;
