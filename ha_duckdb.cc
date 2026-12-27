@@ -58,6 +58,7 @@
 #include "duckdb_row_claims.h"
 #include "duckdb_checkpoint.h"
 #include "duckdb_types.h"
+#include "duckdb_names.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
 #include "dml_convertor.h"
@@ -285,6 +286,14 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
 
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
+    if (!rollback_trx && thd->lex->sql_command == SQLCOM_DROP_TABLE &&
+        !thd->lex->tmp_table() && !ctx->duckdb_trans_invalidated())
+    {
+      if (!ctx->duckdb_trans_commit(error_msg))
+        return 0;
+      sql_print_warning("DuckDB: commit of dropped tables failed: %s",
+                        error_msg.c_str());
+    }
     if (ctx->duckdb_trans_rollback(error_msg))
     {
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
@@ -4579,6 +4588,70 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
   return false;
 }
 
+static void report_name_taken(const std::string &db, const std::string &table,
+                              const myduck::CatalogName &found)
+{
+  const char *kind= found.view ? "view" : "table";
+  if (!found.exact && myduck::table_in_server(found.db, found.table))
+    my_printf_error(ER_TABLE_EXISTS_ERROR,
+                    "DuckDB does not tell '%s.%s' from its %s '%s.%s': it "
+                    "compares names without case",
+                    MYF(0), db.c_str(), table.c_str(), kind, found.db.c_str(),
+                    found.table.c_str());
+  else
+    my_printf_error(ER_TABLE_EXISTS_ERROR,
+                    "DuckDB still has a %s '%s.%s' that MariaDB does not "
+                    "know. DROP TABLE removes it; if MariaDB has another table "
+                    "of this name, rename that one first",
+                    MYF(0), kind, found.exact ? db.c_str() : found.db.c_str(),
+                    found.exact ? table.c_str() : found.table.c_str());
+}
+
+/** The name that a table being created has after the statement */
+static std::string lasting_name(THD *thd, const DatabaseTableNames &dt)
+{
+  if (!duckdb::StringUtil::StartsWith(dt.table_name, "#sql-alter"))
+    return dt.table_name;
+  if (thd->lex->alter_info.flags & ALTER_RENAME)
+  {
+    const std::string name(thd->lex->name.str, thd->lex->name.length);
+    return lower_case_table_names ? duckdb::StringUtil::Lower(name) : name;
+  }
+  const TABLE_LIST *source= thd->lex->first_select_lex()->table_list.first;
+  return source && source->table
+             ? DatabaseTableNames(source->table->s->normalized_path.str)
+                   .table_name
+             : dt.table_name;
+}
+
+static bool refuse_taken_name(THD *thd, const DatabaseTableNames &dt)
+{
+  const std::string name= lasting_name(thd, dt);
+  if (duckdb::StringUtil::StartsWith(dt.table_name, "#sql-alter"))
+  {
+    const TABLE_LIST *source= thd->lex->first_select_lex()->table_list.first;
+    if (!source || !source->table)
+      return false;
+    const DatabaseTableNames old_t(source->table->s->normalized_path.str);
+    if (source->table->file->ht == duckdb_hton && dt.db_name == old_t.db_name &&
+        name == old_t.table_name)
+      return false;
+  }
+  try
+  {
+    const auto found= myduck::find_in_catalog(
+        get_duckdb_context(thd)->get_connection(), dt.db_name, name);
+    if (found.taken)
+      report_name_taken(dt.db_name, name, found);
+    return found.taken;
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    return true;
+  }
+}
+
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
 {
@@ -4620,6 +4693,9 @@ int ha_duckdb::create(const char *name, TABLE *form,
                           "because autocommit=0",
                           note.c_str());
   };
+
+  if (refuse_taken_name(thd, dt))
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
 
   duckdb::ExceptionType err_type= duckdb::ExceptionType::INVALID;
   if (ensure_fk_parent_keys(thd, create_info, dt.db_name, dt.table_name,
@@ -4820,6 +4896,14 @@ static bool check_multi_drop(THD *thd)
   return cached.verdict != 0;
 }
 
+static bool server_has_files(const DatabaseTableNames &dt)
+{
+  char path[FN_REFLEN + 1];
+  build_table_filename(path, sizeof(path) - 1, dt.db_name.c_str(),
+                       dt.table_name.c_str(), reg_ext, 0);
+  return !access(path, F_OK);
+}
+
 int ha_duckdb::delete_table(const char *name)
 {
   DBUG_ENTER("ha_duckdb::delete_table");
@@ -4833,6 +4917,28 @@ int ha_duckdb::delete_table(const char *name)
   myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
   /* The FK lookups of the transaction, see table_in_foreign_key() */
   get_duckdb_context(thd)->fk_tables().clear();
+
+  bool view= false;
+  try
+  {
+    const bool unknown=
+        !duckdb::StringUtil::StartsWith(dt.table_name, "#sql") &&
+        !server_has_files(dt);
+    if (unknown &&
+        !myduck::lock_twin_names(thd, dt.db_name, dt.table_name))
+      DBUG_RETURN(HA_ERR_NO_SUCH_TABLE);
+    const auto found= myduck::find_in_catalog(
+        get_duckdb_context(thd)->get_connection(), dt.db_name, dt.table_name);
+    if ((found.taken ? !found.exact : unknown) ||
+        (unknown && thd->lex->sql_command == SQLCOM_DROP_SEQUENCE))
+      DBUG_RETURN(HA_ERR_NO_SUCH_TABLE);
+    view= found.view;
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
 
   if (thd->lex->sql_command == SQLCOM_DROP_TABLE &&
       !thd->lex->tmp_table() && thd->lex->query_tables &&
@@ -4861,14 +4967,15 @@ int ha_duckdb::delete_table(const char *name)
     }
   }
 
-  std::string query= "DROP TABLE IF EXISTS " +
+  std::string query= std::string(view ? "DROP VIEW IF EXISTS "
+                                      : "DROP TABLE IF EXISTS ") +
                      quote_duckdb_identifier(dt.db_name) + "." +
                      quote_duckdb_identifier(dt.table_name);
 
   auto *ctx= get_duckdb_context(thd);
   std::string sequence, seq_error;
-  if (find_table_sequence(ctx->get_connection(), dt.db_name, dt.table_name,
-                          sequence, seq_error))
+  if (!view && find_table_sequence(ctx->get_connection(), dt.db_name,
+                                   dt.table_name, sequence, seq_error))
   {
     push_duckdb_query_error(seq_error);
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
@@ -4907,6 +5014,12 @@ int ha_duckdb::delete_table(const char *name)
     push_duckdb_query_error(query_result->GetError());
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
   }
+
+  if (view)
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
+                        "DuckDB: dropped the view '%s.%s', which MariaDB did "
+                        "not know",
+                        dt.db_name.c_str(), dt.table_name.c_str());
 
   /* The AUTO_INCREMENT sequence goes after the table, see the helper. */
   if (drop_table_sequence(ctx->get_connection(), dt.db_name, dt.table_name,
@@ -5043,6 +5156,26 @@ int ha_duckdb::rename_table(const char *from, const char *to)
 
   if (convertor->check())
     DBUG_RETURN(fail());
+
+  if (!duckdb::StringUtil::CIEquals(old_t.table_name, new_t.table_name))
+  {
+    try
+    {
+      const auto found= myduck::find_in_catalog(
+          get_duckdb_context(thd)->get_connection(), new_t.db_name,
+          new_t.table_name);
+      if (found.taken)
+      {
+        report_name_taken(new_t.db_name, new_t.table_name, found);
+        DBUG_RETURN(fail());
+      }
+    }
+    catch (const std::exception &e)
+    {
+      push_duckdb_query_error(duckdb::ErrorData(e).Message());
+      DBUG_RETURN(fail());
+    }
+  }
 
   /*
     DuckDB renames an FK child without complaint, but its parent keeps a
@@ -5255,8 +5388,7 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
     std::string db(table->s->db.str, table->s->db.length);
     std::string name(table->s->table_name.str, table->s->table_name.length);
     THD *thd= ha_thd();
-    if (duckdb_register_trx(thd) ||
-        duckdb_fk_count(thd, db, name, true, {}, &as_child) ||
+    if (duckdb_fk_count(thd, db, name, true, {}, &as_child) ||
         duckdb_fk_count(thd, db, name, false, {}, &as_parent))
       DBUG_RETURN(HA_ALTER_ERROR);
     if (as_child > 0 || as_parent > 0)
@@ -5266,6 +5398,30 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
                       "FOREIGN KEY",
                       MYF(0), name.c_str());
       DBUG_RETURN(HA_ALTER_ERROR);
+    }
+
+    std::string new_name(thd->lex->name.str, thd->lex->name.length);
+    if (lower_case_table_names)
+      new_name= duckdb::StringUtil::Lower(new_name);
+    if (!duckdb::StringUtil::CIEquals(name, new_name))
+    {
+      if (table->found_next_number_field)
+        DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+      try
+      {
+        const auto found= myduck::find_in_catalog(
+            get_duckdb_context(thd)->get_connection(), db, new_name);
+        if (found.taken)
+        {
+          report_name_taken(db, new_name, found);
+          DBUG_RETURN(HA_ALTER_ERROR);
+        }
+      }
+      catch (const std::exception &e)
+      {
+        push_duckdb_query_error(duckdb::ErrorData(e).Message());
+        DBUG_RETURN(HA_ALTER_ERROR);
+      }
     }
   }
 

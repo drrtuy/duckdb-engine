@@ -1,0 +1,181 @@
+CREATE DATABASE db_cat;
+USE db_cat;
+CREATE TABLE seed (id INT PRIMARY KEY) ENGINE=DuckDB;
+# A table that only DuckDB knows is not taken over with its rows
+SELECT run_in_duckdb("CREATE TABLE db_cat.left_over AS SELECT 9 AS id");
+run_in_duckdb("CREATE TABLE db_cat.left_over AS SELECT 9 AS id")
+Count	
+BIGINT	
+[ Rows: 1]
+1
+
+
+CREATE TABLE left_over (id INT PRIMARY KEY) ENGINE=DuckDB;
+ERROR 42S01: DuckDB still has a table 'db_cat.left_over' that MariaDB does not know. DROP TABLE removes it; if MariaDB has another table of this name, rename that one first
+DROP TABLE left_over;
+CREATE TABLE left_over (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT * FROM left_over;
+id
+# A table that nobody has
+DROP TABLE no_such;
+ERROR 42S02: Unknown table 'db_cat.no_such'
+DROP TABLE IF EXISTS no_such;
+Warnings:
+Note	1051	Unknown table 'db_cat.no_such'
+# A name that DuckDB uses for a view of its own
+call mtr.add_suppression("DuckDB: schema 'main' is not dropped");
+CREATE DATABASE main;
+CREATE TABLE main.duckdb_tables (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE main.duckdb_tables;
+DROP DATABASE main;
+# A table that DuckDB lost can still be dropped
+CREATE TABLE lost (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT run_in_duckdb("DROP TABLE db_cat.lost");
+run_in_duckdb("DROP TABLE db_cat.lost")
+Success	
+BOOLEAN	
+[ Rows: 0]
+
+
+call mtr.add_suppression("doesn't exist in engine");
+DROP TABLE lost;
+SHOW TABLES;
+Tables_in_db_cat
+left_over
+seed
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 2]
+db_cat	left_over	1
+db_cat	seed	1
+
+
+# ALTER TABLE that adds a column and renames
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1);
+ALTER TABLE t ADD w INT DEFAULT 7, RENAME TO r;
+SELECT * FROM r;
+id	v	w
+1	1	7
+ALTER TABLE r DROP v, RENAME TO t;
+SELECT * FROM t;
+id	w
+1	7
+DROP TABLE t;
+# DROP TABLE of several tables drops each one that exists
+CREATE TABLE t1 (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE t3 (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1, no_such;
+ERROR 42S02: Unknown table 'db_cat.no_such'
+DROP TABLE no_such, t2;
+ERROR 42S02: Unknown table 'db_cat.no_such'
+DROP TABLE t3, i1, no_such;
+ERROR 42S02: Unknown table 'db_cat.no_such'
+SHOW TABLES;
+Tables_in_db_cat
+left_over
+seed
+SELECT run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL");
+run_in_duckdb("SELECT schema_name, table_name, column_count FROM duckdb_tables() WHERE schema_name IN ('db_cat', 'main') ORDER BY ALL")
+schema_name	table_name	column_count	
+VARCHAR	VARCHAR	BIGINT	
+[ Rows: 2]
+db_cat	left_over	1
+db_cat	seed	1
+
+
+# Without autocommit
+CREATE TABLE t4 (id INT PRIMARY KEY) ENGINE=DuckDB;
+SET autocommit=0;
+DROP TABLE t4, no_such;
+ERROR 42S02: Unknown table 'db_cat.no_such'
+SET autocommit=1;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'db_cat' AND table_name = 't4'");
+run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'db_cat' AND table_name = 't4'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+
+# DROP SEQUENCE leaves a table that only DuckDB knows
+SELECT run_in_duckdb("CREATE TABLE db_cat.s (i INT)");
+run_in_duckdb("CREATE TABLE db_cat.s (i INT)")
+Count	
+BIGINT	
+[ Rows: 0]
+
+
+DROP SEQUENCE s;
+ERROR 42S02: Unknown SEQUENCE: 'db_cat.s'
+# A leftover in another case is named as it is
+CREATE TABLE S (id INT PRIMARY KEY) ENGINE=DuckDB;
+ERROR 42S01: DuckDB still has a table 'db_cat.s' that MariaDB does not know. DROP TABLE removes it; if MariaDB has another table of this name, rename that one first
+DROP TABLE s;
+# A lost table takes its AUTO_INCREMENT counter with it
+CREATE TABLE ai (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=DuckDB;
+INSERT INTO ai VALUES (), ();
+SELECT run_in_duckdb("DROP TABLE db_cat.ai");
+run_in_duckdb("DROP TABLE db_cat.ai")
+Success	
+BOOLEAN	
+[ Rows: 0]
+
+
+DROP TABLE ai;
+CREATE TABLE ai (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=DuckDB;
+INSERT INTO ai VALUES ();
+SELECT * FROM ai;
+id
+1
+# A view that only DuckDB knows is removed by DROP TABLE
+SELECT run_in_duckdb("CREATE VIEW db_cat.left_view AS SELECT 1 AS id");
+run_in_duckdb("CREATE VIEW db_cat.left_view AS SELECT 1 AS id")
+Count	
+BIGINT	
+[ Rows: 0]
+
+
+CREATE TABLE left_view (id INT PRIMARY KEY) ENGINE=DuckDB;
+ERROR 42S01: DuckDB still has a view 'db_cat.left_view' that MariaDB does not know. DROP TABLE removes it; if MariaDB has another table of this name, rename that one first
+DROP TABLE left_view;
+Warnings:
+Note	1105	DuckDB: dropped the view 'db_cat.left_view', which MariaDB did not know
+CREATE TABLE left_view (id INT PRIMARY KEY) ENGINE=DuckDB;
+# A column name that DuckDB reserves, in a table that already has it
+CREATE TABLE m (`#mdb_x` INT PRIMARY KEY, y INT) ENGINE=InnoDB;
+ALTER TABLE m ENGINE=DuckDB;
+ERROR 42000: Incorrect column name '#mdb_x': DuckDB reserves the prefix #mdb_, use RENAME COLUMN to change it
+ALTER TABLE m RENAME COLUMN `#mdb_x` TO x;
+ALTER TABLE m ENGINE=DuckDB;
+DROP TABLE m;
+# DROP DATABASE with a table that DuckDB lost
+CREATE TABLE lost (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=DuckDB;
+SELECT run_in_duckdb("DROP TABLE db_cat.lost");
+run_in_duckdb("DROP TABLE db_cat.lost")
+Success	
+BOOLEAN	
+[ Rows: 0]
+
+
+DROP DATABASE db_cat;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'db_cat'");
+run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'db_cat'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name = 'db_cat'");
+run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name = 'db_cat'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+

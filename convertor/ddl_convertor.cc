@@ -473,8 +473,8 @@ static void append_stmt_alter_table(std::ostringstream &output,
                                     const std::string &schema_name,
                                     const std::string &table_name)
 {
-  output << "USE " << quote_duckdb_identifier(schema_name) << ";";
-  output << ALTER_TABLE_OP_STR << quote_duckdb_identifier(table_name);
+  output << ALTER_TABLE_OP_STR << quote_duckdb_identifier(schema_name) << "."
+         << quote_duckdb_identifier(table_name);
 }
 
 static void append_stmt_column_add(std::ostringstream &output,
@@ -596,6 +596,20 @@ static void append_stmt_table_rename(std::ostringstream &output,
 
 bool FieldConvertor::check()
 {
+  /* Names of the columns that batched rows have, see DeltaAppender */
+  if (m_new_name && !strncasecmp(m_field->field_name.str, "#mdb_", 5))
+  {
+    my_printf_error(ER_WRONG_COLUMN_NAME,
+                    "Incorrect column name '%s': DuckDB reserves the prefix "
+                    "#mdb_%s",
+                    MYF(0), m_field->field_name.str,
+                    m_ctx == ddl_error_context::CREATE &&
+                            current_thd->lex->sql_command != SQLCOM_CREATE_TABLE
+                        ? ", use RENAME COLUMN to change it"
+                        : "");
+    return true;
+  }
+
   /*
     AUTO_INCREMENT is supported by CREATE TABLE only. Adding it to an
     existing table would require seeding the sequence from the current
@@ -995,8 +1009,6 @@ std::string CreateTableConvertor::translate()
   result << "CREATE SCHEMA IF NOT EXISTS "
          << quote_duckdb_identifier(m_schema_name) << ";";
 
-  result << "USE " << quote_duckdb_identifier(m_schema_name) << ";";
-
   /*
     The sequence must exist before the table, because the AUTO_INCREMENT
     column default resolves it at CREATE TABLE bind time.
@@ -1022,7 +1034,8 @@ std::string CreateTableConvertor::translate()
      Always use IF NOT EXISTS for safety in DuckDB. */
   result << IF_NOT_EXISTS_STR;
 
-  result << quote_duckdb_identifier(m_table_name);
+  result << quote_duckdb_identifier(m_schema_name) << "."
+         << quote_duckdb_identifier(m_table_name);
   result << " (";
 
   append_column_definition(result);
@@ -1514,7 +1527,9 @@ bool ChangeColumnConvertor::check()
   for (auto &pair : m_columns)
   {
     Field *new_field= pair.second;
-    if (FieldConvertor(new_field).check())
+    if (FieldConvertor(new_field, ddl_error_context::ALTER,
+                       is_name_changed(pair.first, pair.first->field))
+            .check())
       return true;
   }
   return false;

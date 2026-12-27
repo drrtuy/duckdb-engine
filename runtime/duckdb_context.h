@@ -297,7 +297,7 @@ public:
 
   duckdb::Connection &get_connection() { return *m_con; }
 
-  /** Set DuckDB current schema (CREATE SCHEMA IF NOT EXISTS + USE). */
+  /** Set DuckDB current schema, "main" if the database has none in DuckDB. */
   void config_duckdb_env(const std::string &schema);
 
   /** Set DuckDB's TimeZone from the THD's time_zone. */
@@ -518,7 +518,6 @@ private:
   ulonglong m_merge_join_threshold= 4611686018427387904ULL;
   ulonglong m_disabled_optimizers= 0;
   std::string m_explain_output_str;
-  std::string m_current_schema;
   std::string m_current_timezone; /* zone DuckDB currently has */
   std::string m_unknown_timezone; /* last zone DuckDB rejected */
   int m_repeated_later= -1;       /* value of MARIADB_TZ_REPEATED_LATER_VAR */

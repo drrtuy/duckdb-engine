@@ -262,43 +262,8 @@ DuckdbThdContext::bind_connection(THD *thd, const std::string &schema)
 
 void DuckdbThdContext::config_duckdb_env(const std::string &schema)
 {
-  if (!m_con || schema.empty() || schema == m_current_schema ||
-      duckdb_trans_invalidated())
-    return;
-
-  try
-  {
-    auto listed= duckdb_query(
-        get_connection(),
-        "SELECT 1 FROM duckdb_schemas() WHERE database_name = current_database() "
-        "AND lower(schema_name) = lower(" + quote_sql_string(schema) + ")");
-    auto chunk= listed->HasError() ? nullptr : listed->Fetch();
-    const bool schema_exists= chunk && chunk->size() > 0;
-
-    std::string sql1= schema_exists ? std::string()
-                                    : "CREATE SCHEMA IF NOT EXISTS " +
-                                          quote_duckdb_identifier(schema);
-    std::string sql2= "USE " + quote_duckdb_identifier(schema);
-    m_current_schema= schema;
-
-    for (auto &sql : {sql1, sql2})
-    {
-      if (sql.empty())
-        continue;
-      auto res= duckdb_query(get_connection(), sql);
-      if (res && res->HasError())
-        sql_print_warning("DuckDB: config_duckdb_env failed: %s (sql=%s)",
-                          res->GetError().c_str(), sql.c_str());
-    }
-  }
-  catch (const std::exception &e)
-  {
-    sql_print_warning("DuckDB: config_duckdb_env failed: %s", e.what());
-  }
-  catch (...)
-  {
-    sql_print_warning("DuckDB: config_duckdb_env failed: unknown exception");
-  }
+  if (m_con && !duckdb_trans_invalidated())
+    use_schema(*m_con, schema);
 }
 
 static std::string quote_sql_string(const std::string &str)

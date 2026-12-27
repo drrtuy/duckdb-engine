@@ -22,6 +22,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   dt_native_stage.cc
   dt_stage_catalog.cc
   delta_appender.cc
+  duckdb_names.cc
   cross_engine_scan.cc
   duckdb_mysql_compat.cc
   duckdb_mariadb_tz.cc

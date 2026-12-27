@@ -543,6 +543,23 @@ transaction has ended. An id
 set by UPDATE can be given again after the table is closed, if its row is not
 committed or was deleted.
 
+#### Table names
+
+DuckDB keeps the case of a name but compares names without it. With
+`lower_case_table_names=0` MariaDB can ask for `orders` when DuckDB has `Orders`.
+`find_in_catalog()` returns the stored name, and only an exact match is dropped.
+Databases that differ only in case share a DuckDB schema, which
+keeps the name of the first one. A match belongs to the other database if
+MariaDB has a DuckDB table of that name there, and is not exact then. Before it
+drops a table that MariaDB does not know in one of them, `DROP TABLE` takes a
+metadata lock on the name in the others, without waiting: a table of that name
+there may be in the middle of a rename.
+
+`CREATE TABLE`, and `ALTER TABLE` with a table copy, refuse a name that DuckDB
+already has. So rows left over from a crash do not come back in a new table.
+`DROP TABLE` removes such a table, or a view, if MariaDB has no DuckDB table of
+that name in this database or in one that differs only in case.
+
 ### Path 3: Row-by-Row DML
 
 ```

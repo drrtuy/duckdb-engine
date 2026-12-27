@@ -134,8 +134,9 @@ enum class ddl_error_context
 class FieldConvertor : public BaseConvertor
 {
 public:
-  FieldConvertor(Field *field, ddl_error_context ctx= ddl_error_context::ALTER)
-      : m_field(field), m_ctx(ctx)
+  FieldConvertor(Field *field, ddl_error_context ctx= ddl_error_context::ALTER,
+                 bool new_name= true)
+      : m_field(field), m_ctx(ctx), m_new_name(new_name)
   {
   }
 
@@ -148,6 +149,7 @@ public:
 private:
   Field *m_field;
   ddl_error_context m_ctx;
+  bool m_new_name;
 };
 
 /** Convertor to translate "ALTER TABLE ..." */
