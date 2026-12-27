@@ -45,6 +45,8 @@
 #include "item_sum.h"
 #include "item_timefunc.h"
 #include "item_windowfunc.h"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
 #include <cmath>
@@ -639,7 +641,9 @@ bool duckdb_dml_differs_from_mariadb(THD *thd)
 static bool query_has_explicit_system_time(THD *thd)
 {
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
-    if (tbl->vers_conditions.was_set())
+    if (tbl->vers_conditions.was_set() ||
+        (tbl->table && tbl->table->versioned() &&
+         thd->variables.vers_asof_timestamp.type != SYSTEM_TIME_UNSPECIFIED))
       return true;
   return false;
 }
@@ -675,22 +679,36 @@ static bool has_supported_field_layout(TABLE *table,
   return true;
 }
 
-/**
-  Check whether a SELECT_LEX can be pushed down to DuckDB.
+static TABLE_LIST *first_source_table(THD *thd)
+{
+  TABLE_LIST *first= thd->lex->query_tables;
+  return first && thd->lex->sql_command == SQLCOM_INSERT_SELECT
+             ? first->next_global
+             : first;
+}
 
-  Returns true if at least one table is DuckDB.  Non-DuckDB tables are
-  collected in @p external_tables so they can be registered with the
+static bool is_source_table(const TABLE_LIST *table)
+{
+  return table->table && !table->derived && !table->parent_l &&
+         !table->prelocking_placeholder;
+}
+
+/**
+  Check whether the tables of a statement can be read by DuckDB.
+
+  Returns true if at least one of them is a DuckDB table.  Non-DuckDB tables
+  are collected in @p external_tables so they can be registered with the
   replacement-scan mechanism before executing the DuckDB query.
 */
 
-static bool can_pushdown_to_duckdb(SELECT_LEX *sel_lex,
+static bool can_pushdown_to_duckdb(THD *thd,
                                    std::vector<std::string> &external_tables,
                                    bool &has_duckdb_table,
                                    bool allow_trailing_invisible)
 {
-  for (TABLE_LIST *tbl= sel_lex->get_table_list(); tbl; tbl= tbl->next_global)
+  for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
   {
-    if (tbl->derived || !tbl->table)
+    if (!is_source_table(tbl))
       continue;
 
     if (tbl->table->file->ht == duckdb_hton)
@@ -701,39 +719,6 @@ static bool can_pushdown_to_duckdb(SELECT_LEX *sel_lex,
                                       allow_trailing_invisible))
         return false;
       external_tables.emplace_back(tbl->table_name.str);
-    }
-  }
-
-  return has_duckdb_table;
-}
-
-/**
-  Check whether a SELECT_LEX_UNIT (UNION/EXCEPT/INTERSECT) can be
-  pushed down to DuckDB.  Walks every SELECT_LEX in the unit.
-*/
-
-static bool
-can_pushdown_unit_to_duckdb(SELECT_LEX_UNIT *unit,
-                            std::vector<std::string> &external_tables,
-                            bool &has_duckdb_table,
-                            bool allow_trailing_invisible)
-{
-  for (SELECT_LEX *sl= unit->first_select(); sl; sl= sl->next_select())
-  {
-    for (TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_global)
-    {
-      if (tbl->derived || !tbl->table)
-        continue;
-
-      if (tbl->table->file->ht == duckdb_hton)
-        has_duckdb_table= true;
-      else
-      {
-        if (!has_supported_field_layout(tbl->table,
-                                        allow_trailing_invisible))
-          return false;
-        external_tables.emplace_back(tbl->table_name.str);
-      }
     }
   }
 
@@ -855,10 +840,20 @@ static bool reads_locked_insert_target(THD *thd)
   const TABLE_LIST *target= thd->lex->query_tables;
   if (!target || !target->table || target->table->file->has_transactions())
     return false;
+  auto is_written= [target](const TABLE_LIST *table) {
+    return table == target || table->parent_l == target;
+  };
   for (const TABLE_LIST *read= target->next_global; read;
        read= read->next_global)
-    if (read->table && !read->derived && read->table->s == target->table->s)
-      return true;
+  {
+    if (is_written(read) || !read->table || read->derived)
+      continue;
+    for (const TABLE_LIST *written= target; written;
+         written= written->next_global)
+      if (is_written(written) && written->table &&
+          written->table->s == read->table->s)
+        return true;
+  }
   return false;
 }
 
@@ -1940,9 +1935,11 @@ static void remember_bound(const std::string &shape)
 
 static void register_external_tables(THD *thd)
 {
+  myduck::set_external_default_db(
+      thd->db.str ? std::string(thd->db.str, thd->db.length) : std::string());
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
     if (!tbl->derived && tbl->table && tbl->table->file->ht != duckdb_hton)
-      myduck::register_external_table(tbl->table_name.str, tbl->table);
+      myduck::register_external_table(tbl->table, std::string(), false, false);
 }
 
 static bool
@@ -1967,6 +1964,119 @@ duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
   if (result && bind && !shape.empty())
     remember_bound(shape);
   return result;
+}
+
+static bool duckdb_has_table(THD *thd, const TABLE_LIST *table)
+{
+  auto &thd_context= *myduck::get_thd_context(thd);
+  if (!table->is_fqtn && thd->db.str)
+    thd_context.config_duckdb_env(std::string(thd->db.str, thd->db.length));
+  auto &context= *thd_context.get_connection().context;
+  bool found= false;
+  context.RunFunctionInTransaction([&]() {
+    const duckdb::QualifiedName path(
+        duckdb::Identifier::InvalidCatalog(),
+        table->is_fqtn ? duckdb::Identifier(
+                             std::string(table->db.str, table->db.length))
+                       : duckdb::Identifier::InvalidSchema(),
+        duckdb::Identifier(
+            std::string(table->table_name.str, table->table_name.length)));
+    found= duckdb::Catalog::GetEntry(
+               context,
+               duckdb::EntryLookupInfo(duckdb::CatalogType::TABLE_ENTRY, path),
+               duckdb::OnEntryNotFound::RETURN_NULL) != nullptr;
+  });
+  return found;
+}
+
+static bool has_column_by_database(const std::string &query,
+                                   const TABLE_LIST *table)
+{
+  std::string text;
+  for (char c : query)
+  {
+    if (c == '`' || (c == ' ' && !text.empty() && text.back() == '.'))
+      continue;
+    if (c == '.' && !text.empty() && text.back() == ' ')
+      text.pop_back();
+    text+= (char) my_tolower(&my_charset_latin1, c);
+  }
+  std::string name= std::string(table->db.str, table->db.length) + "." +
+                    std::string(table->table_name.str, table->table_name.length) +
+                    ".";
+  for (char &c : name)
+    c= (char) my_tolower(&my_charset_latin1, c);
+  return text.find(name) != std::string::npos;
+}
+
+static const char *external_name_conflict(THD *thd, const std::string &query)
+{
+  TABLE_LIST *first= first_source_table(thd);
+  for (TABLE_LIST *tbl= first; tbl; tbl= tbl->next_global)
+  {
+    if (!is_source_table(tbl) || tbl->table->file->ht == duckdb_hton)
+      continue;
+    if (duckdb_has_table(thd, tbl))
+      return "DuckDB has another table with the name of an external table";
+    for (TABLE_LIST *other= first; other; other= other->next_global)
+      if (other != tbl && is_source_table(other) &&
+          other->select_lex == tbl->select_lex &&
+          !strcasecmp(other->alias.str, tbl->alias.str) &&
+          (other->table->file->ht != duckdb_hton ||
+           has_column_by_database(query, tbl) ||
+           has_column_by_database(query, other)))
+        return "two tables have the same name";
+  }
+  return nullptr;
+}
+
+static void register_external_tables(THD *thd, SELECT_LEX *select_lex,
+                                     SELECT_LEX_UNIT *lex_unit)
+{
+  const std::string default_db=
+      thd->db.str ? std::string(thd->db.str, thd->db.length) : std::string();
+  myduck::set_external_default_db(default_db);
+  std::map<TABLE_SHARE *, std::pair<std::string, bool>> conditions;
+  auto print_conditions= [&](SELECT_LEX *sl) {
+    for (TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_global)
+    {
+      if (tbl->derived || !tbl->table ||
+          tbl->table->file->ht == duckdb_hton || !sl->where)
+        continue;
+      COND *table_cond=
+          make_cond_for_table(thd, sl->where, tbl->table->map,
+                              tbl->table->map, -1, false, false);
+      auto &condition= conditions[tbl->table->s];
+      if (table_cond && table_cond->with_subquery())
+      {
+        condition.second= true;
+        table_cond= prune_subqueries_from_cond(thd, table_cond);
+      }
+      if (table_cond)
+      {
+        StringBuffer<1024> buf;
+        table_cond->print(&buf, QT_ITEM_IDENT_DISABLE_DB_TABLE_NAMES);
+        if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+          sql_print_information("CROSS-ENGINE: WHERE for '%s': %.*s",
+                                tbl->table_name.str, (int) buf.length(),
+                                buf.ptr());
+        condition.first= std::string(buf.ptr(), buf.length());
+      }
+    }
+  };
+  if (select_lex)
+    print_conditions(select_lex);
+  else if (lex_unit)
+    for (SELECT_LEX *sl= lex_unit->first_select(); sl; sl= sl->next_select())
+      print_conditions(sl);
+  for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
+    if (is_source_table(tbl) && tbl->table->file->ht != duckdb_hton)
+    {
+      const auto &condition= conditions[tbl->table->s];
+      myduck::register_external_table(tbl->table, condition.first,
+                                      use_direct_cross_engine_scan(thd),
+                                      condition.second);
+    }
 }
 
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
@@ -2009,13 +2119,19 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     std::vector<std::string> external_tables;
     bool has_duckdb_table= false;
 
-    if (!can_pushdown_to_duckdb(sel_lex, external_tables, has_duckdb_table,
+    if (!can_pushdown_to_duckdb(thd, external_tables, has_duckdb_table,
                                 !use_direct_cross_engine_scan(thd)))
       return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
     /* At least one DuckDB table must participate */
     if (!has_duckdb_table)
       return reject_select_pushdown(thd, "no participating DuckDB table");
+
+    if (!external_tables.empty())
+    {
+      if (const char *conflict= external_name_conflict(thd, query))
+        return reject_select_pushdown(thd, conflict);
+    }
 
     /* Do not push down queries with side-effects (e.g. user variables) */
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
@@ -2088,13 +2204,18 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     std::vector<std::string> external_tables;
     bool has_duckdb_table= false;
 
-    if (!can_pushdown_unit_to_duckdb(
-            sel_unit, external_tables, has_duckdb_table,
-            !use_direct_cross_engine_scan(thd)))
+    if (!can_pushdown_to_duckdb(thd, external_tables, has_duckdb_table,
+                                !use_direct_cross_engine_scan(thd)))
       return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
     if (!has_duckdb_table)
       return reject_select_pushdown(thd, "no participating DuckDB table");
+
+    if (!external_tables.empty())
+    {
+      if (const char *conflict= external_name_conflict(thd, query))
+        return reject_select_pushdown(thd, conflict);
+    }
 
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
@@ -2287,61 +2408,23 @@ int ha_duckdb_select_handler::init_scan()
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
 
+  const std::string sql(query_string.ptr(), query_string.length());
+
   /* Register external tables with the thread-local replacement scan registry
    */
   if (has_cross_engine)
   {
-    myduck::register_cross_engine_ryow(use_direct_cross_engine_scan(thd));
-
-    auto register_tables_from_sel= [this](SELECT_LEX *sl) {
-      for (TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_global)
-      {
-        if (tbl->derived || !tbl->table)
-          continue;
-        if (tbl->table->file->ht != duckdb_hton)
-        {
-          myduck::register_external_table(tbl->table_name.str, tbl->table);
-
-          if (sl->where)
-          {
-            COND *table_cond=
-                make_cond_for_table(thd, sl->where, tbl->table->map,
-                                    tbl->table->map, -1, false, false);
-            if (table_cond && table_cond->with_subquery())
-            {
-              myduck::disable_external_filter_pushdown(tbl->table_name.str);
-              table_cond= prune_subqueries_from_cond(thd, table_cond);
-            }
-            if (table_cond)
-            {
-              StringBuffer<1024> buf;
-              table_cond->print(&buf,
-                  QT_ITEM_IDENT_DISABLE_DB_TABLE_NAMES);
-              if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
-                sql_print_information(
-                    "CROSS-ENGINE: WHERE for '%s': %.*s",
-                    tbl->table_name.str, (int) buf.length(), buf.ptr());
-              myduck::register_external_where(
-                  tbl->table_name.str,
-                  std::string(buf.ptr(), buf.length()));
-            }
-          }
-        }
-      }
-    };
-
-    if (select_lex)
+    try
     {
-      register_tables_from_sel(select_lex);
+      register_external_tables(thd, select_lex, lex_unit);
     }
-    else if (lex_unit)
+    catch (const std::exception &e)
     {
-      for (SELECT_LEX *sl= lex_unit->first_select(); sl; sl= sl->next_select())
-        register_tables_from_sel(sl);
+      myduck::clear_external_tables();
+      report_duckdb_error(thd, e.what());
+      DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
     }
   }
-
-  const std::string sql(query_string.ptr(), query_string.length());
 
   interruptible_ctx= myduck::get_thd_context(thd);
 

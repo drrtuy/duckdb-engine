@@ -1,0 +1,174 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # How the rows of the other engines are read.  The same statements run with
+--echo # table d in InnoDB and in DuckDB; a statement that was not pushed down
+--echo # would report a warning.
+--echo #
+let $e= DuckDB;
+let $n= 2;
+while ($n)
+{
+  eval CREATE DATABASE f_$e;
+  eval USE f_$e;
+  eval CREATE TABLE d (id INT PRIMARY KEY) ENGINE=$e;
+  INSERT INTO d VALUES (1),(2),(3),(4),(5);
+  CREATE TABLE i (id INT PRIMARY KEY, y YEAR, dt DATE, s VARCHAR(20),
+                  num INT, KEY (num)) ENGINE=InnoDB;
+  INSERT INTO i VALUES (1,99,'2024-01-01','abc',10), (2,0,'2024-01-02','x',20),
+    (3,99,'2024-01-03','abc',10), (4,2024,'2023-12-31','x',20),
+    (5,99,'2024-01-01','Abc',NULL);
+  CREATE VIEW vi AS SELECT * FROM i;
+
+  --echo # Settings of the session that change a result of the scan
+  set default_week_format=3;
+  select d.id from d join i on i.id=d.id where week(i.dt)=1 order by 1;
+  set default_week_format=default;
+
+  --echo # Two tables of one SELECT by the same name
+  eval CREATE DATABASE g_$e;
+  eval CREATE TABLE g_$e.i (id INT PRIMARY KEY) ENGINE=InnoDB;
+  eval INSERT INTO g_$e.i VALUES (1),(3);
+  eval select d.id from d join i on i.id=d.id join g_$e.i on g_$e.i.id=d.id order by 1;
+  eval DROP DATABASE g_$e;
+
+  set div_precision_increment=10;
+  select d.id from d join i on i.id=d.id where i.num/3>3.333333 order by 1;
+  set div_precision_increment=default;
+  set sql_mode='NO_UNSIGNED_SUBTRACTION';
+  create table u (id int primary key, n int unsigned) engine=innodb;
+  insert into u values (1,5),(2,50);
+  select d.id from d join u on u.id=d.id where u.n-20<0 order by 1;
+  set sql_mode=default;
+
+  eval DROP DATABASE f_$e;
+  let $e= InnoDB;
+  dec $n;
+}
+
+--echo # One name in two databases
+CREATE DATABASE f_shop;
+CREATE DATABASE f_oltp;
+CREATE TABLE f_shop.orders (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO f_shop.orders VALUES (1,1),(2,2),(3,3);
+CREATE TABLE f_oltp.orders (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO f_oltp.orders VALUES (1,10),(2,20),(4,40);
+USE f_shop;
+SELECT COUNT(*) FROM orders;
+SELECT d.v, o.v FROM orders d JOIN f_oltp.orders o ON o.id=d.id WHERE d.id=2;
+USE f_oltp;
+SELECT d.v, o.v FROM f_shop.orders d JOIN orders o ON o.id=d.id WHERE d.id=2;
+SELECT COUNT(*), SUM(o.v) FROM f_shop.orders d JOIN orders o ON o.id=d.id;
+USE f_shop;
+SELECT COUNT(*), SUM(o.v) FROM orders d JOIN f_oltp.orders o ON o.id=d.id;
+
+--echo # Two tables of one SELECT by the same name, one of them in DuckDB
+ALTER TABLE f_oltp.orders CHANGE v w INT;
+SELECT COUNT(*), SUM(v), SUM(w) FROM orders JOIN f_oltp.orders USING (id);
+SELECT v, w FROM orders JOIN f_oltp.orders USING (id) WHERE id=1;
+SELECT COUNT(*) FROM orders, f_oltp.orders;
+SELECT SUM(f_oltp.orders.w), SUM(f_shop . `orders`.v)
+  FROM f_shop.orders JOIN f_oltp.orders ON f_shop.orders.id=f_oltp.orders.id;
+
+--echo # DuckDB has a table or a view of that name where the query looks
+CREATE TABLE f_oltp.pg_type (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO f_oltp.pg_type VALUES (1),(2);
+USE f_oltp;
+SELECT COUNT(*) FROM f_shop.orders d JOIN pg_type ON pg_type.id=d.id;
+DROP DATABASE f_shop;
+DROP DATABASE f_oltp;
+
+--echo # A versioned table as of a past time
+CREATE DATABASE f;
+USE f;
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO d VALUES (1),(2),(3);
+CREATE TABLE ver (id INT PRIMARY KEY) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO ver VALUES (1),(2);
+SET @past=NOW(6);
+--real_sleep 0.1
+DELETE FROM ver WHERE id=2;
+SET system_versioning_asof=@past;
+SELECT COUNT(*), SUM(d.id) FROM d JOIN ver ON ver.id=d.id;
+SET system_versioning_asof=DEFAULT;
+
+--echo # The session reads only the columns that DuckDB asks for
+CREATE TABLE i (id INT PRIMARY KEY, num INT, z DATE, pad TEXT) ENGINE=InnoDB;
+INSERT INTO i VALUES (1,10,'2024-01-01','a'), (2,20,'0000-00-00','b'),
+  (3,10,NULL,'c');
+CREATE PROCEDURE p()
+  SELECT id FROM d WHERE id IN (SELECT i.id FROM i GROUP BY i.id, i.num)
+  ORDER BY 1;
+SET duckdb_cross_engine_ryow=1;
+PREPARE s FROM 'SELECT id FROM d WHERE id IN
+  (SELECT i.id FROM i GROUP BY i.id, i.num) ORDER BY 1';
+EXECUTE s;
+EXECUTE s;
+CALL p();
+CALL p();
+SELECT COUNT(*) FROM (SELECT id, z FROM i) x JOIN d USING (id);
+--error ER_GET_ERRMSG
+SELECT d.id, i.z FROM d JOIN i USING (id) ORDER BY 1;
+SET duckdb_cross_engine_ryow=DEFAULT;
+LOCK TABLES d READ, i READ;
+EXECUTE s;
+CALL p();
+UNLOCK TABLES;
+DEALLOCATE PREPARE s;
+DROP PROCEDURE p;
+
+--echo # The session reads no further than the query does
+CREATE TABLE big (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO big SELECT seq FROM seq_1_to_200000;
+SET duckdb_cross_engine_ryow=1;
+FLUSH STATUS;
+SELECT id>0 FROM big UNION ALL SELECT id FROM d LIMIT 1;
+SELECT VARIABLE_VALUE < 10000 FROM information_schema.SESSION_STATUS
+  WHERE VARIABLE_NAME='HANDLER_READ_RND_NEXT';
+SET duckdb_cross_engine_ryow=DEFAULT;
+
+--echo # Two tables that the session reads at the same time
+CREATE TABLE aria (id INT PRIMARY KEY) ENGINE=Aria;
+INSERT INTO aria SELECT seq FROM seq_1_to_200000;
+SET duckdb_cross_engine_ryow=1;
+SELECT COUNT(*), SUM(n) FROM
+  (SELECT x.id n FROM d JOIN aria x ON x.id=d.id
+   UNION ALL SELECT y.id FROM d JOIN big y ON y.id=d.id
+   UNION ALL SELECT id FROM aria UNION ALL SELECT id FROM big) q;
+SET duckdb_cross_engine_ryow=DEFAULT;
+
+--echo # KILL stops the session's own reading
+connect (writer,localhost,root,,f);
+BEGIN;
+DELETE FROM big WHERE id=2;
+connection default;
+let $reader= `SELECT CONNECTION_ID()`;
+SET duckdb_cross_engine_ryow=1;
+SET SESSION tx_isolation='SERIALIZABLE';
+SET innodb_lock_wait_timeout=100;
+BEGIN;
+send SELECT COUNT(*) FROM d JOIN big ON big.id=d.id;
+connection writer;
+let $wait_condition=
+  SELECT COUNT(*)=1 FROM information_schema.innodb_trx
+  WHERE trx_state='LOCK WAIT';
+--source include/wait_condition.inc
+--disable_query_log
+eval KILL QUERY $reader;
+--enable_query_log
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+ROLLBACK;
+connection writer;
+ROLLBACK;
+disconnect writer;
+connection default;
+SELECT COUNT(*) FROM d JOIN big ON big.id=d.id;
+SET SESSION tx_isolation=DEFAULT;
+SET innodb_lock_wait_timeout=DEFAULT;
+SET duckdb_cross_engine_ryow=DEFAULT;
+DROP DATABASE f;
+USE test;

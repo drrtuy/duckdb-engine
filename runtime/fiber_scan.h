@@ -30,6 +30,8 @@ namespace myduck
 class DuckdbThdContext;
 }
 struct TABLE;
+struct st_mysql_time;
+typedef struct st_mysql_time MYSQL_TIME;
 class Item;
 template <class T> class List;
 
@@ -74,6 +76,9 @@ private:
   bool finished_;
   bool error_;
 };
+
+bool write_date_to_vector(const MYSQL_TIME &time, duckdb::Vector &vec,
+                          duckdb::idx_t row);
 
 void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
                           duckdb::idx_t row);

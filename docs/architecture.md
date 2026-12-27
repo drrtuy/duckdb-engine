@@ -358,7 +358,7 @@ ha_duckdb_select_handler::init_scan()
            • yield() when DataChunk is full, continue() for next chunk
 ```
 
-The fiber runs on the same OS thread as DuckDB. TLS (`current_thd`, `my_thread_var`) is swapped around fiber spawn/continue calls. The per-table condition is printed by `COND::print()` in `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`); `build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) build and execute the synthetic query through MariaDB. This fragment channel is distinct from the top-level DuckDB AST handoff.
+The fiber runs on the same OS thread as DuckDB. TLS (`current_thd`, `my_thread_var`) is swapped around fiber spawn/continue calls. The per-table condition is printed by `COND::print()` in `register_external_tables()` (`ha_duckdb_pushdown.cc`); `build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) build and execute the synthetic query through MariaDB. This fragment channel is distinct from the top-level DuckDB AST handoff.
 
 **Known user-variable defect in the default fiber path:** the AST snapshot does
 not replace `@var` references inside this separately printed WHERE text.
@@ -388,30 +388,38 @@ because the statement keeps that table locked. A scan that cannot start is an
 error rather than an empty result, and so is a background SELECT that would read
 anything but its one table.
 
+**Names.** The registry is keyed by database and table name. DuckDB looks into
+its own catalog first and without case, so `external_name_conflict()` declines
+pushdown when DuckDB has a table where the query names an external one (by its
+database, or where an unqualified name is searched), or when two tables of one
+SELECT go by the same alias and both are external or a column is written with
+database and table, which DuckDB cannot bind to a replaced table.
+
 #### Pushdown modes: `duckdb_cross_engine_ryow`
 
 For an eligible query, the session variable `duckdb_cross_engine_ryow`
 (default `OFF`) selects how external (non-DuckDB) tables are read; an active
 `LOCK TABLES` / prelocked mode (`thd->locked_tables_mode != LTM_NONE`) also
-forces the direct handler scan so the fiber's background THD does not block on
-locks held by the session. The flag is captured by
-`ha_duckdb_select_handler::init_scan()` in `ha_duckdb_pushdown.cc`, which calls
-`register_cross_engine_ryow()`; the replacement scan then redirects to one of
-two table functions. Eligibility is checked first: when the direct scan is used,
-an external table containing any invisible column makes the factory decline
-pushdown rather than select the direct table function. When `init_scan()`
-extracts the per-table `WHERE` via `make_cond_for_table()` and finds a
-subquery, `prune_subqueries_from_cond()` strips the subquery-bearing predicates
-from the fiber's `WHERE` text and `disable_external_filter_pushdown()` selects
-`_mdb_scan_direct` (`filter_pushdown=false`) while keeping the fiber scan, so
-DuckDB evaluates the full filter above the scan without recursive pushdown.
+makes the session read the tables itself, so the fiber's background THD does not
+block on locks held by the session. The session reads each table while the
+query runs, chunk by chunk, the columns that DuckDB asks for. A handler serves
+one scan at a time, so when DuckDB opens a second scan of a table before the
+first has ended, the rest of the first one is read into a
+`ColumnDataCollection`. One lock serves all the session's scans of a statement,
+because their tables share its transaction.
+Eligibility is checked first: when the session reads the tables itself, an external table
+containing any invisible column makes the factory decline pushdown. When
+`register_external_tables()` extracts the per-table `WHERE` via
+`make_cond_for_table()` and finds a subquery, `prune_subqueries_from_cond()`
+strips the subquery-bearing predicates from the fiber's `WHERE` text and the
+table is scanned by `_mdb_scan_direct`, so that DuckDB evaluates the full filter.
 
 | Aspect | `duckdb_cross_engine_ryow = OFF` (default) | `duckdb_cross_engine_ryow = ON` |
 |---|---|---|
 | Table function | `_mdb_scan` | `_mdb_scan_direct` |
-| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `run_synthetic_select()` (`handle_select()`) | direct `ha_rnd_init` / `ha_rnd_next` on the parent handler |
+| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `run_synthetic_select()` (`handle_select()`) | `ha_rnd_init` / `ha_rnd_next` on the parent handler |
 | Transaction | separate background-THD transaction | parent THD's transaction |
-| Visibility | the fiber runs in a *separate transaction* (background THD) with the session's isolation level and lock wait timeout, so the parent's uncommitted writes are **not** visible unless the level is READ UNCOMMITTED | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
+| Visibility | the fiber runs in a *separate transaction* (background THD) with the session's isolation level and lock wait timeout and a snapshot of its own: with REPEATABLE READ it also shows what others have committed since the parent's snapshot; the parent's uncommitted writes are **not** visible unless the level is READ UNCOMMITTED | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
 | MariaDB optimizer for the external table | yes — range/index access, ICP (`idx_cond_push`), range-filter pushdown, index choice | no — plain full table scan |
 | DuckDB `filter_pushdown` | `true` — DuckDB removes the predicates from the plan; the fiber applies them via the WHERE registered by `make_cond_for_table()` | `false` — DuckDB keeps the `Filter` operator above the scan and applies predicates itself |
 | DuckDB `projection_pushdown` | `true` | `true` |

@@ -33,6 +33,9 @@
 #include "duckdb_timezone.h"
 #include "tztime.h"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/time.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/main/error_manager.hpp"
@@ -92,6 +95,36 @@ static bool item_to_time(THD *thd, Item *item, duckdb::dtime_t &out)
   int64_t micros= (tm.hour * 3600LL + tm.minute * 60LL + tm.second) * 1000000LL +
                   tm.second_part;
   out= duckdb::dtime_t(tm.neg ? -micros : micros);
+  return true;
+}
+
+static void write_text_to_vector(Item *item, duckdb::Vector &vec,
+                                 duckdb::idx_t row)
+{
+  char raw_buf[128];
+  String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
+  String *s= item->val_str(&buf);
+  if (!s)
+  {
+    duckdb::FlatVector::SetNull(vec, row, true);
+    return;
+  }
+  vec.SetValue(row, duckdb::Value(std::string(s->ptr(), s->length())));
+}
+
+bool write_date_to_vector(const MYSQL_TIME &time, duckdb::Vector &vec,
+                          duckdb::idx_t row)
+{
+  duckdb::date_t date;
+  if (!duckdb::Date::TryFromDate(time.year, time.month, time.day, date))
+    return false;
+  if (vec.GetType().id() == duckdb::LogicalTypeId::DATE)
+    duckdb::FlatVector::GetDataMutable<duckdb::date_t>(vec)[row]= date;
+  else
+    duckdb::FlatVector::GetDataMutable<duckdb::timestamp_t>(vec)[row]=
+        duckdb::Timestamp::FromDatetime(
+            date, duckdb::Time::FromTime(time.hour, time.minute, time.second,
+                                         (int32_t) time.second_part));
   return true;
 }
 
@@ -170,6 +203,17 @@ void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
     duckdb::FlatVector::GetDataMutable<duckdb::timestamp_tz_t>(vec)[row]= ts;
     return;
   }
+  case duckdb::LogicalTypeId::DATE:
+  case duckdb::LogicalTypeId::TIMESTAMP: {
+    MYSQL_TIME time;
+    if (!item->get_date(thd, &time,
+                        date_mode_t((ulonglong) TIME_FUZZY_DATES |
+                                    (ulonglong) TIME_INVALID_DATES)) &&
+        write_date_to_vector(time, vec, row))
+      return;
+    write_text_to_vector(item, vec, row);
+    return;
+  }
   case duckdb::LogicalTypeId::BLOB: {
     char raw_buf[128];
     String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
@@ -200,18 +244,9 @@ void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
         duckdb::StringVector::AddStringOrBlob(vec, s->ptr(), s->length());
     return;
   }
-  default: {
-    char raw_buf[128];
-    String buf(raw_buf, sizeof(raw_buf), &my_charset_bin);
-    String *s= item->val_str(&buf);
-    if (!s)
-    {
-      duckdb::FlatVector::SetNull(vec, row, true);
-      return;
-    }
-    vec.SetValue(row, duckdb::Value(std::string(s->ptr(), s->length())));
+  default:
+    write_text_to_vector(item, vec, row);
     return;
-  }
   }
 }
 
@@ -384,6 +419,15 @@ int FiberScanState::init(TABLE *tbl,
   {
     const auto &variables= tbl->in_use->variables;
     fiber_thd->variables.time_zone= variables.time_zone;
+    fiber_thd->variables.sql_mode=
+        variables.sql_mode &
+        ~(MODE_NO_BACKSLASH_ESCAPES | MODE_PAD_CHAR_TO_FULL_LENGTH);
+    fiber_thd->variables.old_behavior= variables.old_behavior;
+    fiber_thd->variables.default_week_format= variables.default_week_format;
+    fiber_thd->start_time= tbl->in_use->start_time;
+    fiber_thd->start_time_sec_part= tbl->in_use->start_time_sec_part;
+    fiber_thd->set_query_id(tbl->in_use->query_id);
+    fiber_thd->variables.div_precincrement= variables.div_precincrement;
     fiber_thd->variables.lock_wait_timeout= variables.lock_wait_timeout;
     fiber_thd->variables.option_bits|= OPTION_BIG_SELECTS | OPTION_AUTOCOMMIT;
     fiber_thd->variables.option_bits&= ~OPTION_NOT_AUTOCOMMIT;

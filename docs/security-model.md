@@ -121,7 +121,7 @@ retain the existing parity policy.
   or appender flush. They still use the text `duckdb_query()` wrappers and
   `backticks_to_double_quotes()` (`runtime/duckdb_query.cc`).
 - Cross-engine per-table WHERE conditions are printed with `COND::print()` in
-  `ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`).
+  `register_external_tables()` (`ha_duckdb_pushdown.cc`).
   `build_synthetic_select()` (`runtime/fiber_scan.cc`) incorporates them into a
   synthetic SELECT executed by `fiber_scan_func()` in that file via MariaDB's
   parser and executor, **not** the DuckDB MariaDB dialect. The outer AST snapshot
