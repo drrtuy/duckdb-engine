@@ -13,7 +13,7 @@ INSERT INTO p VALUES (1,5),(1,6);
 SELECT c FROM p WHERE id=1 AND sleep(0)=0;
 SET GLOBAL duckdb_ignore_pk= @saved_ignore;
 DROP TABLE s, p;
-# Without a primary key, and with an INET column, rows are not found again
+# Rows without a primary key are found again, rows with an INET column are not
 SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
 SET GLOBAL duckdb_require_primary_key= OFF;
 CREATE TABLE k (id INT, c INT) ENGINE=DuckDB;
@@ -21,6 +21,10 @@ INSERT INTO k VALUES (1,5),(2,6);
 CREATE TABLE m (id INT PRIMARY KEY) ENGINE=InnoDB;
 INSERT INTO m VALUES (1),(2);
 UPDATE m JOIN k ON k.id=m.id SET k.c=k.c+1;
+SELECT * FROM k ORDER BY id;
+id	c
+1	6
+2	7
 SET GLOBAL duckdb_require_primary_key= @saved_require;
 CREATE TABLE i (id INT PRIMARY KEY, a INET6) ENGINE=DuckDB;
 INSERT INTO i VALUES (1,'::1');

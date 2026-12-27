@@ -103,6 +103,19 @@ while ($i)
 SET GLOBAL duckdb_dml_in_batch= @saved_batch;
 DROP TABLE d, l;
 
+--echo # Without a primary key one of two equal rows is changed
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE t (a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1), (1), (2);
+DELETE FROM t WHERE a = 1 LIMIT 1;
+SELECT * FROM t ORDER BY a;
+INSERT INTO t VALUES (1), (2);
+UPDATE t SET a = a * 10 ORDER BY a DESC LIMIT 1;
+SELECT * FROM t ORDER BY a;
+DROP TABLE t;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+
 --echo # A CHAR key read with its padding finds its row
 SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
 let $i= 2;

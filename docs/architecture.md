@@ -545,17 +545,15 @@ ha_duckdb::write_row() / update_row() / delete_row()
 
 `UpdateConvertor` / `DeleteConvertor` identify the row by the primary key
 (`DMLConvertor::fill_index_fields_for_where()` in `convertor/dml_convertor.cc`).
-**Tables without a primary key are not reliably supported on this path**
-(reached e.g. when the table has triggers, or when a replica applies row
-events): the WHERE clause then lists every column, and
-
-- a NULL value is emitted as `col = NULL`, which never matches, so the row is
-  not updated or deleted although MariaDB counts it as changed;
-- the NULL flag is read from the new row while the value comes from the old
-  row, so `value → NULL` updates are not applied either;
-- exact duplicate rows are all deleted or updated at once.
-
-Keep `duckdb_require_primary_key=ON` (the default) for such workloads.
+In a table without a primary key they use the DuckDB row id of the row that the
+server has read, so only that row changes, also among equal rows and with NULL
+values. Such changes are not batched. A `NOT NULL UNIQUE` key of a table without
+a declared primary key is the primary key for MariaDB, so this does not apply:
+rows are found by that key, and statements that have to read a row again by
+position or key stay refused, since DuckDB does not enforce it. A table with a column named `rowid` or
+with an `INET4`/`INET6` column has no usable row id or values: its rows are
+found by the values of all columns, which skips rows with NULL values and
+changes all copies of equal rows.
 
 The rows of a batch are written set by set: first the old keys of the statement
 go, then its new rows come. Rows of row events are valid one after another
@@ -613,6 +611,11 @@ Update_rows_log_event::do_exec_row()
       → batch: DeltaAppender::append_row_update()   (delete marker + full row)
         otherwise: UPDATE … WHERE <before-image PK>
 ```
+
+For a table without a primary key the server looks for the row itself: it scans
+the table and compares all columns. `ha_duckdb::find_row_of_event()` lets DuckDB
+find the candidates first, by the columns of simple types. The row is then
+changed by its DuckDB row id, so one event changes one of several equal rows.
 
 Requirements and limitations:
 
@@ -718,10 +721,10 @@ syntax. Fetching single rows from compressed text columns is much slower than
 scanning them.
 
 A statement that writes reads rows by key or position only if it can then name
-the row by a primary key that DuckDB enforces. Tables with an `INET4`/`INET6`
-column are not read this way. An UPDATE of several tables or of a join view stays
-refused with ORDER BY or LIMIT, and so does an UPDATE or DELETE that writes the
-same table through two aliases.
+the row: by a primary key that DuckDB enforces, or by the row id. Tables with an
+`INET4`/`INET6` column are not read this way. An UPDATE of several tables or of a join view stays
+refused with ORDER BY or LIMIT, and so does an UPDATE or DELETE that writes the same table
+through two aliases.
 
 #### Checkpoints and row ids
 

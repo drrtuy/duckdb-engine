@@ -230,13 +230,21 @@ private:
   longlong current_row_id() const;
   void keep_row_ids();
   longlong m_last_lookup_row= NO_ROW;
+  /** DuckDB row id of the row in record[0], -1 if not known */
+  longlong m_row_id= -1;
+  const int64_t *m_chunk_row_ids= nullptr;
+  longlong ambiguous_row_id();
   signed char m_names_rows= -1;
   signed char m_enforced_key= -1;
   bool enforces_primary_key();
   bool can_name_rows();
   bool can_read_again();
   bool needs_single_rows();
+  void find_row_of_event(NativeScan &scan);
+  void read_by_row_ids(NativeScan &scan, const std::string &query);
+  void use_row_ids(NativeScan &scan);
   bool fetch_chunk();
+  bool fetch_matching_rows(NativeScan &scan);
   void store_row(const duckdb::DataChunk &chunk, size_t row,
                  const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;
