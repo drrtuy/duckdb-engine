@@ -1,0 +1,9 @@
+#
+# UNIX_TIMESTAMP() is the current time, not the time the server started
+#
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+SELECT ABS(UNIX_TIMESTAMP() - UNIX_TIMESTAMP(NOW())) < 2 AS now_ok FROM t;
+now_ok
+1
+DROP TABLE t;

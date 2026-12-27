@@ -20,6 +20,7 @@
 #ifndef DUCKDB_CONFIG_H
 #define DUCKDB_CONFIG_H
 
+#include <functional>
 #include "duckdb/common/types.hpp"
 #include <my_global.h>
 #include "typelib.h"
@@ -46,6 +47,12 @@ extern my_bool ignore_pk;
 
 std::string BytesToHumanReadableString(uint64_t bytes,
                                        uint64_t multiplier= 1024);
+
+/*
+  Runs the statement that @p setting returns. LOCK_global_system_variables is
+  released meanwhile: DuckDB can wait for its threads, and they may need it.
+*/
+void apply_global_setting(const std::function<std::string()> &setting);
 
 /* ON_UPDATE callbacks for global proxy variables */
 void update_memory_limit_cb(MYSQL_THD thd, struct st_mysql_sys_var *var,

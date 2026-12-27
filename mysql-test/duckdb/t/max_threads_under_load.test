@@ -1,0 +1,111 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # SET GLOBAL duckdb_max_threads waits for DuckDB's threads, and a thread
+--echo # that starts to read a table of another engine must not wait for the SET
+--echo #
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO d SELECT seq FROM seq_1_to_10;
+CREATE TABLE done (x INT) ENGINE=InnoDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO i SELECT seq FROM seq_1_to_10;
+delimiter |;
+CREATE PROCEDURE joins()
+BEGIN
+  DECLARE n INT DEFAULT 0;
+  WHILE n < 100 DO
+    SELECT COUNT(*) FROM
+    (SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id
+    UNION ALL SELECT d.id FROM d JOIN i ON d.id = i.id) u;
+    SET n= n + 1;
+  END WHILE;
+END|
+CREATE PROCEDURE threads()
+BEGIN
+  DECLARE n INT DEFAULT 0;
+  WHILE n < 300 DO
+    EXECUTE IMMEDIATE CONCAT('SET GLOBAL duckdb_max_threads= ', 2 + n % 7);
+    SET n= n + 1;
+  END WHILE;
+  INSERT INTO done VALUES (1);
+END|
+delimiter ;|
+connect (con1,localhost,root,,);
+send CALL joins();
+connect (con2,localhost,root,,);
+send CALL joins();
+connect (con3,localhost,root,,);
+send CALL joins();
+connect (con4,localhost,root,,);
+send CALL threads();
+connection default;
+let $wait_timeout= 180;
+let $wait_condition= SELECT COUNT(*) = 1 FROM done;
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die SET GLOBAL duckdb_max_threads does not return
+}
+connection con4;
+reap;
+disconnect con4;
+connection con1;
+--disable_result_log
+reap;
+--enable_result_log
+disconnect con1;
+connection con2;
+--disable_result_log
+reap;
+--enable_result_log
+disconnect con2;
+connection con3;
+--disable_result_log
+reap;
+--enable_result_log
+disconnect con3;
+connection default;
+SET GLOBAL duckdb_max_threads= DEFAULT;
+DROP PROCEDURE joins;
+DROP PROCEDURE threads;
+DROP TABLE d, i, done;

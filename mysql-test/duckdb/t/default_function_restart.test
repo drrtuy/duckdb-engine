@@ -1,0 +1,126 @@
+--source ../include/have_duckdb.inc
+--source ../include/utf8mb4_test_db.inc
+--source include/not_embedded.inc
+
+call mtr.add_suppression("DuckDB: function strcmp\\(\\) keeps its earlier definition");
+
+--echo #
+--echo # The engine starts again when column defaults use its SQL functions
+--echo #
+CREATE TABLE t (
+  id INT PRIMARY KEY,
+  u BIGINT DEFAULT (UNIX_TIMESTAMP()),
+  d DATE DEFAULT (CURDATE()),
+  s VARCHAR(20) DEFAULT (SUBSTRING_INDEX('a.b', '.', 1)),
+  m VARCHAR(20)) ENGINE=DuckDB;
+INSERT INTO t (id) VALUES (1);
+
+--source include/restart_mysqld.inc
+
+INSERT INTO t (id) VALUES (2);
+SELECT COUNT(*), COUNT(u), COUNT(d), MIN(s), MAX(s) FROM t;
+
+--echo #
+--echo # A changed function is replaced and the defaults keep working
+--echo #
+SELECT run_in_duckdb('
+  ALTER TABLE test.t ALTER COLUMN s DROP DEFAULT;
+  CREATE OR REPLACE MACRO substring_index(s, d, c) AS ''old'';
+  ALTER TABLE test.t ALTER COLUMN s SET DEFAULT substring_index(''a.b'', ''.'', 1)')
+  LIKE '%Error%' AS failed;
+SELECT SUBSTRING_INDEX('a.b.c', '.', 2) AS s FROM t WHERE id = 1;
+
+--source include/restart_mysqld.inc
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+
+SELECT SUBSTRING_INDEX('a.b.c', '.', 2) AS s FROM t WHERE id = 1;
+SELECT run_in_duckdb('INSERT INTO test.t (id) VALUES (3)') IS NULL AS failed;
+SELECT id, s FROM t ORDER BY id;
+
+--echo #
+--echo # A function that differs only in the default of a parameter is replaced too
+--echo #
+SELECT run_in_duckdb('
+  CREATE OR REPLACE MACRO mid(s, p, n := 1) AS
+    CASE WHEN n IS NULL THEN substr(s, p) ELSE substr(s, p, n) END;
+  ALTER TABLE test.t ALTER COLUMN m SET DEFAULT mid(''abc'', 2)')
+  LIKE '%Error%' AS failed;
+SELECT run_in_duckdb('SELECT ''<'' || mid(''abc'', 2) || ''>'' AS r') LIKE '%<bc>%' AS whole_tail;
+
+--source include/restart_mysqld.inc
+
+SELECT run_in_duckdb('SELECT ''<'' || mid(''abc'', 2) || ''>'' AS r') LIKE '%<bc>%' AS whole_tail;
+
+DROP TABLE t;
+
+--echo #
+--echo # A default that uses the earlier UNIX_TIMESTAMP() gives the current time
+--echo # after the upgrade, and its text stays
+--echo #
+CREATE TABLE up (id INT PRIMARY KEY, u BIGINT) ENGINE=DuckDB;
+SELECT run_in_duckdb('
+  CREATE OR REPLACE MACRO unix_timestamp(ts := now()) AS
+    mariadb_unix_timestamp(mariadb_datetime(ts, current_date));
+  ALTER TABLE test.up ALTER COLUMN u SET DEFAULT unix_timestamp()')
+  LIKE '%Error%' AS failed;
+SELECT run_in_duckdb('SELECT column_default FROM duckdb_columns()
+  WHERE schema_name = ''test'' AND table_name = ''up'' AND column_name = ''u''') AS stored;
+
+--source include/restart_mysqld.inc
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+--sleep 3
+
+SELECT run_in_duckdb('SELECT column_default FROM duckdb_columns()
+  WHERE schema_name = ''test'' AND table_name = ''up'' AND column_name = ''u''') AS stored;
+SELECT run_in_duckdb('INSERT INTO test.up (id) VALUES (1)') LIKE '%Error%' AS failed;
+SELECT ABS(u - UNIX_TIMESTAMP(NOW())) < 2 AS default_now,
+  ABS(UNIX_TIMESTAMP() - UNIX_TIMESTAMP(NOW())) < 2 AS select_now FROM up;
+DROP TABLE up;
+
+--echo #
+--echo # A function that something else depends on keeps its earlier definition,
+--echo # the engine starts, the defaults stay and the log says so
+--echo #
+SELECT run_in_duckdb('
+  CREATE OR REPLACE MACRO strcmp(a, b) AS ''old'';
+  CREATE TABLE test.g (
+    c INTEGER,
+    d VARCHAR DEFAULT strcmp(1, 2),
+    r VARCHAR GENERATED ALWAYS AS (strcmp(c, 2)))')
+  LIKE '%Error%' AS failed;
+
+--source include/restart_mysqld.inc
+
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN= DuckDB: function strcmp\\(\\) keeps its earlier definition
+--source include/search_pattern_in_file.inc
+SELECT run_in_duckdb('INSERT INTO test.g (c) VALUES (1)') LIKE '%Error%' AS failed;
+SELECT run_in_duckdb('SELECT d, r, strcmp(1, 2) AS f FROM test.g') AS kept;
+SELECT run_in_duckdb('DROP TABLE test.g') LIKE '%Error%' AS failed;
+
+--source include/restart_mysqld.inc
+
+SELECT run_in_duckdb('SELECT strcmp(1, 2) AS f') AS replaced;
+
+--echo #
+--echo # The same after a crash, when the log is replayed: dropping a child table
+--echo # changes its parent, whose defaults use engine functions
+--echo #
+CREATE TABLE parent (
+  id INT PRIMARY KEY,
+  u BIGINT DEFAULT (UNIX_TIMESTAMP()),
+  l INT DEFAULT (LOCATE('b', 'abc'))) ENGINE=DuckDB;
+CREATE TABLE child (
+  id INT PRIMARY KEY,
+  pid INT,
+  FOREIGN KEY (pid) REFERENCES parent (id)) ENGINE=DuckDB;
+INSERT INTO parent (id) VALUES (1);
+DROP TABLE child;
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+INSERT INTO parent (id) VALUES (2);
+SELECT id, u > 0, l FROM parent ORDER BY id;
+DROP TABLE parent;
+--source ../include/restore_test_db.inc
