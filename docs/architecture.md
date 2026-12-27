@@ -557,6 +557,45 @@ events): the WHERE clause then lists every column, and
 
 Keep `duckdb_require_primary_key=ON` (the default) for such workloads.
 
+The rows of a batch are written set by set: first the old keys of the statement
+go, then its new rows come. Rows of row events are valid one after another
+instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
+A batched REPLACE row drops the rows buffered for its key before it
+(`DeltaAppender::append_row_replace()`). It also takes the place of a stored row
+only when the batch of that table already has updates or deletes; otherwise the
+stored key is a duplicate error. If such a batch has inserted rows or changed
+keys, it is written before the first REPLACE row, so that a duplicate among them
+is reported there.
+
+A batched UPDATE is one that the server runs row by row, for example with
+row-based logging or a trigger on the table, while `duckdb_dml_in_batch` is ON.
+It is refused at the row that shows it gives a key to a row while another row
+of the same statement has it (`DeltaAppender::refuses_update()`), with keys
+compared by the collation of their columns. Applied one by one, the removal of
+the later row's old key would remove the new row. DuckDB writes in the order of
+the stored rows and InnoDB in key order, so a shift such as `SET id = id - 1`
+can be refused here and accepted by InnoDB; moving the keys through a free
+range works. Taking the key of a row whose key the statement does not change,
+also one that it updated before taking the key, is found only when the batch is
+written, at the latest at COMMIT, and then the whole transaction is rolled back,
+other engines included. Without a primary key in
+DuckDB (`duckdb_ignore_pk`) there is no such check: of the rows that a batch
+adds with one key, by INSERT or a key change, only the last image stays, so an
+UPDATE that changes keys can lose rows.
+
+A SELECT that DuckDB runs writes the batch first if it reads a table with
+batched rows (`DuckdbThdContext::reads_buffered_rows()`). If a batch cannot be
+written, the transaction is marked invalid and the buffer is dropped
+(`lose_transaction()`).
+
+INSERTs of one transaction share a batch. If one fails, its rows are taken out
+of the batch again. DuckDB has no savepoints: if a failed statement has already
+changed DuckDB (a batch of more than 204800 rows, `duckdb_dml_in_batch=OFF`, a
+duplicate key, a DuckDB table read row by row while the statement writes), the
+whole DuckDB transaction is undone. Without earlier changes only its snapshot is
+lost then. If it had earlier changes, it is marked invalid: later statements and
+COMMIT return an error (`DuckdbThdContext::undo_statement()`).
+
 ### Path 3a: Row-Based Replication Apply
 
 A replica applies `Update_rows`/`Delete_rows` events through the same
@@ -754,8 +793,8 @@ INSERT/UPDATE/DELETE within a transaction:
 
 1. Creates a **temporary table** cloning the target schema + 3 auxiliary columns (`#mdb_delete_flag`, `#mdb_row_no`, `#mdb_trx_no`).
 2. Writes inserted row versions and delete markers via the `duckdb::Appender` API.
-3. On `flush()` (at commit/prepare), deletes target rows for every primary key present in the temporary table.
-4. For each primary key, selects the temporary row with the greatest `#mdb_row_no` and inserts it unless that latest row is a delete marker.
+3. On `flush()` (at commit/prepare or before the table is read), deletes target rows by primary key: for row events and tables without a unique index every key in the temporary table, otherwise the keys of updated, deleted and REPLACE rows.
+4. Inserts the new rows: for row events and tables without a unique index the row with the greatest `#mdb_row_no` of each key, unless it is a delete marker; otherwise every row that is not a delete marker (after a REPLACE, only rows later than the last marker of their key), so a taken key is a constraint error.
 5. The temp table lives in the connection-local temporary catalog — invisible to other sessions.
 
 ## FOREIGN KEY constraints

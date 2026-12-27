@@ -145,6 +145,21 @@ static bool duckdb_transaction_invalid(THD *thd)
   return true;
 }
 
+static int undo_statement(THD *thd)
+{
+  auto *ctx= get_duckdb_context(thd);
+  const bool reads= !thd->ha_data[duckdb_hton->slot].ha_info[0].is_trx_read_write();
+  if (reads || (ctx->has_buffered_rows() &&
+                (myduck::CdcStage::Active() ||
+                 (thd->rgi_slave && myduck::thd_is_row_injection(thd)))))
+    return 0;
+  std::string error_msg;
+  if (!ctx->undo_statement(error_msg))
+    return 0;
+  my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
+  return 1;
+}
+
 #if MYSQL_VERSION_ID >= 110800
 static int duckdb_prepare(THD *thd, bool all)
 #else
@@ -221,6 +236,9 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
       return 1;
     }
   }
+  else
+    get_duckdb_context(thd)->end_statement(
+        thd->ha_data[duckdb_hton->slot].ha_info[0].is_trx_read_write());
   return 0;
 }
 
@@ -243,6 +261,8 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
       return 1;
     }
   }
+  else
+    return undo_statement(thd);
   return 0;
 }
 
@@ -759,6 +779,7 @@ static int execute_dml(THD *thd, DMLConvertor *convertor)
     return HA_DUCKDB_DML_ERROR;
   }
 
+  ctx->statement_wrote();
   return 0;
 }
 
@@ -891,11 +912,19 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
                error_msg.c_str(), "DuckDB");
       return HA_DUCKDB_APPEND_ERROR;
     }
+    ctx->start_statement();
     *batch_state= myduck::BatchState::NOT_IN_BATCH;
     return 0;
   }
 
   *batch_state= ctx->get_batch_state();
+
+  const bool replaces= thd->lex->duplicates == DUP_REPLACE;
+  const bool in_order=
+      myduck::thd_is_row_injection(thd) || myduck::CdcStage::Active();
+  const bool switches_order=
+      !replaces && ctx->switches_order(table, in_order);
+  ctx->set_rows_order(in_order, replaces);
 
   if (*batch_state == myduck::BatchState::IN_INSERT_ONLY_BATCH &&
       !insert_only)
@@ -909,6 +938,9 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
     }
     *batch_state= myduck::BatchState::UNDEFINED;
   }
+  else if (switches_order && ctx->rewrite_table(table))
+    return HA_DUCKDB_APPEND_ERROR;
+  ctx->start_statement();
 
   if (*batch_state == myduck::BatchState::UNDEFINED)
   {
@@ -1000,7 +1032,7 @@ int ha_duckdb::write_row(const uchar *buf)
     ret= ctx->append_row_insert(table, &m_blob_map);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_insert_in_batch++;
-    else if (!myduck::CdcStage::Active())
+    else if (!myduck::CdcStage::Active() && !thd->is_error())
     {
       /* Appender failed (e.g. table not yet created during ALTER TABLE).
          Fall back to non-batch SQL insert. */
@@ -1544,7 +1576,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     ret= ctx->append_row_update(table, old_row);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_update_in_batch++;
-    else if (!myduck::CdcStage::Active())
+    else if (!myduck::CdcStage::Active() && !thd->is_error())
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       UpdateConvertor update_convertor(table, old_row);
@@ -1589,7 +1621,7 @@ int ha_duckdb::delete_row(const uchar *)
     ret= ctx->append_row_delete(table);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_delete_in_batch++;
-    else if (!myduck::CdcStage::Active())
+    else if (!myduck::CdcStage::Active() && !thd->is_error())
     {
       ctx->set_batch_state(myduck::BatchState::NOT_IN_BATCH);
       DeleteConvertor convertor(table);
@@ -1922,6 +1954,7 @@ int ha_duckdb::delete_all_rows()
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 
+  ctx->statement_wrote();
   DBUG_RETURN(0);
 }
 
@@ -2000,6 +2033,7 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 
+  ctx->statement_wrote();
   srv_duckdb_status.duckdb_rows_delete+= *delete_rows;
 
   DBUG_RETURN(0);
@@ -2081,6 +2115,7 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   if (affected)
     note_highest_id();
 
+  ctx->statement_wrote();
   srv_duckdb_status.duckdb_rows_update+= affected;
 
   DBUG_RETURN(0);
@@ -3188,8 +3223,8 @@ int ha_duckdb::truncate()
   myduck::CdcStage::RetainBreak(schema_name, table_name);
 
   std::ostringstream query;
-  query << "USE " << quote_duckdb_identifier(schema_name) << ";";
-  query << "TRUNCATE TABLE " << quote_duckdb_identifier(table_name) << ";";
+  query << "TRUNCATE TABLE " << quote_duckdb_identifier(schema_name) << "."
+        << quote_duckdb_identifier(table_name) << ";";
 
   auto *ctx= get_duckdb_context(thd);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query.str());

@@ -1,0 +1,206 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # A transaction sees its own writes, and a failed statement leaves nothing
+--echo #
+
+CREATE DATABASE db_trx_stmt;
+USE db_trx_stmt;
+CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO i VALUES (11,1),(12,NULL),(13,3);
+
+BEGIN;
+INSERT INTO t VALUES (1,1),(2,2);
+SELECT COUNT(*) FROM t;
+INSERT INTO u SELECT * FROM t;
+INSERT INTO i SELECT * FROM t;
+DELETE FROM t WHERE id = 1;
+SELECT * FROM t;
+COMMIT;
+SELECT * FROM t;
+SELECT * FROM u ORDER BY id;
+SELECT * FROM i ORDER BY id;
+
+--echo # The rows of a failed statement go, the others stay
+BEGIN;
+INSERT INTO t VALUES (3,3);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t VALUES (4,4),(5,NULL);
+INSERT INTO t VALUES (6,6);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t VALUES (7,NULL);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t SELECT * FROM i WHERE id > 10 ORDER BY id;
+UPDATE t SET v = 30 WHERE id = 3;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # A trigger fails the statement: its rows go from both tables
+CREATE TABLE au (id INT PRIMARY KEY) ENGINE=DuckDB;
+delimiter |;
+CREATE TRIGGER t_copy AFTER INSERT ON t FOR EACH ROW
+BEGIN
+  INSERT INTO au VALUES (NEW.id);
+  IF NEW.id = 83 THEN SIGNAL SQLSTATE '45000'; END IF;
+END|
+delimiter ;|
+BEGIN;
+INSERT INTO t VALUES (80,80);
+--error ER_SIGNAL_EXCEPTION
+INSERT INTO t VALUES (81,81),(82,82),(83,83);
+INSERT INTO t VALUES (84,84);
+COMMIT;
+SELECT * FROM t WHERE id >= 80 ORDER BY id;
+SELECT * FROM au ORDER BY id;
+DROP TRIGGER t_copy;
+DROP TABLE au;
+DELETE FROM t WHERE id >= 80;
+
+--echo # The first statement fails after it changed DuckDB
+SET GLOBAL duckdb_dml_in_batch = OFF;
+BEGIN;
+--error ER_BAD_NULL_ERROR
+INSERT INTO t VALUES (8,8),(9,NULL);
+INSERT INTO t VALUES (10,10);
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # A later statement fails after it changed DuckDB: the transaction is lost, and says so
+BEGIN;
+INSERT INTO t VALUES (20,20);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t VALUES (21,21),(22,NULL);
+--error ER_GET_ERRMSG
+INSERT INTO t VALUES (23,23);
+USE test;
+--error ER_GET_ERRMSG
+SELECT * FROM db_trx_stmt.t;
+USE db_trx_stmt;
+--error ER_GET_ERRMSG
+SELECT * FROM t;
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM t ORDER BY id;
+SET GLOBAL duckdb_dml_in_batch = ON;
+
+--echo # TRUNCATE in another database keeps the current one
+CREATE DATABASE db_trx_other;
+CREATE TABLE db_trx_other.t (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=DuckDB;
+CREATE TABLE db_trx_other.z (id INT PRIMARY KEY) ENGINE=DuckDB;
+USE db_trx_other;
+SELECT COUNT(*) FROM t;
+USE db_trx_stmt;
+SELECT COUNT(*) FROM t;
+TRUNCATE TABLE db_trx_other.z;
+SELECT COUNT(*) FROM t;
+DROP DATABASE db_trx_other;
+
+--echo # USE in a lost transaction does not leave the tables of another database behind
+CREATE DATABASE db_trx_other;
+CREATE TABLE db_trx_other.t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO db_trx_other.t VALUES (99,99);
+USE db_trx_other;
+SELECT * FROM t;
+USE db_trx_stmt;
+SELECT COUNT(*) FROM t;
+SET GLOBAL duckdb_dml_in_batch = OFF;
+BEGIN;
+INSERT INTO t VALUES (40,40);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t VALUES (41,41),(42,NULL);
+USE db_trx_other;
+--error ER_GET_ERRMSG
+SELECT * FROM t;
+ROLLBACK;
+SELECT * FROM t;
+USE db_trx_stmt;
+SET GLOBAL duckdb_dml_in_batch = ON;
+DROP DATABASE db_trx_other;
+
+--echo # A value that cannot go into the batch undoes its statement only
+SET GLOBAL duckdb_use_double_for_decimal = OFF;
+CREATE TABLE d (id INT PRIMARY KEY, v DECIMAL(45,2)) ENGINE=DuckDB;
+INSERT INTO d VALUES (1,1),(2,2);
+BEGIN;
+INSERT INTO d VALUES (3,3);
+--error ER_GET_ERRMSG
+INSERT INTO d VALUES (4,4),(5,1234567890123456789012345678901234567890),(6,6);
+INSERT INTO d VALUES (7,7);
+COMMIT;
+SELECT * FROM d ORDER BY id;
+SET GLOBAL duckdb_use_double_for_decimal = DEFAULT;
+DROP TABLE d;
+
+--echo # Only a SELECT that reads a table with batched rows writes the batch
+CREATE TABLE other (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE VIEW w AS SELECT * FROM t;
+BEGIN;
+INSERT INTO t VALUES (50,50);
+SELECT COUNT(*) FROM other;
+SELECT COUNT(*) FROM w WHERE v = 50;
+INSERT INTO t VALUES (51,51);
+SELECT COUNT(*) FROM other WHERE EXISTS (SELECT 1 FROM t WHERE v = 51);
+SELECT (SELECT COUNT(*) FROM t WHERE v > 49) AS in_t FROM DUAL;
+INSERT INTO t VALUES (50,50);
+SELECT COUNT(*) FROM other;
+--error ER_GET_ERRMSG
+SELECT COUNT(*) FROM t;
+--error ER_GET_ERRMSG
+SELECT COUNT(*) FROM other;
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT COUNT(*) FROM t WHERE id > 49;
+DROP VIEW w;
+DROP TABLE other;
+
+--echo # A failed statement of more rows than go into one flush
+CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, s VARCHAR(20)) ENGINE=DuckDB;
+BEGIN;
+--error ER_BAD_NULL_ERROR
+INSERT INTO big SELECT seq, IF(seq = 250000, NULL, seq), 'first' FROM seq_1_to_250000;
+INSERT INTO big VALUES (1,1,'kept');
+COMMIT;
+SELECT COUNT(*), MIN(s), MAX(s) FROM big;
+DELETE FROM big;
+
+--echo # A failed statement of more rows than a chunk, after more rows than a chunk
+BEGIN;
+INSERT INTO big SELECT seq, seq, IF(seq % 3 = 0, NULL, CONCAT('kept', seq)) FROM seq_1_to_3000;
+--error ER_BAD_NULL_ERROR
+INSERT INTO big SELECT seq, IF(seq = 9000, NULL, seq), CONCAT('gone', seq) FROM seq_3001_to_9000;
+INSERT INTO big SELECT seq, seq, IF(seq % 2 = 0, NULL, 'after') FROM seq_3001_to_3100;
+COMMIT;
+SELECT COUNT(*), SUM(v), COUNT(s), SUM(s LIKE 'kept%'), SUM(s = 'after'), SUM(s LIKE 'gone%') FROM big;
+SELECT COUNT(*) AS wrong FROM big
+WHERE id <= 3000 AND (id % 3 = 0 AND s IS NOT NULL OR id % 3 <> 0 AND IFNULL(s <> CONCAT('kept', id), 1));
+DROP TABLE big;
+
+--echo # A failed statement after an UPDATE and a DELETE that wrote to DuckDB
+INSERT INTO u VALUES (5,5),(6,6);
+BEGIN;
+UPDATE u SET v = 50 WHERE id = 5;
+DELETE FROM u WHERE id = 6;
+--error ER_BAD_NULL_ERROR
+INSERT INTO t VALUES (60,60),(61,NULL);
+COMMIT;
+SELECT * FROM u ORDER BY id;
+SELECT COUNT(*) FROM t WHERE id >= 60;
+
+--echo # A lost transaction takes its InnoDB rows with it
+SET GLOBAL duckdb_dml_in_batch = OFF;
+BEGIN;
+INSERT INTO i VALUES (70,70);
+INSERT INTO t VALUES (70,70);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t VALUES (71,71),(72,NULL);
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT COUNT(*) FROM i WHERE id = 70;
+SELECT COUNT(*) FROM t WHERE id >= 70;
+SET GLOBAL duckdb_dml_in_batch = ON;
+
+DROP DATABASE db_trx_stmt;

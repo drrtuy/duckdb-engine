@@ -1106,6 +1106,16 @@ int ha_duckdb_select_handler::init_scan()
 {
   DBUG_ENTER("ha_duckdb_select_handler::init_scan");
 
+  auto *ctx= myduck::get_thd_context(thd);
+  std::string flush_error;
+  if (ctx->has_buffered_rows() &&
+      ctx->reads_buffered_rows(thd->lex->query_tables) &&
+      ctx->flush_appenders(flush_error))
+  {
+    report_duckdb_error(thd, flush_error);
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
+
   /* Register external tables with the thread-local replacement scan registry
    */
   if (has_cross_engine)

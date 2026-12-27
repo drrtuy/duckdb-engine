@@ -180,7 +180,8 @@ static std::string quote_sql_string(const std::string &str);
 
 void DuckdbThdContext::config_duckdb_env(const std::string &schema)
 {
-  if (!m_con || schema.empty() || schema == m_current_schema)
+  if (!m_con || schema.empty() || schema == m_current_schema ||
+      duckdb_trans_invalidated())
     return;
 
   try
@@ -413,6 +414,104 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
   }
 }
 
+bool DuckdbThdContext::undo_statement(std::string &error_msg)
+{
+  try
+  {
+    if (!m_statement_started && !m_statement_wrote && !duckdb_trans_invalidated())
+      return false;
+    if (m_statement_wrote || duckdb_trans_invalidated() ||
+        (m_appenders && m_appenders->undo_statement()))
+    {
+      if (!m_earlier_changes)
+      {
+        if (!duckdb_trans_rollback(error_msg))
+          return false;
+        lose_transaction("a failed statement cannot be undone");
+        end_statement(false);
+        return true;
+      }
+      lose_transaction("a failed statement cannot be undone alone");
+    }
+    if (!has_buffered_rows())
+      set_batch_state(BatchState::UNDEFINED);
+    end_statement(false);
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    error_msg= e.what();
+    lose_transaction("a failed statement cannot be undone");
+    end_statement(false);
+    return true;
+  }
+}
+
+void DuckdbThdContext::lose_transaction(const char *reason)
+{
+  try
+  {
+    if (m_con && m_con->context->transaction.HasActiveTransaction() &&
+        !duckdb_trans_invalidated())
+      duckdb::ValidChecker::Invalidate(m_con->context->ActiveTransaction(),
+                                       reason);
+  }
+  catch (...)
+  {
+  }
+  if (m_appenders)
+    m_appenders->discard_all();
+  set_batch_state(BatchState::UNDEFINED);
+}
+
+bool DuckdbThdContext::reads_buffered_rows(const TABLE_LIST *tables) const
+{
+  for (const TABLE_LIST *list= tables; list; list= list->next_global)
+  {
+    if (list->derived || list->view)
+      continue;
+    if (!list->table)
+      return true;
+    if (list->table->file->ht != duckdb_hton)
+      continue;
+    DatabaseTableNames dt(list->table->s->normalized_path.str);
+    if (m_appenders->has(dt.db_name, dt.table_name))
+      return true;
+  }
+  return false;
+}
+
+bool DuckdbThdContext::switches_order(const TABLE *table, bool in_order) const
+{
+  if (!has_buffered_rows() || !m_appenders->has_order(!in_order))
+    return false;
+  DatabaseTableNames dt(table->s->normalized_path.str);
+  return m_appenders->has_order(dt.db_name, dt.table_name, !in_order);
+}
+
+bool DuckdbThdContext::rewrite_table(TABLE *table)
+{
+  DatabaseTableNames dt(table->s->normalized_path.str);
+  const bool replaces= m_appenders->replaces_stored_rows(dt.db_name,
+                                                         dt.table_name);
+  m_statement_wrote|=
+      m_statement_started && m_appenders->has_statement_rows();
+  std::string error_msg;
+  if (m_appenders->flush_one(dt.db_name, dt.table_name, error_msg))
+  {
+    lose_transaction("the batch could not be written");
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(),
+             "DuckDB");
+    return true;
+  }
+  if (!replaces)
+    return false;
+  DeltaAppender *delta= get_appender(table);
+  if (delta)
+    delta->allow_replace();
+  return !delta;
+}
+
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
 {
   if (!m_con)
@@ -427,7 +526,8 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
     std::string tb= dt.table_name;
 
     return m_appenders->get_appender(
-        db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH, table);
+        db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH,
+        m_rows_in_order, table);
   }
   catch (const std::exception &e)
   {
@@ -445,14 +545,20 @@ int DuckdbThdContext::append_row_insert(TABLE *table,
                                         const MY_BITMAP *blob_map)
 {
   DeltaAppender *delta= get_appender(table);
-  return delta ? delta->append_row_insert(table, 0, blob_map)
-               : HA_DUCKDB_APPEND_ERROR;
+  if (!delta)
+    return HA_DUCKDB_APPEND_ERROR;
+  if (!m_rows_replace)
+    return delta->append_row_insert(table, 0, blob_map);
+  if (delta->hides_duplicates() &&
+      (rewrite_table(table) || !(delta= get_appender(table))))
+    return HA_DUCKDB_APPEND_ERROR;
+  return delta->append_row_replace(table, 0, blob_map);
 }
 
 int DuckdbThdContext::append_row_update(TABLE *table, const uchar *old_row)
 {
   DeltaAppender *delta= get_appender(table);
-  return delta ? delta->append_row_update(table, 0, old_row)
+  return delta ? delta->append_row_update(table, 0, old_row, m_rows_in_order)
                : HA_DUCKDB_APPEND_ERROR;
 }
 
