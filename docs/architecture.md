@@ -37,9 +37,9 @@ DuckDB is embedded into MariaDB as a **storage engine plugin** (`ha_duckdb`). Ma
 ### Initialization (`duckdb_init_func`)
 
 1. Registers handlerton callbacks: `create`, `commit`, `rollback`, `close_connection`, `drop_database`, `create_select`, `create_unit`.
-2. `DuckdbManager::CreateInstance()` / `Initialize()` (`runtime/duckdb_manager.cc`) register the statically linked extensions and the `mariadb` dialect, then open `duckdb.db` in the MariaDB datadir.
+2. `DuckdbManager::CreateInstance()` / `Initialize()` (`runtime/duckdb_manager.cc`) register the statically linked extensions and the `mariadb` dialect, create an empty DuckDB instance, register the C++ UDFs on it via `register_mariadb_compat_functions()` (`runtime/duckdb_mysql_compat.cc`) and `register_mariadb_time_zone_functions()` (`runtime/duckdb_mariadb_tz.cc`), and only then attach `duckdb.db` in the MariaDB datadir: what the file holds may use these functions.
 3. A temporary connection warms the dialect by calling `parse_mariadb_statement(..., "SELECT 1")` (`runtime/mariadb_dialect.cc`). It restores the base dialect before generated initialization SQL. All per-THD connections reuse the compiled grammar; compilation failure fails initialization.
-4. Registers SQL macros for MySQL compatibility (`adddate`, `datediff`, `curdate`, `convert_tz`, `substring_index`, `strcmp`, etc.) and C++ UDFs via `register_mariadb_compat_functions()` (`runtime/duckdb_mysql_compat.cc`) and `register_mariadb_time_zone_functions()` (`runtime/duckdb_mariadb_tz.cc`).
+4. Creates the SQL macros for MySQL compatibility (`adddate`, `datediff`, `curdate`, `convert_tz`, `substring_index`, `strcmp`, `mid`, etc.) with `create_macro()` (`runtime/duckdb_macro.cc`). A macro that column defaults use is replaced only when its definition changed; the defaults are then set again.
 5. Registers cross-engine scan infrastructure: `_mdb_scan` table function + replacement scan callback, then locks the DuckDB configuration with an explicit changeable-setting allowlist. This does not disable external file access; see [security-model.md](security-model.md).
 
 ### Shutdown (`duckdb_deinit_func`)
@@ -650,9 +650,9 @@ builds at DuckDB pin `8d78114e90a5` (v2.0.1):
 
 An earlier four-worker full run failed the `< 5 seconds` `now_ok` comparison
 in `unix_timestamp_time_zone`; isolated reruns and the full repeated run passed
-without changing its expectation. This does not establish the cause of that
-failure or resolve the documented transaction-start versus statement-start
-`UNIX_TIMESTAMP()` difference.
+without changing its expectation. The cause was a real defect, fixed since:
+`UNIX_TIMESTAMP()` returned the time the server started. The documented
+transaction-start versus statement-start difference remains.
 
 The cross-engine variable-predicate probe described above was run separately
 while updating documentation and exposed an untested wrong-result case. The
@@ -747,7 +747,7 @@ Translate MariaDB DDL → DuckDB DDL:
 Generate INSERT/UPDATE/DELETE SQL from MariaDB row buffers.
 
 ### MySQL Compat Functions (`runtime/duckdb_mysql_compat.cc`)
-~1000 lines of C++ scalar UDFs registered in DuckDB for MariaDB SQL compatibility: `mid`, `oct`, `bin`, `hex`, `locate`, `addtime`, `subtime`, `regexp_replace`, `field`, `elt`, etc.
+~1000 lines of C++ scalar UDFs registered in DuckDB for MariaDB SQL compatibility: `oct`, `bin`, `hex`, `locate`, `addtime`, `subtime`, `regexp_replace`, `field`, `elt`, etc.
 
 ### DuckDB Value → MariaDB Field (`convertor/duckdb_select.cc`)
 `store_duckdb_field_in_mysql_format()` converts DuckDB `Value` objects to MariaDB `Field::store()` calls when reading query results.
@@ -773,6 +773,7 @@ storage/duckdb/
 ├── runtime/
 │   ├── duckdb_manager.h/cc       — DuckdbManager singleton, DuckDB instance lifecycle
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
+│   ├── duckdb_macro.h/cc         — creates the SQL functions at startup, also when column defaults use them
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers
