@@ -30,6 +30,7 @@
 
 #include "cross_engine_scan.h"
 #include "fiber_scan.h"
+#include "duckdb_context.h"
 #include "ddl_convertor.h"
 #include "duckdb_log.h"
 #include "duckdb_timezone.h"
@@ -324,6 +325,7 @@ struct MdbScanBindData : duckdb::FunctionData
   std::string table_key;
   std::string where_sql;
   TABLE *table= nullptr;
+  DuckdbThdContext *session_ctx= nullptr;
   bool direct= false;
 
   duckdb::unique_ptr<duckdb::FunctionData> Copy() const override
@@ -332,6 +334,7 @@ struct MdbScanBindData : duckdb::FunctionData
     copy->table_key= table_key;
     copy->where_sql= where_sql;
     copy->table= table;
+    copy->session_ctx= session_ctx;
     copy->direct= direct;
     return duckdb::unique_ptr<duckdb::FunctionData>(std::move(copy));
   }
@@ -348,6 +351,7 @@ struct MdbScanGlobalState : duckdb::GlobalTableFunctionState
   bool rnd_inited= false;
   bool finished= false;
   TABLE *table= nullptr;
+  DuckdbThdContext *session_ctx= nullptr;
   duckdb::vector<duckdb::idx_t> column_ids;
   std::string table_key;
   std::string where_sql;
@@ -436,6 +440,7 @@ mdb_scan_bind(duckdb::ClientContext &context,
   data->table_key= key;
   data->where_sql= find_external_where(key);
   data->table= tbl;
+  data->session_ctx= get_thd_context(tbl->in_use);
   data->direct= cross_engine_ryow_enabled();
   return duckdb::unique_ptr<duckdb::FunctionData>(std::move(data));
 }
@@ -447,6 +452,7 @@ mdb_scan_init_global(duckdb::ClientContext &context,
   auto &bind_data= input.bind_data->Cast<MdbScanBindData>();
   auto state= duckdb::make_uniq<MdbScanGlobalState>();
   state->table= bind_data.table;
+  state->session_ctx= bind_data.session_ctx;
   state->column_ids= input.column_ids;
   state->table_key= bind_data.table_key;
   state->where_sql= bind_data.where_sql;
@@ -527,12 +533,15 @@ static void mdb_scan_function(duckdb::ClientContext &context,
       }
 
       state.fiber= std::make_unique<FiberScanState>();
-      if (state.fiber->init(tbl, state.column_ids, col_types, where_sql))
+      if (state.fiber->init(tbl, state.column_ids, col_types, where_sql,
+                            state.session_ctx))
       {
         state.finished= true;
-        output.SetChildCardinality(0);
         state.fiber.reset();
-        return;
+        throw duckdb::InvalidInputException(
+            "_mdb_scan of `%s`.`%s` could not start",
+            std::string(tbl->s->db.str, tbl->s->db.length),
+            std::string(tbl->s->table_name.str, tbl->s->table_name.length));
       }
     }
     state.scan_started= true;

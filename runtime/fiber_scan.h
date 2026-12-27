@@ -25,6 +25,10 @@
 #include <string>
 
 class THD;
+namespace myduck
+{
+class DuckdbThdContext;
+}
 struct TABLE;
 class Item;
 template <class T> class List;
@@ -38,7 +42,7 @@ namespace myduck
   the chunk is full.
 
   Lifecycle:
-    1. Created by the fiber function before mysql_execute_command().
+    1. Created by the fiber function before the SELECT runs.
     2. MariaDB executor calls send_data() once per row.
     3. When the DataChunk is full (STANDARD_VECTOR_SIZE rows),
        send_data() yields back to the DuckDB scan function.
@@ -76,7 +80,7 @@ void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
 
 /**
   Default fiber stack size (512 KB).
-  The fiber runs mysql_execute_command() which may use significant stack
+  The fiber runs a whole SELECT, which may use significant stack
   for parsing, optimization and handler calls.  512 KB ensures that
   check_stack_overrun() (which uses my_thread_stack_size, ~292 KB by
   default) will fire before we exhaust the actual fiber stack.
@@ -100,6 +104,8 @@ struct FiberScanState
 {
   struct fiber_context ctx;
   THD *fiber_thd= nullptr;
+  THD *session= nullptr;
+  DuckdbThdContext *session_ctx= nullptr;
   select_to_duckdb *result= nullptr;
 
   duckdb::DataChunk buffer;
@@ -119,14 +125,14 @@ struct FiberScanState
   int init(TABLE *tbl,
            const duckdb::vector<duckdb::idx_t> &col_ids,
            const duckdb::vector<duckdb::LogicalType> &col_types,
-           const std::string &where_sql);
+           const std::string &where_sql, DuckdbThdContext *context);
 
   ~FiberScanState();
 };
 
 /**
   Fiber entry point.  Receives FiberScanState* as argument.
-  Builds a synthetic SELECT, executes it via mysql_execute_command(),
+  Builds a synthetic SELECT, parses and runs it,
   rows are streamed through select_to_duckdb → DataChunk → yield.
 */
 void fiber_scan_func(void *arg);

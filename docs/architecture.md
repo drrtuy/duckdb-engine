@@ -353,7 +353,7 @@ ha_duckdb_select_handler::init_scan()
         → mdb_scan_function():
            • creates FiberScanState
            • in fiber: new THD, synthetic SELECT * FROM table WHERE …,
-             mysql_execute_command()
+             run_synthetic_select()
            • MariaDB result rows → DataChunk via select_to_duckdb interceptor
            • yield() when DataChunk is full, continue() for next chunk
 ```
@@ -378,6 +378,16 @@ using the AST snapshot instead of the synthetic fiber query, subject to the
 visibility and access-path tradeoffs below; the probe is not a full certification
 of cross-engine variable semantics.
 
+The background SELECT does not queue behind statements that wait for the session:
+it takes metadata and table locks with high priority and reads a table that was
+flushed while the session has it open. `KILL` and `max_statement_time` of the
+session stop it. Its own reading ignores the server's row, size and time limits,
+and it does not count in `Com_select` and similar counters. `INSERT ... SELECT`
+that reads its own target in an engine without transactions is not pushed down,
+because the statement keeps that table locked. A scan that cannot start is an
+error rather than an empty result, and so is a background SELECT that would read
+anything but its one table.
+
 #### Pushdown modes: `duckdb_cross_engine_ryow`
 
 For an eligible query, the session variable `duckdb_cross_engine_ryow`
@@ -399,9 +409,9 @@ DuckDB evaluates the full filter above the scan without recursive pushdown.
 | Aspect | `duckdb_cross_engine_ryow = OFF` (default) | `duckdb_cross_engine_ryow = ON` |
 |---|---|---|
 | Table function | `_mdb_scan` | `_mdb_scan_direct` |
-| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `mysql_execute_command()` | direct `ha_rnd_init` / `ha_rnd_next` on the parent handler |
+| Scan mechanism | fiber runs a synthetic `SELECT … WHERE …` via `run_synthetic_select()` (`handle_select()`) | direct `ha_rnd_init` / `ha_rnd_next` on the parent handler |
 | Transaction | separate background-THD transaction | parent THD's transaction |
-| Visibility | committed data only — the fiber runs in a *separate transaction* (background THD), so the parent's uncommitted writes are **not** visible (isolation follows the server default) | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
+| Visibility | the fiber runs in a *separate transaction* (background THD) with the session's isolation level and lock wait timeout, so the parent's uncommitted writes are **not** visible unless the level is READ UNCOMMITTED | **Read-Your-Own-Writes**: the parent's uncommitted writes are visible |
 | MariaDB optimizer for the external table | yes — range/index access, ICP (`idx_cond_push`), range-filter pushdown, index choice | no — plain full table scan |
 | DuckDB `filter_pushdown` | `true` — DuckDB removes the predicates from the plan; the fiber applies them via the WHERE registered by `make_cond_for_table()` | `false` — DuckDB keeps the `Filter` operator above the scan and applies predicates itself |
 | DuckDB `projection_pushdown` | `true` | `true` |
