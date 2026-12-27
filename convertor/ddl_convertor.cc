@@ -18,6 +18,7 @@
 */
 
 #include "ddl_convertor.h"
+#include "dml_convertor.h"
 
 #include <algorithm>
 #include <cassert>
@@ -423,6 +424,7 @@ static std::string get_field_default_for_duckdb(Field *field,
     String *val= field->val_str(&str);
     if (val)
     {
+      trim_char(field, *val);
       /*
         Escape the literal by doubling any embedded single quote so a crafted
         DEFAULT string cannot terminate the generated DuckDB literal and inject

@@ -1558,15 +1558,15 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
 
   if (batch_state == myduck::BatchState::NOT_IN_BATCH)
   {
+    MY_BITMAP *write_set= table->write_set;
     if (update_modified_column_only &&
         calc_row_difference(old_row, new_row, table))
-    {
-      bitmap_copy(table->write_set, &table->tmp_set);
-    }
-    bitmap_clear_all(&table->tmp_set);
+      table->write_set= &table->tmp_set;
 
     UpdateConvertor update_convertor(table, old_row);
     ret= execute_dml(thd, &update_convertor);
+    table->write_set= write_set;
+    bitmap_clear_all(&table->tmp_set);
     if (ret == 0)
       srv_duckdb_status.duckdb_rows_update++;
   }
