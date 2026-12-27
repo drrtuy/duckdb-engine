@@ -1164,7 +1164,17 @@ void Checkpointer::CompactOnce(std::unique_lock<std::mutex> &guard)
 bool Checkpointer::CopyTable(std::string &error)
 {
   auto &connection = *online_connection_;
-  const std::string source = QuoteName(swap_schema_) + "." + QuoteName(online_table_);
+  std::string source = QuoteName(swap_schema_) + "." + QuoteName(online_table_);
+  auto described = connection.TableInfo(duckdb::Identifier(swap_schema_), duckdb::Identifier(online_table_));
+  if (described && std::any_of(described->columns.begin(), described->columns.end(), [](const duckdb::ColumnDefinition &column) {
+        return column.Name() == duckdb::Identifier("rowid");
+      }))
+  {
+    source += " AS src(";
+    for (size_t i = 0; i < described->columns.size(); ++i)
+      source += (i ? ", c" : "c") + std::to_string(i);
+    source += ")";
+  }
   auto bounds = connection.Query("SELECT max(rowid), count(*) FROM " + source);
   if (bounds->HasError())
   {
