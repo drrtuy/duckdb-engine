@@ -1,0 +1,81 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+
+SET @saved_cache= @@global.duckdb_autoinc_cache_size;
+SET GLOBAL duckdb_autoinc_cache_size= 1;
+
+--echo # The last value of the grid is given
+SET auto_increment_increment= 10;
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+--disable_query_log
+let $i= 13;
+while ($i)
+{
+  INSERT INTO t (v) VALUES (0);
+  dec $i;
+}
+--disable_result_log
+--error ER_AUTOINC_READ_FAILED
+INSERT INTO t (v) VALUES (0);
+--enable_result_log
+--enable_query_log
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+DROP TABLE t;
+
+SET auto_increment_increment= 2;
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+--disable_query_log
+let $i= 64;
+while ($i)
+{
+  INSERT INTO t (v) VALUES (0);
+  dec $i;
+}
+--disable_result_log
+--error ER_AUTOINC_READ_FAILED
+INSERT INTO t (v) VALUES (0);
+--enable_result_log
+--enable_query_log
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+DROP TABLE t;
+
+SET auto_increment_increment= DEFAULT;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;
+
+--echo # Statements with many rows use up the range
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (122, 0);
+INSERT INTO t (v) SELECT seq FROM seq_1_to_5;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+DROP TABLE t;
+
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (117, 0);
+INSERT INTO t (v) SELECT seq FROM seq_1_to_10;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+DROP TABLE t;
+
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t (v) SELECT seq FROM seq_1_to_127;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+DROP TABLE t;
+
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (117, 0);
+INSERT INTO t (v) VALUES (1);
+INSERT INTO t (v) SELECT seq FROM seq_1_to_9;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+DROP TABLE t;
+
+--echo # Stored rows above the sequence near the end of the range
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+--disable_result_log
+SELECT run_in_duckdb('INSERT INTO test.t VALUES (30, 0)');
+--enable_result_log
+FLUSH TABLES;
+let $rows= `SELECT GROUP_CONCAT('(1)' SEPARATOR ',') FROM seq_1_to_90`;
+--disable_query_log
+eval INSERT INTO t (v) VALUES $rows;
+--enable_query_log
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+DROP TABLE t;

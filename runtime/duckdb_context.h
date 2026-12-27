@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 class THD;
@@ -217,6 +218,8 @@ public:
       }
       set_batch_state(BatchState::UNDEFINED);
       m_fk_tables.clear();
+      m_moved_sequences.clear();
+      m_seen_loads.clear();
       return false;
     }
     catch (const std::exception &e)
@@ -255,6 +258,8 @@ public:
       }
       set_batch_state(BatchState::UNDEFINED);
       m_fk_tables.clear();
+      m_moved_sequences.clear();
+      m_seen_loads.clear();
       return false;
     }
     catch (const std::exception &e)
@@ -279,6 +284,10 @@ public:
     Key: "db.table", lower case.
   */
   std::map<std::string, bool> &fk_tables() { return m_fk_tables; }
+
+  std::set<std::string> &moved_sequences() { return m_moved_sequences; }
+
+  std::set<std::pair<const void *, uint64_t>> &seen_loads() { return m_seen_loads; }
 
   duckdb::Connection &get_connection() { return *m_con; }
 
@@ -408,6 +417,8 @@ private:
   ulonglong m_select_fallback_warning_query_id= 0;
   bool m_select_fallback_warned= false;
   std::map<std::string, bool> m_fk_tables;
+  std::set<std::string> m_moved_sequences;
+  std::set<std::pair<const void *, uint64_t>> m_seen_loads;
 
   /* Cached session variable values — propagated to DuckDB on change */
   ulonglong m_merge_join_threshold= 4611686018427387904ULL;

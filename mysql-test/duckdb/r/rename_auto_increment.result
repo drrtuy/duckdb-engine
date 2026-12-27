@@ -1,0 +1,228 @@
+CREATE DATABASE db_ren;
+USE db_ren;
+# Swap in one statement, write, drop one of the tables
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB AUTO_INCREMENT=5000;
+INSERT INTO a(v) VALUES (1), (2);
+INSERT INTO b(v) VALUES (3);
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+INSERT INTO a(v) VALUES (4);
+INSERT INTO b(v) VALUES (5);
+SELECT * FROM a ORDER BY id;
+id	v
+5000	3
+6000	4
+SELECT * FROM b ORDER BY id;
+id	v
+1	1
+2	2
+1001	5
+DROP TABLE b;
+INSERT INTO a(v) VALUES (6);
+SELECT * FROM a ORDER BY id;
+id	v
+5000	3
+6000	4
+6001	6
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO b(v) VALUES (7);
+SELECT * FROM b;
+id	v
+1	7
+SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name")
+table_name	column_default	
+VARCHAR	VARCHAR	
+[ Rows: 2]
+a	nextval('"db_ren"."mdb_autoinc_b"')
+b	nextval('"db_ren"."mdb_autoinc_b_2"')
+
+
+SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name")
+sequence_name	
+VARCHAR	
+[ Rows: 2]
+mdb_autoinc_b
+mdb_autoinc_b_2
+
+
+DROP TABLE a, b;
+SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name")
+table_name	column_default	
+VARCHAR	VARCHAR	
+[ Rows: 0]
+
+
+SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name")
+sequence_name	
+VARCHAR	
+[ Rows: 0]
+
+
+# Swap in separate statements
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE a TO tmp;
+RENAME TABLE b TO a;
+RENAME TABLE tmp TO b;
+DROP TABLE a;
+INSERT INTO b(v) VALUES (1);
+SELECT * FROM b;
+id	v
+1	1
+DROP TABLE b;
+SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name")
+table_name	column_default	
+VARCHAR	VARCHAR	
+[ Rows: 0]
+
+
+SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name")
+sequence_name	
+VARCHAR	
+[ Rows: 0]
+
+
+# The old name is taken again by a new table
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (1);
+RENAME TABLE a TO a_old;
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (2);
+SELECT * FROM a;
+id	v
+1	2
+SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name")
+table_name	column_default	
+VARCHAR	VARCHAR	
+[ Rows: 2]
+a	nextval('"db_ren"."mdb_autoinc_a_2"')
+a_old	nextval('"db_ren"."mdb_autoinc_a"')
+
+
+SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name")
+sequence_name	
+VARCHAR	
+[ Rows: 2]
+mdb_autoinc_a
+mdb_autoinc_a_2
+
+
+DROP TABLE a_old;
+CREATE OR REPLACE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (3);
+SELECT * FROM a;
+id	v
+1	3
+DROP TABLE a;
+SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name")
+table_name	column_default	
+VARCHAR	VARCHAR	
+[ Rows: 0]
+
+
+SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name")
+sequence_name	
+VARCHAR	
+[ Rows: 0]
+
+
+# A quote in the name
+CREATE TABLE `it's "a"` (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE `it's "a"` TO a;
+INSERT INTO a(v) VALUES (1);
+SELECT * FROM a;
+id	v
+1	1
+DROP TABLE a;
+SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name")
+table_name	column_default	
+VARCHAR	VARCHAR	
+[ Rows: 0]
+
+
+SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name")
+sequence_name	
+VARCHAR	
+[ Rows: 0]
+
+
+# ALTER TABLE removes the attribute or the table from DuckDB
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+ALTER TABLE a MODIFY id INT NOT NULL;
+ALTER TABLE b ENGINE=InnoDB;
+SELECT run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name");
+run_in_duckdb("SELECT table_name, column_default FROM duckdb_columns() WHERE schema_name = 'db_ren' AND column_name = 'id' ORDER BY table_name")
+table_name	column_default	
+VARCHAR	VARCHAR	
+[ Rows: 1]
+a	NULL
+
+
+SELECT run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name FROM duckdb_sequences() WHERE schema_name = 'db_ren' ORDER BY sequence_name")
+sequence_name	
+VARCHAR	
+[ Rows: 0]
+
+
+DROP TABLE a, b;
+# The generated ids survive a change of the default
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a(v) VALUES (1);
+ALTER TABLE a ALTER COLUMN id DROP DEFAULT;
+INSERT INTO a(v) VALUES (2);
+SELECT * FROM a ORDER BY id;
+id	v
+1	1
+1001	2
+DROP TABLE a;
+# A session with an older snapshot does not leak ids of the other table
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO b(v) VALUES (1), (2), (3);
+connect  old_snapshot,localhost,root,,db_ren;
+START TRANSACTION;
+SELECT COUNT(*) FROM c;
+COUNT(*)
+0
+connection default;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+connection old_snapshot;
+INSERT INTO a(v) VALUES (4);
+ERROR HY000: Failed to read auto-increment value from storage engine
+ROLLBACK;
+disconnect old_snapshot;
+connection default;
+INSERT INTO a(v) VALUES (5), (6);
+SELECT COUNT(*), COUNT(DISTINCT id) FROM a;
+COUNT(*)	COUNT(DISTINCT id)
+5	5
+DROP TABLE a, b, c;
+# DROP DATABASE after a swap
+CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+DROP DATABASE db_ren;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_schemas() WHERE schema_name = 'db_ren'");
+run_in_duckdb("SELECT count(*) FROM duckdb_schemas() WHERE schema_name = 'db_ren'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+

@@ -1,0 +1,74 @@
+CREATE TABLE a (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO a (v) VALUES (0);
+# A lower id is given while a higher one is still being inserted
+connect  con_slow,localhost,root,,;
+SELECT GET_LOCK('given', 60);
+GET_LOCK('given', 60)
+1
+connection default;
+INSERT INTO a VALUES (5500, 1), (3, GET_LOCK('given', 60));
+connection con_slow;
+INSERT INTO a VALUES (5000, 2);
+SELECT RELEASE_LOCK('given');
+RELEASE_LOCK('given')
+1
+connection default;
+SELECT RELEASE_LOCK('given');
+RELEASE_LOCK('given')
+1
+disconnect con_slow;
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM a WHERE v = 3 AND id > 3;
+COUNT(*)	COUNT(DISTINCT id)	MIN(id)	MAX(id)
+600	600	5501	6100
+DROP TABLE a;
+# Large statements one after the other take larger blocks, single rows do not
+SET @saved_cache= @@global.duckdb_autoinc_cache_size;
+SET GLOBAL duckdb_autoinc_cache_size= 10;
+CREATE TABLE a (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SELECT run_in_duckdb("SELECT sequence_name, last_value FROM duckdb_sequences() WHERE schema_name = 'test' AND sequence_name IN ('mdb_autoinc_a', 'mdb_autoinc_b') ORDER BY sequence_name");
+run_in_duckdb("SELECT sequence_name, last_value FROM duckdb_sequences() WHERE schema_name = 'test' AND sequence_name IN ('mdb_autoinc_a', 'mdb_autoinc_b') ORDER BY sequence_name")
+sequence_name	last_value	
+VARCHAR	BIGINT	
+[ Rows: 2]
+mdb_autoinc_a	150
+mdb_autoinc_b	80
+
+
+SELECT COUNT(*), MIN(id), MAX(id) FROM a;
+COUNT(*)	MIN(id)	MAX(id)
+80	1	80
+SELECT COUNT(*), MIN(id), MAX(id) FROM b;
+COUNT(*)	MIN(id)	MAX(id)
+80	1	80
+DROP TABLE a, b;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;
+# Above the range of a sequence, an id that another session has not written yet
+SET @saved_cache= @@global.duckdb_autoinc_cache_size;
+SET GLOBAL duckdb_autoinc_cache_size= 1;
+CREATE TABLE u (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO u VALUES (9223372036854775808, 0);
+connect  con_slow,localhost,root,,;
+SELECT GET_LOCK('reserved', 60);
+GET_LOCK('reserved', 60)
+1
+connection default;
+INSERT INTO u (v) VALUES (1), (GET_LOCK('reserved', 60));
+connection con_slow;
+INSERT INTO u (v) VALUES (2);
+SELECT RELEASE_LOCK('reserved');
+RELEASE_LOCK('reserved')
+1
+connection default;
+SELECT RELEASE_LOCK('reserved');
+RELEASE_LOCK('reserved')
+1
+disconnect con_slow;
+SELECT id - 9223372036854775808 AS above, v FROM u ORDER BY id;
+above	v
+0	0
+1	1
+2	1
+3	2
+DROP TABLE u;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;

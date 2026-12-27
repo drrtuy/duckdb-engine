@@ -485,6 +485,50 @@ before MariaDB creates a partition handler or starts the table-copy protocol.
 
 DROP DATABASE: `duckdb_drop_database()` → `DROP SCHEMA IF EXISTS "db"`.
 
+#### AUTO_INCREMENT sequences
+
+An AUTO_INCREMENT column takes its ids from a DuckDB sequence named
+`mdb_autoinc_<table>` when the table is created. The sequence keeps its name when
+the table is renamed, so the engine finds it through the column default. If the
+name is taken by a renamed table, a new table gets a number added to it.
+
+Reserving a block takes several queries. When a block is used up and the statement
+asks for many ids, the next one is twice as large, up to 16 ids per row of the
+statement and 16384 in all (`duckdb_autoinc_cache_size` if that is more). A
+statement of one row keeps `duckdb_autoinc_cache_size`. A block of a column
+with a narrow range is at most 1% of what is left of it, or what the statement
+needs, and not below 8. The unused ids of a block are lost when the table is
+closed.
+
+A row that brings its own id does not move the sequence. `Duckdb_share` therefore
+remembers the highest id that INSERT or UPDATE gave a row
+(`Duckdb_share::note_given_id()`) and drops cached ids up to it, and
+`ha_duckdb::move_sequence()` moves the sequence with `setval()`, at most once per
+transaction, and not after the transaction has taken a block from it. An UPDATE
+that DuckDB runs as one statement does not move it: the next block reads
+`max(id)`. The first move after the table is opened also looks for higher stored
+ids. A table that is closed in the middle of a transaction loses the ids of that
+transaction which did not move the sequence, and another session can get one of
+them; the commit then fails with a duplicate key. Fewer moves do not prevent the
+DuckDB 2.0 fault where a large transaction that uses one sequence again crashes
+the server: each further block is another use.
+
+`reserve_autoinc_block()` compares each new block with the highest given id and
+with `max(id)` of the table, which covers rows from older versions. Rows that
+DuckDB itself writes, or that an older snapshot does not show, are not seen by a
+block that is already cached, nor by the block `move_sequence()` takes after its
+first check, and can collide with it. `ALTER TABLE ... AUTO_INCREMENT=N` and
+`TRUNCATE` set the sequence too. A sequence ends at 9223372036854775807; ids
+above it, in a BIGINT UNSIGNED column, follow `max(id)`. An `ALTER TABLE` above
+that number is an error (a copying ALTER of such a table is refused as a whole),
+and `CREATE TABLE` above it starts at 9223372036854775807.
+
+After a crash, or once the table is closed (restart, `FLUSH TABLES`, `RENAME
+TABLE`), ids of deleted or rolled-back rows can be given again, also after the
+transaction has ended. An id
+set by UPDATE can be given again after the table is closed, if its row is not
+committed or was deleted.
+
 ### Path 3: Row-by-Row DML
 
 ```
@@ -784,6 +828,7 @@ storage/duckdb/
 │   ├── duckdb_manager.h/cc       — DuckdbManager singleton, DuckDB instance lifecycle
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
 │   ├── duckdb_macro.h/cc         — creates the SQL functions at startup, also when column defaults use them
+│   ├── duckdb_autoinc.h/cc       — finds, names and drops AUTO_INCREMENT sequences
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers

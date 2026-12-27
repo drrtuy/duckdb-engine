@@ -347,7 +347,7 @@ std::string pk_index_lookup_stmt(const std::string &schema_name,
 
 /** Reference to the auto-increment sequence usable as a nextval() argument. */
 static std::string autoinc_nextval_expr(const std::string &schema_name,
-                                        const std::string &table_name)
+                                        const std::string &sequence_name)
 {
   /*
     The qualified sequence name is a quoted identifier nested inside a
@@ -357,7 +357,7 @@ static std::string autoinc_nextval_expr(const std::string &schema_name,
   */
   std::string qualified=
       quote_duckdb_identifier(schema_name) + "." +
-      quote_duckdb_identifier(autoinc_sequence_name(table_name));
+      quote_duckdb_identifier(sequence_name);
   std::string escaped;
   escaped.reserve(qualified.size());
   for (char c : qualified)
@@ -1008,9 +1008,10 @@ std::string CreateTableConvertor::translate()
     if (start > (ulonglong) INT64_MAX)
       start= (ulonglong) INT64_MAX;
 
-    result << "CREATE SEQUENCE IF NOT EXISTS "
+    result << (m_replace_sequence ? "CREATE OR REPLACE SEQUENCE "
+                                  : "CREATE SEQUENCE IF NOT EXISTS ")
            << quote_duckdb_identifier(m_schema_name) << "."
-           << quote_duckdb_identifier(autoinc_sequence_name(m_table_name))
+           << quote_duckdb_identifier(m_autoinc_sequence)
            << " START WITH " << start << ";";
   }
 
@@ -1053,7 +1054,7 @@ void CreateTableConvertor::append_column_definition(std::ostringstream &output)
     */
     if (field->flags & AUTO_INCREMENT_FLAG)
       output << " DEFAULT "
-             << autoinc_nextval_expr(m_schema_name, m_table_name);
+             << autoinc_nextval_expr(m_schema_name, m_autoinc_sequence);
   }
 }
 
@@ -1316,7 +1317,7 @@ void ChangeColumnDefaultConvertor::prepare_columns()
       }
     }
 
-    if (!old_field)
+    if (!old_field || (new_field->flags & AUTO_INCREMENT_FLAG))
       continue;
 
     bool old_has_default= !(old_field->flags & NO_DEFAULT_VALUE_FLAG);

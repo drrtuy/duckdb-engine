@@ -1,0 +1,54 @@
+SET @saved_cache= @@global.duckdb_autoinc_cache_size;
+SET GLOBAL duckdb_autoinc_cache_size= 1;
+# The last value of the grid is given
+SET auto_increment_increment= 10;
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+COUNT(*)	MIN(id)	MAX(id)
+13	1	121
+DROP TABLE t;
+SET auto_increment_increment= 2;
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+COUNT(*)	MIN(id)	MAX(id)
+64	1	127
+DROP TABLE t;
+SET auto_increment_increment= DEFAULT;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;
+# Statements with many rows use up the range
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (122, 0);
+INSERT INTO t (v) SELECT seq FROM seq_1_to_5;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+COUNT(*)	MIN(id)	MAX(id)
+6	122	127
+DROP TABLE t;
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (117, 0);
+INSERT INTO t (v) SELECT seq FROM seq_1_to_10;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+COUNT(*)	MIN(id)	MAX(id)
+11	117	127
+DROP TABLE t;
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t (v) SELECT seq FROM seq_1_to_127;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+COUNT(*)	MIN(id)	MAX(id)
+127	1	127
+DROP TABLE t;
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (117, 0);
+INSERT INTO t (v) VALUES (1);
+INSERT INTO t (v) SELECT seq FROM seq_1_to_9;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+COUNT(*)	MIN(id)	MAX(id)
+11	117	127
+DROP TABLE t;
+# Stored rows above the sequence near the end of the range
+CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SELECT run_in_duckdb('INSERT INTO test.t VALUES (30, 0)');
+FLUSH TABLES;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t;
+COUNT(*)	MIN(id)	MAX(id)
+91	30	120
+DROP TABLE t;
