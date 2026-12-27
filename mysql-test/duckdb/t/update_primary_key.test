@@ -67,7 +67,7 @@ CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
 INSERT INTO k VALUES (1,1),(2,2),(3,3);
 BEGIN;
 INSERT INTO i VALUES (1);
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 UPDATE k SET id = 3 - id WHERE id < 3;
 SELECT * FROM k ORDER BY id;
 UPDATE k SET v = 10 WHERE id = 1;
@@ -197,7 +197,7 @@ DROP TABLE ev;
 --echo # Keys are compared as their collation compares them
 CREATE TABLE c (id VARCHAR(5) PRIMARY KEY) ENGINE=DuckDB;
 INSERT INTO c VALUES ('a'),('B');
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 UPDATE c SET id = IF(id = 'a', 'b', 'd');
 SELECT * FROM c ORDER BY id;
 UPDATE c SET id = UPPER(id);

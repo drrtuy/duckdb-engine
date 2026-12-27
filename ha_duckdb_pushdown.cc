@@ -27,6 +27,7 @@
 
 #undef UNKNOWN
 
+#include "ha_duckdb.h"
 #include "ha_duckdb_pushdown.h"
 #include "duckdb_select.h"
 #include "duckdb_query.h"
@@ -1075,13 +1076,94 @@ void ha_duckdb_select_handler::end_interruptible()
   }
 }
 
-void report_duckdb_error(THD *thd, const std::string &error)
+/* The values in a text as "id: 1, name: a", joined as MariaDB does: 1-a */
+static std::string values_of_key(const std::string &key)
 {
+  std::string values;
+  size_t begin= 0;
+  while (true)
+  {
+    const size_t value= key.find(": ", begin);
+    if (value == std::string::npos)
+      return key;
+    const size_t end= key.find(", ", value);
+    values+= key.substr(value + 2, end - value - 2);
+    if (end == std::string::npos)
+      return values;
+    values+= "-";
+    begin= end + 2;
+  }
+}
+
+/* The message of DuckDB without what the engine puts before it */
+static std::string error_of_duckdb(const std::string &error)
+{
+  static const std::string flush= "DeltaAppender flush failed: ";
+  std::string text= error.substr(0, error.find('\n'));
+  if (duckdb::StringUtil::StartsWith(text, flush))
+    text.erase(0, flush.size());
+  return text;
+}
+
+/* A value of the user can be in the text, but not before the first quote */
+static std::string phrase_of_error(const std::string &text)
+{
+  const size_t quote= text.find('"');
+  return text.substr(0, quote == std::string::npos ? quote : quote + 1);
+}
+
+static bool is_constraint_error(const std::string &text)
+{
+  return duckdb::StringUtil::StartsWith(text, "Constraint Error: ") ||
+         duckdb::StringUtil::StartsWith(text, "TransactionContext Error: ");
+}
+
+static bool is_duplicate_key_error(const std::string &error)
+{
+  const std::string text= error_of_duckdb(error);
+  return is_constraint_error(text) &&
+         duckdb::StringUtil::EndsWith(phrase_of_error(text),
+                                      "uplicate key \"");
+}
+
+void report_duckdb_error(THD *thd, const std::string &error, int number,
+                         const char *from)
+{
+  using duckdb::StringUtil;
+  const std::string text= error_of_duckdb(error);
+  const std::string type= text.substr(0, text.find(':'));
+  const std::string phrase= phrase_of_error(text);
+  const bool is_conflict= type == "TransactionContext Error";
   if (thd->killed)
     thd->send_kill_message();
+  else if (is_duplicate_key_error(error))
+  {
+    const std::string values= values_of_key(
+        text.substr(phrase.size(), text.rfind('"') - phrase.size()));
+    my_printf_error(ER_DUP_ENTRY, ER_THD(thd, ER_DUP_ENTRY_WITH_KEY_NAME),
+                    MYF(0), values.c_str(), "PRIMARY");
+  }
+  else if (is_conflict && StringUtil::Contains(phrase, "onflict") &&
+           !thd->is_error())
+  {
+    /* DuckDB has ended the transaction, as InnoDB does after a deadlock */
+    thd->mark_transaction_to_rollback(true);
+    my_printf_error(ER_LOCK_DEADLOCK, "%s; try restarting transaction", MYF(0),
+                    text.c_str());
+  }
   else
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_INTERNAL_ERROR, error.c_str(),
-             "DuckDB");
+    my_error(ER_GET_ERRMSG, MYF(0), number, error.c_str(), from);
+}
+
+void report_batch_error(THD *thd, const std::string &error, int number,
+                        const char *from)
+{
+  if (!thd->killed && is_duplicate_key_error(error) &&
+      (thd->in_sub_stmt ||
+       thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN)))
+    my_error(ER_GET_ERRMSG, MYF(0), number, error.c_str(), from);
+  else
+    report_duckdb_error(thd, error, number, from);
 }
 
 void ha_duckdb_select_handler::set_user_variable_statement(
@@ -1112,7 +1194,7 @@ int ha_duckdb_select_handler::init_scan()
       ctx->reads_buffered_rows(thd->lex->query_tables) &&
       ctx->flush_appenders(flush_error))
   {
-    report_duckdb_error(thd, flush_error);
+    report_batch_error(thd, flush_error);
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
 

@@ -30,6 +30,7 @@
 #include "duckdb_types.h"
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
+#include "../ha_duckdb.h"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/valid_checker.hpp"
 
@@ -500,8 +501,7 @@ bool DuckdbThdContext::rewrite_table(TABLE *table)
   if (m_appenders->flush_one(dt.db_name, dt.table_name, error_msg))
   {
     lose_transaction("the batch could not be written");
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(),
-             "DuckDB");
+    report_batch_error(current_thd, error_msg, HA_DUCKDB_APPEND_ERROR);
     return true;
   }
   if (!replaces)

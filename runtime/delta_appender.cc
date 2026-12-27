@@ -47,6 +47,7 @@
 #include "dml_convertor.h"
 #include "duckdb_timezone.h"
 #include "duckdb_handler_errors.h"
+#include "../ha_duckdb.h"
 #include "my_decimal.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -246,9 +247,9 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
   }
   catch (std::exception &ex)
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-             appender_error_message(ex, "Appender error").c_str(),
-             "DuckDB Appender");
+    report_batch_error(current_thd,
+                       appender_error_message(ex, "Appender error"),
+                       HA_DUCKDB_APPEND_ERROR, "DuckDB Appender");
     return HA_DUCKDB_APPEND_ERROR;
   }
 
@@ -334,7 +335,7 @@ bool DeltaAppender::refuses_update(TABLE *table, const uchar *old_row,
   }
   error+= "\": the UPDATE gives it to a row while another row has it; use a "
           "free key range, or change the rows in separate statements";
-  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error.c_str(), "DuckDB");
+  report_duckdb_error(current_thd, error, HA_DUCKDB_DML_ERROR);
   return true;
 }
 
@@ -441,9 +442,9 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
   }
   catch (std::exception &ex)
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-             appender_error_message(ex, "Appender error").c_str(),
-             "DuckDB Appender");
+    report_batch_error(current_thd,
+                       appender_error_message(ex, "Appender error"),
+                       HA_DUCKDB_APPEND_ERROR, "DuckDB Appender");
     return HA_DUCKDB_APPEND_ERROR;
   }
 

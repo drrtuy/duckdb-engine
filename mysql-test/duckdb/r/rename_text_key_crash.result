@@ -24,11 +24,11 @@ SELECT * FROM c;
 k	v
 a	1
 INSERT INTO a VALUES ('C', 0);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): c" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'c' for key 'PRIMARY'
 INSERT INTO b VALUES ('B', 0, 0);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'b' for key 'PRIMARY'
 INSERT INTO c VALUES ('A', 0);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 # Without autocommit a failed list is committed with its undo
 SET autocommit=0;
 RENAME TABLE a TO tmp, tmp TO tmp2, b TO c;
@@ -39,13 +39,13 @@ RENAME TABLE a TO tmp, b TO a, tmp TO b;
 RENAME TABLE a TO tmp, b TO a, tmp TO b;
 SET autocommit=1;
 INSERT INTO a VALUES ('C', 0);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): c" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'c' for key 'PRIMARY'
 # Kill and restart
 SELECT * FROM a;
 k	v
 c	3
 INSERT INTO a VALUES ('C', 0);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): c" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'c' for key 'PRIMARY'
 DROP TABLE a, b, c, i;
 #
 # The key stays if the last rename is not reached
@@ -62,25 +62,25 @@ INSERT INTO b VALUES ('b');
 # Another table whose name differs only in case is renamed next
 RENAME TABLE a TO t, T TO u;
 INSERT INTO t VALUES ('A');
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 RENAME TABLE t TO a;
 # The undo renames DuckDB tables back
 RENAME TABLE a TO t, b TO c, t TO x, c TO b;
 ERROR 42S01: Table 'x' already exists
 INSERT INTO a VALUES ('A');
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 INSERT INTO b VALUES ('B');
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'b' for key 'PRIMARY'
 # The first rename is committed before the last one fails
 RENAME TABLE a TO t, i TO T, t TO b;
 ERROR 42S01: Table 'b' already exists
 INSERT INTO a VALUES ('A');
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 # Kill and restart
 INSERT INTO a VALUES ('A');
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
 INSERT INTO b VALUES ('B');
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'b' for key 'PRIMARY'
 DROP DATABASE keys_stay;
 #
 # A crash in the middle of a list brings all the old names back
@@ -113,8 +113,8 @@ SELECT * FROM b;
 k
 b
 INSERT INTO a VALUES (1);
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "k: 1" violates primary key constraint.' from DuckDB
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
 INSERT INTO b VALUES ('B');
-ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+ERROR 23000: Duplicate entry 'b' for key 'PRIMARY'
 DROP DATABASE midway;
 USE test;

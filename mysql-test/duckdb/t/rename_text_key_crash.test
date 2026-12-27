@@ -26,11 +26,11 @@ ALTER TABLE b ADD COLUMN x INT;
 SELECT * FROM a;
 SELECT * FROM b;
 SELECT * FROM c;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO a VALUES ('C', 0);
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO b VALUES ('B', 0, 0);
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO c VALUES ('A', 0);
 --echo # Without autocommit a failed list is committed with its undo
 SET autocommit=0;
@@ -41,11 +41,11 @@ RENAME TABLE a TO tmp, b TO c, tmp TO a, a TO z;
 RENAME TABLE a TO tmp, b TO a, tmp TO b;
 RENAME TABLE a TO tmp, b TO a, tmp TO b;
 SET autocommit=1;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO a VALUES ('C', 0);
 --source include/kill_and_restart_mysqld.inc
 SELECT * FROM a;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO a VALUES ('C', 0);
 DROP TABLE a, b, c, i;
 
@@ -63,25 +63,25 @@ INSERT INTO a VALUES ('a');
 INSERT INTO b VALUES ('b');
 --echo # Another table whose name differs only in case is renamed next
 RENAME TABLE a TO t, T TO u;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO t VALUES ('A');
 RENAME TABLE t TO a;
 --echo # The undo renames DuckDB tables back
 --error ER_TABLE_EXISTS_ERROR
 RENAME TABLE a TO t, b TO c, t TO x, c TO b;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO a VALUES ('A');
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO b VALUES ('B');
 --echo # The first rename is committed before the last one fails
 --error ER_TABLE_EXISTS_ERROR
 RENAME TABLE a TO t, i TO T, t TO b;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO a VALUES ('A');
 --source include/kill_and_restart_mysqld.inc
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO a VALUES ('A');
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO b VALUES ('B');
 DROP DATABASE keys_stay;
 
@@ -112,9 +112,9 @@ disconnect renamer;
 SHOW TABLES;
 SELECT * FROM a;
 SELECT * FROM b;
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO a VALUES (1);
---error ER_GET_ERRMSG
+--error ER_DUP_ENTRY
 INSERT INTO b VALUES ('B');
 DROP DATABASE midway;
 USE test;

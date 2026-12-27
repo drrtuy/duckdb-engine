@@ -180,7 +180,8 @@ static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
     auto *ctx= get_duckdb_context(thd);
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+      report_batch_error(current_thd, error_msg,
+                         HA_DUCKDB_APPEND_ERROR);
       return 1;
     }
   }
@@ -229,14 +230,19 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
        This is a no-op when appenders were already flushed. */
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+      report_batch_error(current_thd, error_msg,
+                         HA_DUCKDB_APPEND_ERROR);
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
     }
 
     if (ctx->duckdb_trans_commit(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
+      if (thd->killed)
+        thd->send_kill_message();
+      else
+        my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(),
+                 "DuckDB");
       ctx->duckdb_trans_rollback(error_msg);
       return 1;
     }
@@ -798,7 +804,8 @@ static int execute_dml(THD *thd, DMLConvertor *convertor)
 
   if (query_result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, query_result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, query_result->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     return HA_DUCKDB_DML_ERROR;
   }
 
@@ -923,8 +930,8 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
                            std::string(table->s->db.str) + "." +
                            table->s->table_name.str +
                            " takes part in a FOREIGN KEY";
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error_msg.c_str(),
-             "DuckDB");
+    report_duckdb_error(current_thd, error_msg,
+                        HA_DUCKDB_DML_ERROR);
     return HA_DUCKDB_DML_ERROR;
   }
   if (in_fk || one_by_one)
@@ -932,8 +939,8 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
     std::string error_msg;
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-               error_msg.c_str(), "DuckDB");
+      report_batch_error(current_thd, error_msg,
+                         HA_DUCKDB_APPEND_ERROR);
       return HA_DUCKDB_APPEND_ERROR;
     }
     ctx->start_statement();
@@ -956,8 +963,8 @@ static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
     std::string error_msg;
     if (ctx->flush_appenders(error_msg))
     {
-      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-               error_msg.c_str(), "DuckDB");
+      report_batch_error(current_thd, error_msg,
+                         HA_DUCKDB_APPEND_ERROR);
       return HA_DUCKDB_APPEND_ERROR;
     }
     *batch_state= myduck::BatchState::UNDEFINED;
@@ -2081,8 +2088,7 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-             error_msg.c_str(), "DuckDB");
+    report_batch_error(current_thd, error_msg, HA_DUCKDB_APPEND_ERROR);
     DBUG_RETURN(HA_DUCKDB_APPEND_ERROR);
   }
 
@@ -2515,7 +2521,8 @@ int ha_duckdb::delete_all_rows()
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
   if (query_result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, query_result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, query_result->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 
@@ -2592,7 +2599,8 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+    report_batch_error(current_thd, error_msg,
+                       HA_DUCKDB_APPEND_ERROR);
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 
@@ -2602,7 +2610,8 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   auto result= myduck::duckdb_query(thd, query, true);
   if (result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, result->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 
@@ -2668,7 +2677,8 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
+    report_batch_error(current_thd, error_msg,
+                       HA_DUCKDB_APPEND_ERROR);
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 
@@ -2678,7 +2688,8 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   auto result= myduck::duckdb_query(thd, query, true);
   if (result->HasError())
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, result->GetError().c_str(), "DuckDB");
+    report_duckdb_error(current_thd, result->GetError(),
+                        HA_DUCKDB_DML_ERROR);
     DBUG_RETURN(HA_DUCKDB_DML_ERROR);
   }
 

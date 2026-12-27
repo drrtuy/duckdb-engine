@@ -49,7 +49,12 @@ extern handlerton *duckdb_hton;
 void duckdb_mark_side_effect_call(THD *thd);
 
 /* Raises a DuckDB error, or the kill message if the THD was killed. */
-void report_duckdb_error(THD *thd, const std::string &error);
+void report_duckdb_error(THD *thd, const std::string &error,
+                         int number= HA_ERR_INTERNAL_ERROR,
+                         const char *from= "DuckDB");
+void report_batch_error(THD *thd, const std::string &error,
+                        int number= HA_ERR_INTERNAL_ERROR,
+                        const char *from= "DuckDB");
 
 /** @brief
   Duckdb_share is a class that will be shared among all open handlers.
@@ -181,6 +186,15 @@ public:
   void position(const uchar *record) override;
   int info(uint) override;
   int extra(enum ha_extra_function operation) override;
+  void print_error(int error, myf errflag) override
+  {
+    THD *thd= ha_thd();
+    if (thd->is_error() &&
+        (thd->get_stmt_da()->sql_errno() == ER_DUP_ENTRY ||
+         thd->get_stmt_da()->sql_errno() == ER_LOCK_DEADLOCK))
+      errflag&= ~ME_FATAL;
+    handler::print_error(error, errflag);
+  }
   int external_lock(THD *thd, int lock_type) override;
   /** Under LOCK TABLES the server calls this instead of external_lock(). */
   int start_stmt(THD *thd, thr_lock_type lock_type) override;

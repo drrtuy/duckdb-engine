@@ -1,0 +1,379 @@
+#
+# A duplicate key is error 1062 in the statement that adds the row,
+# a write conflict is error 1213
+#
+call mtr.add_suppression("DuckDB: .*Appender.* error");
+call mtr.add_suppression("DuckDB: DeltaAppender flush error");
+SET @saved_dml_in_batch= @@global.duckdb_dml_in_batch;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+# Key values as InnoDB shows them
+CREATE TABLE k (a INT, b VARCHAR(20) COLLATE utf8mb4_bin, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO k VALUES (1, 'x');
+INSERT INTO k VALUES (1, 'x');
+ERROR 23000: Duplicate entry '1-x' for key 'PRIMARY'
+DROP TABLE k;
+# duckdb_dml_in_batch=ON
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10), (2, 20);
+INSERT INTO t VALUES (1, 11);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO t VALUES (3, 30), (1, 11);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO t SELECT * FROM t;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+UPDATE t SET id= 1 WHERE id= 2;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+BEGIN;
+INSERT INTO t VALUES (1, 11);
+COMMIT;
+ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+# A read row by row or an UPDATE sends the batch and reports it
+BEGIN;
+INSERT INTO t VALUES (1, 11);
+SELECT id, v FROM t WHERE SLEEP(0) = 0;
+ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
+ROLLBACK;
+BEGIN;
+INSERT INTO t VALUES (1, 11);
+UPDATE t SET v= v + 1 WHERE id= 2;
+ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
+ROLLBACK;
+# Two sessions insert the same new key
+connect  con1,localhost,root,,test;
+BEGIN;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2
+connection default;
+INSERT INTO t VALUES (5, 50);
+connection con1;
+INSERT INTO t VALUES (5, 51);
+COMMIT;
+ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 5" violates primary key constraint.' from DuckDB
+# A write conflict rolls back the whole transaction, InnoDB too
+BEGIN;
+INSERT INTO i VALUES (1);
+INSERT INTO t VALUES (9, 90);
+SELECT COUNT(*) FROM t;
+COUNT(*)
+4
+connection default;
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 1;
+connection con1;
+UPDATE t SET v= v + 100 WHERE id= 1;
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
+SELECT @@in_transaction;
+@@in_transaction
+0
+SELECT * FROM i;
+id
+connection default;
+COMMIT;
+connection con1;
+# The retry works
+BEGIN;
+INSERT INTO i VALUES (1);
+INSERT INTO t VALUES (9, 90);
+UPDATE t SET v= v + 100 WHERE id= 1;
+COMMIT;
+SELECT * FROM i;
+id
+1
+SELECT * FROM t ORDER BY id;
+id	v
+1	111
+2	20
+5	50
+9	90
+disconnect con1;
+connection default;
+DELETE FROM i;
+DROP TABLE t;
+# duckdb_dml_in_batch=OFF
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10), (2, 20);
+INSERT INTO t VALUES (1, 11);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO t VALUES (3, 30), (1, 11);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO t SELECT * FROM t;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+UPDATE t SET id= 1 WHERE id= 2;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+BEGIN;
+INSERT INTO t VALUES (1, 11);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+id	v
+1	10
+2	20
+# A read row by row or an UPDATE sends the batch and reports it
+BEGIN;
+ROLLBACK;
+# Two sessions insert the same new key
+connect  con1,localhost,root,,test;
+BEGIN;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2
+connection default;
+INSERT INTO t VALUES (5, 50);
+connection con1;
+INSERT INTO t VALUES (5, 51);
+ERROR 23000: Duplicate entry '5' for key 'PRIMARY'
+ROLLBACK;
+# A write conflict rolls back the whole transaction, InnoDB too
+BEGIN;
+INSERT INTO i VALUES (1);
+INSERT INTO t VALUES (9, 90);
+SELECT COUNT(*) FROM t;
+COUNT(*)
+4
+connection default;
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 1;
+connection con1;
+UPDATE t SET v= v + 100 WHERE id= 1;
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
+SELECT @@in_transaction;
+@@in_transaction
+0
+SELECT * FROM i;
+id
+connection default;
+COMMIT;
+connection con1;
+# The retry works
+BEGIN;
+INSERT INTO i VALUES (1);
+INSERT INTO t VALUES (9, 90);
+UPDATE t SET v= v + 100 WHERE id= 1;
+COMMIT;
+SELECT * FROM i;
+id
+1
+SELECT * FROM t ORDER BY id;
+id	v
+1	111
+2	20
+5	50
+9	90
+disconnect con1;
+connection default;
+DELETE FROM i;
+DROP TABLE t;
+# A handler for 1062 gets the duplicate of its own statement only
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+CREATE PROCEDURE p()
+BEGIN
+DECLARE CONTINUE HANDLER FOR 1062 SELECT 'the row exists';
+INSERT INTO t VALUES (1);
+INSERT INTO t VALUES (2);
+END|
+CALL p();
+the row exists
+the row exists
+SELECT * FROM t ORDER BY id;
+id
+1
+2
+DELETE FROM t WHERE id= 2;
+BEGIN;
+CALL p();
+COMMIT;
+ERROR HY000: Got error 168 'Constraint Error: Failed to append: Duplicate key "id: 1" violates primary key constraint.' from DuckDB
+SELECT * FROM t ORDER BY id;
+id
+1
+DROP PROCEDURE p;
+DROP TABLE t;
+# Only the first error of a statement decides about the rollback
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE o (id INT PRIMARY KEY) ENGINE=DuckDB;
+connect  con1,localhost,root,,test;
+BEGIN;
+INSERT INTO i VALUES (1);
+INSERT INTO o VALUES (1);
+connection default;
+ALTER TABLE t ADD w INT;
+connection con1;
+INSERT INTO t (id, v) VALUES (7, 7);
+ERROR HY000: Got error from DuckDB Appender
+COMMIT;
+SELECT * FROM i;
+id
+1
+SELECT * FROM t;
+id	v	w
+disconnect con1;
+connection default;
+DROP TABLE t, o;
+DELETE FROM i;
+# A duplicate found by DuckDB's own COMMIT is 1296: InnoDB has committed
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE l (id INT) ENGINE=InnoDB;
+CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW
+BEGIN
+INSERT INTO l VALUES (NEW.id);
+DO GET_LOCK('g', 60);
+DO RELEASE_LOCK('g');
+END|
+SELECT GET_LOCK('g', 60);
+GET_LOCK('g', 60)
+1
+connect  con1,localhost,root,,test;
+INSERT INTO t VALUES (5, 1);
+connection default;
+SELECT run_in_duckdb('INSERT INTO test.t VALUES (5, 2)');
+SELECT RELEASE_LOCK('g');
+RELEASE_LOCK('g')
+1
+connection con1;
+ERROR HY000: Got error from DuckDB
+SELECT * FROM l;
+id
+5
+SELECT * FROM t;
+id	v
+5	2
+disconnect con1;
+connection default;
+DROP TABLE t, l;
+# A conflict first found at COMMIT is 1213
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE o (id INT PRIMARY KEY) ENGINE=DuckDB;
+connect  con1,localhost,root,,test;
+BEGIN;
+INSERT INTO o VALUES (1);
+connection default;
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+connection con1;
+INSERT INTO t VALUES (7);
+COMMIT;
+ERROR 40001: TransactionContext Error: ...; try restarting transaction
+SELECT * FROM o;
+id
+disconnect con1;
+connection default;
+DROP TABLE t, o;
+# CONTINUE HANDLERs run for an UPDATE row by row
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW SET NEW.v= NEW.v;
+CREATE PROCEDURE p(k INT)
+BEGIN
+DECLARE CONTINUE HANDLER FOR 1062 SELECT 'the row exists';
+DECLARE CONTINUE HANDLER FOR 1213 SELECT 'deadlock';
+UPDATE t SET id= k, v= v + 1 WHERE id= 2;
+SELECT 'next';
+END|
+CALL p(1);
+the row exists
+the row exists
+next
+next
+connect  con1,localhost,root,,test;
+BEGIN;
+UPDATE t SET v= 9 WHERE id= 2;
+connection default;
+BEGIN;
+UPDATE t SET v= 8 WHERE id= 1;
+CALL p(2);
+deadlock
+deadlock
+next
+next
+ROLLBACK;
+connection con1;
+ROLLBACK;
+disconnect con1;
+connection default;
+DROP PROCEDURE p;
+DROP TABLE t;
+# A batch written inside a trigger
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+CREATE TABLE l (id INT) ENGINE=InnoDB;
+CREATE TRIGGER g AFTER INSERT ON l FOR EACH ROW
+BEGIN
+DECLARE n INT;
+INSERT INTO t VALUES (NEW.id);
+SELECT COUNT(*) INTO n FROM t WHERE SLEEP(0) = 0;
+END|
+INSERT INTO l VALUES (1);
+ERROR HY000: Got error from DuckDB
+SELECT COUNT(*) FROM l;
+COUNT(*)
+0
+DROP TABLE t, l;
+# A large INSERT writes blocks before its end
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+INSERT INTO t SELECT seq FROM seq_1_to_300000;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+SELECT COUNT(*) FROM t;
+COUNT(*)
+1
+BEGIN;
+INSERT INTO t SELECT seq FROM seq_1_to_300000;
+ERROR HY000: Got error from DuckDB Appender
+ROLLBACK;
+DROP TABLE t;
+# A value with "Duplicate key" in it
+CREATE TABLE t (id VARCHAR(40) CHARACTER SET utf8mb4 PRIMARY KEY, n INT) ENGINE=DuckDB;
+INSERT INTO t VALUES ('Duplicate key "x"', 0);
+INSERT INTO t VALUES ('Duplicate key "x"', 0);
+ERROR 23000: Duplicate entry 'duplicate key "x"' for key 'PRIMARY'
+UPDATE t SET n= CAST(id AS INT);
+ERROR HY000: Got error from DuckDB
+DROP TABLE t;
+# Other errors keep their number
+# A name with "conflict" in it does not make an error 1213
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE o (id INT PRIMARY KEY) ENGINE=DuckDB;
+connect  con1,localhost,root,,test;
+BEGIN;
+SELECT * FROM o;
+id
+connection default;
+RENAME TABLE t TO conflicts;
+CREATE TABLE t LIKE conflicts;
+connection con1;
+INSERT INTO t VALUES (7);
+COMMIT;
+ERROR HY000: Got error from DuckDB
+disconnect con1;
+connection default;
+DROP TABLE t, o, conflicts;
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p(id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+INSERT INTO c VALUES (1, 9);
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint because key "id: 9" does not exist in the referenced table' from DuckDB
+DROP TABLE c, p, i;
+SET GLOBAL duckdb_dml_in_batch= @saved_dml_in_batch;

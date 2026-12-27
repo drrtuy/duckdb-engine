@@ -21,11 +21,8 @@ UPDATE t1 SET b = 1 WHERE a = 1;
 BEGIN;
 INSERT INTO t1 VALUES (2, 2);
 INSERT INTO t2 VALUES (2);
---replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 2 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -46,11 +43,8 @@ UPDATE t1 SET b = 10 WHERE a = 1;
 BEGIN;
 INSERT INTO t1 VALUES (3, 3);
 INSERT INTO t2 VALUES (3);
---replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 20 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -70,11 +64,8 @@ UPDATE t1 SET b = 100 WHERE a = 1;
 --connection con2
 BEGIN;
 INSERT INTO t1 VALUES (4, 4);
---replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 200 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -92,11 +83,8 @@ DELETE FROM t1 WHERE a = 1;
 BEGIN;
 INSERT INTO t1 VALUES (5, 5);
 INSERT INTO t2 VALUES (5);
---replace_regex /'.*(Conflict on tuple deletion).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 DELETE FROM t1 WHERE a = 1;
---replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
 COMMIT;
 
 --connection con1
@@ -133,8 +121,7 @@ UPDATE t1 SET b = 4000 WHERE a = 1;
 --connection con2
 BEGIN;
 INSERT INTO t2 VALUES (7);
---replace_regex /'.*(Conflict on update).*' from DuckDB/'\1' from DuckDB/
---error ER_GET_ERRMSG
+--error ER_LOCK_DEADLOCK
 UPDATE t1 SET b = 5000 WHERE a = 1;
 COMMIT;
 
