@@ -6,6 +6,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -48,12 +49,15 @@ definition(duckdb::Connection &con, const std::string &db,
   duckdb::unique_ptr<duckdb::CreateTableInfo> found;
   auto &context= *con.context;
   context.RunFunctionInTransaction([&]() {
-    auto entry= duckdb::Catalog::GetEntry<duckdb::TableCatalogEntry>(
+    auto entry= duckdb::Catalog::GetEntry(
         context,
-        duckdb::QualifiedName(duckdb::Identifier::InvalidCatalog(),
-                              duckdb::Identifier(db), duckdb::Identifier(table)),
+        duckdb::EntryLookupInfo(
+            duckdb::CatalogType::TABLE_ENTRY,
+            duckdb::QualifiedName(duckdb::Identifier::InvalidCatalog(),
+                                  duckdb::Identifier(db),
+                                  duckdb::Identifier(table))),
         duckdb::OnEntryNotFound::RETURN_NULL);
-    if (entry)
+    if (entry && entry->type == duckdb::CatalogType::TABLE_ENTRY)
       found= duckdb::unique_ptr_cast<duckdb::CreateInfo,
                                      duckdb::CreateTableInfo>(entry->GetInfo());
   });
@@ -119,6 +123,18 @@ std::vector<std::string> dependent_tables(duckdb::Connection &con,
   if (!tables.empty())
     tables.pop_back();
   return tables;
+}
+
+std::vector<std::string> parents_of(duckdb::Connection &con,
+                                    const std::string &db,
+                                    const std::string &table)
+{
+  std::set<std::string> parents;
+  if (const auto info= definition(con, db, table))
+    for_each_key(*info, true, [&](const duckdb::ForeignKeyConstraint &key) {
+      parents.insert(text(key.info.table));
+    });
+  return {parents.begin(), parents.end()};
 }
 
 std::vector<std::string> changed_with_table(duckdb::Connection &con,
@@ -256,17 +272,26 @@ static void forget_keys(duckdb::CreateTableInfo &info)
       constraints.end());
 }
 
-/** The key expressions of the unique index that is the primary key, or "" */
-static std::string key_index(duckdb::Connection &con, const std::string &db,
-                             const std::string &table)
+std::string key_index(duckdb::Connection &con, const std::string &db,
+                      const std::string &table)
 {
-  auto result= duckdb_query(con, pk_index_lookup_stmt(db, table));
-  if (result->HasError())
-    result->ThrowError();
-  auto chunk= result->Fetch();
-  return chunk && chunk->size() && !chunk->GetValue(0, 0).IsNull()
-             ? chunk->GetValue(0, 0).ToString()
-             : "";
+  std::string exprs;
+  auto &context= *con.context;
+  context.RunFunctionInTransaction([&]() {
+    const std::string name= pk_index_name(table);
+    auto entry= duckdb::Catalog::GetEntry(
+        context,
+        duckdb::EntryLookupInfo(
+            duckdb::CatalogType::INDEX_ENTRY,
+            duckdb::QualifiedName(
+                duckdb::DatabaseManager::GetDefaultDatabase(context),
+                duckdb::Identifier(db), duckdb::Identifier(name))),
+        duckdb::OnEntryNotFound::RETURN_NULL);
+    if (entry && entry->name.GetIdentifierName() == name &&
+        !entry->comment.IsNull())
+      exprs= entry->comment.ToString();
+  });
+  return exprs;
 }
 
 static void create_with_rows(duckdb::Connection &con, const std::string &db,

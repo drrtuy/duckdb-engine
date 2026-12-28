@@ -75,7 +75,7 @@ std::string pk_index_exprs(const TABLE *table, bool *collated= nullptr);
 
 /**
   Statements creating the index. The expressions are also stored as the
-  index comment, for callers that have no TABLE (see pk_index_lookup_stmt()).
+  index comment, for callers that have no TABLE (see myduck::key_index()).
 */
 std::string pk_index_create_stmt(const std::string &schema_name,
                                  const std::string &table_name,
@@ -85,9 +85,7 @@ std::string pk_index_create_stmt(const std::string &schema_name,
 std::string pk_index_drop_stmt(const std::string &schema_name,
                                const std::string &table_name);
 
-/** Query returning the expressions of the index; no row if there is none. */
-std::string pk_index_lookup_stmt(const std::string &schema_name,
-                                 const std::string &table_name);
+std::string pk_index_name(const std::string &table_name);
 
 class BaseConvertor
 {

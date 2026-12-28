@@ -1063,6 +1063,12 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
   engine switch of a child or parent, renaming either, and a
   multi-table `DROP TABLE` that drops a parent before its child or without
   it.
+- **Parallel DDL.** DuckDB changes the entry of the parent when a child is
+  created, altered or dropped, and two such changes at once are a conflict. So
+  each takes a metadata lock on the parents before its DuckDB transaction
+  begins (`lock_parents()`, `lock_own_parents()`). Do not look up an index in
+  `duckdb_indexes()`: it lists the whole catalog and fails while another session
+  renames any table with an index. Use `myduck::key_index()`.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is

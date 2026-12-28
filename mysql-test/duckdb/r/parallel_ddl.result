@@ -1,0 +1,75 @@
+# DDL of other tables does not disturb a transaction or another DDL
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE t (k VARCHAR(9) PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE l (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES ('a', 0);
+INSERT INTO p VALUES (1);
+CREATE PROCEDURE renames(n INT)
+BEGIN
+CREATE TABLE a (k VARCHAR(9) PRIMARY KEY) ENGINE=DuckDB;
+WHILE n DO
+RENAME TABLE a TO b;
+RENAME TABLE b TO a;
+SET n= n - 1;
+END WHILE;
+DROP TABLE a;
+END|
+CREATE PROCEDURE children(name CHAR(2), n INT)
+BEGIN
+WHILE n DO
+EXECUTE IMMEDIATE CONCAT('CREATE TABLE ', name, ' (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB');
+EXECUTE IMMEDIATE CONCAT('ALTER TABLE ', name, ' ADD COLUMN z INT');
+EXECUTE IMMEDIATE CONCAT('DROP TABLE ', name);
+SET n= n - 1;
+END WHILE;
+END|
+CREATE PROCEDURE updates(n INT)
+BEGIN
+WHILE n DO
+START TRANSACTION;
+INSERT INTO l VALUES (n);
+UPDATE t SET v = v + 1 WHERE k = 'A';
+COMMIT;
+FLUSH TABLES t;
+SET n= n - 1;
+END WHILE;
+END|
+connect  c1, localhost, root,,;
+CALL renames(60);
+connect  c2, localhost, root,,;
+CALL children('c2', 25);
+connect  c3, localhost, root,,;
+CALL children('c3', 25);
+connection default;
+CALL updates(60);
+connection c1;
+disconnect c1;
+connection c2;
+disconnect c2;
+connection c3;
+disconnect c3;
+connection default;
+SELECT v, (SELECT COUNT(*) FROM l) AS l FROM t;
+v	l
+60	60
+# DROP of a child waits for a transaction that has changed the parent
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+connect  c4, localhost, root,,;
+BEGIN;
+INSERT INTO p VALUES (2);
+connection default;
+DROP TABLE c;
+connection c4;
+COMMIT;
+disconnect c4;
+connection default;
+SELECT * FROM p ORDER BY id;
+id
+1
+2
+DROP PROCEDURE renames;
+DROP PROCEDURE children;
+DROP PROCEDURE updates;
+DROP TABLE p, t, l;

@@ -4506,6 +4506,107 @@ static bool replace_table(duckdb::Connection &con, const std::string &db,
 }
 
 /**
+  Key expressions of the unique index that stands in for the primary key of
+  a table (see pk_index_exprs() in ddl_convertor.h); left empty if the table
+  has no such index.
+  @return true on error, which is reported
+*/
+static bool get_pk_index_exprs(duckdb::Connection &con,
+                               const std::string &schema_name,
+                               const std::string &table_name,
+                               std::string &exprs)
+{
+  try
+  {
+    exprs= myduck::key_index(con, schema_name, table_name);
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+             duckdb::ErrorData(e).Message().c_str(), "DuckDB");
+    return true;
+  }
+}
+
+static bool lock_parents(THD *thd, const HA_CREATE_INFO *create_info,
+                         const std::string &schema_name,
+                         const std::string &table_name)
+{
+  if (!create_info->alter_info)
+    return false;
+  MDL_request_list parent_locks;
+  List_iterator<Key> pre(create_info->alter_info->key_list);
+  Key *pk;
+  while ((pk= pre++))
+  {
+    if (pk->type != Key::FOREIGN_KEY || pk->old)
+      continue;
+    auto *pfk= static_cast<Foreign_key *>(pk);
+    std::string pdb= pfk->ref_db.str
+                         ? std::string(pfk->ref_db.str, pfk->ref_db.length)
+                         : schema_name;
+    std::string ptable(pfk->ref_table.str, pfk->ref_table.length);
+    /* The checks below refuse these two cases. */
+    if (!same_name(pdb, schema_name) || same_name(ptable, table_name))
+      continue;
+
+    TABLE_LIST parent;
+    LEX_CSTRING parent_db= {pdb.c_str(), pdb.length()};
+    LEX_CSTRING parent_name= {ptable.c_str(), ptable.length()};
+    parent.init_one_table(&parent_db, &parent_name, nullptr, TL_IGNORE);
+    if (check_some_access(thd, COL_DML_ACLS | REFERENCES_ACL, &parent) ||
+        parent.grant.want_privilege)
+    {
+      my_error(ER_TABLEACCESS_DENIED_ERROR, MYF(0), "REFERENCES",
+               thd->security_ctx->priv_user, thd->security_ctx->host_or_ip,
+               pdb.c_str(), ptable.c_str());
+      return true;
+    }
+
+    /* The names are copied by the request; lower case as the server does */
+    if (lower_case_table_names)
+    {
+      for (auto &c : pdb)
+        c= my_tolower(system_charset_info, c);
+      for (auto &c : ptable)
+        c= my_tolower(system_charset_info, c);
+    }
+    MDL_request *req= new (thd->mem_root) MDL_request;
+    MDL_REQUEST_INIT(req, MDL_key::TABLE, pdb.c_str(), ptable.c_str(),
+                     MDL_SHARED_NO_WRITE, MDL_TRANSACTION);
+    parent_locks.push_front(req);
+  }
+  return !parent_locks.is_empty() &&
+         thd->mdl_context.acquire_locks(&parent_locks,
+                                        thd->variables.lock_wait_timeout);
+}
+
+static bool lock_own_parents(THD *thd, duckdb::Connection &con,
+                             const std::string &db_name,
+                             const std::string &table_name,
+                             enum_mdl_type type)
+{
+  MDL_request_list locks;
+  for (std::string name : myduck::parents_of(con, db_name, table_name))
+  {
+    std::string db= db_name;
+    if (lower_case_table_names)
+    {
+      name= duckdb::StringUtil::Lower(name);
+      db= duckdb::StringUtil::Lower(db);
+    }
+    MDL_request *request= new (thd->mem_root) MDL_request;
+    MDL_REQUEST_INIT(request, MDL_key::TABLE, db.c_str(), name.c_str(),
+                     type, MDL_TRANSACTION);
+    locks.push_front(request);
+  }
+  return !locks.is_empty() &&
+         thd->mdl_context.acquire_locks(&locks,
+                                        thd->variables.lock_wait_timeout);
+}
+
+/**
   DuckDB accepts a FOREIGN KEY only if the referenced columns of the parent
   carry a PRIMARY KEY or UNIQUE constraint, but a parent created with
   duckdb_ignore_pk=ON (or before primary key generation) has no such
@@ -4562,54 +4663,8 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
     several parents in the same order. The locks last to the end of the
     transaction.
   */
-  {
-    MDL_request_list parent_locks;
-    List_iterator<Key> pre(create_info->alter_info->key_list);
-    Key *pk;
-    while ((pk= pre++))
-    {
-      if (pk->type != Key::FOREIGN_KEY || pk->old)
-        continue;
-      auto *pfk= static_cast<Foreign_key *>(pk);
-      std::string pdb= pfk->ref_db.str
-                           ? std::string(pfk->ref_db.str, pfk->ref_db.length)
-                           : schema_name;
-      std::string ptable(pfk->ref_table.str, pfk->ref_table.length);
-      /* The checks below refuse these two cases. */
-      if (!same_name(pdb, schema_name) || same_name(ptable, table_name))
-        continue;
-
-      TABLE_LIST parent;
-      LEX_CSTRING parent_db= {pdb.c_str(), pdb.length()};
-      LEX_CSTRING parent_name= {ptable.c_str(), ptable.length()};
-      parent.init_one_table(&parent_db, &parent_name, nullptr, TL_IGNORE);
-      if (check_some_access(thd, COL_DML_ACLS | REFERENCES_ACL, &parent) ||
-          parent.grant.want_privilege)
-      {
-        my_error(ER_TABLEACCESS_DENIED_ERROR, MYF(0), "REFERENCES",
-                 thd->security_ctx->priv_user, thd->security_ctx->host_or_ip,
-                 pdb.c_str(), ptable.c_str());
-        return true;
-      }
-
-      /* The names are copied by the request; lower case as the server does */
-      if (lower_case_table_names)
-      {
-        for (auto &c : pdb)
-          c= my_tolower(system_charset_info, c);
-        for (auto &c : ptable)
-          c= my_tolower(system_charset_info, c);
-      }
-      MDL_request *req= new (thd->mem_root) MDL_request;
-      MDL_REQUEST_INIT(req, MDL_key::TABLE, pdb.c_str(), ptable.c_str(),
-                       MDL_SHARED_NO_WRITE, MDL_TRANSACTION);
-      parent_locks.push_front(req);
-    }
-    if (!parent_locks.is_empty() &&
-        thd->mdl_context.acquire_locks(&parent_locks,
-                                       thd->variables.lock_wait_timeout))
-      return true;
-  }
+  if (lock_parents(thd, create_info, schema_name, table_name))
+    return true;
 
   List_iterator<Key> it(create_info->alter_info->key_list);
   Key *key;
@@ -4704,7 +4759,8 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
         " WHERE schema_name=" + duckdb_name_literal(ref_db) +
         " AND table_name=" + duckdb_name_literal(ref_table);
     const std::string constraints= "FROM duckdb_constraints()" + where;
-    std::vector<int64_t> counts(4);
+    std::vector<int64_t> counts(3);
+    std::string parent_index;
     if (duckdb_query_counts(
             thd,
             "SELECT (SELECT count(*) FROM duckdb_tables()" + where +
@@ -4713,11 +4769,7 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
                 " AND list_sort(list_transform(constraint_column_names,"
                 " lambda x: lower(x))) = list_sort([" + names_lower + "])),"
                 " (SELECT count(*) " + constraints +
-                " AND constraint_type='PRIMARY KEY'),"
-                " (SELECT count(*) FROM duckdb_indexes()" + where +
-                " AND index_name=" +
-                duckdb_name_literal("mdb_pk_" + ref_table) +
-                " AND comment IS NOT NULL)",
+                " AND constraint_type='PRIMARY KEY')",
             &counts))
       return true;
 
@@ -4741,7 +4793,10 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
                       ref_db.c_str(), ref_table.c_str());
       return true;
     }
-    if (counts[3] > 0)
+    if (get_pk_index_exprs(ctx->get_connection(), ref_db, ref_table,
+                           parent_index))
+      return true;
+    if (!parent_index.empty())
     {
       my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
                       "DuckDB: FOREIGN KEY on '%s' references '%s.%s', whose "
@@ -4897,11 +4952,16 @@ int ha_duckdb::create(const char *name, TABLE *form,
   THD *thd= ha_thd();
   replace_lock_none(thd, create_info);
 
+  DatabaseTableNames dt(name);
+  if (thd->lex->sql_command == SQLCOM_CREATE_TABLE &&
+      !get_duckdb_context(thd)->has_transaction() &&
+      lock_parents(thd, create_info, dt.db_name, dt.table_name))
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+
   int ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
 
-  DatabaseTableNames dt(name);
   myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
   CreateTableConvertor convertor(thd, form, create_info, dt.db_name,
                                  dt.table_name);
@@ -5237,6 +5297,22 @@ int ha_duckdb::delete_table(const char *name)
   DBUG_ENTER("ha_duckdb::delete_table");
   THD *thd= ha_thd();
 
+  if (auto *context= get_duckdb_context(thd); !context->has_transaction())
+  {
+    const DatabaseTableNames child(name);
+    try
+    {
+      if (lock_own_parents(thd, context->get_connection(), child.db_name,
+                           child.table_name, MDL_SHARED_NO_WRITE))
+        DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+    }
+    catch (const std::exception &e)
+    {
+      push_duckdb_query_error(duckdb::ErrorData(e).Message());
+      DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+    }
+  }
+
   int ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
@@ -5382,49 +5458,6 @@ static thread_local struct RefusedRename
   query_id_t query_id= 0;
   std::string from, to;
 } refused_rename;
-
-/**
-  Key expressions of the unique index that stands in for the primary key of
-  a table (see pk_index_exprs() in ddl_convertor.h); left empty if the table
-  has no such index.
-  @return true on error, which is reported
-*/
-static bool get_pk_index_exprs(duckdb::Connection &con,
-                               const std::string &schema_name,
-                               const std::string &table_name,
-                               std::string &exprs)
-{
-  auto result= myduck::duckdb_query(
-      con, pk_index_lookup_stmt(schema_name, table_name));
-  if (result->HasError())
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
-             result->GetError().c_str(), "DuckDB");
-    return true;
-  }
-  try
-  {
-    auto chunk= result->Fetch();
-    if (chunk && chunk->size())
-    {
-      auto val= chunk->GetValue(0, 0);
-      if (!val.IsNull())
-        exprs= val.GetValue<std::string>();
-    }
-    return false;
-  }
-  catch (const std::exception &e)
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, e.what(), "DuckDB");
-    return true;
-  }
-  catch (...)
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, "unknown exception",
-             "DuckDB");
-    return true;
-  }
-}
 
 int ha_duckdb::rename_table(const char *from, const char *to)
 {
@@ -6215,6 +6248,21 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
           highest_id_query(schema_name, table_name, autoinc_field) +
           ") + 1))::BIGINT, false)");
     share->forget_ids();
+  }
+
+  bool has_keys= false;
+  if (table_in_foreign_key(thd, table, &has_keys))
+    DBUG_RETURN(true);
+  try
+  {
+    if (has_keys && lock_own_parents(thd, *con, schema_name, table_name,
+                                     MDL_SHARED_UPGRADABLE))
+      DBUG_RETURN(true);
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(true);
   }
 
   auto query_result= myduck::duckdb_query(*con, "BEGIN");
