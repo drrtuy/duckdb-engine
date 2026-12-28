@@ -40,6 +40,13 @@
 
 #include "duckdb_handler_errors.h"
 
+namespace duckdb
+{
+class DuckTransaction;
+class RowGroupSegmentTree;
+struct StorageIndex;
+} // namespace duckdb
+
 extern handlerton *duckdb_hton;
 
 /*
@@ -312,11 +319,15 @@ private:
   void store_row(const duckdb::DataChunk &chunk, size_t row,
                  const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;
+  duckdb::weak_ptr<duckdb::RowGroupSegmentTree> m_loaded_row_groups;
   void note_given_id();
   void note_highest_id();
   void move_sequence();
   ulonglong m_highest_written_id= 0;
   bool m_in_bulk_insert= false;
+  void open_native_scan(duckdb::ClientContext &context,
+                        duckdb::DuckTransaction &transaction, NativeScan &scan,
+                        const duckdb::vector<duckdb::StorageIndex> &columns);
   duckdb::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;
   MY_BITMAP m_blob_map;

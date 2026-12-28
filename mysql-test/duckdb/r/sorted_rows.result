@@ -1,0 +1,13 @@
+#
+# A large sort with LIMIT, run by MariaDB, reads DuckDB rows again
+#
+create table t(id int primary key, a int, b int) engine=duckdb;
+create table r(x int) engine=innodb;
+insert into t select seq, seq%97, seq%89+1 from seq_1_to_100000;
+set sort_buffer_size=209715;
+insert into r select a from t where (@v:=a/b)>1 order by id limit 10000;
+select count(*), sum(x) from r;
+count(*)	sum(x)
+10000	647342
+set sort_buffer_size=default;
+drop table t,r;

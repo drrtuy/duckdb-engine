@@ -38,8 +38,31 @@
 #include "ha_duckdb.h"
 #include "duckdb_query.h"
 #include "duckdb_manager.h"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/sql_statement.hpp"
 
 extern my_bool allow_run_in_duckdb;
+
+static bool runs_force_checkpoint(duckdb::Connection &con,
+                                  const std::string &sql)
+{
+  const std::string text= duckdb::StringUtil::Lower(sql);
+  if (text.find("force") == std::string::npos ||
+      text.find("checkpoint") == std::string::npos)
+    return false;
+  try
+  {
+    for (auto &statement : con.ExtractStatements(sql))
+      if (duckdb::StringUtil::Lower(statement->ToString())
+              .find("force_checkpoint(") != std::string::npos)
+        return true;
+    return false;
+  }
+  catch (const std::exception &)
+  {
+    return true;
+  }
+}
 
 class Item_func_run_in_duckdb : public Item_str_func
 {
@@ -98,6 +121,15 @@ public:
       auto conn= myduck::DuckdbManager::CreateConnection();
       if (!conn)
       {
+        null_value= 1;
+        return NULL;
+      }
+
+      if (runs_force_checkpoint(*conn, sql))
+      {
+        my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+                 "FORCE CHECKPOINT is not allowed, use duckdb_checkpoint(1)",
+                 "DuckDB");
         null_value= 1;
         return NULL;
       }

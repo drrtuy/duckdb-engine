@@ -49,9 +49,14 @@
 #include "duckdb_query.h"
 #include "duckdb_config.h"
 #include "sql_update.h"
+#include "sql_select.h"
+#include "filesort.h"
+#include "sql_sort.h"
+#include "filesort_utils.h"
 #include "duckdb_foreign_key.h"
 #include "duckdb_autoinc.h"
 #include "duckdb_row_claims.h"
+#include "duckdb_checkpoint.h"
 #include "duckdb_types.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
@@ -77,8 +82,11 @@
 #include "duckdb/storage/table/data_table_info.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/row_group_segment_tree.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/duck_transaction_manager.hpp"
 
 extern duckdb_engine_api_v1 duckdb_engine_api;
 int duckdb_plugin_api_init();
@@ -381,7 +389,10 @@ static int duckdb_register_trx(THD *thd)
 {
   auto *ctx= get_duckdb_context(thd);
   if (!ctx->has_transaction())
+  {
     ctx->set_begin_query(thd->query_id);
+    myduck::let_checkpoint_go_first([thd] { return thd->killed != 0; });
+  }
   std::string error_msg;
   if (ctx->duckdb_trans_begin(error_msg))
   {
@@ -756,6 +767,8 @@ struct ha_duckdb::NativeScan
   duckdb::shared_ptr<duckdb::DataTable> storage;
   duckdb::TableFilterSet filters;
   duckdb::TableScanState cursor;
+  duckdb::shared_ptr<duckdb::StorageLockKey> row_ids_lock;
+  bool keeps_row_ids= false;
   std::vector<Field *> fields;
   /** Row ids of all rows that can match, in order; used if filtered is set */
   std::vector<int64_t> row_ids;
@@ -769,7 +782,7 @@ struct ha_duckdb::NativeScan
 struct ha_duckdb::RowSource
 {
   duckdb::shared_ptr<duckdb::DataTable> storage;
-  duckdb::shared_ptr<duckdb::CheckpointLock> checkpoint_lock;
+  duckdb::shared_ptr<duckdb::StorageLockKey> row_ids_lock;
   duckdb::vector<duckdb::StorageIndex> columns;
   duckdb::DataChunk row;
   std::vector<Field *> fields;
@@ -2702,6 +2715,29 @@ int ha_duckdb::index_last(uchar *)
 
 /* ----- Table scan (rnd_*) ----- */
 
+void ha_duckdb::open_native_scan(
+    duckdb::ClientContext &context, duckdb::DuckTransaction &transaction,
+    NativeScan &scan, const duckdb::vector<duckdb::StorageIndex> &columns)
+{
+  auto &storage= *scan.storage;
+  auto table_lock= transaction.SharedLockTable(*storage.GetDataTableInfo());
+  storage.InitializeScan(context, transaction, scan.cursor, columns,
+                         scan.filters.HasFilters() ? &scan.filters : nullptr);
+  auto &row_groups= scan.cursor.table_state.row_groups;
+  if (m_loaded_row_groups.lock() == row_groups)
+    return;
+
+  duckdb::TableScanState loader;
+  storage.InitializeScan(context, transaction, loader, columns);
+  const duckdb::TransactionData snapshot(transaction);
+  for (auto &node : loader.table_state.row_groups->SegmentNodes())
+  {
+    node.GetNode().GetVisibleRowCount(snapshot, 0, 0);
+    node.GetNode().InitializeScan(loader.table_state, node);
+  }
+  m_loaded_row_groups= row_groups;
+}
+
 static void add_key_filters(const TABLE *table, const KEY &key,
                             key_part_map lookup_parts,
                             const std::vector<Field *> &fields,
@@ -2857,17 +2893,9 @@ static bool changes_duckdb_rows(THD *thd)
   case SQLCOM_UPDATE_MULTI:
   case SQLCOM_DELETE:
   case SQLCOM_DELETE_MULTI:
-  case SQLCOM_INSERT:
-  case SQLCOM_INSERT_SELECT:
-  case SQLCOM_REPLACE:
-  case SQLCOM_REPLACE_SELECT:
-  case SQLCOM_CREATE_TABLE:
-  case SQLCOM_LOAD:
-  case SQLCOM_ALTER_TABLE:
     break;
   default:
-    if (!myduck::thd_is_row_injection(thd) &&
-        thd->locked_tables_mode < LTM_PRELOCKED)
+    if (!myduck::thd_is_row_injection(thd))
       return false;
   }
   return writes_duckdb_table(thd);
@@ -2885,6 +2913,28 @@ static bool changes_read_rows(THD *thd, const TABLE *table)
   default:
     return false;
   }
+}
+
+static bool reads_by_position(THD *thd, TABLE *table)
+{
+  if (thd->lex->sql_command == SQLCOM_ALTER_TABLE)
+    return true;
+  const JOIN_TAB *tab= table->reginfo.join_tab;
+  if (!tab)
+    return false;
+  if (tab->keep_current_rowid)
+    return true;
+  const Filesort *sort= tab->filesort;
+  if (!sort)
+    return false;
+  if (sort->sort_positions || !sort->sort_keys)
+    return true;
+  uint length, fields, nullable_fields, packable_length;
+  if (!filesort_use_addons(
+          table, sort->sort_keys->get_sort_length_with_memcmp_values(), &length,
+          &fields, &nullable_fields, &packable_length))
+    return true;
+  return sort->limit != HA_POS_ERROR;
 }
 
 int ha_duckdb::start_scan(key_part_map lookup_parts)
@@ -2947,11 +2997,15 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
         A checkpoint can move rows and give them other row ids. As the DELETE
         of DuckDB does, stop that until the transaction ends.
       */
-      if (changes_duckdb_rows(thd))
+      const bool changes_rows= changes_duckdb_rows(thd);
+      if (changes_rows)
         transaction.SetModifications(
-            duckdb::DatabaseModificationType::UPDATE_DATA);
-      scan->cursor.checkpoint_lock=
-          transaction.SharedLockTable(*scan->storage->GetDataTableInfo());
+            duckdb::DatabaseModificationType::DELETE_DATA);
+      else if (reads_by_position(thd, table))
+        scan->row_ids_lock=
+            duckdb::DuckTransactionManager::Get(scan->storage->GetAttached())
+                .SharedVacuumLock();
+      scan->keeps_row_ids= changes_rows || scan->row_ids_lock;
       duckdb::vector<duckdb::StorageIndex> columns;
       duckdb::vector<duckdb::LogicalType> types;
       for (Field **field= table->field; *field; ++field)
@@ -2981,9 +3035,7 @@ int ha_duckdb::start_scan(key_part_map lookup_parts)
                                {types.begin(), types.end() - 1});
         m_row_source= std::move(source);
       }
-      scan->storage->InitializeScan(
-          context, transaction, scan->cursor, columns,
-          scan->filters.HasFilters() ? &scan->filters : nullptr);
+      open_native_scan(context, transaction, *scan, columns);
       current_chunk= std::move(chunk);
       scan_state= std::move(scan);
     });
@@ -3437,9 +3489,9 @@ longlong ha_duckdb::current_row_id() const
 
 void ha_duckdb::keep_row_ids()
 {
-  if (m_row_source->checkpoint_lock != scan_state->cursor.checkpoint_lock &&
-      !changes_duckdb_rows(ha_thd()))
-    m_row_source->checkpoint_lock= scan_state->cursor.checkpoint_lock;
+  if (scan_state->row_ids_lock &&
+      m_row_source->row_ids_lock != scan_state->row_ids_lock)
+    m_row_source->row_ids_lock= scan_state->row_ids_lock;
 }
 
 void ha_duckdb::position(const uchar *)
@@ -3447,7 +3499,9 @@ void ha_duckdb::position(const uchar *)
   DBUG_ENTER("ha_duckdb::position");
   if (scan_state)
     keep_row_ids();
-  int8store(ref, scan_state ? current_row_id() : m_last_lookup_row);
+  int8store(ref, !scan_state                ? m_last_lookup_row
+                 : scan_state->keeps_row_ids ? current_row_id()
+                                             : NO_ROW);
   DBUG_VOID_RETURN;
 }
 
@@ -3470,6 +3524,8 @@ int ha_duckdb::rnd_pos(uchar *buf, uchar *pos)
       duckdb::Vector row_ids(duckdb::LogicalType::ROW_TYPE,
                              duckdb::data_ptr_cast(&id), 1);
       source.row.Reset();
+      auto table_lock=
+          transaction.SharedLockTable(*source.storage->GetDataTableInfo());
       source.storage->Fetch(transaction, source.row, source.columns, row_ids,
                             1, state);
       if (source.row.size() != 1)
@@ -5673,8 +5729,8 @@ extern Plugin_function plugin_descriptor_function_quack_bridge_test;
   X(duckdb_export_database, "DUCKDB_EXPORT_DATABASE",                         \
     "Export the whole DuckDB database to a local directory")                  \
   X(duckdb_checkpoint, "DUCKDB_CHECKPOINT",                                   \
-    "Run CHECKPOINT (FORCE CHECKPOINT with argument 1) and report the "       \
-    "database file size before and after")                                    \
+    "Run CHECKPOINT (with argument 1 wait for running write transactions "    \
+    "first) and report the database file size before and after")              \
   X(duckdb_analyze, "DUCKDB_ANALYZE",                                         \
     "Run ANALYZE on all DuckDB tables or on one table")                       \
   X(duckdb_file_size, "DUCKDB_FILE_SIZE",                                     \
