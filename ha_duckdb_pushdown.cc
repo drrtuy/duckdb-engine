@@ -34,11 +34,16 @@
 #include "duckdb_context.h"
 #include "cross_engine_scan.h"
 #include "duckdb_config.h"
+#include "duckdb_timezone.h"
 #include "duckdb_log.h"
 #include "mariadb_dialect.h"
 #include "item_func.h"
+#include "sql_locale.h"
+#include <algorithm>
 #include "item_cmpfunc.h"
 #include "item_sum.h"
+#include "item_timefunc.h"
+#include "item_windowfunc.h"
 #include "duckdb/parser/sql_statement.hpp"
 
 #include <cmath>
@@ -137,6 +142,244 @@ static bool query_references_invisible_fields(THD *thd)
   }
 
   return enumerator.found();
+}
+
+static std::string query_code(THD *thd)
+{
+  const std::string sql(thd->query(), thd->query_length());
+  const bool ansi_quotes= thd->variables.sql_mode & MODE_ANSI_QUOTES;
+  std::string code;
+  size_t i= 0;
+  while (i < sql.size())
+  {
+    const bool literal= sql[i] == '\'' || (sql[i] == '"' && !ansi_quotes);
+    size_t end;
+    const myduck::SqlRegionType region= myduck::scan_sql_region(
+        sql, i, literal && thd->backslash_escapes(), end);
+    if (region == myduck::SqlRegionType::COMMENT &&
+        sql.compare(i, 3, "/*!") && sql.compare(i, 4, "/*M!"))
+      code+= ' ';
+    else if (region == myduck::SqlRegionType::QUOTED)
+      code+= literal ? std::string(" ") : sql.substr(i + 1, end - i - 2);
+    else
+    {
+      code+= sql[i++];
+      continue;
+    }
+    i= end;
+  }
+  std::transform(code.begin(), code.end(), code.begin(),
+                 [](unsigned char c) { return (char) std::tolower(c); });
+  return code;
+}
+
+static const char *const code_space= " \t\r\n\v\f";
+
+static bool in_a_name(char c)
+{
+  return std::isalnum((unsigned char) c) || c == '_' || c == '$' ||
+         (unsigned char) c >= 0x80;
+}
+
+static bool calls(const std::string &code, const char *name,
+                  const char *first_word= nullptr)
+{
+  const size_t length= strlen(name);
+  for (size_t at= code.find(name); at != std::string::npos;
+       at= code.find(name, at + 1))
+  {
+    if (at && in_a_name(code[at - 1]))
+      continue;
+    size_t next= code.find_first_not_of(code_space, at + length);
+    if (next == std::string::npos || code[next] != '(')
+      continue;
+    if (!first_word)
+      return true;
+    next= code.find_first_not_of(code_space, next + 1);
+    if (next == std::string::npos ||
+        code.compare(next, strlen(first_word), first_word))
+      continue;
+    next+= strlen(first_word);
+    if (next >= code.size() || !in_a_name(code[next]))
+      return true;
+  }
+  return false;
+}
+
+static bool query_mentions(THD *thd, std::initializer_list<const char *> names)
+{
+  const std::string code= query_code(thd);
+  for (const char *name : names)
+    if (calls(code, name))
+      return true;
+  return false;
+}
+
+static bool query_names_days(THD *thd)
+{
+  return thd->variables.lc_time_names != &my_locale_en_US &&
+         query_mentions(thd, {"date_format", "from_unixtime", "dayname",
+                              "monthname"});
+}
+
+static bool query_extracts_week(THD *thd)
+{
+  return calls(query_code(thd), "extract", "week");
+}
+
+static bool time_zone_has_fixed_offset(THD *thd)
+{
+  const std::string zone= myduck::get_timezone_according_thd(thd);
+  return zone == "UTC" || !zone.compare(0, 3, "GMT") ||
+         !zone.compare(0, 4, "Etc/");
+}
+
+static bool is_a_date(Item *item)
+{
+  return item->cmp_type() == TIME_RESULT &&
+         item->field_type() != MYSQL_TYPE_TIME;
+}
+
+static bool formats_differently(Item_func *function)
+{
+  if (!is_a_date(function->arguments()[0]))
+    return true;
+  Item *format= function->arguments()[1];
+  if (!format->const_item() || format->is_expensive())
+    return true;
+  StringBuffer<64> buffer;
+  const String *value= format->val_str(&buffer);
+  if (!value)
+    return false;
+  for (uint i= 0; i + 1 < value->length(); i++)
+    if (value->ptr()[i] == '%')
+    {
+      i++;
+      if (value->ptr()[i] == 'z' || value->ptr()[i] == 'Z')
+        return true;
+    }
+  return false;
+}
+
+static bool computes_times_differently(Item *item, bool fixed_offset,
+                                       bool in_text= false)
+{
+  if (!item)
+    return false;
+  item= item->real_item();
+  auto any= [&](Item **arguments, uint count) {
+    for (uint i= 0; i < count; i++)
+      if (computes_times_differently(arguments[i], fixed_offset, in_text))
+        return true;
+    return false;
+  };
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      if (computes_times_differently(argument, fixed_offset, in_text))
+        return true;
+    return false;
+  }
+  if (item->type() == Item::WINDOW_FUNC_ITEM)
+    return computes_times_differently(
+        static_cast<Item_window_func *>(item)->window_func(), fixed_offset,
+        in_text);
+  if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      if (computes_times_differently(sum->get_arg(i), fixed_offset, in_text))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  const LEX_CSTRING name= function->func_name_cstring();
+  const bool adds= !strcmp(name.str, "date_add_interval");
+  if (function->field_type() == MYSQL_TYPE_TIME &&
+      (adds || !strcmp(name.str, "addtime") || !strcmp(name.str, "subtime")))
+    return true;
+  if (adds && function->arguments()[0]->field_type() == MYSQL_TYPE_TIME)
+    return true;
+  if (adds && (!fixed_offset || in_text) &&
+      function->arguments()[0]->field_type() == MYSQL_TYPE_TIMESTAMP &&
+      static_cast<Item_date_add_interval *>(function)->date_sub_interval &&
+      query_mentions(current_thd, {"date_sub", "subdate"}))
+    return true;
+  if (!strcmp(name.str, "extract") &&
+      static_cast<Item_extract *>(function)->int_type == INTERVAL_WEEK &&
+      !is_a_date(function->arguments()[0]))
+    return true;
+  if ((!strcmp(name.str, "greatest") || !strcmp(name.str, "least")) &&
+      function->maybe_null())
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (function->arguments()[i]->field_type() == MYSQL_TYPE_TIME)
+        return true;
+  if (!strcmp(name.str, "date_format") && formats_differently(function))
+    return true;
+  in_text= in_text || (function->cmp_type() == STRING_RESULT &&
+                       strcmp(name.str, "date_format"));
+  return any(function->arguments(), function->argument_count());
+}
+
+static bool computes_times_differently(const SQL_I_List<ORDER> *list,
+                                       bool fixed_offset)
+{
+  for (ORDER *order= list ? list->first : nullptr; order; order= order->next)
+    if (computes_times_differently(*order->item, fixed_offset))
+      return true;
+  return false;
+}
+
+static bool joins_times_differently(List<TABLE_LIST> &tables,
+                                    bool fixed_offset)
+{
+  List_iterator<TABLE_LIST> li(tables);
+  while (TABLE_LIST *tbl= li++)
+    if (computes_times_differently(tbl->on_expr, fixed_offset) ||
+        (tbl->nested_join &&
+         joins_times_differently(tbl->nested_join->join_list, fixed_offset)))
+      return true;
+  return false;
+}
+
+static bool query_computes_times_differently(THD *thd, bool fixed_offset)
+{
+  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
+  {
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      if (computes_times_differently(item, fixed_offset))
+        return true;
+    if (computes_times_differently(sl->where, fixed_offset) ||
+        computes_times_differently(sl->having, fixed_offset) ||
+        computes_times_differently(&sl->group_list, fixed_offset) ||
+        computes_times_differently(&sl->order_list, fixed_offset) ||
+        joins_times_differently(sl->top_join_list, fixed_offset))
+      return true;
+    List_iterator_fast<Window_spec> windows(sl->window_specs);
+    while (Window_spec *window= windows++)
+      if (computes_times_differently(window->partition_list, fixed_offset) ||
+          computes_times_differently(window->order_list, fixed_offset))
+        return true;
+  }
+  return false;
+}
+
+bool duckdb_dml_differs_from_mariadb(THD *thd)
+{
+  if (query_names_days(thd) || query_extracts_week(thd) ||
+      query_computes_times_differently(thd, false))
+    return true;
+  List_iterator_fast<Item> values(thd->lex->value_list);
+  while (Item *value= values++)
+    if (computes_times_differently(value, false))
+      return true;
+  return false;
 }
 
 static bool query_has_explicit_system_time(THD *thd)
@@ -1003,6 +1246,20 @@ static const PlainFunction plain_functions[]= {
     {"hour", "C", 1, 1, PlainKind::NUMBER},
     {"dayname", "D", 1, 1, PlainKind::TEXT},
     {"to_days", "O", 1, 1, PlainKind::NUMBER},
+    {"monthname", "D", 1, 1, PlainKind::TEXT},
+    {"quarter", "D", 1, 1, PlainKind::NUMBER},
+    {"datediff", "DD", 2, 2, PlainKind::NUMBER},
+    {"time_to_sec", "C", 1, 1, PlainKind::NUMBER},
+    {"unix_timestamp", "D", 1, 1, PlainKind::NUMBER},
+    {"week", "DI", 1, 2, PlainKind::NUMBER},
+    {"yearweek", "DI", 1, 2, PlainKind::NUMBER},
+    {"date_format", "DF", 2, 2, PlainKind::TEXT},
+    {"convert_tz", "DFF", 3, 3, PlainKind::DATE},
+    {"addtime", "DF", 2, 2, PlainKind::DATE},
+    {"subtime", "DF", 2, 2, PlainKind::DATE},
+    {"substr", "TII", 2, 3, PlainKind::TEXT},
+    {"/", "NN", 2, 2, PlainKind::NUMBER},
+    {"cast_as_signed", "N", 1, 1, PlainKind::NUMBER},
 };
 
 static bool plain_argument(const PlainItem &arg, Item *item, char wanted)
@@ -1020,6 +1277,8 @@ static bool plain_argument(const PlainItem &arg, Item *item, char wanted)
     return arg.kind == PlainKind::TEXT;
   case 'D':
     return arg.kind == PlainKind::DATE;
+  case 'F':
+    return arg.kind == PlainKind::TEXT && arg.constant;
   case 'O':
     return arg.kind == PlainKind::DATE &&
            (item->field_type() == MYSQL_TYPE_DATE ||
@@ -1110,6 +1369,20 @@ static PlainItem plain_function(Item_func *func,
   }
 
   const LEX_CSTRING name= func->func_name_cstring();
+  if (!strcmp(name.str, "date_add_interval") && count == 2)
+  {
+    const PlainItem value= arg(0), amount= arg(1);
+    const interval_type unit=
+        static_cast<Item_date_add_interval *>(func)->int_type;
+    if (value.kind != PlainKind::DATE ||
+        !plain_argument(amount, args[1], 'I') ||
+        (unit != INTERVAL_YEAR && unit != INTERVAL_QUARTER &&
+         unit != INTERVAL_MONTH && unit != INTERVAL_WEEK &&
+         unit != INTERVAL_DAY && unit != INTERVAL_HOUR &&
+         unit != INTERVAL_MINUTE && unit != INTERVAL_SECOND))
+      return {};
+    return {PlainKind::DATE};
+  }
   if (name.length == 1 && strchr("+-*%", name.str[0]))
   {
     if (name.str[0] == '*' && func->result_type() == DECIMAL_RESULT &&
@@ -1136,6 +1409,9 @@ static PlainItem plain_function(Item_func *func,
   {
     if (strcmp(name.str, known.name) || count < known.min || count > known.max)
       continue;
+    if ((!strcmp(known.name, "addtime") || !strcmp(known.name, "subtime")) &&
+        args[0]->field_type() == MYSQL_TYPE_TIMESTAMP)
+      return {};
     PlainItem result{known.result};
     for (uint i= 0; i < count; i++)
     {
@@ -1204,6 +1480,12 @@ static PlainItem plain_item(Item *item, const SQL_I_List<ORDER> *grouped)
                      type == Item_sum::SUM_DISTINCT_FUNC ||
                      type == Item_sum::AVG_FUNC ||
                      type == Item_sum::AVG_DISTINCT_FUNC;
+    if (type == Item_sum::SUM_BIT_FUNC)
+      return sum->get_arg(0)->cmp_type() == INT_RESULT &&
+                     plain_item(sum->get_arg(0), nullptr).kind ==
+                         PlainKind::NUMBER
+                 ? PlainItem{PlainKind::NUMBER}
+                 : PlainItem{};
     const bool counts= type == Item_sum::COUNT_FUNC ||
                        type == Item_sum::COUNT_DISTINCT_FUNC;
     if (!adds && !counts && type != Item_sum::MIN_FUNC &&
@@ -1260,7 +1542,8 @@ static bool plain_select(SELECT_LEX *sl)
       return false;
   List_iterator<Item> li(sl->item_list);
   while (Item *item= li++)
-    if (plain_item(item, grouped).kind == PlainKind::OTHER)
+    if ((grouped || item->real_item()->type() != Item::FIELD_ITEM) &&
+        plain_item(item, grouped).kind == PlainKind::OTHER)
       return false;
   for (ORDER *order= sl->order_list.first; order; order= order->next)
     if (plain_item(*order->item, grouped).kind == PlainKind::OTHER)
@@ -1275,6 +1558,8 @@ static bool surely_plans(THD *thd, SELECT_LEX *sel_lex,
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
     if (tbl->derived || tbl->view || tbl->schema_table || !tbl->table)
       return false;
+  if (query_mentions(thd, {"adddate", "subdate"}))
+    return false;
   if (sel_lex)
     return plain_select(sel_lex);
   if (sel_unit->global_parameters()->order_list.elements)
@@ -1456,6 +1741,11 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
+    if (query_names_days(thd))
+      return reject_select_pushdown(thd, "names of lc_time_names");
+    if (query_computes_times_differently(thd,
+                                         time_zone_has_fixed_offset(thd)))
+      return reject_select_pushdown(thd, "time arithmetic differs in DuckDB");
 
     std::string query;
     if (!extract_source_query(thd, query))
@@ -1524,6 +1814,11 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
+    if (query_names_days(thd))
+      return reject_select_pushdown(thd, "names of lc_time_names");
+    if (query_computes_times_differently(thd,
+                                         time_zone_has_fixed_offset(thd)))
+      return reject_select_pushdown(thd, "time arithmetic differs in DuckDB");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
       return reject_select_pushdown(thd, "query unit is being prepared");

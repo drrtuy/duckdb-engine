@@ -340,6 +340,28 @@ bool DuckdbManager::Initialize()
                "mariadb_unix_timestamp(mariadb_datetime(now(), current_date)), "
                "(ts) AS "
                "mariadb_unix_timestamp(mariadb_datetime(ts, current_date))");
+    create_macro(*con, "week", "(d) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "mariadb_week_format()), "
+               "(d, m) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
+    create_macro(*con, "yearweek", "(d) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, 0), "
+               "(d, m) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
+    create_macro(*con, "date_format", "(d, format) AS "
+               "mariadb_date_format("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, format)");
+    create_macro(*con, "from_unixtime", "(ts) AS mariadb_from_unixtime(ts), "
+               "(ts, format) AS "
+               "mariadb_date_format(mariadb_from_unixtime(ts), format)");
+    create_macro(*con, "date_sub",
+               "(d, i) AS CASE WHEN try_cast(d AS TIMESTAMP) < "
+               "TIMESTAMP '0001-01-01' "
+               "THEN error('date_sub() of a date with a zero part') "
+               "WHEN year(d - i) BETWEEN 0 AND 9999 THEN d - i END");
     /* convert_tz(ts, from_tz, to_tz) — MariaDB zone names and DST rules,
        see mariadb_convert_tz() in duckdb_mariadb_tz.cc */
     create_macro(*con, "convert_tz", "(ts, from_tz, to_tz) AS "

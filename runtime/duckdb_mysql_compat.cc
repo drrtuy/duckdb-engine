@@ -33,6 +33,7 @@
 #undef UNKNOWN
 
 #include "duckdb_mysql_compat.h"
+#include "duckdb_mariadb_date.h"
 #include "mariadb_dialect.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -57,6 +58,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/datetime.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/connection.hpp"
 
@@ -1157,6 +1159,32 @@ static uint32_t mc_calc_week(uint32_t l_year, uint32_t l_month, uint32_t l_day,
     }
   }
   return days / 7 + 1;
+}
+
+/*
+  The week of DATE_FORMAT(): %U, %u, %V, %v and the year of %X, %x. The week
+  behaviours are those of make_date_time() in sql/item_timefunc.cc.
+*/
+uint32_t mariadb_format_week(uint32_t year, uint32_t month, uint32_t day,
+                             char specifier, uint32_t *week_year)
+{
+  uint32_t behaviour= 0;
+  switch (specifier)
+  {
+  case 'U':
+    behaviour= MC_WEEK_FIRST_WEEKDAY;
+    break;
+  case 'u':
+    behaviour= MC_WEEK_MONDAY_FIRST;
+    break;
+  case 'V':
+  case 'X':
+    behaviour= MC_WEEK_YEAR | MC_WEEK_FIRST_WEEKDAY;
+    break;
+  default:
+    behaviour= MC_WEEK_YEAR | MC_WEEK_MONDAY_FIRST;
+  }
+  return mc_calc_week(year, month, day, behaviour, week_year);
 }
 
 /* WEEK(DATE, INTEGER) -> BIGINT */
@@ -2406,6 +2434,57 @@ static void register_trim_functions(duckdb::Catalog &catalog,
   }
 }
 
+struct WeekFormatBindData : public duckdb::FunctionData
+{
+  explicit WeekFormatBindData(int32_t format_arg) : format(format_arg) {}
+
+  duckdb::unique_ptr<duckdb::FunctionData> Copy() const override
+  {
+    return duckdb::make_uniq<WeekFormatBindData>(format);
+  }
+
+  bool Equals(const duckdb::FunctionData &other) const override
+  {
+    return format == other.Cast<WeekFormatBindData>().format;
+  }
+
+  const int32_t format;
+};
+
+static duckdb::unique_ptr<duckdb::FunctionData>
+bind_week_format(duckdb::BindScalarFunctionInput &input)
+{
+  duckdb::Value value;
+  auto &context= input.GetClientContext();
+  const bool set= duckdb::ClientConfig::GetConfig(context).GetUserVariable(
+      duckdb::Identifier("mariadb_default_week_format"), value);
+  return duckdb::make_uniq<WeekFormatBindData>(
+      set && !value.IsNull() ? value.GetValue<int32_t>() : 0);
+}
+
+static void week_format_func(duckdb::DataChunk &args,
+                             duckdb::ExpressionState &state,
+                             duckdb::Vector &result)
+{
+  const auto &data= state.expr.Cast<duckdb::BoundFunctionExpression>()
+                        .BindInfo()
+                        ->Cast<WeekFormatBindData>();
+  result.Reference(duckdb::Value::INTEGER(data.format),
+                   duckdb::count_t(args.size()));
+}
+
+static void register_week_format(duckdb::Catalog &catalog,
+                                 duckdb::CatalogTransaction transaction)
+{
+  duckdb::ScalarFunction function("mariadb_week_format", {},
+                                  duckdb::LogicalType::INTEGER,
+                                  week_format_func, bind_week_format);
+  function.SetStability(duckdb::FunctionStability::CONSISTENT_WITHIN_QUERY);
+  duckdb::CreateScalarFunctionInfo info(std::move(function));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
 static void register_week_functions(duckdb::Catalog &catalog,
                                     duckdb::CatalogTransaction transaction)
 {
@@ -2500,6 +2579,8 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_time_arith_functions(catalog, transaction);
   register_trim_functions(catalog, transaction);
   register_week_functions(catalog, transaction);
+  register_week_format(catalog, transaction);
+  register_mariadb_date_functions(db);
   register_dow_functions(catalog, transaction);
   register_mariadb_datetime_function(catalog, transaction);
   register_str_to_date_rand_functions(catalog, transaction);

@@ -3748,7 +3748,9 @@ bool ha_duckdb::needs_single_rows()
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
-  DBUG_RETURN(needs_single_rows() ? HA_ERR_WRONG_COMMAND : 0);
+  DBUG_RETURN(duckdb_dml_differs_from_mariadb(ha_thd()) || needs_single_rows()
+                  ? HA_ERR_WRONG_COMMAND
+                  : 0);
 }
 
 int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
@@ -3837,7 +3839,9 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields)
         (is_in_printed_key(ha_thd(), field, &is_key) || is_key))
       DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   }
-  DBUG_RETURN(needs_single_rows() ? HA_ERR_WRONG_COMMAND : 0);
+  DBUG_RETURN(duckdb_dml_differs_from_mariadb(ha_thd()) || needs_single_rows()
+                  ? HA_ERR_WRONG_COMMAND
+                  : 0);
 }
 
 int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)

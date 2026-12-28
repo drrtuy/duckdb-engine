@@ -37,6 +37,10 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `bin()` | Not in DuckDB | Full implementation with all numeric + string overloads |
 | `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations |
 | `mid(s, p [, n])` | Not in DuckDB | SQL macro delegating to `substr()` |
+| `date_format()`, `from_unixtime()`, `date_sub()` | Not in DuckDB | `duckdb_mariadb_date.cc`, `from_unixtime` in `duckdb_mariadb_tz.cc` and SQL macros. Other `lc_time_names` are left to MariaDB |
+| `week(d)`, `yearweek(d)`, `EXTRACT(WEEK ...)` | ISO week | The MariaDB week of `default_week_format` |
+| DATE plus or minus an interval of days, months or years | TIMESTAMP | DATE |
+| `addtime()`, `subtime()`, `TIME + INTERVAL` | A time of day | Left to MariaDB when the result is a TIME |
 | `addtime(TIMESTAMP/TIME, VARCHAR)` | DuckDB INTERVAL doesn't parse MariaDB `'D H:M:S.us'` format | Custom implementation parsing MariaDB interval strings |
 | `subtime(TIMESTAMP/TIME, VARCHAR)` | Same as addtime | Custom implementation |
 | `rtrim(VARCHAR, VARCHAR)` | DuckDB removes individual chars from set; MariaDB removes substring | Overridden for substring semantics |

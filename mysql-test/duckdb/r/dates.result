@@ -1,0 +1,43 @@
+#
+# DATE_FORMAT, weeks and DATE arithmetic as in MariaDB
+#
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+lines of output: 299
+use d_both;
+# DuckDB runs these itself
+select id, date_format(d,'%Y-%m'), week(d), yearweek(d,1), date_add(d, interval 1 day) from t order by id;
+id	date_format(d,'%Y-%m')	week(d)	yearweek(d,1)	date_add(d, interval 1 day)
+1	2026-12	51	202652	2026-12-24
+2	2024-02	8	202409	2024-03-01
+3	2024-12	52	202501	2024-12-31
+4	NULL	NULL	NULL	NULL
+5	2021-01	1	202053	2021-01-04
+6	2024-01	0	202401	2024-01-02
+show warnings;
+Level	Code	Message
+# A date with a zero part stops the statement instead of giving a wrong text
+set @sql_mode= @@sql_mode;
+set sql_mode= '';
+create table z(id int primary key, d date, dt datetime) engine=duckdb;
+insert into z values (1,'0000-00-00','0000-00-00 00:00:00'), (2,'2024-00-00','2024-03-00 00:00:00');
+select * from z order by id;
+id	d	dt
+1	0000-00-00	0000-00-00 00:00:00
+2	2024-00-00	2024-03-00 00:00:00
+select date_format(d,'%Y-%m-%d') from z;
+ERROR HY000: Got error 122 'Invalid Input Error: date_format() of a date with a zero part' from DuckDB
+select date_format(dt,'%Y-%m-%d') from z where id=2;
+ERROR HY000: Got error 122 'Invalid Input Error: date_format() of a date with a zero part' from DuckDB
+select date_sub(d, interval 1 day) from z;
+ERROR HY000: Got error 122 'Invalid Input Error: date_sub() of a date with a zero part' from DuckDB
+select count(*) from z;
+count(*)
+2
+set sql_mode= @sql_mode;
+use test;
+drop database d_both;
+drop database i_both;
+set global duckdb_require_primary_key= default;

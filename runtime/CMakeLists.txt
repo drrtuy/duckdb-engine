@@ -6,6 +6,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_macro.cc
   duckdb_autoinc.cc
   duckdb_checkpoint.cc
+  duckdb_mariadb_date.cc
   duckdb_query.cc
   duckdb_row_claims.cc
   duckdb_time_cast.cc

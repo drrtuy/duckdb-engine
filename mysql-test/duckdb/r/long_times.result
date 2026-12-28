@@ -1,7 +1,7 @@
 #
 # TIME beyond a day or below zero: DuckDB answers, and stays usable
 #
-lines of output: 64
+lines of output: 84
 use d_both;
 # JSON of TIME values
 select id, json_object('a', x), json_array(x, x) from t order by id;

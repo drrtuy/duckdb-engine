@@ -13,3 +13,7 @@ select min(x), max(x) from t;
 select x, count(*) from t group by x order by 1;
 select to_days('x') from t;
 select to_days(concat(id,'')) from t order by id;
+select id from t order by addtime(x,'20:00:00'), id;
+select addtime(x,'20:00:00') k, count(*) from t group by addtime(x,'20:00:00') order by k;
+select a.id, b.id from t a join t b on b.x = a.x + interval 0 hour order by a.id, b.id;
+select id, row_number() over (order by addtime(x,'20:00:00'), id) from t order by id;

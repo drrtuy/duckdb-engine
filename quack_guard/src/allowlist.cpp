@@ -65,6 +65,8 @@ static const std::unordered_set<std::string> &functions()
       "week", "weekofyear", "yearweek", "quarter", "epoch", "epoch_ms",
       "make_date", "make_time", "make_timestamp", "strftime", "strptime",
       "to_timestamp", "last_day", "monthname", "dayname", "age",
+      "date_format", "from_unixtime", "mariadb_date_format",
+      "mariadb_from_unixtime",
       "to_days", "to_years", "to_months", "to_hours", "to_minutes",
       "to_seconds", "isodow", "isoyear", "era", "century", "decade",
       "millennium", "timezone_hour", "timezone_minute", "time_bucket",

@@ -46,6 +46,15 @@ r
 1
 r
 1
+# Dates: the same functions as over the MariaDB protocol
+w
+0
+yw
+202353
+d
+2024-01-02
+f
+2024 January
 # Locked, expired, REQUIRE X509: refused, and accepted once fixed
 r
 1
@@ -184,7 +193,7 @@ name	delta
 duckdb_quack_acl_timeouts	2
 duckdb_quack_connections_refused	0
 duckdb_quack_limit_refusals	1
-duckdb_quack_logins	24
+duckdb_quack_logins	28
 duckdb_quack_logins_refused	18
 duckdb_quack_sessions_evicted	0
 duckdb_quack_statements	1

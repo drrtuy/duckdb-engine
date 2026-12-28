@@ -69,6 +69,12 @@ eval SELECT $q_head, "SELECT name FROM qs.t WHERE id = 2", "', token => 'alice:p
 eval SELECT $e_head, "SELECT 1", "', token => 'alice:wrong", $e_tail LIKE '%Authentication failed%' AS r;
 eval SELECT $e_head, "SELECT 1", "', token => 'nobody:pw", $e_tail LIKE '%Authentication failed%' AS r;
 
+--echo # Dates: the same functions as over the MariaDB protocol
+eval SELECT $q_head, "SELECT week(make_date(2024,1,1))", "', token => 'alice:pw", $q_tail AS w;
+eval SELECT $q_head, "SELECT yearweek(make_date(2024,1,1))", "', token => 'alice:pw", $q_tail AS yw;
+eval SELECT $q_head, "SELECT make_date(2024,1,1) + INTERVAL 1 DAY", "', token => 'alice:pw", $q_tail AS d;
+eval SELECT $q_head, "SELECT date_format(make_date(2024,1,1), ''%Y %M'')", "', token => 'alice:pw", $q_tail AS f;
+
 --echo # Locked, expired, REQUIRE X509: refused, and accepted once fixed
 eval SELECT $e_head, "SELECT 1", "', token => 'locked:pw", $e_tail LIKE '%Authentication failed%' AS r;
 --let $quack_log_pattern= Quack login refused for 'locked' from 127.0.0.1: account locked
