@@ -74,6 +74,15 @@ bool statement_casts_explicitly();
 
 bool statement_stops_at_bad_text();
 
+bool bind_statement_parameters(duckdb::QueryNode &node,
+                               duckdb::SQLStatement &statement,
+                               const std::vector<duckdb::Value> &parameters,
+                               bool *typed_text= nullptr);
+
+bool duckdb_takes_typed_parameters(
+    THD *thd, const duckdb::SQLStatement &statement,
+    const std::vector<duckdb::Value> &parameters);
+
 bool duckdb_can_bind(THD *thd, const std::string &query, bool bind,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      std::string &error);

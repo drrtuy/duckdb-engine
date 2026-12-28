@@ -557,6 +557,8 @@ static bool computes_differently(Item *item, bool fixed_offset,
     return true;
   if (duckdb_compares_differently(function))
     return true;
+  if (!strcmp(name.str, "json_contains"))
+    return true;
   if (reads_escaped_json(function) || uses_json_path_of_mariadb(function))
     return true;
   if (reads_two_digit_year(function))
@@ -730,7 +732,13 @@ bool duckdb_dml_differs_from_mariadb(THD *thd)
 {
   const bool fixed_offset= time_zone_has_fixed_offset(thd);
   if (query_names_days(thd) || query_extracts_week(thd) ||
-      query_computes_differently(thd, fixed_offset))
+      query_computes_differently(thd, fixed_offset) ||
+      (thd->lex->param_list.elements &&
+       (query_code(thd).find('?') != std::string::npos ||
+        std::string(thd->query(), thd->query_length()).find('\\') !=
+            std::string::npos ||
+        myduck::mariadb_query_has_lexical_mismatch(thd, thd->query(),
+                                                   thd->query_length()))))
     return true;
   List_iterator_fast<Item> fields(thd->lex->first_select_lex()->item_list);
   List_iterator_fast<Item> values(thd->lex->value_list);
@@ -1246,8 +1254,7 @@ struct User_variable_items
   }
 };
 
-static bool user_variable_value(THD *thd, Item_func_get_user_var *item,
-                                 duckdb::Value &value)
+static bool constant_value(THD *thd, Item *item, duckdb::Value &value)
 {
   switch (item->result_type())
   {
@@ -1314,6 +1321,136 @@ static bool user_variable_value(THD *thd, Item_func_get_user_var *item,
   if (item->null_value)
     value= duckdb::Value();
   return !thd->is_error();
+}
+
+static bool get_statement_parameters(THD *thd,
+                                     std::vector<duckdb::Value> &values)
+{
+  List_iterator_fast<Item_param> parameters(thd->lex->param_list);
+  while (Item_param *parameter= parameters++)
+  {
+    duckdb::Value value;
+    Item *item= parameter;
+    if (parameter->has_no_value() || !item->is_evaluable_expression())
+      return false;
+    if (!parameter->is_null() && item->cmp_type() == TIME_RESULT)
+    {
+      StringBuffer<MAX_DATE_STRING_REP_LENGTH> buffer;
+      const String *text= parameter->val_str(&buffer);
+      if (!text)
+        return false;
+      const auto kind= item->type_handler()->mysql_timestamp_type();
+      auto time= duckdb::Value(std::string(text->ptr(), text->length()))
+                     .DefaultTryCastAs(
+                         kind == MYSQL_TIMESTAMP_DATE ? duckdb::LogicalType::DATE
+                         : kind == MYSQL_TIMESTAMP_TIME
+                             ? duckdb::LogicalType::TIME
+                             : duckdb::LogicalType::TIMESTAMP);
+      if (!time)
+        return false;
+      values.push_back(std::move(*time));
+      continue;
+    }
+    if (!parameter->basic_const_item() ||
+        (!parameter->is_null() && !constant_value(thd, parameter, value)) ||
+        value.type().id() == duckdb::LogicalTypeId::BLOB)
+      return false;
+    if (value.type().id() == duckdb::LogicalTypeId::BIGINT && !value.IsNull())
+    {
+      const int64_t number= duckdb::BigIntValue::Get(value);
+      if (number >= INT_MIN32 && number <= INT_MAX32)
+        value= duckdb::Value::INTEGER((int32_t) number);
+    }
+    values.push_back(std::move(value));
+  }
+  return true;
+}
+
+static bool is_parameter(THD *thd, Item *item)
+{
+  if (!item)
+    return false;
+  item= item->real_item();
+  List_iterator_fast<Item_param> parameters(thd->lex->param_list);
+  while (const Item_param *parameter= parameters++)
+    if (item == parameter)
+      return true;
+  return false;
+}
+
+static bool has_parameter_with_special_meaning(THD *thd)
+{
+  auto sorts_by= [thd](const SQL_I_List<ORDER> &keys) {
+    for (const ORDER *key= keys.first; key; key= key->next)
+      if (is_parameter(thd, *key->item))
+        return true;
+    return false;
+  };
+  auto is_special= [&](SELECT_LEX *sl) {
+    Item *limit= sl->limit_params.select_limit;
+    return sorts_by(sl->group_list) || sorts_by(sl->order_list) ||
+           (is_parameter(thd, limit) && limit->is_null());
+  };
+  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
+    if (is_special(sl))
+      return true;
+  SELECT_LEX *global= thd->lex->unit.global_parameters();
+  return global && is_special(global);
+}
+
+static void register_external_tables(THD *thd);
+
+static bool
+takes_typed_parameters(THD *thd, const duckdb::SQLStatement &statement,
+                       const std::vector<duckdb::Value> &values)
+{
+  struct ExternalTables
+  {
+    ~ExternalTables() { myduck::clear_external_tables(); }
+  } external_tables;
+  register_external_tables(thd);
+  return myduck::duckdb_takes_typed_parameters(thd, statement, values);
+}
+
+static bool bind_parameters(THD *thd, const std::string &query, bool surely,
+                            duckdb::unique_ptr<duckdb::SQLStatement> &statement)
+{
+  if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
+    return true;
+  if (!surely && (query_mentions(thd, {"name_const"}) ||
+                  strcasestr(query.c_str(), "name_const(")))
+    return false;
+  if (!thd->lex->param_list.elements)
+    return true;
+  if (has_parameter_with_special_meaning(thd))
+    return false;
+  try
+  {
+    std::string error;
+    if (!statement &&
+        !myduck::duckdb_can_bind(thd, query, false, statement, error))
+      return false;
+    if (statement->named_param_map.empty())
+      return query.find('\\') == std::string::npos;
+    if (!surely)
+      return false;
+    std::vector<duckdb::Value> values;
+    return get_statement_parameters(thd, values) &&
+           (std::none_of(values.begin(), values.end(),
+                         [](const duckdb::Value &value) {
+                           return value.type().id() ==
+                                  duckdb::LogicalTypeId::VARCHAR;
+                         }) ||
+            takes_typed_parameters(thd, *statement, values)) &&
+           myduck::bind_statement_parameters(
+               *statement->Cast<duckdb::SelectStatement>().node, *statement,
+               values);
+  }
+  catch (...)
+  {
+    return false;
+  }
 }
 
 static bool prepare_user_variable_statement(
@@ -1395,7 +1532,7 @@ static bool prepare_user_variable_statement(
       if (found)
         continue;
       duckdb::Value value;
-      if (!user_variable_value(thd, item, value))
+      if (!constant_value(thd, item, value))
         return false;
       values.emplace_back(name, std::move(value));
     }
@@ -3503,13 +3640,16 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    const bool surely= surely_plans(thd, sel_lex, nullptr);
+    if (!bind_parameters(thd, query, surely, statement))
+      return reject_select_pushdown(thd, "parameters of a prepared statement");
     if (by_position &&
         !sort_enums_by_position(thd, query, by_position, statement))
       return reject_select_pushdown(thd, "ORDER BY of an ENUM");
     std::string error;
     if (!(thd->stmt_arena && thd->stmt_arena->is_stmt_prepare()) &&
         !duckdb_can_bind(thd, query, !external_tables.empty(),
-                         !surely_plans(thd, sel_lex, nullptr), statement,
+                         !surely, statement,
                          error))
       return reject_select_pushdown(thd, error.c_str());
 
@@ -3595,9 +3735,12 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    const bool surely= surely_plans(thd, nullptr, sel_unit);
+    if (!bind_parameters(thd, query, surely, statement))
+      return reject_select_pushdown(thd, "parameters of a prepared statement");
     std::string error;
     if (!duckdb_can_bind(thd, query, !external_tables.empty(),
-                         !surely_plans(thd, nullptr, sel_unit), statement,
+                         !surely, statement,
                          error))
       return reject_select_pushdown(thd, error.c_str());
 

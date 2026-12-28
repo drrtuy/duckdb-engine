@@ -34,10 +34,17 @@
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node.hpp"
+#include <functional>
+#include <set>
 
 namespace myduck
 {
@@ -424,6 +431,89 @@ bool statement_stops_at_bad_text()
   return !thd || (thd->lex->sql_command != SQLCOM_SELECT &&
                   thd->lex->sql_command != SQLCOM_DELETE &&
                   thd->lex->sql_command != SQLCOM_DELETE_MULTI);
+}
+
+bool bind_statement_parameters(duckdb::QueryNode &node,
+                               duckdb::SQLStatement &statement,
+                               const std::vector<duckdb::Value> &parameters,
+                               bool *typed_text)
+{
+  const size_t expected= statement.named_param_map.size();
+  if (expected != parameters.size())
+    return false;
+  std::set<duckdb::idx_t> bound;
+  bool compared= false;
+  std::function<void(duckdb::unique_ptr<duckdb::ParsedExpression> &)> bind=
+      [&](duckdb::unique_ptr<duckdb::ParsedExpression> &expression) {
+        if (expression->GetExpressionClass() ==
+            duckdb::ExpressionClass::PARAMETER)
+        {
+          const auto entry= statement.named_param_map.find(
+              expression->Cast<duckdb::ParameterExpression>().Identifier());
+          if (entry == statement.named_param_map.end() || !entry->second ||
+              entry->second > parameters.size())
+            return;
+          const duckdb::idx_t parameter= entry->second;
+          duckdb::unique_ptr<duckdb::ParsedExpression> value=
+              duckdb::ConstantExpression::FromValue(parameters[parameter - 1]);
+          if (typed_text && !compared &&
+              parameters[parameter - 1].type().id() ==
+                                duckdb::LogicalTypeId::VARCHAR)
+          {
+            value= duckdb::make_uniq<duckdb::CastExpression>(
+                duckdb::LogicalType::VARCHAR, std::move(value));
+            *typed_text= true;
+          }
+          value->SetAlias(expression->GetAlias());
+          expression= std::move(value);
+          bound.insert(parameter);
+          return;
+        }
+        const bool outer= compared;
+        compared=
+            expression->GetExpressionClass() ==
+                duckdb::ExpressionClass::COMPARISON ||
+            expression->GetExpressionClass() ==
+                duckdb::ExpressionClass::BETWEEN ||
+            expression->GetExpressionType() ==
+                duckdb::ExpressionType::COMPARE_IN ||
+            expression->GetExpressionType() ==
+                duckdb::ExpressionType::COMPARE_NOT_IN;
+        duckdb::ParsedExpressionIterator::EnumerateChildren(*expression, bind);
+        compared= outer;
+        if (expression->GetExpressionClass() ==
+            duckdb::ExpressionClass::SUBQUERY)
+          duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+              *expression->Cast<duckdb::SubqueryExpression>()
+                   .SubqueryMutable()
+                   ->node,
+              bind);
+      };
+  duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(node, bind);
+  if (bound.size() != expected)
+    return false;
+  statement.named_param_map.clear();
+  return true;
+}
+
+bool duckdb_takes_typed_parameters(
+    THD *thd, const duckdb::SQLStatement &statement,
+    const std::vector<duckdb::Value> &parameters)
+{
+  auto copy= statement.Copy();
+  bool typed= false;
+  if (!bind_statement_parameters(
+          *copy->Cast<duckdb::SelectStatement>().node, *copy, parameters,
+          &typed))
+    return false;
+  if (!typed)
+    return true;
+  auto &connection=
+      get_thd_context(thd)->bind_connection(thd, get_thd_schema(thd));
+  auto &context= *connection.context;
+  context.RunFunctionInTransaction(
+      [&]() { duckdb::Binder::CreateBinder(context)->Bind(*copy); });
+  return true;
 }
 
 /*

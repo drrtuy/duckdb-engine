@@ -283,6 +283,7 @@ bool DuckdbManager::Initialize()
     /* datediff(d1, d2) — MariaDB returns days, DuckDB needs 3-arg form */
     create_macro(*con, "datediff", "(d1, d2) AS "
                "date_diff('day', d2::DATE, d1::DATE)");
+    create_macro(*con, "name_const", "(name, value) AS value");
     create_macro(*con, "curdate", "() AS current_date");
     create_macro(*con, "curtime", "(fsp := 0) AS current_time");
     /* utc_time/utc_timestamp/utc_date — UTC wall-clock; fsp ignored */
