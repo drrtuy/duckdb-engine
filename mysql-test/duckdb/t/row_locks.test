@@ -1,0 +1,200 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # A row that another transaction has changed is not changed a second time
+--echo # behind its back: the statement waits, or ends with an error
+--echo #
+--connect (other, localhost, root,,)
+let $other= `SELECT CONNECTION_ID()`;
+--connection default
+let $waiting= SELECT COUNT(*) = 1 FROM information_schema.processlist
+              WHERE id = $other AND state = 'Waiting for DuckDB row lock';
+CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0);
+INSERT INTO i VALUES (1, 0);
+
+--echo # UPDATE and UPDATE of another column of one row
+BEGIN;
+UPDATE t SET v= 1 WHERE id = 1;
+--connection other
+send UPDATE t SET w= 2 WHERE id = 1;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # DELETE and UPDATE of one row
+--connection default
+BEGIN;
+DELETE FROM t WHERE id = 3;
+--connection other
+send UPDATE t SET v= v + 1 WHERE id = 3;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # A rollback releases the row
+--connection default
+BEGIN;
+UPDATE t SET v= 100 WHERE id = 1;
+--connection other
+send DELETE FROM t WHERE id = 1;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+ROLLBACK;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # ON DUPLICATE KEY UPDATE, REPLACE and INSERT IGNORE wait for the row
+--connection default
+BEGIN;
+UPDATE t SET v= 10 WHERE id = 2;
+--connection other
+send INSERT INTO t VALUES (2, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+--connection default
+BEGIN;
+UPDATE t SET v= 20 WHERE id = 2;
+--connection other
+send REPLACE INTO t VALUES (2, 7, 7);
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+--connection default
+BEGIN;
+DELETE FROM t WHERE id = 2;
+--connection other
+send INSERT IGNORE INTO t VALUES (2, 9, 9);
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # A new key that another open transaction is adding
+--connection default
+BEGIN;
+INSERT INTO t VALUES (5, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+--connection other
+send INSERT INTO t VALUES (5, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t WHERE id = 5;
+
+--echo # A transaction that already holds something does not wait
+--connection default
+BEGIN;
+UPDATE t SET v= 30 WHERE id = 2;
+--connection other
+BEGIN;
+UPDATE t SET v= 1 WHERE id = 5;
+--error ER_LOCK_DEADLOCK
+UPDATE t SET v= 31 WHERE id = 2;
+BEGIN;
+UPDATE i SET v= 1 WHERE id = 1;
+--error ER_LOCK_DEADLOCK
+UPDATE t SET v= 31 WHERE id = 2;
+ROLLBACK;
+--connection default
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # INSERT IGNORE that cannot wait skips the row it finds
+--connection default
+BEGIN;
+UPDATE t SET v= 30 WHERE id = 2;
+--connection other
+BEGIN;
+UPDATE t SET v= 1 WHERE id = 5;
+INSERT IGNORE INTO t VALUES (6, 6, 6), (2, 0, 0);
+COMMIT;
+--connection default
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # The wait ends on timeout, max_statement_time and KILL
+BEGIN;
+UPDATE t SET v= 40 WHERE id = 2;
+--connection other
+SET duckdb_lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+UPDATE t SET v= 41 WHERE id = 2;
+SET duckdb_lock_wait_timeout= DEFAULT;
+SET max_statement_time= 1;
+--replace_regex /Query was interrupted: execution time limit [0-9.]+ sec exceeded|Query execution was interrupted .max_statement_time exceeded./max_statement_time exceeded/
+--error ER_STATEMENT_TIMEOUT
+UPDATE t SET v= 41 WHERE id = 2;
+SET max_statement_time= 0;
+send UPDATE t SET v= 41 WHERE id = 2;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+--replace_result $other OTHER
+eval KILL QUERY $other;
+--connection other
+--error ER_QUERY_INTERRUPTED
+reap;
+--connection default
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # No setting of a session switches the waiting off
+--connection other
+SET SESSION duckdb_disabled_optimizers= 'extension';
+SELECT COUNT(*) FROM t;
+--connection default
+BEGIN;
+DELETE FROM t WHERE id = 5;
+--connection other
+send REPLACE INTO t VALUES (5, 9, 9);
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SET SESSION duckdb_disabled_optimizers= DEFAULT;
+SELECT COUNT(*) FROM t;
+SELECT * FROM t ORDER BY id;
+--connection default
+
+--echo # A new key of one transaction does not hold another key back
+BEGIN;
+INSERT INTO t VALUES (10000012, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+--connection other
+SET duckdb_lock_wait_timeout= 1;
+INSERT INTO t VALUES (984680, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+SET duckdb_lock_wait_timeout= DEFAULT;
+--connection default
+COMMIT;
+SELECT * FROM t WHERE id > 9 ORDER BY id;
+
+--disconnect other
+DROP TABLE t, i;

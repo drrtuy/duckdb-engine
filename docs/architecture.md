@@ -845,6 +845,81 @@ INSERT/UPDATE/DELETE within a transaction:
 4. Inserts the new rows: for row events and tables without a unique index the row with the greatest `#mdb_row_no` of each key, unless it is a delete marker; otherwise every row that is not a delete marker (after such a REPLACE, only rows later than the last marker of their key), so a taken key is a constraint error.
 5. The temp table lives in the connection-local temporary catalog — invisible to other sessions.
 
+## Rows changed by other transactions
+
+DuckDB finds a write conflict only if two transactions change the same column of
+a row or both delete it, so an UPDATE of one column and an UPDATE of another one,
+or a DELETE, would both succeed and one change would be lost. The engine
+therefore claims every row before it is changed: an operator is put into the
+finished plan below each UPDATE and DELETE (`runtime/duckdb_row_claims.cc`), so
+that no optimizer setting of a session removes it. A claim
+lasts until its transaction ends, and for transactions that started before that
+end. It takes one bit per row in blocks of 2048 rows, so a change of 10 million
+rows takes a few megabytes.
+
+A statement that meets a claim waits for the other transaction and starts again
+on a new snapshot if its own transaction holds nothing: the statement started
+it, has written nothing and no other engine takes part. This covers autocommit
+statements and the first statement of a transaction, but not one in a trigger or
+a function. It waits at most `duckdb_lock_wait_timeout` seconds and then gets error 1205; KILL and
+`max_statement_time` end the wait. In every other case the statement gets error
+1213 at once. A waiting transaction holds nothing, so two transactions cannot
+wait for each other.
+
+On the tables where they look for a taken key (see the next section), REPLACE,
+`INSERT ... ON DUPLICATE KEY UPDATE` and INSERT IGNORE claim the row they find
+before they use it, or the primary key they are about to add.
+Only the first row of a statement can wait this way; INSERT IGNORE does not
+claim a row it only skips. A later row of a multi-row upsert or REPLACE only
+checks that nobody holds the new key. A plain INSERT claims nothing.
+
+When the server updates or deletes rows one by one, as with row-based logging or
+ORDER BY, it cannot start again once it has changed a row. So before it gets the
+first row the engine reads the table once, claims every row that matches the
+WHERE clause, and waits and starts again while nothing has been done. A held row
+that does not match is not waited for. While it waits it holds no claim, so a
+statement that changes many rows can be held up for a long time by steady small
+changes; `duckdb_lock_wait_timeout` ends that. With LIMIT and no ORDER BY only
+the first matching row is claimed, so that such a statement does not hold rows
+it leaves alone. A statement whose WHERE clause gives the first primary key
+column no value does not read twice: if nobody else holds a claim in the table,
+it holds the whole table while it runs, and claims the rows it changes. Other
+changes of its rows wait until the statement ends, or get error 1213 if their
+transaction cannot wait, also for rows it leaves alone. New rows are not
+stopped. This needs a
+single-table UPDATE or DELETE that opens no other table and has no WHERE clause
+or one that can be evaluated twice and does not ask whether a NOT NULL column IS
+NULL. Every other row is claimed as it is changed, and a conflict there is error
+1213.
+
+### Claims and the order of locks
+
+Claims live in memory, in one set for the whole server, behind one mutex. A
+transaction is an owner with a start and an end number on one timeline. A claim
+of another owner stands against a transaction while that owner runs, and also
+if it committed after the transaction started. Claims of rolled-back owners, and
+of owners that ended before every running transaction started, are dropped.
+
+A stored row is claimed by its DuckDB row id, one bit in a block of 2048 rows. A
+primary key that is about to be added is claimed by its integer value, one bit
+in a block of 64 keys, apart from the rows, so two different keys never stand
+against each other. A check that keeps no claim adds no entry. One owner at a
+time can hold all rows of a table, only if no claim of another owner on a row of
+it stands; while it does, claiming a row of that table fails.
+
+A statement that meets a claim notes its owner. If it may wait, it closes its
+scan and rolls its transaction back, so it holds no claim and no DuckDB lock,
+waits for that owner to end, checking KILL and the time limit every 100 ms, and
+starts again.
+
+Locks are taken in this order:
+
+1. MariaDB metadata locks
+2. DuckDB's checkpoint lock, shared, held until the transaction ends
+3. DuckDB's vacuum lock, while row positions are in use
+4. DuckDB's table lock, while a scan is opened or one row is fetched
+5. the claims mutex, held briefly; no other lock is taken under it
+
 ## Statements that meet a taken key
 
 INSERT IGNORE, REPLACE, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA` with

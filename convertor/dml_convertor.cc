@@ -474,6 +474,8 @@ void ReadByKeyConvertor::generate_prefix(String &query)
     query.append(STRING_WITH_LEN(", "));
   }
   query.length(query.length() - sizeof_trailing_comma);
+  if (m_select_row_id)
+    query.append(STRING_WITH_LEN(", rowid"));
   query.append(STRING_WITH_LEN(" FROM "));
   append_table_name(m_table, query);
 }

@@ -307,7 +307,7 @@ SELECT * FROM t ORDER BY v;
 DROP TABLE t;
 
 --echo #
---echo # Two sessions that add the same key: one of them gets an error
+--echo # Two sessions that add the same key: the second one waits for the first
 --echo #
 create table a(id int primary key, u int) engine=DuckDB;
 connect (con1,localhost,root,,test);
@@ -315,12 +315,15 @@ begin;
 insert ignore into a values (3,30);
 connection default;
 begin;
-insert ignore into a values (3,31);
-commit;
+send insert ignore into a values (3,31);
 connection con1;
---error ER_GET_ERRMSG
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Waiting for DuckDB row lock';
+--source include/wait_condition.inc
 commit;
 connection default;
+reap;
+commit;
 disconnect con1;
 select * from a order by id;
 drop table a;

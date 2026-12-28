@@ -146,8 +146,9 @@ class ReadByKeyConvertor : public DMLConvertor
 {
 public:
   ReadByKeyConvertor(TABLE *table, const KEY &key,
-                     const std::vector<Field *> &fields)
-      : DMLConvertor(table), m_key(key), m_fields(fields)
+                     const std::vector<Field *> &fields, bool row_id)
+      : DMLConvertor(table), m_key(key), m_fields(fields),
+        m_select_row_id(row_id)
   {
   }
 
@@ -158,6 +159,7 @@ protected:
 private:
   const KEY &m_key;
   const std::vector<Field *> &m_fields;
+  const bool m_select_row_id;
 };
 
 class DeleteConvertor : public DMLConvertor

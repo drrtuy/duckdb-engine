@@ -20,6 +20,7 @@
 #ifndef HA_DUCKDB_H
 #define HA_DUCKDB_H
 
+#include <chrono>
 #include <sys/types.h>
 #include <atomic>
 #include <memory>
@@ -97,6 +98,11 @@ public:
     mysql_mutex_destroy(&autoinc_refill_mutex);
   }
 };
+
+namespace myduck
+{
+struct Session;
+}
 
 /** @brief
   Class definition for the DuckDB storage engine (MariaDB port)
@@ -197,7 +203,8 @@ public:
     THD *thd= ha_thd();
     if (thd->is_error() &&
         (thd->get_stmt_da()->sql_errno() == ER_DUP_ENTRY ||
-         thd->get_stmt_da()->sql_errno() == ER_LOCK_DEADLOCK))
+         thd->get_stmt_da()->sql_errno() == ER_LOCK_DEADLOCK ||
+         thd->get_stmt_da()->sql_errno() == ER_LOCK_WAIT_TIMEOUT))
       errflag&= ~ME_FATAL;
     handler::print_error(error, errflag);
   }
@@ -249,8 +256,30 @@ private:
   bool m_reports_duplicates= false;
   bool m_changes_found_row= false;
   int find_duplicate(THD *thd);
-  int read_key(THD *thd, const std::vector<Field *> &fields);
+  int read_key(THD *thd, const std::vector<Field *> &fields,
+               bool claim= false);
   int store_duplicate(uchar *buf);
+  bool may_wait_for_rows(THD *thd);
+  bool claim_key(THD *thd, bool keep);
+  int claim_new_key(THD *thd, bool keep);
+  duckdb::shared_ptr<myduck::Session> m_key_claims;
+  uint64_t m_key_claims_table= 0;
+  query_id_t m_key_claims_query= 0;
+  int read_row(uchar *buf);
+  int claim_first_row(uchar *buf);
+  int claim_statement_rows(uchar *buf);
+  int wait_for_claimed_row();
+  bool m_holds_table= false;
+  void let_table_go();
+  int claim_changed_row();
+  int read_first_row_with_key(uchar *buf);
+  duckdb::shared_ptr<myduck::Session> m_claims;
+  uint64_t m_claims_table= 0;
+  bool m_claims_first_row= false;
+  query_id_t m_claimed_query= 0;
+  std::chrono::steady_clock::time_point m_lock_deadline;
+  key_part_map m_lookup_parts= 0;
+  int find_duplicate_after_row_locks(THD *thd);
   void read_highest_keys(THD *thd);
   int fill_key_filter(THD *thd);
   int check_key_filter(THD *thd, bool *may_be_taken, bool *added);

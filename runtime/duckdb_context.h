@@ -411,6 +411,15 @@ public:
 
   uint64_t writes() const { return m_writes; }
 
+  bool statement_is_clean() const
+  {
+    return !m_statement_wrote &&
+           !(m_appenders && m_appenders->has_statement_rows());
+  }
+
+  void set_begin_query(query_id_t id) { m_begin_query= id; }
+  bool began_in(query_id_t id) const { return m_begin_query == id; }
+
   void start_statement()
   {
     if (!m_statement_started && m_appenders)
@@ -486,6 +495,7 @@ private:
   std::unique_ptr<DeltaAppenders> m_appenders;
   bool m_rows_in_order= false;
   bool m_rows_replace= false;
+  query_id_t m_begin_query= 0;
   uint64_t m_writes{0};
   bool m_statement_started= false;
   bool m_statement_wrote= false;
@@ -519,6 +529,8 @@ void kill_background_reader(THD *reader);
 /** Return true (and push ER_XAER_RMFAIL) when THD is inside an XA
     transaction.  DuckDB does not support XA. */
 bool reject_xa_if_active(THD *thd);
+
+ulong get_thd_lock_wait_timeout(THD *thd);
 
 /** Return true when THD is a replication applier thread. */
 bool thd_is_replication_applier(THD *thd);

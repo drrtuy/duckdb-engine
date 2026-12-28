@@ -1,0 +1,184 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # With ORDER BY the server changes rows one by one: all rows that match are
+--echo # claimed before it reads the first one
+--echo #
+--connect (other, localhost, root,,)
+let $other= `SELECT CONNECTION_ID()`;
+--connection default
+let $waiting= SELECT COUNT(*) = 1 FROM information_schema.processlist
+              WHERE id = $other AND state = 'Waiting for DuckDB row lock';
+CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0);
+INSERT INTO u VALUES (1);
+
+--echo # The holder commits, the waiting statement reads the new row
+BEGIN;
+UPDATE t SET v= 1 WHERE id = 1 ORDER BY id;
+--connection other
+send UPDATE t SET v= v + 10 WHERE id = 1 ORDER BY id;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # A scan finds the row by another column
+--connection default
+BEGIN;
+UPDATE t SET w= 5 WHERE id = 2 ORDER BY id;
+--connection other
+send DELETE FROM t WHERE w = 0 AND id > 1 ORDER BY id;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # A held row that the statement does not change is passed
+--connection default
+BEGIN;
+UPDATE t SET w= 6 WHERE id = 2 ORDER BY id;
+--connection other
+UPDATE t SET w= 7 WHERE v > 100 OR id = 1 ORDER BY id;
+--echo # A transaction that has changed something does not wait
+BEGIN;
+UPDATE t SET w= 8 WHERE id = 1 ORDER BY id;
+--error ER_LOCK_DEADLOCK
+UPDATE t SET w= 9 WHERE id = 2 ORDER BY id;
+--echo # Nor does a statement that reads another table
+--error ER_LOCK_DEADLOCK
+UPDATE t SET w= 9 WHERE id = 2 AND id IN (SELECT id + 1 FROM u);
+--connection default
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # Every row that matches is waited for, not only the first one
+--connection default
+BEGIN;
+UPDATE t SET w= 3 WHERE id = 2 ORDER BY id;
+--connection other
+send UPDATE t SET v= v + 1 ORDER BY id;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+--connection default
+BEGIN;
+UPDATE t SET w= 3 WHERE id = 2 ORDER BY id;
+--connection other
+send UPDATE t SET v= v + 1 WHERE id > 0 ORDER BY id DESC LIMIT 1;
+--connection default
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+COMMIT;
+--connection other
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # With LIMIT and no ORDER BY only the first matching row is claimed
+--connection default
+BEGIN;
+UPDATE t SET w= 3 WHERE id = 2 ORDER BY id;
+--connection other
+UPDATE t SET w= 4 LIMIT 1;
+--connection default
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # A statement that does not name its rows by key holds the whole table
+--echo # while it runs
+--connect (third, localhost, root,,)
+let $third= `SELECT CONNECTION_ID()`;
+--connection default
+SELECT GET_LOCK('go', 60);
+--connection other
+BEGIN;
+send UPDATE t SET v= v + GET_LOCK('go', 60) * 0 WHERE v > 0 ORDER BY id;
+--connection default
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $other AND state = 'User lock';
+--source include/wait_condition.inc
+--connection third
+send UPDATE t SET w= w + 1 WHERE id = 2 ORDER BY id;
+--connection default
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $third AND state = 'Waiting for DuckDB row lock';
+--source include/wait_condition.inc
+SELECT RELEASE_LOCK('go');
+--connection other
+reap;
+SELECT RELEASE_LOCK('go');
+COMMIT;
+--connection third
+reap;
+--disconnect third
+--echo # Afterwards it holds only the rows it has changed
+--connection other
+BEGIN;
+UPDATE t SET w= w + 1 WHERE v > 5 ORDER BY id;
+--connection default
+UPDATE t SET w= w + 1 WHERE id = 2 ORDER BY id;
+send UPDATE t SET w= w + 1 WHERE id = 1 ORDER BY id;
+--connection other
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Waiting for DuckDB row lock';
+--source include/wait_condition.inc
+COMMIT;
+--connection default
+reap;
+SELECT * FROM t ORDER BY id;
+
+--echo # The wait ends on timeout
+BEGIN;
+DELETE FROM t WHERE id = 1 ORDER BY id;
+--connection other
+SET duckdb_lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+UPDATE t SET v= 41 WHERE id = 1 ORDER BY id;
+SET duckdb_lock_wait_timeout= DEFAULT;
+--connection default
+ROLLBACK;
+SELECT * FROM t ORDER BY id;
+
+--echo # A multi-row upsert does not take a new key another transaction is adding
+BEGIN;
+INSERT INTO t VALUES (9, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+--connection other
+--error ER_LOCK_DEADLOCK
+INSERT INTO t VALUES (8, 0, 0), (9, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+--connection default
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # A WHERE that warns does so as often as on InnoDB
+SET sql_mode= '';
+CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(10) CHARACTER SET utf8mb4, v INT) ENGINE=DuckDB;
+INSERT INTO w VALUES (1, '1x', 0), (2, '2x', 0), (3, '3', 0), (4, '1y', 0);
+UPDATE w SET v= 1 WHERE s + 0 = 1 ORDER BY id;
+UPDATE w SET v= v + 1 WHERE s + 0 = 1 ORDER BY id LIMIT 1;
+UPDATE w SET v= v + 5 WHERE s + 0 = 2 LIMIT 1;
+DELETE FROM w WHERE s + 0 = 3 ORDER BY id;
+SELECT * FROM w ORDER BY id;
+DROP TABLE w;
+CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(10) CHARACTER SET utf8mb4, v INT) ENGINE=InnoDB;
+INSERT INTO w VALUES (1, '1x', 0), (2, '2x', 0), (3, '3', 0), (4, '1y', 0);
+UPDATE w SET v= 1 WHERE s + 0 = 1 ORDER BY id;
+UPDATE w SET v= v + 1 WHERE s + 0 = 1 ORDER BY id LIMIT 1;
+UPDATE w SET v= v + 5 WHERE s + 0 = 2 LIMIT 1;
+DELETE FROM w WHERE s + 0 = 3 ORDER BY id;
+SELECT * FROM w ORDER BY id;
+DROP TABLE w;
+SET sql_mode= DEFAULT;
+
+--disconnect other
+DROP TABLE t, u;

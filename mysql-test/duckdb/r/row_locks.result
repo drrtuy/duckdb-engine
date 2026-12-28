@@ -1,0 +1,195 @@
+#
+# A row that another transaction has changed is not changed a second time
+# behind its back: the statement waits, or ends with an error
+#
+connect  other, localhost, root,,;
+connection default;
+CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0);
+INSERT INTO i VALUES (1, 0);
+# UPDATE and UPDATE of another column of one row
+BEGIN;
+UPDATE t SET v= 1 WHERE id = 1;
+connection other;
+UPDATE t SET w= 2 WHERE id = 1;
+connection default;
+COMMIT;
+connection other;
+SELECT * FROM t ORDER BY id;
+id	v	w
+1	1	2
+2	0	0
+3	0	0
+# DELETE and UPDATE of one row
+connection default;
+BEGIN;
+DELETE FROM t WHERE id = 3;
+connection other;
+UPDATE t SET v= v + 1 WHERE id = 3;
+connection default;
+COMMIT;
+connection other;
+SELECT * FROM t ORDER BY id;
+id	v	w
+1	1	2
+2	0	0
+# A rollback releases the row
+connection default;
+BEGIN;
+UPDATE t SET v= 100 WHERE id = 1;
+connection other;
+DELETE FROM t WHERE id = 1;
+connection default;
+ROLLBACK;
+connection other;
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	0	0
+# ON DUPLICATE KEY UPDATE, REPLACE and INSERT IGNORE wait for the row
+connection default;
+BEGIN;
+UPDATE t SET v= 10 WHERE id = 2;
+connection other;
+INSERT INTO t VALUES (2, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+connection default;
+COMMIT;
+connection other;
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	11	0
+connection default;
+BEGIN;
+UPDATE t SET v= 20 WHERE id = 2;
+connection other;
+REPLACE INTO t VALUES (2, 7, 7);
+connection default;
+COMMIT;
+connection other;
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	7	7
+connection default;
+BEGIN;
+DELETE FROM t WHERE id = 2;
+connection other;
+INSERT IGNORE INTO t VALUES (2, 9, 9);
+connection default;
+COMMIT;
+connection other;
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	9	9
+# A new key that another open transaction is adding
+connection default;
+BEGIN;
+INSERT INTO t VALUES (5, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+connection other;
+INSERT INTO t VALUES (5, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+connection default;
+COMMIT;
+connection other;
+SELECT * FROM t WHERE id = 5;
+id	v	w
+5	1	0
+# A transaction that already holds something does not wait
+connection default;
+BEGIN;
+UPDATE t SET v= 30 WHERE id = 2;
+connection other;
+BEGIN;
+UPDATE t SET v= 1 WHERE id = 5;
+UPDATE t SET v= 31 WHERE id = 2;
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
+BEGIN;
+UPDATE i SET v= 1 WHERE id = 1;
+UPDATE t SET v= 31 WHERE id = 2;
+ERROR 40001: TransactionContext Error: Conflict on update!; try restarting transaction
+ROLLBACK;
+connection default;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	30	9
+5	1	0
+# INSERT IGNORE that cannot wait skips the row it finds
+connection default;
+BEGIN;
+UPDATE t SET v= 30 WHERE id = 2;
+connection other;
+BEGIN;
+UPDATE t SET v= 1 WHERE id = 5;
+INSERT IGNORE INTO t VALUES (6, 6, 6), (2, 0, 0);
+Warnings:
+Warning	1062	Duplicate entry '2' for key 'PRIMARY'
+COMMIT;
+connection default;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	30	9
+5	1	0
+6	6	6
+# The wait ends on timeout, max_statement_time and KILL
+BEGIN;
+UPDATE t SET v= 40 WHERE id = 2;
+connection other;
+SET duckdb_lock_wait_timeout= 1;
+UPDATE t SET v= 41 WHERE id = 2;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET duckdb_lock_wait_timeout= DEFAULT;
+SET max_statement_time= 1;
+UPDATE t SET v= 41 WHERE id = 2;
+ERROR 70100: max_statement_time exceeded
+SET max_statement_time= 0;
+UPDATE t SET v= 41 WHERE id = 2;
+connection default;
+KILL QUERY OTHER;
+connection other;
+ERROR 70100: Query execution was interrupted
+connection default;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	40	9
+5	1	0
+6	6	6
+# No setting of a session switches the waiting off
+connection other;
+SET SESSION duckdb_disabled_optimizers= 'extension';
+SELECT COUNT(*) FROM t;
+COUNT(*)
+3
+connection default;
+BEGIN;
+DELETE FROM t WHERE id = 5;
+connection other;
+REPLACE INTO t VALUES (5, 9, 9);
+connection default;
+COMMIT;
+connection other;
+SET SESSION duckdb_disabled_optimizers= DEFAULT;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+3
+SELECT * FROM t ORDER BY id;
+id	v	w
+2	40	9
+5	9	9
+6	6	6
+connection default;
+# A new key of one transaction does not hold another key back
+BEGIN;
+INSERT INTO t VALUES (10000012, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+connection other;
+SET duckdb_lock_wait_timeout= 1;
+INSERT INTO t VALUES (984680, 0, 0) ON DUPLICATE KEY UPDATE v= v + 1;
+SET duckdb_lock_wait_timeout= DEFAULT;
+connection default;
+COMMIT;
+SELECT * FROM t WHERE id > 9 ORDER BY id;
+id	v	w
+984680	0	0
+10000012	0	0
+disconnect other;
+DROP TABLE t, i;

@@ -31,6 +31,7 @@
 
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
+#include "duckdb_row_claims.h"
 #include "duckdb_macro.h"
 #include "duckdb_mariadb_tz.h"
 #include "mariadb_dialect.h"
@@ -99,6 +100,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   auto empty= duckdb::DuckDB::CreateEmpty(&config);
   auto &instance= *empty->instance;
   register_mariadb_compat_functions(instance);
+  register_row_claims(instance);
   register_mariadb_time_zone_functions(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);

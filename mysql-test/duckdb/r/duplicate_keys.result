@@ -90,7 +90,7 @@ id	v
 1	2
 DROP TABLE t;
 #
-# Two sessions that add the same key: one of them gets an error
+# Two sessions that add the same key: the second one waits for the first
 #
 create table a(id int primary key, u int) engine=DuckDB;
 connect  con1,localhost,root,,test;
@@ -99,13 +99,14 @@ insert ignore into a values (3,30);
 connection default;
 begin;
 insert ignore into a values (3,31);
-commit;
 connection con1;
 commit;
-ERROR HY000: Got error 168 'TransactionContext Error: Failed to commit: PRIMARY KEY or UNIQUE constraint violation: duplicate key "3"' from DuckDB
 connection default;
+Warnings:
+Warning	1062	Duplicate entry '3' for key 'PRIMARY'
+commit;
 disconnect con1;
 select * from a order by id;
 id	u
-3	31
+3	30
 drop table a;
