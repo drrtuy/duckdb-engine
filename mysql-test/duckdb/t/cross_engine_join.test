@@ -172,7 +172,6 @@ SELECT d.id, i.val
 --echo # (12) Explicit FOR SYSTEM_TIME uses MariaDB fallback
 --echo
 
---error ER_ILLEGAL_HA
 SELECT d.id, i.c2
   FROM t_duck d
   JOIN t_versioned FOR SYSTEM_TIME ALL AS i ON d.id=i.c1;

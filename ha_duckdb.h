@@ -165,7 +165,9 @@ public:
 
   int index_read_map(uchar *buf, const uchar *key, key_part_map keypart_map,
                      enum ha_rkey_function find_flag) override;
-  int index_next(uchar *buf) override;
+  int index_next_same(uchar *buf, const uchar *key, uint length) override;
+  int index_end() override;
+  int index_next(uchar *) override;
   int index_prev(uchar *buf) override;
   int index_first(uchar *buf) override;
   int index_last(uchar *buf) override;
@@ -218,13 +220,32 @@ public:
 
 private:
   struct NativeScan;
+  int start_scan(key_part_map lookup_parts);
+  int next_row_with_key(uchar *buf);
+  std::string m_lookup_key;
+  std::vector<String> m_read_blobs;
+  struct RowSource;
+  std::unique_ptr<RowSource> m_row_source;
+  static constexpr longlong NO_ROW= -1;
+  longlong current_row_id() const;
+  void keep_row_ids();
+  longlong m_last_lookup_row= NO_ROW;
+  signed char m_names_rows= -1;
+  signed char m_enforced_key= -1;
+  bool enforces_primary_key();
+  bool can_name_rows();
+  bool can_read_again();
+  bool needs_single_rows();
+  bool fetch_chunk();
+  void store_row(const duckdb::DataChunk &chunk, size_t row,
+                 const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;
   void note_given_id();
   void note_highest_id();
   void move_sequence();
   ulonglong m_highest_written_id= 0;
   bool m_in_bulk_insert= false;
-  std::unique_ptr<duckdb::DataChunk> current_chunk;
+  duckdb::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;
   MY_BITMAP m_blob_map;
   bool m_first_write{true};

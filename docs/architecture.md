@@ -692,8 +692,51 @@ cursors still consume memory. DuckDB's shared buffer pool, MariaDB join/sort
 buffers and write buffers are additional consumers. This removes the known
 full-result materialization source of OOM, not every possible OOM. The path
 still scans and converts all mapped columns; MariaDB evaluates the remaining
-query logic. It does not add handler index access or analytical filter pushdown,
-and a fallback plan can still request an unsupported row-interface operation.
+query logic. It does not offer indexes to the optimizer or add analytical filter
+pushdown, and a fallback plan can still request an unsupported row-interface
+operation.
+
+#### Key lookups
+
+The server reads a table with a constant key, and some joins, through
+`index_read_map()` even though `index_flags()` offers no index. The engine
+answers only equality on the leading columns of the primary key, and only if
+DuckDB enforces that key and compares it as MariaDB does: not a `VARCHAR` key
+with a PAD SPACE or case-insensitive collation, not a `CHAR` key with a
+non-binary collation and not a `DECIMAL` of more than 38 digits. Integer key
+columns become DuckDB filters, so whole row groups are skipped, and
+`key_cmp_if_same()` checks every row that is left. A lookup by a string key reads
+the whole table. Other index calls still return `HA_ERR_WRONG_COMMAND`.
+
+#### Row positions
+
+A sort with a TEXT column, a join in UPDATE or DELETE and similar plans read a row
+again through `rnd_pos()`. The position is the DuckDB row id, so `position()`
+copies nothing, and `rnd_pos()` fetches the row from the table. UPDATE and DELETE
+with ORDER BY or LIMIT run this way in MariaDB, because DuckDB has no such
+syntax. Fetching single rows from compressed text columns is much slower than
+scanning them.
+
+A statement that writes reads rows by key or position only if it can then name
+the row by a primary key that DuckDB enforces. Tables with an `INET4`/`INET6`
+column are not read this way. An UPDATE of several tables or of a join view stays
+refused with ORDER BY or LIMIT, and so does an UPDATE or DELETE that writes the
+same table through two aliases.
+
+#### Checkpoints and row ids
+
+A full checkpoint can move rows and give them other row ids. An UPDATE, a DELETE,
+a row event, INSERT, REPLACE, LOAD DATA, CREATE TABLE ... SELECT, ALTER TABLE and any statement
+that runs a trigger or a stored function, if it writes a DuckDB table, therefore
+takes DuckDB's checkpoint lock before it reads a row, and holds it until the
+transaction ends, also if no row changes. No full checkpoint starts meanwhile,
+and a manual `CHECKPOINT` fails. Any other statement, also a SELECT of a table
+locked for writing by `LOCK TABLES`, keeps the table lock of its
+scan until the statement ends once a position was taken.
+
+A checkpoint that runs is waited for. It in turn waits for row-by-row reads of its
+tables, so this wait can be as long as the longest of them, and KILL does not end
+it.
 
 #### Fallback warning
 

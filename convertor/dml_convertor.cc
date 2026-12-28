@@ -304,6 +304,14 @@ void DMLConvertor::fill_index_fields_for_where(std::vector<Field *> &fields)
   }
 }
 
+bool has_inet_column(const TABLE *table)
+{
+  for (Field **field= table->field; *field; field++)
+    if (!strncasecmp((*field)->type_handler()->name().ptr(), "inet", 4))
+      return true;
+  return false;
+}
+
 void DMLConvertor::generate_where_clause(String &query)
 {
   std::vector<Field *> fields;

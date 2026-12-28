@@ -1,0 +1,223 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Statements that read a row again by its position: sorting with TEXT
+--echo # columns, UPDATE and DELETE with ORDER BY, LIMIT, joins and subqueries
+--echo #
+--echo # The same statements on DuckDB and on InnoDB give the same results
+--write_file $MYSQLTEST_VARDIR/tmp/row_positions.sql
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT);
+INSERT INTO t VALUES (1, 3, 'x'), (2, 1, 'y'), (3, 2, NULL);
+select * from t where sleep(0)=0 order by a;
+select distinct b from t where sleep(0)=0 order by b desc;
+update t set a=a+10 order by a desc limit 2;
+select * from t order by id;
+update t set id=id+1 order by id desc;
+select * from t order by id;
+delete from t order by a limit 1;
+update t set a=0 where a>1 limit 1;
+select sum(a=0), count(*) from t;
+delete from t where id=(select max(id) from t);
+begin;
+insert into t values(20,20,'new'),(21,21,'newer');
+update t set a=a+1 order by a desc limit 1;
+delete from t order by a limit 1;
+select * from t where sleep(0)=0 order by id;
+commit;
+select * from t order by id;
+create temporary table n (x int) engine=innodb;
+insert into n values(20),(20),(21);
+update t join n on n.x=t.id set t.a=t.a+1 where sleep(0)=0;
+select * from t order by id;
+delete t from t join n on n.x=t.id where sleep(0)=0;
+select count(*) from t;
+drop temporary table n;
+create table u (id int primary key, ip varchar(15), s text, v varchar(10));
+insert into u values (1,'1.1.1.1','aaa','x'),(2,'2.2.2.2',null,'y'),(3,'1.1.1.1','ccc','z');
+update u set s='bbb' where ip='1.1.1.1';
+select * from u order by id;
+update u set s=reverse(concat(s,'12')), v='w' where ip='1.1.1.1';
+update u set s=concat(ifnull(s,''),'!') order by id limit 2;
+select * from u order by id;
+create trigger tu before update on u for each row set new.v=concat(left(old.s,3),'>',left(new.s,3));
+update u set s='new' where id=1;
+update u set s='' where ip='2.2.2.2';
+select * from u order by id;
+delete from u where id in (select id from (select id from u where v is not null) q) order by s limit 1;
+select id from u order by id;
+drop table u;
+insert into t select seq, 5000-seq, concat('t',seq) from seq_1_to_5000;
+select md5(group_concat(b order by a)) from (select a,b from t where sleep(0)=0 order by a limit 100) q;
+update t set a=0 order by a desc limit 2100;
+select count(*), sum(id) from t where a=0;
+delete from t order by b limit 3000;
+select count(*), sum(id) from t;
+DROP TABLE t;
+EOF
+--exec $MYSQL --init-command="SET default_storage_engine=DuckDB" test < $MYSQLTEST_VARDIR/tmp/row_positions.sql > $MYSQLTEST_VARDIR/tmp/row_positions.duckdb
+--exec $MYSQL --init-command="SET default_storage_engine=InnoDB" test < $MYSQLTEST_VARDIR/tmp/row_positions.sql > $MYSQLTEST_VARDIR/tmp/row_positions.innodb
+--diff_files $MYSQLTEST_VARDIR/tmp/row_positions.innodb $MYSQLTEST_VARDIR/tmp/row_positions.duckdb
+--remove_file $MYSQLTEST_VARDIR/tmp/row_positions.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/row_positions.duckdb
+--remove_file $MYSQLTEST_VARDIR/tmp/row_positions.innodb
+
+--echo # UPDATE with a subquery and ORDER BY changes the rows of the subquery
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT) ENGINE=DuckDB;
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t SELECT seq, 5000 - seq, CONCAT('t', seq) FROM seq_1_to_5000;
+INSERT INTO t2 SELECT seq * 7 FROM seq_1_to_900;
+UPDATE t SET a= a + 1 WHERE id IN (SELECT id FROM t2) ORDER BY b LIMIT 3;
+UPDATE t SET a= a + 1 WHERE id IN (SELECT id FROM t2) ORDER BY b;
+SELECT COUNT(*), SUM(a) FROM t;
+SELECT a - (5000 - id) AS added, COUNT(*) FROM t GROUP BY added ORDER BY added;
+DROP TABLE t, t2;
+
+--echo # LOAD DATA and a DELETE from both sides of a self join
+CREATE TABLE d (id INT PRIMARY KEY, a INT, b TEXT) ENGINE=DuckDB;
+CREATE TABLE l (id INT PRIMARY KEY, c TEXT) ENGINE=DuckDB;
+INSERT INTO d SELECT seq, 1000 - seq, CONCAT('t', seq) FROM seq_1_to_1000;
+--disable_query_log
+eval SELECT 1 UNION SELECT 2 INTO OUTFILE '$MYSQLTEST_VARDIR/tmp/row_positions.txt';
+eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/row_positions.txt' INTO TABLE l (id)
+  SET c= (SELECT b FROM d WHERE SLEEP(0) = 0 ORDER BY a LIMIT 1);
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/row_positions.txt
+SELECT * FROM l ORDER BY id;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+let $i= 2;
+while ($i)
+{
+  let $batch= ON;
+  if ($i == 1) { let $batch= OFF; }
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  --disable_result_log
+  --error ER_ILLEGAL_HA
+  DELETE x, y FROM d x JOIN d y ON y.id = x.id + 1 WHERE x.id < 500;
+  --enable_result_log
+  SELECT COUNT(*), SUM(id) FROM d;
+  dec $i;
+}
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+DROP TABLE d, l;
+
+--echo # A CHAR key read with its padding finds its row
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+let $i= 2;
+while ($i)
+{
+  let $batch= ON;
+  if ($i == 1) { let $batch= OFF; }
+  eval SET GLOBAL duckdb_dml_in_batch= $batch;
+  CREATE TABLE t (id CHAR(5) PRIMARY KEY, a INT) ENGINE=DuckDB;
+  INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+  CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET @x= 1;
+  SET sql_mode= 'PAD_CHAR_TO_FULL_LENGTH';
+  UPDATE t SET a = a + 10 WHERE a = 1;
+  UPDATE t SET a = a + 100 ORDER BY id LIMIT 1;
+  BEGIN;
+  UPDATE t SET a = a + 1000 WHERE a > 2;
+  COMMIT;
+  SET sql_mode= DEFAULT;
+  SELECT * FROM t ORDER BY id, a;
+  DROP TABLE t;
+  dec $i;
+}
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+
+--echo # Joined UPDATE that could go wrong stays an error
+CREATE TABLE a (id INT PRIMARY KEY, c INT, s VARCHAR(10)) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, aid INT, c INT) ENGINE=DuckDB;
+INSERT INTO a VALUES (1, 1, 'a'), (2, 2, 'b');
+INSERT INTO b VALUES (1, 1, 10), (2, 2, 20);
+--disable_result_log
+--error ER_ILLEGAL_HA
+UPDATE a x JOIN a y ON x.id = y.id SET x.c = 100, y.s = 'new';
+--error ER_ILLEGAL_HA
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c ORDER BY b.id LIMIT 2;
+CREATE VIEW j AS SELECT a.id, a.c, b.c AS bc FROM a JOIN b ON b.aid = a.id;
+--error ER_ILLEGAL_HA
+UPDATE j SET c = c + bc ORDER BY bc;
+--error ER_ILLEGAL_HA
+UPDATE j SET c = bc ORDER BY id LIMIT 2;
+--enable_result_log
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c;
+SELECT * FROM a ORDER BY id;
+DROP VIEW j;
+DROP TABLE a, b;
+
+--echo # A CHECKPOINT of another session during a row by row UPDATE does not hang
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 0), (2, 0), (3, 0);
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW
+  SET @x= IF(NEW.id = 1, SLEEP(3), 0);
+connect (con1,localhost,root,,);
+--send UPDATE t SET a = a + 1
+connection default;
+let $wait_condition= SELECT COUNT(*) FROM information_schema.processlist
+  WHERE state = 'User sleep';
+--source include/wait_condition.inc
+--disable_result_log
+SELECT run_in_duckdb('CHECKPOINT');
+--enable_result_log
+connection con1;
+--reap
+disconnect con1;
+connection default;
+SELECT SUM(a) FROM t;
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+
+--echo # Rows keep their positions under LOCK TABLES during a CHECKPOINT
+CREATE TABLE t (id INT PRIMARY KEY, s TEXT) ENGINE=DuckDB;
+--disable_result_log
+SELECT run_in_duckdb('INSERT INTO test.t SELECT i, lpad(i::VARCHAR, 7, ''0'') FROM range(1, 250001) r(i)');
+SELECT run_in_duckdb('CHECKPOINT');
+--enable_result_log
+DELETE FROM t WHERE id <= 150000 AND id % 10 <> 0;
+connect (con1,localhost,root,,);
+SELECT GET_LOCK('row_positions', 0);
+connection default;
+LOCK TABLES t WRITE;
+SET @rows= 0, @bad= 0, @last= '';
+--disable_result_log
+--send SELECT id, s, IF(@rows = 0, GET_LOCK('row_positions', 60), 0), @bad:= @bad + (s <= @last OR s <> LPAD(id, 7, '0')), @last:= s, @rows:= @rows + 1 FROM t ORDER BY s
+--enable_result_log
+connection con1;
+let $wait_condition= SELECT COUNT(*) FROM information_schema.processlist
+  WHERE state = 'User lock';
+--source include/wait_condition.inc
+connect (con2,localhost,root,,);
+--disable_result_log
+--send SELECT run_in_duckdb('CHECKPOINT')
+--enable_result_log
+--sleep 2
+connection con1;
+--disable_result_log
+SELECT RELEASE_LOCK('row_positions');
+--enable_result_log
+connection default;
+--disable_result_log
+--reap
+--enable_result_log
+UNLOCK TABLES;
+SELECT RELEASE_LOCK('row_positions');
+connection con2;
+--disable_result_log
+--reap
+--enable_result_log
+disconnect con1;
+disconnect con2;
+connection default;
+SELECT @rows, @bad;
+LOCK TABLES t WRITE;
+ALTER TABLE t ORDER BY s;
+UNLOCK TABLES;
+SELECT COUNT(*), SUM(id) FROM t;
+DROP TABLE t;
+
+--source ../include/restore_test_db.inc

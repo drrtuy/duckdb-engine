@@ -26,6 +26,8 @@ void append_field_value_to_sql(String &target_str, Field *field);
 /** CHAR has no trailing spaces in DuckDB, also with PAD_CHAR_TO_FULL_LENGTH */
 void trim_char(const Field *field, String &value);
 
+bool has_inet_column(const TABLE *table);
+
 class DMLConvertor : public BaseConvertor
 {
 public:
