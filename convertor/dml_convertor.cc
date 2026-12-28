@@ -464,6 +464,31 @@ void FindRowConvertor::generate_prefix(String &query)
   append_table_name(m_table, query);
 }
 
+void ReadByKeyConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT "));
+  for (const Field *field : m_fields)
+  {
+    append_quoted_identifier(query, field->field_name.str,
+                             field->field_name.length);
+    query.append(STRING_WITH_LEN(", "));
+  }
+  query.length(query.length() - sizeof_trailing_comma);
+  query.append(STRING_WITH_LEN(" FROM "));
+  append_table_name(m_table, query);
+}
+
+void ReadByKeyConvertor::generate_where_clause(String &query)
+{
+  Field *field= m_key.key_part[0].field;
+  query.append(STRING_WITH_LEN(" WHERE "));
+  append_quoted_identifier(query, field->field_name.str,
+                           field->field_name.length);
+  query.append(STRING_WITH_LEN(" = "));
+  append_field_value_to_sql(query, field);
+  query.append(STRING_WITH_LEN(" LIMIT 2"));
+}
+
 void DeleteConvertor::generate_prefix(String &query)
 {
   query.append(STRING_WITH_LEN("DELETE FROM "));

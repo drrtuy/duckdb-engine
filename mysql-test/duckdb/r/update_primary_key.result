@@ -204,23 +204,34 @@ id	v
 2	2
 3	33
 5	55
-# Updates of another table do not let a REPLACE overwrite a stored row
+# A REPLACE after updates of another table replaces the stored row
 CREATE TABLE m (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
 INSERT INTO m VALUES (1,1);
 BEGIN;
 UPDATE m SET v = 2;
 REPLACE INTO k VALUES (3,99);
 COMMIT;
-Got one of the listed errors
 SELECT * FROM k ORDER BY id;
 id	v
 2	2
-3	33
+3	99
 5	55
 SELECT * FROM m;
 id	v
-1	1
+1	2
 DROP TABLE m;
+# A table with a composite key: a REPLACE after an UPDATE replaces the row
+CREATE TABLE r (a INT, b INT, v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO r VALUES (1,1,1),(1,2,2);
+BEGIN;
+UPDATE r SET v = 10 WHERE b = 2;
+REPLACE INTO r VALUES (1,1,9);
+COMMIT;
+SELECT * FROM r ORDER BY a, b;
+a	b	v
+1	1	9
+1	2	10
+DROP TABLE r;
 # Row events of two rows after an UPDATE, with duckdb_dml_in_batch switched off
 CREATE TABLE ev (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
 INSERT INTO ev VALUES (1,1),(2,2);
@@ -375,4 +386,76 @@ id	v
 2	2
 3	3
 SET GLOBAL slave_run_triggers_for_rbr = @old_triggers;
+# Recorded rows of REPLACE, INSERT IGNORE, ON DUPLICATE KEY UPDATE and UPDATE
+# IGNORE are applied as they were written
+CREATE TABLE rk (id INT PRIMARY KEY, u INT, v INT, KEY ku (u)) ENGINE=DuckDB;
+INSERT INTO rk VALUES (1,10,1),(2,20,2),(3,30,3);
+RESET MASTER;
+UPDATE rk SET v = v + 10;
+REPLACE INTO rk VALUES (1,10,100),(4,20,400);
+INSERT IGNORE INTO rk VALUES (3,31,0),(5,50,500);
+Warnings:
+Warning	1062	Duplicate entry '3' for key 'PRIMARY'
+INSERT INTO rk VALUES (6,30,0),(3,70,700) ON DUPLICATE KEY UPDATE v = v + 1;
+UPDATE IGNORE rk SET id = 7 WHERE id = 5;
+UPDATE IGNORE rk SET id = 8 WHERE id = 7;
+SELECT * FROM rk ORDER BY id;
+id	u	v
+1	10	100
+2	20	12
+3	30	14
+4	20	400
+6	30	0
+8	50	500
+FLUSH BINARY LOGS;
+DELETE FROM rk;
+INSERT INTO rk VALUES (1,10,1),(2,20,2),(3,30,3);
+SET GLOBAL duckdb_dml_in_batch = 2 > 1;
+BEGIN;
+COMMIT;
+SET GLOBAL duckdb_dml_in_batch = ON;
+SELECT * FROM rk ORDER BY id;
+id	u	v
+1	10	100
+2	20	12
+3	30	14
+4	20	400
+6	30	0
+8	50	500
+DROP TABLE rk;
+CREATE TABLE rk (id INT PRIMARY KEY, u INT, v INT, KEY ku (u)) ENGINE=DuckDB;
+INSERT INTO rk VALUES (1,10,1),(2,20,2),(3,30,3);
+RESET MASTER;
+UPDATE rk SET v = v + 10;
+REPLACE INTO rk VALUES (1,10,100),(4,20,400);
+INSERT IGNORE INTO rk VALUES (3,31,0),(5,50,500);
+Warnings:
+Warning	1062	Duplicate entry '3' for key 'PRIMARY'
+INSERT INTO rk VALUES (6,30,0),(3,70,700) ON DUPLICATE KEY UPDATE v = v + 1;
+UPDATE IGNORE rk SET id = 7 WHERE id = 5;
+UPDATE IGNORE rk SET id = 8 WHERE id = 7;
+SELECT * FROM rk ORDER BY id;
+id	u	v
+1	10	100
+2	20	12
+3	30	14
+4	20	400
+6	30	0
+8	50	500
+FLUSH BINARY LOGS;
+DELETE FROM rk;
+INSERT INTO rk VALUES (1,10,1),(2,20,2),(3,30,3);
+SET GLOBAL duckdb_dml_in_batch = 1 > 1;
+BEGIN;
+COMMIT;
+SET GLOBAL duckdb_dml_in_batch = ON;
+SELECT * FROM rk ORDER BY id;
+id	u	v
+1	10	100
+2	20	12
+3	30	14
+4	20	400
+6	30	0
+8	50	500
+DROP TABLE rk;
 DROP DATABASE db_update_key;

@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <unordered_set>
+#include <vector>
 #include <string>
 #include "duckdb_manager.h"
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -53,6 +55,59 @@ protected:
 
 private:
   uint64_t m_flushes= 0;
+};
+
+class KeySet
+{
+public:
+  bool count(longlong key) const
+  {
+    if (key == EMPTY)
+      return m_has_empty;
+    return !m_slots.empty() && m_slots[place(key)] == key;
+  }
+
+  void insert(longlong key)
+  {
+    if (key == EMPTY)
+    {
+      m_has_empty= true;
+      return;
+    }
+    if (m_slots.size() < (m_size + 1) * 2)
+      grow();
+    longlong &slot= m_slots[place(key)];
+    m_size+= slot != key;
+    slot= key;
+  }
+
+private:
+  static constexpr longlong EMPTY= LLONG_MIN;
+
+  size_t place(longlong key) const
+  {
+    const size_t mask= m_slots.size() - 1;
+    ulonglong hash= (ulonglong) key;
+    hash= (hash ^ (hash >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    hash= (hash ^ (hash >> 27)) * 0x94D049BB133111EBULL;
+    size_t at= (size_t) (hash ^ (hash >> 31)) & mask;
+    while (m_slots[at] != EMPTY && m_slots[at] != key)
+      at= (at + 1) & mask;
+    return at;
+  }
+
+  void grow()
+  {
+    std::vector<longlong> old(std::max<size_t>(m_slots.size() * 2, 16), EMPTY);
+    old.swap(m_slots);
+    for (longlong key : old)
+      if (key != EMPTY)
+        m_slots[place(key)]= key;
+  }
+
+  std::vector<longlong> m_slots;
+  size_t m_size{0};
+  bool m_has_empty{false};
 };
 
 class DeltaAppender
@@ -117,6 +172,10 @@ public:
     m_earlier_row_no= m_row_count;
   }
 
+  bool knows_all_keys() const { return m_row_count == m_known_rows; }
+  bool holds_key(longlong key) const { return m_known_keys.count(key) > 0; }
+  void record_keys(uint field_index) { m_key_field= (int) field_index; }
+
   bool has_earlier_rows() const { return m_earlier_row_no > 0; }
   bool has_statement_rows() const { return m_row_count > m_earlier_row_no; }
 
@@ -132,6 +191,13 @@ public:
 
 private:
   void generateQuery(std::stringstream &ss, bool delete_flag);
+  void note_key(TABLE *table)
+  {
+    if (m_key_field < 0)
+      return;
+    m_known_keys.insert(table->field[m_key_field]->val_int());
+    m_known_rows++;
+  }
 
   std::string key_weights(TABLE *table, const uchar *row) const;
   bool refuses_update(TABLE *table, const uchar *old_row, bool key_changed);
@@ -158,6 +224,9 @@ private:
   std::string m_col_list{""};
 
   uint64_t m_row_count{0};
+  KeySet m_known_keys;
+  uint64_t m_known_rows{0};
+  int m_key_field{-1};
   bool m_stage{false};
   uint64_t m_stage_generation{0};
   bool m_has_insert{false};
@@ -217,6 +286,32 @@ public:
     return m_append_infos.count(std::make_pair(db, tb)) > 0;
   }
 
+  void record_keys(const std::string &db, const std::string &tb)
+  {
+    m_keyed_tables.insert(std::make_pair(db, tb));
+  }
+  void forget_keyed_tables() { m_keyed_tables.clear(); }
+
+  static constexpr ulonglong NO_TABLE= ~0ULL;
+
+  DeltaAppender *last_of(ulonglong table_map_id) const
+  {
+    return table_map_id == m_last_table && table_map_id != NO_TABLE ? m_last
+                                                                    : nullptr;
+  }
+  void remember(ulonglong table_map_id, DeltaAppender *appender)
+  {
+    m_last_table= table_map_id;
+    m_last= appender;
+  }
+  void forget() { m_last_table= NO_TABLE; }
+
+  DeltaAppender *find(const std::string &db, const std::string &tb) const
+  {
+    auto it= m_append_infos.find(std::make_pair(db, tb));
+    return it == m_append_infos.end() ? nullptr : it->second.get();
+  }
+
   bool has_order(bool in_order) const
   {
     return m_orders[in_order];
@@ -239,6 +334,9 @@ public:
                               bool insert_only, bool in_order, TABLE *table);
 
 private:
+  std::set<std::pair<std::string, std::string>> m_keyed_tables;
+  ulonglong m_last_table{NO_TABLE};
+  DeltaAppender *m_last{nullptr};
   std::shared_ptr<duckdb::Connection> m_con;
 
   std::map<std::pair<std::string, std::string>, std::unique_ptr<DeltaAppender>>

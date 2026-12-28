@@ -1,0 +1,328 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # On a table whose only UNIQUE key is an integer primary key of one column,
+--echo # REPLACE, INSERT IGNORE, ON DUPLICATE KEY UPDATE and UPDATE IGNORE give the
+--echo # same rows in both engines, with and without duckdb_dml_in_batch
+--echo #
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+--let $dir= $MYSQLTEST_VARDIR/tmp
+--write_file $dir/duplicate_keys.load
+1	11
+3	20
+4	40
+EOF
+--write_file $dir/duplicate_keys.sql
+set names utf8mb4;
+warnings
+CREATE TABLE t (id INT PRIMARY KEY, i INT) ENGINE=@E@;
+INSERT INTO t VALUES (1, 1), (2, NULL), (3, 0), (4, -3), (5, 2);
+create table a(id int primary key, v int, s text) engine=@E@;
+insert into a values(1,1,'one'),(2,2,'two');
+replace into a values(1,10,'eins'),(3,30,'drei');
+select row_count();
+select * from a order by id;
+drop table a;
+create table a(id int primary key, v int, s text) engine=@E@;
+insert into a values(1,1,'one');
+insert ignore into a values(1,10,'x'),(3,30,'y'),(3,31,'z');
+select * from a order by id;
+drop table a;
+create table a(id int primary key, v int, s text) engine=@E@;
+insert into a values(1,1,'one'),(2,2,null);
+insert into a values(1,10,'x'),(3,30,'y'),(2,5,'w') on duplicate key update v=v+values(v), s=concat(s,'-',values(s));
+select row_count();
+select * from a order by id;
+drop table a;
+create table a(id int primary key, v int) engine=@E@;
+insert into a select id,i from t;
+insert into a select id,100 from t where id<3 on duplicate key update v=a.id*7;
+replace into a select id+2,50 from t;
+select * from a order by id;
+drop table a;
+create table a(id int primary key, v int) engine=@E@;
+insert into a values(1,1);
+begin;
+insert into a values(2,2);
+replace into a values(1,5),(2,6),(3,7);
+insert ignore into a values(3,9),(4,9);
+insert into a values(5,5);
+select * from a order by id;
+rollback;
+select * from a;
+drop table a;
+create table a(id int primary key, v int) engine=@E@;
+insert into a values(1,1),(2,2),(3,3);
+update ignore a set id=id+1;
+select * from a order by id;
+drop table a;
+create table a(id int primary key, v int) engine=@E@;
+insert into a values(1,1),(2,2);
+insert into a values(1,5) on duplicate key update id=9;
+select * from a order by id;
+drop table a;
+create table a(id int primary key, v int) engine=@E@;
+insert into a values(1,1);
+insert into a values(1,5),(2,7) on duplicate key update v=5 returning id,v;
+replace into a values(1,8) returning *;
+select * from a order by id;
+drop table a;
+create table a(id int primary key, v int, dt datetime(3), d decimal(20,5), b blob) engine=@E@;
+insert into a values(1,1,'2024-01-01 10:00:00.123',1.5,'\0\x01');
+insert into a(id) values(1) on duplicate key update v=9;
+select id,v,dt,d,hex(b) from a;
+drop table a;
+create table a(id int primary key, v int) engine=@E@;
+create trigger ta before update on a for each row set new.v=new.v*2;
+create trigger td after delete on a for each row set @del=old.id;
+insert into a values(1,1);
+insert into a values(1,1) on duplicate key update v=5;
+replace into a values(1,3);
+select *,@del from a;
+drop table a;
+create table a(id int primary key, v int not null) engine=@E@;
+insert into a values(1,1);
+prepare p from 'insert into a values(?,?) on duplicate key update v=v+?';
+execute p using 1,2,3;
+execute p using 2,2,3;
+execute p using 2,2,3;
+select * from a order by id;
+drop table a;
+create table a(id int primary key, u int, v varchar(20), key(u), key(v)) engine=@E@;
+insert into a select seq,seq,concat('v',seq) from seq_1_to_3000;
+nowarning
+insert ignore into a select seq+2000,seq+2500,concat('V',seq+2990) from seq_1_to_3000;
+warnings
+select count(*),sum(id),sum(u),count(distinct v) from a;
+replace into a select seq*2,seq*2,concat('w',seq div 2) from seq_2901_to_3101;
+select count(*),sum(id),sum(u),count(distinct v) from a;
+insert into a select seq,seq,concat('x',seq) from seq_5901_to_6100 on duplicate key update v=concat(values(v),'!');
+select count(*),sum(id),sum(u),count(distinct v),sum(v like '%!') from a;
+drop table a;
+-- UPDATE IGNORE and ON DUPLICATE KEY UPDATE that change the key
+create table a(id int primary key, u int, s varchar(20) character set utf8mb4, key(u), key(s(3))) engine=@E@;
+insert into a values(1,10,'abcdef'),(2,20,'qqq'),(3,30,'zzz');
+update ignore a set id=1 where id=2;
+update ignore a set id=4 where id=2;
+insert into a values(3,0,'n') on duplicate key update s='ABCzz';
+insert into a values(1,0,'n') on duplicate key update id=9;
+insert ignore into a values(4,40,'x'),(5,50,'new');
+replace into a values(3,60,'zzzz');
+select * from a order by id;
+drop table a;
+-- Keys of rows that the transaction has buffered but not written yet
+create table a(id int primary key, v int, key(v)) engine=@E@;
+begin;
+insert into a values(1,1);
+insert ignore into a values(1,2),(2,2);
+insert into a values(3,3);
+replace into a values(3,4),(2,5);
+insert into a values(4,4);
+insert into a values(4,9) on duplicate key update v=v+100;
+insert ignore into a values(5,5);
+insert ignore into a values(5,6),(6,6),(6,7);
+update a set id=id+10 where id=6;
+insert ignore into a values(16,0),(6,8);
+delete from a where id=1;
+insert ignore into a values(1,11),(7,7);
+insert ignore into a values(7,8),(8,8);
+select * from a order by id;
+commit;
+select * from a order by id;
+drop table a;
+-- Keys that the transaction has deleted or moved away
+create table a(id int primary key, v int) engine=@E@;
+insert into a values(1,1),(2,2),(3,3),(4,4);
+begin;
+delete from a where id<=2;
+insert ignore into a values(1,10),(3,30);
+replace into a values(2,20),(4,40);
+insert into a values(1,11) on duplicate key update v=v+100;
+insert ignore into a values(2,21),(5,50);
+update a set id=13 where id=3;
+insert ignore into a values(3,31),(13,130);
+select * from a order by id;
+commit;
+select * from a order by id;
+drop table a;
+-- Many keys of one transaction, repeated and at the ends of the type
+create table a(id bigint primary key, v int) engine=@E@;
+begin;
+nowarning
+insert ignore into a select (seq*7919)%5000-2500,1 from seq_1_to_4000;
+insert ignore into a select (seq*104729)%5003-2500,2 from seq_1_to_4000;
+insert ignore into a values(-9223372036854775807-1,3),(9223372036854775807,3),(-9223372036854775807-1,4);
+insert ignore into a values(-9223372036854775807-1,5),(9223372036854775807,5),(0,5);
+insert into a select (seq*31)%6000-3000,9 from seq_1_to_3000 on duplicate key update v=a.v+10;
+warnings
+select count(*), sum(id%100000), sum(v), min(id), max(id) from a;
+commit;
+select count(*), sum(id%100000), sum(v), min(id), max(id) from a;
+drop table a;
+-- LOAD DATA
+create table a(id int primary key, u int, key(u)) engine=@E@;
+insert into a values(1,10),(2,20);
+nowarning
+load data local infile '@DIR@/duplicate_keys.load' ignore into table a;
+select * from a order by id;
+load data local infile '@DIR@/duplicate_keys.load' replace into table a;
+warnings
+select * from a order by id;
+drop table a;
+nowarning
+create table f(id int primary key, u int, v int, key(u)) engine=@E@;
+insert into f select seq, seq, 0 from seq_1_to_1000;
+insert into f select seq, 0, 0 from seq_1_to_300
+on duplicate key update u= u + 10000, v= v + 1;
+replace into f select seq, seq + 20000, 1 from seq_301_to_600;
+update ignore f set u= u + 30000 where id <= 3;
+insert ignore into f select seq, seq, 2 from seq_1_to_1200;
+warnings
+select count(*), sum(u), sum(v) from f;
+drop table f;
+DROP TABLE t;
+-- Keys above all stored ones need no lookup
+create table t(id bigint primary key, u int, v int, key(u)) engine=@E@;
+replace into t values (1,1,0),(2,2,0),(3,3,0);
+replace into t values (4,4,1),(5,5,1),(4,6,1),(7,5,1);
+replace into t values (10,10,2),(11,11,2),(10,12,2),(12,12,2),(13,10,2);
+insert ignore into t values (20,20,0),(21,21,0),(20,22,0),(22,21,0),(23,23,0),(1,99,0);
+insert into t values (30,30,0),(1,31,0),(30,32,0),(31,31,0) on duplicate key update id=id+100, v=v+1;
+insert into t values (101,101,5),(200,200,0),(101,201,0) on duplicate key update v=v+7;
+select * from t order by id;
+replace into t values (null,500,0);
+replace into t values (-5,-5,0),(9223372036854775807,600,0);
+replace into t values (9223372036854775807,601,0);
+begin;
+insert into t values (1000,1000,0);
+replace into t values (1000,1001,1),(1001,1002,1);
+insert ignore into t values (1001,1,1),(1002,1003,1);
+commit;
+begin;
+replace into t values (2000,2000,0),(2001,2001,0);
+replace into t values (2001,2002,1),(2002,2000,1);
+rollback;
+replace into t values (2000,2000,0),(2001,2001,0);
+replace into t values (2001,2002,1),(2002,2000,1);
+delete from t where id >= 2000;
+replace into t values (2001,7,0),(2002,2002,0);
+update t set id=5000 where id=2002;
+replace into t values (5000,5000,9);
+select * from t order by id;
+create table n(id int primary key, u int, v int, key(u)) engine=@E@;
+replace into n values (1,null,0),(2,5,0),(3,null,0),(4,5,1);
+select * from n order by id;
+create table ai(id int auto_increment primary key, v int) engine=@E@;
+replace into ai(v) values (1),(2),(3);
+replace into ai values (100,1),(null,2),(50,3),(null,4),(100,9);
+select last_insert_id();
+select * from ai order by id;
+create table ub(id bigint unsigned primary key, v int) engine=@E@;
+replace into ub values (1,0),(18446744073709551615,0);
+replace into ub values (18446744073709551614,0),(18446744073709551615,1);
+select * from ub order by id;
+drop table t;
+drop table n;
+drop table ai;
+drop table ub;
+EOF
+
+let $n= 3;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'InnoDB', 'DuckDB', 'DuckDB')`;
+  eval SET GLOBAL duckdb_dml_in_batch= $n > 2;
+  --exec sed "s/@E@/$e/g; s|@DIR@|$dir|g" $dir/duplicate_keys.sql | $MYSQL --local-infile=1 --force -n -vv test 2>&1 | sed -E "s/ for key .*//; s/(engine)=(InnoDB|DuckDB)/\1/I; /(Code 1105)/d; s/, [0-9]+ warnings?//; s/ +Warnings: [0-9]+//" > $dir/duplicate_keys.$n.out
+  dec $n;
+}
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+--diff_files $dir/duplicate_keys.3.out $dir/duplicate_keys.1.out
+--diff_files $dir/duplicate_keys.3.out $dir/duplicate_keys.2.out
+--remove_files_wildcard $dir duplicate_keys.*
+--echo #
+--echo # Other tables: new rows are written, a taken primary key is an error
+--echo # and a secondary UNIQUE key is not checked
+--echo #
+CREATE TABLE tk (k VARCHAR(20) PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE ck (a INT, b INT, v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+CREATE TABLE su (id INT PRIMARY KEY, u INT, UNIQUE KEY uu (u)) ENGINE=DuckDB;
+INSERT INTO tk VALUES ('a', 1);
+INSERT INTO ck VALUES (1, 1, 1);
+INSERT INTO su VALUES (1, 1);
+REPLACE INTO tk VALUES ('b', 2);
+REPLACE INTO ck VALUES (1, 2, 2);
+REPLACE INTO su VALUES (2, 2);
+INSERT IGNORE INTO tk VALUES ('c', 3);
+INSERT IGNORE INTO ck VALUES (1, 3, 3);
+INSERT IGNORE INTO su VALUES (3, 3);
+INSERT INTO tk VALUES ('d', 4) ON DUPLICATE KEY UPDATE v= 0;
+INSERT INTO ck VALUES (1, 4, 4) ON DUPLICATE KEY UPDATE v= 0;
+INSERT INTO su VALUES (4, 4) ON DUPLICATE KEY UPDATE u= 0;
+--error ER_DUP_ENTRY
+REPLACE INTO tk VALUES ('A', 9);
+--error ER_DUP_ENTRY
+INSERT IGNORE INTO tk VALUES ('a', 9);
+--error ER_DUP_ENTRY
+INSERT INTO tk VALUES ('a', 9) ON DUPLICATE KEY UPDATE v= 0;
+--error ER_DUP_ENTRY
+REPLACE INTO ck VALUES (1, 1, 9);
+--error ER_DUP_ENTRY
+INSERT IGNORE INTO ck VALUES (1, 1, 9);
+--error ER_DUP_ENTRY
+INSERT INTO ck VALUES (1, 1, 9) ON DUPLICATE KEY UPDATE v= 0;
+--error ER_DUP_ENTRY
+REPLACE INTO su VALUES (1, 9);
+--error ER_DUP_ENTRY
+INSERT IGNORE INTO su VALUES (1, 9);
+--error ER_DUP_ENTRY
+INSERT INTO su VALUES (1, 9) ON DUPLICATE KEY UPDATE u= 0;
+--error ER_DUP_ENTRY
+UPDATE IGNORE tk SET k= 'a' WHERE k = 'b';
+--error ER_DUP_ENTRY
+UPDATE IGNORE ck SET b= 1 WHERE b = 2;
+INSERT IGNORE INTO su VALUES (5, 1);
+SELECT * FROM tk ORDER BY k;
+SELECT * FROM ck ORDER BY a, b;
+SELECT * FROM su ORDER BY id;
+DROP TABLE tk, ck, su;
+
+--echo #
+--echo # A statement that finds two stored rows with one key is refused
+--echo #
+SET GLOBAL duckdb_ignore_pk= ON;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk= DEFAULT;
+INSERT INTO t VALUES (1, 1);
+INSERT INTO t VALUES (1, 2);
+--error ER_GET_ERRMSG
+REPLACE INTO t VALUES (1, 3);
+--error ER_GET_ERRMSG
+INSERT IGNORE INTO t VALUES (1, 3);
+--error ER_GET_ERRMSG
+INSERT INTO t VALUES (1, 3) ON DUPLICATE KEY UPDATE v= 0;
+SELECT * FROM t ORDER BY v;
+DROP TABLE t;
+
+--echo #
+--echo # Two sessions that add the same key: one of them gets an error
+--echo #
+create table a(id int primary key, u int) engine=DuckDB;
+connect (con1,localhost,root,,test);
+begin;
+insert ignore into a values (3,30);
+connection default;
+begin;
+insert ignore into a values (3,31);
+commit;
+connection con1;
+--error ER_GET_ERRMSG
+commit;
+connection default;
+disconnect con1;
+select * from a order by id;
+drop table a;
+
+--source ../include/restore_test_db.inc

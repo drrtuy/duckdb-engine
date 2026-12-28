@@ -167,6 +167,7 @@ public:
       if (m_con->HasActiveTransaction())
         return false;
 
+      m_writes++;
       auto result= duckdb_query(*m_con, "BEGIN");
       if (result->HasError())
       {
@@ -238,6 +239,7 @@ public:
 
   bool duckdb_trans_rollback(std::string &error_msg)
   {
+    m_writes++;
     try
     {
       if (m_appenders)
@@ -318,6 +320,7 @@ public:
 
   bool flush_appenders(std::string &error_msg)
   {
+    m_writes++;
     if (!m_con)
     {
       error_msg= "DuckDB connection is not available";
@@ -400,7 +403,13 @@ public:
   }
 
   /** The statement changed a table in DuckDB, not only the buffer */
-  void statement_wrote() { m_statement_wrote= true; }
+  void statement_wrote()
+  {
+    m_statement_wrote= true;
+    m_writes++;
+  }
+
+  uint64_t writes() const { return m_writes; }
 
   void start_statement()
   {
@@ -426,6 +435,9 @@ public:
 
   DeltaAppender *get_appender(TABLE *table);
 
+  DeltaAppender *find_appender(TABLE *table) const;
+  void record_keys(TABLE *table);
+
   int append_row_insert(TABLE *table, const MY_BITMAP *blob_map);
 
   int append_row_update(TABLE *table, const uchar *old_row);
@@ -435,7 +447,12 @@ public:
   void set_in_copy_ddl(bool in) { in_copy_ddl= in; }
   bool is_in_copy_ddl() const { return in_copy_ddl; }
 
-  void set_batch_state(BatchState state) { batch_state= state; }
+  void set_batch_state(BatchState state)
+  {
+    batch_state= state;
+    if (state == BatchState::UNDEFINED && m_appenders)
+      m_appenders->forget_keyed_tables();
+  }
   BatchState get_batch_state() { return batch_state; }
 
   /*
@@ -469,6 +486,7 @@ private:
   std::unique_ptr<DeltaAppenders> m_appenders;
   bool m_rows_in_order= false;
   bool m_rows_replace= false;
+  uint64_t m_writes{0};
   bool m_statement_started= false;
   bool m_statement_wrote= false;
   bool m_earlier_changes= false;

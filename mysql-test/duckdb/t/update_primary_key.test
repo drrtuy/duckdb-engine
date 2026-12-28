@@ -148,17 +148,25 @@ REPLACE INTO k VALUES (3,33),(5,55);
 COMMIT;
 SELECT * FROM k ORDER BY id;
 
---echo # Updates of another table do not let a REPLACE overwrite a stored row
+--echo # A REPLACE after updates of another table replaces the stored row
 CREATE TABLE m (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
 INSERT INTO m VALUES (1,1);
 BEGIN;
 UPDATE m SET v = 2;
 REPLACE INTO k VALUES (3,99);
---error ER_GET_ERRMSG,ER_DUP_ENTRY
 COMMIT;
 SELECT * FROM k ORDER BY id;
 SELECT * FROM m;
 DROP TABLE m;
+--echo # A table with a composite key: a REPLACE after an UPDATE replaces the row
+CREATE TABLE r (a INT, b INT, v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO r VALUES (1,1,1),(1,2,2);
+BEGIN;
+UPDATE r SET v = 10 WHERE b = 2;
+REPLACE INTO r VALUES (1,1,9);
+COMMIT;
+SELECT * FROM r ORDER BY a, b;
+DROP TABLE r;
 
 --echo # Row events of two rows after an UPDATE, with duckdb_dml_in_batch switched off
 CREATE TABLE ev (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
@@ -316,4 +324,45 @@ SET GLOBAL slave_run_triggers_for_rbr = @old_triggers;
 --remove_file $MYSQLTEST_VARDIR/tmp/bl.sql
 --remove_file $MYSQLTEST_VARDIR/tmp/bl.inc
 
+--echo # Recorded rows of REPLACE, INSERT IGNORE, ON DUPLICATE KEY UPDATE and UPDATE
+--echo # IGNORE are applied as they were written
+let $n= 2;
+while ($n)
+{
+  CREATE TABLE rk (id INT PRIMARY KEY, u INT, v INT, KEY ku (u)) ENGINE=DuckDB;
+  INSERT INTO rk VALUES (1,10,1),(2,20,2),(3,30,3);
+  RESET MASTER;
+  UPDATE rk SET v = v + 10;
+  REPLACE INTO rk VALUES (1,10,100),(4,20,400);
+  INSERT IGNORE INTO rk VALUES (3,31,0),(5,50,500);
+  INSERT INTO rk VALUES (6,30,0),(3,70,700) ON DUPLICATE KEY UPDATE v = v + 1;
+  UPDATE IGNORE rk SET id = 7 WHERE id = 5;
+  UPDATE IGNORE rk SET id = 8 WHERE id = 7;
+  SELECT * FROM rk ORDER BY id;
+  let $binlog= query_get_value(SHOW MASTER STATUS, File, 1);
+  FLUSH BINARY LOGS;
+  --exec $MYSQL_BINLOG $MYSQLD_DATADIR/$binlog > $MYSQLTEST_VARDIR/tmp/rk.sql
+  perl;
+    my $dir= $ENV{MYSQLTEST_VARDIR} . '/tmp';
+    open(my $in, '<', "$dir/rk.sql") or die;
+    my $log= do { local $/; <$in> };
+    my @blocks= $log =~ /BINLOG '\n(.*?)\n'/gs;
+    open(my $out, '>', "$dir/rk.inc") or die;
+    print $out "BINLOG '\n", join("\n", @blocks), "\n';\n";
+EOF
+  DELETE FROM rk;
+  INSERT INTO rk VALUES (1,10,1),(2,20,2),(3,30,3);
+  eval SET GLOBAL duckdb_dml_in_batch = $n > 1;
+  BEGIN;
+  --disable_query_log
+  --source $MYSQLTEST_VARDIR/tmp/rk.inc
+  --enable_query_log
+  COMMIT;
+  SET GLOBAL duckdb_dml_in_batch = ON;
+  SELECT * FROM rk ORDER BY id;
+  DROP TABLE rk;
+  --remove_file $MYSQLTEST_VARDIR/tmp/rk.sql
+  --remove_file $MYSQLTEST_VARDIR/tmp/rk.inc
+  dec $n;
+}
 DROP DATABASE db_update_key;

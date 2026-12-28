@@ -558,7 +558,9 @@ changes all copies of equal rows.
 The rows of a batch are written set by set: first the old keys of the statement
 go, then its new rows come. Rows of row events are valid one after another
 instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
-A batched REPLACE row drops the rows buffered for its key before it
+On a table where REPLACE does not look for the taken key itself (see
+[Statements that meet a taken key](#statements-that-meet-a-taken-key)), a
+batched REPLACE row drops the rows buffered for its key before it
 (`DeltaAppender::append_row_replace()`). It also takes the place of a stored row
 only when the batch of that table already has updates or deletes; otherwise the
 stored key is a duplicate error. If such a batch has inserted rows or changed
@@ -839,9 +841,39 @@ INSERT/UPDATE/DELETE within a transaction:
 
 1. Creates a **temporary table** cloning the target schema + 3 auxiliary columns (`#mdb_delete_flag`, `#mdb_row_no`, `#mdb_trx_no`).
 2. Writes inserted row versions and delete markers via the `duckdb::Appender` API.
-3. On `flush()` (at commit/prepare or before the table is read), deletes target rows by primary key: for row events and tables without a unique index every key in the temporary table, otherwise the keys of updated, deleted and REPLACE rows.
-4. Inserts the new rows: for row events and tables without a unique index the row with the greatest `#mdb_row_no` of each key, unless it is a delete marker; otherwise every row that is not a delete marker (after a REPLACE, only rows later than the last marker of their key), so a taken key is a constraint error.
+3. On `flush()` (at commit/prepare or before the table is read), deletes target rows by primary key: for row events and tables without a unique index every key in the temporary table, otherwise the keys of updated and deleted rows, and on those other tables of REPLACE rows.
+4. Inserts the new rows: for row events and tables without a unique index the row with the greatest `#mdb_row_no` of each key, unless it is a delete marker; otherwise every row that is not a delete marker (after such a REPLACE, only rows later than the last marker of their key), so a taken key is a constraint error.
 5. The temp table lives in the connection-local temporary catalog — invisible to other sessions.
+
+## Statements that meet a taken key
+
+INSERT IGNORE, REPLACE, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA` with
+IGNORE or REPLACE and UPDATE IGNORE must hear about a taken key before DuckDB
+does, because a violated constraint would end the DuckDB transaction. The server
+announces them with `HA_EXTRA_IGNORE_DUP_KEY`. The engine answers only for a
+table whose single UNIQUE key is a primary key of one integer column
+(`has_only_integer_key()`): `find_duplicate()` looks for a row with the same key
+before each new row, and before an update that changes the key. Other tables are
+written as by a plain statement. A statement that finds two stored rows with one
+key, possible only with `duckdb_ignore_pk=ON`, is refused.
+
+A new row needs no query if the index of the primary key does not hold its key,
+apart from entries the transaction has deleted (`new_primary_key()`). The index
+does not hold rows that are still buffered, so the appender notes their keys; if
+rows were buffered before the first such statement of the transaction, they are
+flushed first.
+
+Without an index (`duckdb_ignore_pk=ON`), and before an update that changes the
+key, a query is needed. It can be avoided in two ways. A new row whose key is
+above all values the column has had, by the statistics of DuckDB and by the rows
+of the statement, needs none; this holds only for a statement that comes before
+any other write of its transaction, is not in a trigger or a function and has not
+updated a row. And once the queries of a statement have taken as long as reading
+all keys of the table would, `fill_key_filter()` puts the keys into a Bloom
+filter. It takes about 8 MB for a million rows and 512 MB at 50 million rows,
+the largest table that gets one; `duckdb_memory_limit` does not include it. The
+filter lasts for one statement, and there is none inside a trigger or a function.
+A row that does meet a taken key is written on its own.
 
 ## FOREIGN KEY constraints
 

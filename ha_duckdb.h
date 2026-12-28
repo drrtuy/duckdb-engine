@@ -233,6 +233,21 @@ public:
                                   bool commit) override;
 
 private:
+  struct DuplicateRow;
+  std::unique_ptr<DuplicateRow> m_duplicate;
+  struct KeyFilter;
+  std::unique_ptr<KeyFilter> m_key_filter;
+  struct KeyProbe;
+  std::unique_ptr<KeyProbe> m_key_probe;
+  bool new_primary_key(THD *thd);
+  bool m_reports_duplicates= false;
+  bool m_changes_found_row= false;
+  int find_duplicate(THD *thd);
+  int read_key(THD *thd, const std::vector<Field *> &fields);
+  int store_duplicate(uchar *buf);
+  void read_highest_keys(THD *thd);
+  int fill_key_filter(THD *thd);
+  int check_key_filter(THD *thd, bool *may_be_taken, bool *added);
   struct NativeScan;
   int start_scan(key_part_map lookup_parts);
   int next_row_with_key(uchar *buf);

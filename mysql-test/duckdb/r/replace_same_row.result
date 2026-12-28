@@ -1,0 +1,33 @@
+# REPLACE with an identical row counts one row, as in InnoDB
+CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(10)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 10, 'a'), (2, NULL, NULL);
+REPLACE INTO t VALUES (1, 10, 'a');
+affected rows: 1
+REPLACE INTO t VALUES (2, NULL, NULL), (1, 11, 'a'), (3, 3, 'c');
+affected rows: 4
+info: Records: 3  Duplicates: 1  Warnings: 0
+REPLACE INTO t SELECT * FROM (SELECT * FROM t) AS d;
+affected rows: 3
+info: Records: 3  Duplicates: 0  Warnings: 0
+SELECT * FROM t ORDER BY id;
+id	v	s
+1	11	a
+2	NULL	NULL
+3	3	c
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 10, 'a'), (2, NULL, NULL);
+REPLACE INTO t VALUES (1, 10, 'a');
+affected rows: 1
+REPLACE INTO t VALUES (2, NULL, NULL), (1, 11, 'a'), (3, 3, 'c');
+affected rows: 4
+info: Records: 3  Duplicates: 1  Warnings: 0
+REPLACE INTO t SELECT * FROM (SELECT * FROM t) AS d;
+affected rows: 3
+info: Records: 3  Duplicates: 0  Warnings: 0
+SELECT * FROM t ORDER BY id;
+id	v	s
+1	11	a
+2	NULL	NULL
+3	3	c
+DROP TABLE t;
