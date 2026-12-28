@@ -1,0 +1,38 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # OVER (ORDER BY name) takes a name of the select list before a column,
+--echo # PARTITION BY takes the column first
+--echo #
+
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  --disable_query_log
+  eval set default_storage_engine=$e;
+  --enable_query_log
+  create table t(id int primary key, price decimal(10,2), qty int, d datetime);
+  insert into t values(1,10.5,2,'2024-01-01 10:00:00'),(2,20,1,'2024-01-01 11:00:00'),(3,5,9,'2024-01-02');
+  select -price as price, rank() over(order by price) r from t order by r;
+  select id, date(d) as d, row_number() over(partition by date(d) order by d desc,id) r from t order by id;
+  select -price as price, rank() over w r from t window w as (order by price) order by r;
+  select -price as price, sum(qty) over(order by price rows unbounded preceding) r from t order by id;
+  select -price as Price, rank() over(order by `pRICE` desc) r from t order by r;
+  select -price as price, rank() over(order by t.price) r from t order by r;
+  select -price as price, rank() over(order by price+0) r from t order by r;
+  select t.price as qty, t.qty as price, rank() over(order by price) r, rank() over(order by qty) r2 from t order by id;
+  select *, -price as price, rank() over(order by price) r from t order by id;
+  select price, -price as price, rank() over(order by price) r from t order by id;
+  select -price/3 as price, 1+rank() over(order by price) r from t order by id;
+  select sum(price) as qty, rank() over(order by qty) r from t group by id order by r;
+  select id%2 as id, rank() over(partition by id order by price) r from t order by price;
+  select id%2 as x, rank() over(partition by x order by price) r from t order by price;
+  select id, -price as price from t order by rank() over(order by price);
+  select * from (select -price as price, rank() over(order by price) r from t) q order by r;
+  select -price as price, 0 as r from t where id=1 union all select -price as price, rank() over(order by price) r from t order by r;
+  drop table t;
+  dec $n;
+}

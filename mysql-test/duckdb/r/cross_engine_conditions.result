@@ -43,13 +43,9 @@
  --------------
 @@ -1268,2 +1277,3 @@
  2
-+Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a temporary table condition needs MariaDB's comparison)
  --------------
-@@ -1298,2 +1308,3 @@
- 2
-+Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
- --------------
-@@ -1320,2 +1331,3 @@
+@@ -1320,2 +1330,3 @@
  
 +Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
  --------------

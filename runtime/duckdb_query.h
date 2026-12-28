@@ -33,6 +33,8 @@ class THD;
 namespace myduck
 {
 
+struct ResultShape;
+
 using DuckdbChunkStream= duckdb::QueryResultStream<duckdb::ChunkFormat>;
 
 enum class SqlRegionType
@@ -84,6 +86,7 @@ bool duckdb_takes_typed_parameters(
     const std::vector<duckdb::Value> &parameters);
 
 bool duckdb_can_bind(THD *thd, const std::string &query, bool bind,
+                     const ResultShape &shape,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      std::string &error);
 

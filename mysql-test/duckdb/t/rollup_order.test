@@ -1,0 +1,31 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # WITH ROLLUP without ORDER BY has each total after its groups
+--echo #
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, d datetime, s varchar(9), q int) engine=$e;
+  insert into t values(1,'2026-03-05 10:00:00','bob',1),(2,'2026-01-07 10:00:00','ann',2),
+    (3,'2025-12-31 10:00:00','bob',4),(4,'2026-01-01 00:00:00',null,8),(5,'2025-12-30 10:00:00','ann',16);
+  --disable_warnings
+  select date_format(d,'%Y-%m') d,sum(q) from t group by d with rollup;
+  select year(d) d,sum(q) from t group by d,s with rollup;
+  select s,sum(q),count(*) from t group by s with rollup;
+  select -q q,count(*) from t group by q with rollup;
+  select s,sum(q) from t group by s with rollup having sum(q)>1;
+  select s,sum(q) from t group by s with rollup limit 2;
+  select s x,sum(q) from t group by x with rollup;
+  select concat(s,'!') s,sum(q) from t group by s with rollup;
+  select s x,sum(q) s from t group by 1 with rollup;
+  select 2 x,q,count(*) from t group by 1,2 with rollup;
+  --enable_warnings
+  drop table t;
+  dec $n;
+}
+--source ../include/restore_test_db.inc

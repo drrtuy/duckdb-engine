@@ -40,6 +40,7 @@
 #include "duckdb_log.h"
 #include "duckdb_mariadb_json.h"
 #include "mariadb_dialect.h"
+#include "mariadb_shape.h"
 #include "item_func.h"
 #include "sql_locale.h"
 #include <algorithm>
@@ -634,14 +635,36 @@ static SELECT_LEX *select_sorted_by_position(THD *thd, SELECT_LEX *sl)
   return nullptr;
 }
 
+static void parse_once(THD *thd, const std::string &query,
+                       duckdb::unique_ptr<duckdb::SQLStatement> &statement)
+{
+  if (!statement)
+    statement= myduck::parse_mariadb_statement(
+        myduck::get_thd_context(thd)->bind_connection(
+            thd, thd->db.str ? std::string(thd->db.str, thd->db.length)
+                             : std::string()),
+        query);
+}
+
+static bool rewrite_datetime_texts(
+    THD *thd, const std::string &query, const Duckdb_datetime_texts &texts,
+    duckdb::unique_ptr<duckdb::SQLStatement> &statement)
+{
+  if (texts.against_dates.empty())
+    return true;
+  for (const std::string &text : texts.against_dates)
+    if (texts.elsewhere.count(text))
+      return false;
+  parse_once(thd, query, statement);
+  return myduck::compare_dates_with_datetimes(*statement,
+                                              texts.against_dates);
+}
+
 static bool sort_enums_by_position(
     THD *thd, const std::string &query, SELECT_LEX *sl,
     duckdb::unique_ptr<duckdb::SQLStatement> &statement)
 {
-  std::string error;
-  if (!statement &&
-      !myduck::duckdb_can_bind(thd, query, false, statement, error))
-    return false;
+  parse_once(thd, query, statement);
   size_t index= 0;
   for (ORDER *order= sl->order_list.first; order;
        order= order->next, index++)
@@ -690,8 +713,10 @@ static bool joins_differently(
 }
 
 static bool query_computes_differently(THD *thd, bool fixed_offset,
-                                       const SELECT_LEX *by_position= nullptr)
+                                       const SELECT_LEX *by_position= nullptr,
+                                       Duckdb_datetime_texts *texts= nullptr)
 {
+  const Duckdb_datetime_collection collection(texts);
   bool joins_engines= false;
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
     joins_engines|= tbl->table && !tbl->derived && !tbl->view &&
@@ -1427,10 +1452,7 @@ static bool bind_parameters(THD *thd, const std::string &query, bool surely,
     return false;
   try
   {
-    std::string error;
-    if (!statement &&
-        !myduck::duckdb_can_bind(thd, query, false, statement, error))
-      return false;
+    parse_once(thd, query, statement);
     if (statement->named_param_map.empty())
       return query.find('\\') == std::string::npos;
     if (!surely)
@@ -2638,6 +2660,43 @@ static void remember_bound(const std::string &shape)
   bound_shapes.insert(shape);
 }
 
+static myduck::ResultShape read_result_shape(THD *thd)
+{
+  myduck::ResultShape shape;
+  for (SELECT_LEX *sl= thd->lex->first_select_lex(); sl; sl= sl->next_select())
+  {
+    shape.selects.emplace_back();
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+    {
+      shape.selects.back().emplace_back();
+      const auto *column= dynamic_cast<const Item_ident *>(item);
+      if (column && column->table_name.str && column->field_name.str)
+        shape.selects.back().back()= {
+            std::string(column->table_name.str, column->table_name.length),
+            std::string(column->field_name.str, column->field_name.length)};
+    }
+  }
+  shape.recursion_steps= thd->variables.max_recursive_iterations;
+  return shape;
+}
+
+static bool has_session_row_limit(THD *thd)
+{
+  return thd->lex->sql_command == SQLCOM_SELECT &&
+         thd->variables.select_limit != HA_POS_ERROR &&
+         !thd->lex->unit.global_parameters()->limit_params.explicit_limit;
+}
+
+static bool counts_past_row_limit(THD *thd)
+{
+  return thd->lex->sql_command == SQLCOM_SELECT &&
+         (thd->lex->first_select_lex()->options & OPTION_FOUND_ROWS) &&
+         (has_session_row_limit(thd) ||
+          thd->lex->unit.global_parameters()->limit_params.explicit_limit);
+}
+
+/* Registers them with the thread-local replacement scan registry. */
 static void register_external_tables(THD *thd)
 {
   myduck::set_external_default_db(
@@ -2662,8 +2721,8 @@ duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
   has_external_tables&= bind;
   if (has_external_tables)
     register_external_tables(thd);
-  const bool result=
-      myduck::duckdb_can_bind(thd, query, bind, statement, error);
+  const bool result= myduck::duckdb_can_bind(
+      thd, query, bind, read_result_shape(thd), statement, error);
   if (has_external_tables)
     myduck::clear_external_tables();
   if (result && bind && !shape.empty())
@@ -3604,8 +3663,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
     SELECT_LEX *by_position= select_sorted_by_position(thd, sel_lex);
+    Duckdb_datetime_texts datetimes;
     if (query_computes_differently(thd, time_zone_has_fixed_offset(thd),
-                                   by_position))
+                                   by_position, &datetimes))
       return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     std::string query;
@@ -3646,6 +3706,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (by_position &&
         !sort_enums_by_position(thd, query, by_position, statement))
       return reject_select_pushdown(thd, "ORDER BY of an ENUM");
+    if (!rewrite_datetime_texts(thd, query, datetimes, statement))
+      return reject_select_pushdown(thd, "DuckDB would answer differently");
     std::string error;
     if (!(thd->stmt_arena && thd->stmt_arena->is_stmt_prepare()) &&
         !duckdb_can_bind(thd, query, !external_tables.empty(),
@@ -3695,8 +3757,9 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       return reject_select_pushdown(thd, "query references invisible fields");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
-    if (query_computes_differently(thd,
-                                         time_zone_has_fixed_offset(thd)))
+    Duckdb_datetime_texts datetimes;
+    if (query_computes_differently(thd, time_zone_has_fixed_offset(thd),
+                                   nullptr, &datetimes))
       return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
@@ -3738,6 +3801,8 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     const bool surely= surely_plans(thd, nullptr, sel_unit);
     if (!bind_parameters(thd, query, surely, statement))
       return reject_select_pushdown(thd, "parameters of a prepared statement");
+    if (!rewrite_datetime_texts(thd, query, datetimes, statement))
+      return reject_select_pushdown(thd, "DuckDB would answer differently");
     std::string error;
     if (!duckdb_can_bind(thd, query, !external_tables.empty(),
                          !surely, statement,
@@ -3945,10 +4010,16 @@ int ha_duckdb_select_handler::init_scan()
   }
 
   interruptible_ctx= myduck::get_thd_context(thd);
+  if (interruptible_ctx->has_connection())
+    myduck::take_recursion_limit_reached(
+        *interruptible_ctx->get_connection().context);
+  returned_rows= 0;
+  counted_rows= HA_POS_ERROR;
 
   std::string error;
-  query_stream= myduck::duckdb_stream_mariadb_query(
-      thd, sql, error, true, std::move(user_variable_statement));
+  if (!counts_past_row_limit(thd) || count_found_rows(sql, error))
+    query_stream= myduck::duckdb_stream_mariadb_query(
+        thd, sql, error, true, std::move(user_variable_statement));
 
   if (!query_stream)
   {
@@ -3965,12 +4036,48 @@ int ha_duckdb_select_handler::init_scan()
   DBUG_RETURN(0);
 }
 
+bool ha_duckdb_select_handler::count_found_rows(const std::string &sql,
+                                                std::string &error)
+{
+  try
+  {
+    if (!user_variable_statement)
+      user_variable_statement= myduck::parse_mariadb_statement(
+          interruptible_ctx->get_connection(), sql);
+    auto stream= myduck::duckdb_stream_mariadb_query(
+        thd, sql, error, true,
+        myduck::count_rows_statement(*user_variable_statement));
+    if (!stream)
+      return false;
+    auto chunk= stream->Fetch();
+    if (chunk && chunk->size())
+      counted_rows= chunk->GetValue(0, 0).GetValue<int64_t>();
+    else
+      error= stream->HasError() ? stream->GetError() : "no row count";
+    stream.reset();
+    myduck::get_thd_context(thd)->end_interruptible();
+    return counted_rows != HA_POS_ERROR;
+  }
+  catch (std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
+  return false;
+}
+
 int ha_duckdb_select_handler::next_row()
 {
   DBUG_ENTER("ha_duckdb_select_handler::next_row");
 
   if (!query_stream)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+
+  if (has_session_row_limit(thd) && returned_rows >= thd->variables.select_limit)
+    DBUG_RETURN(HA_ERR_END_OF_FILE);
 
   /* Fetch a new chunk when the current one is exhausted */
   if (!current_chunk || current_row_index >= current_chunk->size())
@@ -4053,6 +4160,7 @@ int ha_duckdb_select_handler::next_row()
   }
 
   current_row_index++;
+  returned_rows++;
   DBUG_RETURN(0);
 }
 
@@ -4065,6 +4173,24 @@ int ha_duckdb_select_handler::end_scan()
 
   current_chunk.reset();
   query_stream.reset();
+  auto *ctx= myduck::get_thd_context(thd);
+  if (ctx->has_connection() &&
+      myduck::take_recursion_limit_reached(*ctx->get_connection().context))
+    push_warning_printf(
+        thd, Sql_condition::WARN_LEVEL_WARN, ER_QUERY_RESULT_INCOMPLETE,
+        ER_THD(thd, ER_QUERY_RESULT_INCOMPLETE), "max_recursive_iterations =",
+        (ulonglong) thd->variables.max_recursive_iterations);
+  const auto &limit= thd->lex->unit.global_parameters()->limit_params;
+  if (counted_rows != HA_POS_ERROR)
+    thd->limit_found_rows= counted_rows;
+  else if (thd->lex->sql_command == SQLCOM_SELECT &&
+      (!limit.explicit_limit ||
+       (!thd->lex->unit.is_unit_op() && (returned_rows || !limit.offset_limit))))
+  {
+    Item *offset= limit.offset_limit;
+    thd->limit_found_rows=
+        returned_rows + (offset ? (ha_rows) offset->val_uint() : 0);
+  }
   current_row_index= 0;
   end_interruptible();
 

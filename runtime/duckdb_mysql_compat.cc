@@ -72,6 +72,7 @@
 #include "duckdb/function/scalar/regexp.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "re2/re2.h"
+#include "mariadb_shape.h"
 
 namespace myduck
 {
@@ -2640,6 +2641,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_substring_index_function(catalog, transaction);
   register_mariadb_json_functions(db);
   register_mariadb_date_functions(db);
+  register_result_shape_functions(db);
   register_dow_functions(catalog, transaction);
   register_mariadb_datetime_function(catalog, transaction);
   register_str_to_date_rand_functions(catalog, transaction);

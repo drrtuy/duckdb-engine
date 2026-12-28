@@ -1,0 +1,157 @@
+#
+# WITH ROLLUP without ORDER BY has each total after its groups
+#
+# innodb
+create table t(id int primary key, d datetime, s varchar(9), q int) engine=innodb;
+insert into t values(1,'2026-03-05 10:00:00','bob',1),(2,'2026-01-07 10:00:00','ann',2),
+(3,'2025-12-31 10:00:00','bob',4),(4,'2026-01-01 00:00:00',null,8),(5,'2025-12-30 10:00:00','ann',16);
+select date_format(d,'%Y-%m') d,sum(q) from t group by d with rollup;
+d	sum(q)
+2025-12	16
+2025-12	4
+2026-01	8
+2026-01	2
+2026-03	1
+NULL	31
+select year(d) d,sum(q) from t group by d,s with rollup;
+d	sum(q)
+2025	16
+2025	16
+2025	4
+2025	4
+2026	8
+2026	8
+2026	2
+2026	2
+2026	1
+2026	1
+NULL	31
+select s,sum(q),count(*) from t group by s with rollup;
+s	sum(q)	count(*)
+NULL	8	1
+ann	18	2
+bob	5	2
+NULL	31	5
+select -q q,count(*) from t group by q with rollup;
+q	count(*)
+-1	1
+-2	1
+-4	1
+-8	1
+-16	1
+NULL	5
+select s,sum(q) from t group by s with rollup having sum(q)>1;
+s	sum(q)
+NULL	8
+ann	18
+bob	5
+NULL	31
+select s,sum(q) from t group by s with rollup limit 2;
+s	sum(q)
+NULL	8
+ann	18
+select s x,sum(q) from t group by x with rollup;
+x	sum(q)
+NULL	8
+ann	18
+bob	5
+NULL	31
+select concat(s,'!') s,sum(q) from t group by s with rollup;
+s	sum(q)
+NULL	8
+ann!	18
+bob!	5
+NULL	31
+select s x,sum(q) s from t group by 1 with rollup;
+x	s
+NULL	8
+ann	18
+bob	5
+NULL	31
+select 2 x,q,count(*) from t group by 1,2 with rollup;
+x	q	count(*)
+2	1	1
+2	2	1
+2	4	1
+2	8	1
+2	16	1
+2	NULL	5
+NULL	NULL	5
+drop table t;
+# duckdb
+create table t(id int primary key, d datetime, s varchar(9), q int) engine=duckdb;
+insert into t values(1,'2026-03-05 10:00:00','bob',1),(2,'2026-01-07 10:00:00','ann',2),
+(3,'2025-12-31 10:00:00','bob',4),(4,'2026-01-01 00:00:00',null,8),(5,'2025-12-30 10:00:00','ann',16);
+select date_format(d,'%Y-%m') d,sum(q) from t group by d with rollup;
+d	sum(q)
+2025-12	16
+2025-12	4
+2026-01	8
+2026-01	2
+2026-03	1
+NULL	31
+select year(d) d,sum(q) from t group by d,s with rollup;
+d	sum(q)
+2025	16
+2025	16
+2025	4
+2025	4
+2026	8
+2026	8
+2026	2
+2026	2
+2026	1
+2026	1
+NULL	31
+select s,sum(q),count(*) from t group by s with rollup;
+s	sum(q)	count(*)
+NULL	8	1
+ann	18	2
+bob	5	2
+NULL	31	5
+select -q q,count(*) from t group by q with rollup;
+q	count(*)
+-1	1
+-2	1
+-4	1
+-8	1
+-16	1
+NULL	5
+select s,sum(q) from t group by s with rollup having sum(q)>1;
+s	sum(q)
+NULL	8
+ann	18
+bob	5
+NULL	31
+select s,sum(q) from t group by s with rollup limit 2;
+s	sum(q)
+NULL	8
+ann	18
+select s x,sum(q) from t group by x with rollup;
+x	sum(q)
+NULL	8
+ann	18
+bob	5
+NULL	31
+select concat(s,'!') s,sum(q) from t group by s with rollup;
+s	sum(q)
+NULL	8
+ann!	18
+bob!	5
+NULL	31
+select s x,sum(q) s from t group by 1 with rollup;
+x	s
+NULL	8
+ann	18
+bob	5
+NULL	31
+select 2 x,q,count(*) from t group by 1,2 with rollup;
+x	q	count(*)
+2	1	1
+2	2	1
+2	4	1
+2	8	1
+2	16	1
+2	NULL	5
+NULL	NULL	5
+drop table t;

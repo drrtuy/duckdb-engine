@@ -24,13 +24,9 @@
  --------------
 @@ -169,2 +173,3 @@
  4
-+Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a repeated CTE needs different conditions on one table)
  --------------
-@@ -175,2 +180,3 @@
- 4
-+Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
- --------------
-@@ -463,2 +469,3 @@
+@@ -463,2 +468,3 @@
  5
 +Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
  --------------

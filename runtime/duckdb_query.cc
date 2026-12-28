@@ -26,6 +26,7 @@
 
 #undef UNKNOWN
 
+#include "mariadb_shape.h"
 #include "duckdb_query.h"
 #include "duckdb/common/exception.hpp"
 #include "duckdb_context.h"
@@ -522,6 +523,7 @@ bool duckdb_takes_typed_parameters(
   Parses the query if that is not done yet.
 */
 bool duckdb_can_bind(THD *thd, const std::string &query, bool bind,
+                     const ResultShape &shape,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      std::string &error)
 {
@@ -531,6 +533,10 @@ bool duckdb_can_bind(THD *thd, const std::string &query, bool bind,
         get_thd_context(thd)->bind_connection(thd, get_thd_schema(thd));
     if (!statement)
       statement= parse_mariadb_statement(connection, query);
+    error= shape_mariadb_result(statement->Cast<duckdb::SelectStatement>(),
+                                shape);
+    if (!error.empty())
+      return false;
     if (!bind)
       return true;
     auto copy= statement->Copy();
