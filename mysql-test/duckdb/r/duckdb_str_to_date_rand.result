@@ -157,7 +157,7 @@ id
 2
 5
 Warnings:
-Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: Cannot compare values of type BIGINT and type DATE - an explicit cast is required)
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
 Warning	1292	Truncated incorrect datetime value: '20231145'
 Warning	1292	Truncated incorrect datetime value: '20231240'
 SELECT count(*) FROM d WHERE ts BETWEEN str_to_date('2023-11-01','%Y-%m-%d') AND str_to_date('2023-12-31','%Y-%m-%d');

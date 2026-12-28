@@ -29,16 +29,28 @@
  
 +Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
  --------------
-@@ -1250,2 +1256,3 @@
+@@ -1229,2 +1235,3 @@
+ 3
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+ --------------
+@@ -1250,2 +1257,3 @@
  4
 +Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a repeated CTE needs different conditions on one table)
  --------------
-@@ -1261,2 +1268,3 @@
+@@ -1261,2 +1269,3 @@
  2
 +Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a temporary table condition needs MariaDB's comparison)
  --------------
-@@ -1268,2 +1276,3 @@
+@@ -1268,2 +1277,3 @@
  2
-+Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a temporary table condition needs MariaDB's comparison)
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+ --------------
+@@ -1298,2 +1308,3 @@
+ 2
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+ --------------
+@@ -1320,2 +1331,3 @@
+ 
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
  --------------
 USE test;

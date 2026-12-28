@@ -67,6 +67,13 @@ duckdb_stream_mariadb_query(duckdb::Connection &connection, const std::string &q
 duckdb::unique_ptr<duckdb::QueryResult>
 duckdb_query(THD *thd, const std::string &query, bool need_config= true);
 
+bool sort_by_position(duckdb::SQLStatement &statement, size_t index,
+                      duckdb::vector<duckdb::Value> labels);
+
+bool statement_casts_explicitly();
+
+bool statement_stops_at_bad_text();
+
 bool duckdb_can_bind(THD *thd, const std::string &query, bool bind,
                      duckdb::unique_ptr<duckdb::SQLStatement> &statement,
                      std::string &error);

@@ -1,0 +1,195 @@
+#
+# Comparisons of different types give the same rows as InnoDB
+#
+#
+# DuckDB runs the usual comparisons itself, without a warning
+#
+use d_both;
+select id from t where i = 1 or i = '2' order by id;
+id
+3
+4
+select id from t where de = '1.50' and vc <> 'x' order by id;
+id
+3
+select id from t where vc = 1 order by id;
+id
+4
+select id from t where da = '2026-01-02' and dt >= '2026-01-02 00:00:00' order by id;
+id
+2
+select id from t where da <= '2026-01-02 10:00:00' order by id;
+id
+1
+2
+5
+select id from t where tm = '10:00:00' order by id;
+id
+2
+4
+select id from t where yr = 2026 or yr = '1999' order by id;
+id
+1
+3
+select id from t where en = 'a' or st in ('x', 'z') order by id;
+id
+2
+4
+select id from t where io = '2001:db8::1' or i4 = '1.2.3.4' order by id;
+id
+2
+3
+select id from t where uu = '00000000-0000-0000-0000-000000000001' order by id;
+id
+1
+select x.id from t x join t y on x.da = y.dt order by 1;
+id
+2
+4
+select id, en from t where en is not null order by en, id;
+id	en
+1	b
+5	b
+2	a
+3	10
+4	2
+select id from t where en < '::1' order by id;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select id from t where en < '2' order by id;
+id
+3
+select id from w where yr = 0 or yr > 2000 order by id;
+id
+1
+3
+select id from w where yr <> 0 order by id;
+id
+1
+2
+select min(en), max(en), min(st), max(st) from w;
+min(en)	max(en)	min(st)	max(st)
+active	new		a,b
+select id from w where convert_rate = 2 and n <> 'cast' order by id;
+id
+2
+select id from w where convert_rate = 1.5 or n = 'convert' order by id;
+id
+1
+2
+# A binary and a case insensitive column meet in one DuckDB query
+create table d(id int primary key, b varchar(9) collate utf8mb4_bin) engine=duckdb;
+create table i(id int primary key, c varchar(9) collate utf8mb4_uca1400_ai_ci) engine=innodb;
+insert into d values(1,'a'),(2,'b'),(3,'c');
+insert into i values(1,'A'),(2,'b'),(3,'e');
+select count(*) from d where b in (select c from i);
+count(*)
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select count(*) from d where b not in (select c from i);
+count(*)
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select count(*) from d where b = any (select c from i);
+count(*)
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select count(*) from d where b <> all (select c from i);
+count(*)
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select b from d union select c from i order by 1;
+b
+A
+a
+b
+c
+e
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select c from i union select b from d order by 1;
+c
+A
+a
+b
+c
+e
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select b from d intersect select c from i order by 1;
+b
+b
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select b from d except select c from i order by 1;
+b
+a
+c
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select x, count(*) from (select b x from d union all select c from i) q group by x order by 1,2;
+x	count(*)
+A	1
+a	1
+b	2
+c	1
+e	1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select d.id from d join i using(id) where coalesce(d.b, i.c) = 'A' order by 1;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select d.id from d join i using(id) where case when d.id>1 then d.b else i.c end = 'a' order by 1;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select d.id from d join i using(id) where concat(d.b, i.c) = 'aa' order by 1;
+id
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (Binder Error: Cannot combine types with different collation!)
+select d.id from d join i using(id) where lower(d.b) = i.c order by 1;
+id
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select id from d natural join (select id, c b from i) q order by id;
+id
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select 'z' union select b from d union select c from i order by 1;
+z
+A
+a
+b
+c
+e
+z
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+create table m(id int primary key, c varchar(9) character set utf8mb3 collate utf8mb3_bin) engine=duckdb;
+insert into m values(1,'a'),(2,'b'),(3,'c');
+select c from i union select c from m order by 1;
+c
+A
+b
+c
+e
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+select count(*) from m where c in (select c from i);
+count(*)
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+drop table m;
+drop table d,i;
+drop database d_both;
+drop database i_both;
+use test;

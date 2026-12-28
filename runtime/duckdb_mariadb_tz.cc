@@ -19,6 +19,9 @@
 
 #include <my_global.h>
 #include "my_time.h" /* TIMESTAMP_MAX_VALUE */
+#include "m_ctype.h"
+#include "m_string.h"
+#include "duckdb_query.h"
 
 #include "duckdb_mariadb_tz.h"
 #include "duckdb_timezone.h"
@@ -583,6 +586,46 @@ static void convert_tz_instant_func(duckdb::DataChunk &args,
    Optimizer extension: casts to TIMESTAMPTZ with MariaDB rules
    ---------------------------------------------------------------- */
 
+static const char *const TEXT_TO_DOUBLE= "mariadb_text_to_double";
+static const char *const TEXT_TO_DOUBLE_STRICT= "mariadb_text_to_double_strict";
+
+template <bool STRICT>
+static void text_to_double_func(duckdb::DataChunk &args,
+                                duckdb::ExpressionState &,
+                                duckdb::Vector &result)
+{
+  duckdb::UnaryExecutor::Execute<duckdb::string_t, double>(
+      args.data[0], result, args.size(), [](duckdb::string_t text) {
+        char *end= const_cast<char *>(text.GetData()) + text.GetSize();
+        const char *begin= text.GetData();
+        while (begin < end && my_isspace(&my_charset_latin1, *begin))
+          begin++;
+        const char *last= end;
+        int error;
+        const double number= my_strtod(begin, &end, &error);
+        if (STRICT && (error || end == begin ||
+                       !std::all_of(static_cast<const char *>(end), last,
+                                    [](char c) { return c == ' '; })))
+          throw duckdb::ConversionException(
+              "Could not convert string '%s' to DOUBLE", text.GetString());
+        return number;
+      });
+}
+
+static bool is_converted_text(const duckdb::Expression &expr)
+{
+  if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION ||
+      !duckdb::BoundCastExpression::IsCast(expr))
+    return false;
+  auto &cast= expr.Cast<duckdb::BoundFunctionExpression>();
+  const auto &target= duckdb::BoundCastExpression::TargetType(cast);
+  return (target.IsNumeric() ||
+          target.id() == duckdb::LogicalTypeId::BOOLEAN) &&
+         duckdb::BoundCastExpression::SourceType(cast).id() ==
+             duckdb::LogicalTypeId::VARCHAR &&
+         !duckdb::BoundCastExpression::Child(cast).IsFoldable();
+}
+
 /* A cast to TIMESTAMPTZ from a DATETIME, DATE or string value */
 static bool is_local_to_tz_cast(const duckdb::Expression &expr)
 {
@@ -641,7 +684,11 @@ public:
     {
       for (auto &cond : op.Cast<duckdb::LogicalComparisonJoin>().conditions)
         if (cond.IsComparison())
+        {
+          compare_text_as_double(
+              {&cond.LeftReference(), &cond.RightReference()});
           compare_as_local({&cond.LeftReference(), &cond.RightReference()});
+        }
     }
     duckdb::LogicalOperatorVisitor::VisitOperator(op);
   }
@@ -660,6 +707,35 @@ public:
 
 private:
   using ExprPtr= duckdb::unique_ptr<duckdb::Expression>;
+
+  void compare_text_as_double(const std::vector<ExprPtr *> &operands)
+  {
+    bool converted= false;
+    for (auto *op : operands)
+      converted|= is_converted_text(**op);
+    if (!converted || statement_casts_explicitly())
+      return;
+    for (auto *op : operands)
+    {
+      if (is_converted_text(**op))
+      {
+        auto &cast= (*op)->Cast<duckdb::BoundFunctionExpression>();
+        duckdb::vector<ExprPtr> children;
+        children.push_back(
+            std::move(duckdb::BoundCastExpression::ChildMutable(cast)));
+        duckdb::FunctionBinder binder(context_);
+        const char *name= statement_stops_at_bad_text()
+                              ? TEXT_TO_DOUBLE_STRICT
+                              : TEXT_TO_DOUBLE;
+        *op= binder.BindScalarFunction(duckdb::Identifier(DEFAULT_SCHEMA),
+                                       duckdb::Identifier(name),
+                                       std::move(children));
+      }
+      else
+        *op= duckdb::BoundCastExpression::AddCastToType(
+            context_, std::move(*op), LogicalType::DOUBLE);
+    }
+  }
 
   /* If any operand is a cast to TIMESTAMPTZ from local time, compare all
      operands as naive TIMESTAMP. */
@@ -887,6 +963,14 @@ private:
     {
       auto &left= duckdb::BoundComparisonExpression::LeftMutable(func);
       auto &right= duckdb::BoundComparisonExpression::RightMutable(func);
+      if (is_converted_text(*left) || is_converted_text(*right))
+      {
+        auto l= std::move(left), r= std::move(right);
+        compare_text_as_double({&l, &r});
+        expression= duckdb::BoundComparisonExpression::Create(
+            type, std::move(l), std::move(r));
+        return;
+      }
       bool lcast= is_local_to_tz_cast(*left), rcast= is_local_to_tz_cast(*right);
       if (!lcast && !rcast)
         return;
@@ -915,6 +999,17 @@ private:
       auto &input= duckdb::BoundBetweenExpression::InputMutable(func);
       auto &lower= duckdb::BoundBetweenExpression::LowerBoundMutable(func);
       auto &upper= duckdb::BoundBetweenExpression::UpperBoundMutable(func);
+      if (is_converted_text(*input) || is_converted_text(*lower) ||
+          is_converted_text(*upper))
+      {
+        bool low= duckdb::BoundBetweenExpression::LowerInclusive(func);
+        bool high= duckdb::BoundBetweenExpression::UpperInclusive(func);
+        auto i= std::move(input), lo= std::move(lower), hi= std::move(upper);
+        compare_text_as_double({&i, &lo, &hi});
+        expression= duckdb::BoundBetweenExpression::Create(
+            std::move(i), std::move(lo), std::move(hi), low, high);
+        return;
+      }
       if (!is_local_to_tz_cast(*input) && !is_local_to_tz_cast(*lower) &&
           !is_local_to_tz_cast(*upper))
         return;
@@ -949,6 +1044,10 @@ private:
   {
     auto &op= expression->Cast<duckdb::BoundOperatorExpression>();
     auto &children= op.GetChildrenMutable();
+    std::vector<ExprPtr *> all;
+    for (auto &child : children)
+      all.push_back(&child);
+    compare_text_as_double(all);
     bool any_local= is_local_to_tz_cast(*children[0]), all_constant= true;
     for (size_t i= 1; i < children.size(); i++)
     {
@@ -1066,6 +1165,21 @@ static void rewrite_casts(duckdb::OptimizerExtensionInput &input,
 
 void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
 {
+  {
+    duckdb::ScalarFunctionSet set(TEXT_TO_DOUBLE);
+    set.AddFunction(duckdb::ScalarFunction({LogicalType::VARCHAR},
+                                           LogicalType::DOUBLE,
+                                           text_to_double_func<false>));
+    register_function(db, std::move(set));
+  }
+  {
+    duckdb::ScalarFunctionSet set(TEXT_TO_DOUBLE_STRICT);
+    set.AddFunction(duckdb::ScalarFunction({LogicalType::VARCHAR},
+                                           LogicalType::DOUBLE,
+                                           text_to_double_func<true>));
+    set.SetFallible();
+    register_function(db, std::move(set));
+  }
   {
     duckdb::ScalarFunctionSet set("mariadb_unix_timestamp");
     set.AddFunction(duckdb::ScalarFunction({LogicalType::TIMESTAMP_TZ},

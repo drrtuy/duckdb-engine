@@ -72,4 +72,17 @@ SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.id=2 AND RAND()<2 ORDER BY 1;
 SELECT COUNT(*), MAX(i.y) FROM d JOIN i ON i.id=d.id
   GROUP BY i.s HAVING i.s='Abc' ORDER BY 1;
 
+--echo # A condition above a repeated CTE is not left to the scan alone
+CREATE TABLE ce (id INT PRIMARY KEY, e ENUM('b','a','c')) ENGINE=InnoDB;
+INSERT INTO ce VALUES (1,'b'),(2,'a'),(3,'c');
+WITH c AS (SELECT * FROM ce)
+SELECT d.id FROM d JOIN c x ON x.id=d.id JOIN c z ON z.id=d.id
+  WHERE x.e=2 ORDER BY 1;
+DROP TABLE ce;
+
+--echo # A YEAR against a four digit constant stays in DuckDB
+WITH c AS (SELECT * FROM i WHERE y<>2024)
+SELECT d.id FROM d JOIN c x ON x.id=d.id JOIN c z ON z.id=d.id+1
+  WHERE x.y<>2024 ORDER BY 1;
+
 DROP TABLE d, i;

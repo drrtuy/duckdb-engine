@@ -1,0 +1,90 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Comparisons of different types give the same rows as InnoDB
+--echo #
+
+--disable_query_log
+create database d_both;
+create database i_both;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  let $db= `SELECT ELT($n, 'd_both', 'i_both')`;
+  eval create table $db.t(id int primary key, ti tinyint, i int, de decimal(10,2), vc varchar(10), ch char(6), vb varbinary(10), bt bit(8), yr year, da date, dt datetime, tm time, en enum('b','a','10','2'), st set('x','y','z'), io inet6, i4 inet4, uu uuid) engine=$e;
+  eval insert into $db.t values
+    (1,-1,-1,-1.50,'','','',b'0',1999,'2024-12-30','2026-01-02 00:00:00','00:00:00','b','','::1','10.0.0.1','00000000-0000-0000-0000-000000000001'),
+    (2,0,0,0,'1.5','1','1',b'1',2000,'2026-01-02','2026-01-02 10:00:00','10:00:00','a','x','2001:db8::1','9.0.0.1','ffffffff-ffff-1fff-8fff-ffffffffffff'),
+    (3,1,1,1.50,'abc','abc','abc',b'10',2026,'2026-01-10','2025-12-31 23:59:59','23:59:59','10','x,y','2001:db8::2','1.2.3.4','12345678-1234-1234-8234-123456789012'),
+    (4,2,2,2,'1','10','10',b'110001',1970,'2027-01-01','2027-01-01 00:00:00','10:00:00','2','z','::ffff:1.2.3.4','255.0.0.1','00000000-0000-0000-0000-000000000002'),
+    (5,10,20260102,10,' 2','2abc',x'00ff',b'11111111',2001,'1999-01-01','1999-01-01 01:00:00','01:00:00','b','y','fe80::1','10.0.0.2','abcdefab-0000-1000-8000-000000000000');
+  eval insert into $db.t(id) values (6);
+  eval create table $db.c(id int primary key, vc varchar(10), n int) engine=$e;
+  eval insert into $db.c values (1,'1',0),(2,'1.5',0),(3,'2',0);
+  eval create table $db.w(id int primary key, yr year, en enum('new','done','active'), st set('a','b'), convert_rate varchar(10), n varchar(10)) engine=$e;
+  eval insert into $db.w values (1,2024,'new','a','1.5','cast'),(2,1999,'done','a,b','2','convert'),(3,0,'active','','x','7');
+  dec $n;
+}
+--enable_query_log
+
+let $both_sql= $MTR_SUITE_DIR/include/compare_types.sql;
+--exec $MYSQL --force d_both < $both_sql > $MYSQLTEST_VARDIR/tmp/duckdb.out 2>&1
+--exec $MYSQL --force i_both < $both_sql > $MYSQLTEST_VARDIR/tmp/innodb.out 2>&1
+--diff_files $MYSQLTEST_VARDIR/tmp/innodb.out $MYSQLTEST_VARDIR/tmp/duckdb.out
+
+--echo #
+--echo # DuckDB runs the usual comparisons itself, without a warning
+--echo #
+use d_both;
+select id from t where i = 1 or i = '2' order by id;
+select id from t where de = '1.50' and vc <> 'x' order by id;
+select id from t where vc = 1 order by id;
+select id from t where da = '2026-01-02' and dt >= '2026-01-02 00:00:00' order by id;
+select id from t where da <= '2026-01-02 10:00:00' order by id;
+select id from t where tm = '10:00:00' order by id;
+select id from t where yr = 2026 or yr = '1999' order by id;
+select id from t where en = 'a' or st in ('x', 'z') order by id;
+select id from t where io = '2001:db8::1' or i4 = '1.2.3.4' order by id;
+select id from t where uu = '00000000-0000-0000-0000-000000000001' order by id;
+select x.id from t x join t y on x.da = y.dt order by 1;
+select id, en from t where en is not null order by en, id;
+select id from t where en < '::1' order by id;
+select id from t where en < '2' order by id;
+select id from w where yr = 0 or yr > 2000 order by id;
+select id from w where yr <> 0 order by id;
+select min(en), max(en), min(st), max(st) from w;
+select id from w where convert_rate = 2 and n <> 'cast' order by id;
+select id from w where convert_rate = 1.5 or n = 'convert' order by id;
+
+--echo # A binary and a case insensitive column meet in one DuckDB query
+create table d(id int primary key, b varchar(9) collate utf8mb4_bin) engine=duckdb;
+create table i(id int primary key, c varchar(9) collate utf8mb4_uca1400_ai_ci) engine=innodb;
+insert into d values(1,'a'),(2,'b'),(3,'c');
+insert into i values(1,'A'),(2,'b'),(3,'e');
+select count(*) from d where b in (select c from i);
+select count(*) from d where b not in (select c from i);
+select count(*) from d where b = any (select c from i);
+select count(*) from d where b <> all (select c from i);
+select b from d union select c from i order by 1;
+select c from i union select b from d order by 1;
+select b from d intersect select c from i order by 1;
+select b from d except select c from i order by 1;
+select x, count(*) from (select b x from d union all select c from i) q group by x order by 1,2;
+select d.id from d join i using(id) where coalesce(d.b, i.c) = 'A' order by 1;
+select d.id from d join i using(id) where case when d.id>1 then d.b else i.c end = 'a' order by 1;
+select d.id from d join i using(id) where concat(d.b, i.c) = 'aa' order by 1;
+select d.id from d join i using(id) where lower(d.b) = i.c order by 1;
+select id from d natural join (select id, c b from i) q order by id;
+select 'z' union select b from d union select c from i order by 1;
+create table m(id int primary key, c varchar(9) character set utf8mb3 collate utf8mb3_bin) engine=duckdb;
+insert into m values(1,'a'),(2,'b'),(3,'c');
+select c from i union select c from m order by 1;
+select count(*) from m where c in (select c from i);
+drop table m;
+drop table d,i;
+
+drop database d_both;
+drop database i_both;
+use test;

@@ -50,6 +50,7 @@ ENDIF()
 # Plugin sources (handler layer + UDFs whose extern "C" symbols must be
 # in the final .so for dlsym() loading).
 SET(DUCKDB_PLUGIN_SOURCES
+  duckdb_compare.cc
   ha_duckdb.cc
   ha_duckdb_pushdown.cc
   ha_duckdb_quack.cc

@@ -32,6 +32,8 @@ id
 00000000-0000-0000-0000-000000000001
 65297af6-6630-11f1-8ad2-5e1b9081e705
 ffffffff-ffff-ffff-ffff-ffffffffffff
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
 
 # (2) UPDATE / DELETE by UUID primary key
 

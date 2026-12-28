@@ -30,6 +30,7 @@
 
 #include "ha_duckdb.h"
 #include "ha_duckdb_pushdown.h"
+#include "duckdb_compare.h"
 #include "duckdb_select.h"
 #include "duckdb_query.h"
 #include "duckdb_context.h"
@@ -506,7 +507,8 @@ static bool computes_differently(Item *item, bool fixed_offset,
     List_iterator_fast<Item> arguments(
         *static_cast<Item_cond *>(item)->argument_list());
     while (Item *argument= arguments++)
-      if (computes_differently(argument, fixed_offset, in_text))
+      if (computes_differently(argument, fixed_offset, in_text) ||
+          duckdb_condition_differs(argument))
         return true;
     return false;
   }
@@ -524,7 +526,12 @@ static bool computes_differently(Item *item, bool fixed_offset,
                 : sum->get_arg_count()))
       return true;
     for (uint i= 0; i < sum->get_arg_count(); i++)
-      if (computes_differently(sum->get_arg(i), fixed_offset, in_text))
+      if (computes_differently(sum->get_arg(i), fixed_offset, in_text) ||
+          ((sum->sum_func() == Item_sum::MIN_FUNC ||
+            sum->sum_func() == Item_sum::MAX_FUNC) &&
+           duckdb_extremes_differ(sum->get_arg(i))) ||
+          (sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC &&
+           duckdb_sorts_differently(sum->get_arg(i))))
         return true;
     return false;
   }
@@ -542,6 +549,8 @@ static bool computes_differently(Item *item, bool fixed_offset,
       function->arguments()[0]->field_type() == MYSQL_TYPE_TIMESTAMP &&
       static_cast<Item_date_add_interval *>(function)->date_sub_interval &&
       query_mentions(current_thd, {"date_sub", "subdate"}))
+    return true;
+  if (duckdb_compares_differently(function))
     return true;
   if (reads_escaped_json(function) || uses_json_path_of_mariadb(function))
     return true;
@@ -586,20 +595,104 @@ static bool computes_differently(const SQL_I_List<ORDER> *list,
   return false;
 }
 
-static bool joins_differently(List<TABLE_LIST> &tables,
-                                    bool fixed_offset)
+static const Field_enum *enum_sort_key(Item *item)
 {
-  List_iterator<TABLE_LIST> li(tables);
-  while (TABLE_LIST *tbl= li++)
-    if (computes_differently(tbl->on_expr, fixed_offset) ||
-        (tbl->nested_join &&
-         joins_differently(tbl->nested_join->join_list, fixed_offset)))
+  item= item->real_item();
+  if (item->type() != Item::FIELD_ITEM || !duckdb_sorts_differently(item))
+    return nullptr;
+  Field *field= static_cast<Item_field *>(item)->field;
+  return field->real_type() == MYSQL_TYPE_ENUM
+             ? static_cast<const Field_enum *>(field)
+             : nullptr;
+}
+
+static bool sorts_differently(const SQL_I_List<ORDER> *list,
+                              bool enums_by_position= false)
+{
+  for (ORDER *order= list ? list->first : nullptr; order; order= order->next)
+    if (duckdb_sorts_differently(*order->item) &&
+        !(enums_by_position && enum_sort_key(*order->item)))
       return true;
   return false;
 }
 
-static bool query_computes_differently(THD *thd, bool fixed_offset)
+static SELECT_LEX *select_sorted_by_position(THD *thd, SELECT_LEX *sl)
 {
+  if (thd->lex->sql_command != SQLCOM_SELECT || thd->lex->unit.is_unit_op() ||
+      sl != thd->lex->first_select_lex())
+    return nullptr;
+  for (ORDER *order= sl->order_list.first; order; order= order->next)
+    if (enum_sort_key(*order->item))
+      return sl;
+  return nullptr;
+}
+
+static bool sort_enums_by_position(
+    THD *thd, const std::string &query, SELECT_LEX *sl,
+    duckdb::unique_ptr<duckdb::SQLStatement> &statement)
+{
+  std::string error;
+  if (!statement &&
+      !myduck::duckdb_can_bind(thd, query, false, statement, error))
+    return false;
+  size_t index= 0;
+  for (ORDER *order= sl->order_list.first; order;
+       order= order->next, index++)
+  {
+    const Field_enum *field= enum_sort_key(*order->item);
+    if (!field)
+      continue;
+    const TYPELIB *labels= duckdb_enum_labels(field);
+    duckdb::vector<duckdb::Value> values{duckdb::Value("")};
+    for (uint i= 0; i < labels->count; i++)
+      values.emplace_back(
+          std::string(labels->type_names[i], labels->type_lengths[i]));
+    if (!myduck::sort_by_position(*statement, index, std::move(values)))
+      return false;
+  }
+  return true;
+}
+
+static void split_conjunction(Item *cond, std::vector<Item *> &parts);
+static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd);
+
+static bool condition_computes_differently(
+    Item *condition, bool fixed_offset,
+    const std::unordered_set<const Item *> &scanned)
+{
+  std::vector<Item *> parts;
+  split_conjunction(condition, parts);
+  return std::any_of(parts.begin(), parts.end(), [&](Item *part) {
+    return !scanned.count(part) &&
+           (computes_differently(part, fixed_offset) ||
+            duckdb_condition_differs(part));
+  });
+}
+
+static bool joins_differently(
+    List<TABLE_LIST> &tables, bool fixed_offset,
+    const std::unordered_set<const Item *> &scanned)
+{
+  List_iterator<TABLE_LIST> li(tables);
+  while (TABLE_LIST *tbl= li++)
+    if (condition_computes_differently(tbl->on_expr, fixed_offset, scanned) ||
+        (tbl->nested_join &&
+         joins_differently(tbl->nested_join->join_list, fixed_offset, scanned)))
+      return true;
+  return false;
+}
+
+static bool query_computes_differently(THD *thd, bool fixed_offset,
+                                       const SELECT_LEX *by_position= nullptr)
+{
+  bool joins_engines= false;
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+    joins_engines|= tbl->table && !tbl->derived && !tbl->view &&
+                    tbl->table->file->ht != duckdb_hton &&
+                    (tbl != thd->lex->query_tables ||
+                     thd->lex->sql_command == SQLCOM_SELECT);
+  const Duckdb_collation_check collations(joins_engines);
+  const std::unordered_set<const Item *> scanned= conditions_left_to_scan(thd);
   for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
        sl= sl->next_select_in_list())
   {
@@ -609,19 +702,23 @@ static bool query_computes_differently(THD *thd, bool fixed_offset)
     while (Item *item= items++)
       if (computes_differently(item, fixed_offset))
         return true;
-    if (computes_differently(sl->where, fixed_offset) ||
-        computes_differently(sl->having, fixed_offset) ||
+    if (condition_computes_differently(sl->where, fixed_offset, scanned) ||
+        condition_computes_differently(sl->having, fixed_offset, scanned) ||
         computes_differently(&sl->group_list, fixed_offset) ||
         computes_differently(&sl->order_list, fixed_offset) ||
-        joins_differently(sl->top_join_list, fixed_offset))
+        duckdb_subquery_compares_differently(sl) ||
+        sorts_differently(&sl->order_list, sl == by_position) ||
+        joins_differently(sl->top_join_list, fixed_offset, scanned))
       return true;
     List_iterator_fast<Window_spec> windows(sl->window_specs);
     while (Window_spec *window= windows++)
       if (computes_differently(window->partition_list, fixed_offset) ||
-          computes_differently(window->order_list, fixed_offset))
+          computes_differently(window->order_list, fixed_offset) ||
+          sorts_differently(window->order_list))
         return true;
   }
-  return false;
+  SELECT_LEX *global= thd->lex->unit.global_parameters();
+  return global && sorts_differently(&global->order_list, global == by_position);
 }
 
 bool duckdb_dml_differs_from_mariadb(THD *thd)
@@ -2646,9 +2743,36 @@ static bool has_temporary_condition_for_mariadb(THD *thd)
   return false;
 }
 
+static bool has_only_full_years(Item *item)
+{
+  item= item->real_item();
+  if (item->basic_const_item())
+    return item->type() == Item::NULL_ITEM ||
+           (item->result_type() == INT_RESULT &&
+            (item->val_int() == 0 ||
+             (item->val_int() >= 1901 && item->val_int() <= 2155)));
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> parts(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *part= parts++)
+      if (!has_only_full_years(part))
+        return false;
+  }
+  else if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (!has_only_full_years(function->arguments()[i]))
+        return false;
+  }
+  return true;
+}
+
 static bool duckdb_reads_differently(Item *condition, const Field *column)
 {
-  return column->type() == MYSQL_TYPE_YEAR ||
+  return (column->type() == MYSQL_TYPE_YEAR &&
+          !has_only_full_years(condition)) ||
          column->type_handler() !=
              Type_handler::get_handler_by_real_type(column->real_type()) ||
          is_date_compared_with_time(condition, column);
@@ -3112,6 +3236,10 @@ static bool compares_integers(Item *condition)
     case MYSQL_TYPE_LONG:
     case MYSQL_TYPE_LONGLONG:
       break;
+    case MYSQL_TYPE_YEAR:
+      if (!has_only_full_years(condition))
+        return false;
+      break;
     default:
       return false;
     }
@@ -3168,6 +3296,46 @@ static bool has_cte_copies_for_mariadb(THD *thd)
   return false;
 }
 
+static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd)
+{
+  std::unordered_set<const Item *> left;
+  if (thd->lex->sql_command != SQLCOM_SELECT &&
+      thd->lex->sql_command != SQLCOM_INSERT_SELECT)
+    return left;
+  for (const Scan_conditions &scan : external_scan_conditions(thd))
+  {
+    TABLE_LIST *tbl= scan.table;
+    std::vector<Item *> own;
+    if (enclosing_cte(tbl))
+      split_conjunction(tbl->select_lex->where, own);
+    const bool by_session= is_read_by_session(thd, tbl);
+    const std::vector<Printed_condition> evaluated=
+        by_session ? conditions_of_session_read(tbl->table, scan.printed)
+                   : scan.printed;
+    const std::vector<std::string> filtered=
+        columns_filtered_by_scan(thd, tbl, evaluated, by_session);
+    for (const Printed_condition &condition : evaluated)
+    {
+      if (!condition.whole)
+        continue;
+      for (Item *item : condition.items)
+      {
+        if (enclosing_cte(tbl) &&
+            std::find(own.begin(), own.end(), item) == own.end())
+          continue;
+        const std::vector<Field *> columns= columns_of(item);
+        if (std::all_of(columns.begin(), columns.end(), [&](Field *column) {
+              const Field *base= base_column(column, condition.columns);
+              return base->table == tbl->table &&
+                     !filtered[base->field_index].empty();
+            }))
+          left.insert(item);
+      }
+    }
+  }
+  return left;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -3198,8 +3366,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "query references invisible fields");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
-    if (query_computes_differently(thd,
-                                         time_zone_has_fixed_offset(thd)))
+    SELECT_LEX *by_position= select_sorted_by_position(thd, sel_lex);
+    if (query_computes_differently(thd, time_zone_has_fixed_offset(thd),
+                                   by_position))
       return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     std::string query;
@@ -3234,6 +3403,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    if (by_position &&
+        !sort_enums_by_position(thd, query, by_position, statement))
+      return reject_select_pushdown(thd, "ORDER BY of an ENUM");
     std::string error;
     if (!(thd->stmt_arena && thd->stmt_arena->is_stmt_prepare()) &&
         !duckdb_can_bind(thd, query, !external_tables.empty(),
