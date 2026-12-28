@@ -23,6 +23,7 @@
 #include "duckdb/function/replacement_scan.hpp"
 
 #include <string>
+#include <vector>
 
 struct TABLE;
 class THD;
@@ -44,7 +45,10 @@ namespace myduck
 std::string external_table_key(const std::string &db, const std::string &name);
 void set_external_default_db(const std::string &db);
 void register_external_table(TABLE *table, const std::string &where_sql,
-                             bool read_by_session, bool keep_filters);
+                             bool read_by_session,
+                             const std::vector<std::string> &filtered,
+                             const std::vector<Item *> &session_conditions,
+                             const std::string &use);
 void clear_external_tables();
 
 /**

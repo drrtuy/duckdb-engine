@@ -1,0 +1,17 @@
+#
+# DuckDB may only drop a filter that the scan of the other table applies.
+# The same statements run with table d in InnoDB and in DuckDB; a
+# statement that was not pushed down would report a warning.
+#
+# Only what differs between the two runs is printed
+--- InnoDB
++++ DuckDB
+@@ -169,2 +169,3 @@
+ 4
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a repeated CTE needs different conditions on one table)
+ --------------
+@@ -463,2 +464,3 @@
+ 5
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a repeated CTE needs different conditions on one table)
+ --------------
+USE test;

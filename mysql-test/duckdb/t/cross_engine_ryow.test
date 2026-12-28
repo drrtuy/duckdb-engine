@@ -126,14 +126,12 @@ while ($n)
   let $query= SELECT COUNT(*), SUM(z) FROM
     (SELECT hd.id, (SELECT id2 FROM $table WHERE $table.id = hd.id) z
      FROM hd GROUP BY hd.id HAVING z > 10) x;
+  eval $query;
   SET duckdb_cross_engine_ryow= 1;
   eval $query;
   SET duckdb_cross_engine_ryow= DEFAULT;
   dec $n;
 }
-SELECT COUNT(*), SUM(z) FROM
-  (SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
-   FROM hd GROUP BY hd.id HAVING z > 10) x;
 LOCK TABLES hd READ, hj READ;
 SELECT COUNT(*), SUM(z) FROM
   (SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
@@ -141,7 +139,6 @@ SELECT COUNT(*), SUM(z) FROM
 UNLOCK TABLES;
 
 --echo # No column of the table is used
-SET duckdb_cross_engine_ryow= 1;
 SELECT COUNT(*) FROM (SELECT id FROM hd WHERE id < 4) x, tj;
 SELECT (SELECT COUNT(*) FROM tj), (SELECT SUM(id2) FROM tj WHERE id2 > 4990), COUNT(*) FROM hd;
 SELECT 1 FROM hd JOIN ta LIMIT 1;
@@ -149,7 +146,6 @@ CREATE TEMPORARY TABLE tz (dt DATETIME, id INT) ENGINE=InnoDB;
 INSERT INTO tz VALUES ('0000-00-00', 1), ('0000-00-00', 2);
 SELECT COUNT(*) FROM hd JOIN tz USING (id);
 DROP TEMPORARY TABLE tz;
-SET duckdb_cross_engine_ryow= DEFAULT;
 
 --echo # INSERT into a MERGE table reads its children
 CREATE TABLE m1 (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
@@ -164,5 +160,20 @@ INSERT INTO mg SELECT x.id + 40000, 1 FROM hd JOIN mh x ON hd.id + 1000 = x.id;
 SELECT COUNT(*) FROM mg;
 DROP TABLE mg, mh, m1, m2, m3;
 
+--echo # An INSERT that reads its own target
+let $n= 4;
+while ($n)
+{
+  let $engine= `SELECT ELT($n, 'MEMORY', 'Aria', 'MyISAM', 'InnoDB')`;
+  eval CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=$engine;
+  INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+  SET duckdb_cross_engine_ryow= 1;
+  INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+  SET duckdb_cross_engine_ryow= DEFAULT;
+  INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+  SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+  DROP TABLE s;
+  dec $n;
+}
 USE test;
 DROP DATABASE ryow_scans;

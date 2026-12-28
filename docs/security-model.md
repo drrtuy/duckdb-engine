@@ -121,16 +121,11 @@ retain the existing parity policy.
   or appender flush. They still use the text `duckdb_query()` wrappers and
   `backticks_to_double_quotes()` (`runtime/duckdb_query.cc`).
 - Cross-engine per-table WHERE conditions are printed with `COND::print()` in
-  `register_external_tables()` (`ha_duckdb_pushdown.cc`).
+  `external_scan_condition()` (`ha_duckdb_pushdown.cc`).
   `build_synthetic_select()` (`runtime/fiber_scan.cc`) incorporates them into a
   synthetic SELECT executed by `fiber_scan_func()` in that file via MariaDB's
-  parser and executor, **not** the DuckDB MariaDB dialect. The outer AST snapshot
-  does not substitute variables in this fragment or populate the fiber's
-  background THD. A variable-bearing external predicate in the default fiber
-  mode can currently be accepted and return incorrect rows without a warning;
-  see the [known reproducer](mariadb-duckdb-incompatibilities.md#cross-engine-predicate-caveat).
-  Typed top-level constants are not proof of semantic correctness for this
-  separate text channel.
+  parser and executor, **not** the DuckDB MariaDB dialect. Conditions with `@var`
+  are not printed there; DuckDB applies them.
 - Generated DDL/DML and `run_in_duckdb()` remain base-DuckDB-dialect text paths.
   The AST cutover does not replace their escaping or authorization requirements.
 

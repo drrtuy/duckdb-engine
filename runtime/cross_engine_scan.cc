@@ -32,6 +32,7 @@
 #include "fiber_scan.h"
 #include "duckdb_context.h"
 #include "ddl_convertor.h"
+#include "duckdb_charset_collation.h"
 #include "duckdb_config.h"
 #include "duckdb_log.h"
 #include "duckdb_timezone.h"
@@ -55,6 +56,10 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 namespace myduck
 {
@@ -76,7 +81,8 @@ struct ExternalTable
   TABLE *table= nullptr;
   std::string where_sql;
   bool read_by_session= false;
-  bool keep_filters= false;
+  std::vector<std::string> filtered;
+  std::vector<Item *> session_conditions;
 };
 
 static thread_local std::unordered_map<std::string, ExternalTable>
@@ -99,15 +105,39 @@ void set_external_default_db(const std::string &db)
 }
 
 void register_external_table(TABLE *table, const std::string &where_sql,
-                             bool read_by_session, bool keep_filters)
+                             bool read_by_session,
+                             const std::vector<std::string> &filtered,
+                             const std::vector<Item *> &session_conditions,
+                             const std::string &use)
 {
   auto &entry= tls_external_tables[external_table_key(
       std::string(table->s->db.str, table->s->db.length),
-      std::string(table->s->table_name.str, table->s->table_name.length))];
-  entry.where_sql= where_sql;
-  entry.table= table;
+      std::string(table->s->table_name.str, table->s->table_name.length) +
+          use)];
+  if (!entry.table)
+  {
+    entry.table= table;
+    entry.where_sql= where_sql;
+    entry.filtered= filtered;
+    entry.session_conditions= session_conditions;
+  }
+  else
+  {
+    if (read_by_session &&
+        (entry.where_sql != where_sql || entry.filtered != filtered))
+    {
+      entry.filtered.clear();
+      entry.session_conditions.clear();
+    }
+    for (size_t i= 0; i < entry.filtered.size(); i++)
+      if (i >= filtered.size() || entry.filtered[i] != filtered[i])
+        entry.filtered[i].clear();
+    if (!entry.where_sql.empty() && entry.where_sql != where_sql)
+      entry.where_sql= where_sql.empty()
+                           ? std::string()
+                           : "(" + entry.where_sql + ") OR (" + where_sql + ")";
+  }
   entry.read_by_session|= read_by_session;
-  entry.keep_filters|= keep_filters;
 }
 
 void clear_external_tables()
@@ -294,6 +324,8 @@ write_field_to_vector(Field *field, duckdb::Vector &vec,
       duckdb::FlatVector::SetNull(vec, row, true);
       return;
     }
+    String converted;
+    s= text_as_utf8(s, converted);
     if (!duckdb::Value::StringIsValid(s->ptr(), s->length()))
       throw duckdb::ErrorManager::InvalidUnicodeError(
           std::string(s->ptr(), s->length()), "_mdb_scan");
@@ -360,6 +392,8 @@ struct MdbScanBindData : duckdb::FunctionData
 {
   std::string table_key;
   std::string where_sql;
+  std::vector<std::string> filtered;
+  std::vector<Item *> session_conditions;
   TABLE *table= nullptr;
   std::shared_ptr<SessionReads> session_reads;
   DuckdbThdContext *session_ctx= nullptr;
@@ -369,6 +403,8 @@ struct MdbScanBindData : duckdb::FunctionData
     auto copy= duckdb::make_uniq<MdbScanBindData>();
     copy->table_key= table_key;
     copy->where_sql= where_sql;
+    copy->filtered= filtered;
+    copy->session_conditions= session_conditions;
     copy->table= table;
     copy->session_reads= session_reads;
     copy->session_ctx= session_ctx;
@@ -389,6 +425,7 @@ struct MdbScanGlobalState : duckdb::GlobalTableFunctionState
   DuckdbThdContext *session_ctx= nullptr;
   duckdb::vector<duckdb::idx_t> column_ids;
   std::string where_sql;
+  std::vector<Item *> session_conditions;
 
   std::shared_ptr<SessionReads> session_reads;
   duckdb::unique_ptr<duckdb::ColumnDataCollection> rest;
@@ -470,6 +507,16 @@ MdbScanGlobalState::~MdbScanGlobalState()
   end_session_scan(*this);
 }
 
+template <typename ItemType>
+static void read_condition_columns(ItemType *item, TABLE *table)
+{
+  if constexpr (std::is_invocable_v<decltype(&ItemType::walk), ItemType *,
+                                    Item_processor, void *, unsigned>)
+    item->walk(&Item::register_field_in_read_map, table, 0);
+  else
+    item->walk(&Item::register_field_in_read_map, false, table);
+}
+
 static void start_session_scan(MdbScanGlobalState &state)
 {
   TABLE *table= state.table;
@@ -477,6 +524,8 @@ static void start_session_scan(MdbScanGlobalState &state)
   for (auto column : state.column_ids)
     if (column < table->s->fields)
       table->field[column]->register_field_in_read_map();
+  for (Item *condition : state.session_conditions)
+    read_condition_columns(condition, table);
   if (table->versioned())
     bitmap_set_bit(table->read_set, table->vers_end_field()->field_index);
 
@@ -521,6 +570,10 @@ static void read_session_chunk(MdbScanGlobalState &state,
     if (error)
       throw_handler_error(table, error);
     if (versioned && is_old_row(table))
+      continue;
+    if (std::any_of(state.session_conditions.begin(),
+                    state.session_conditions.end(),
+                    [](Item *condition) { return !condition->val_bool(); }))
       continue;
     for (duckdb::idx_t i= 0; i < width; i++)
       if (field[i])
@@ -634,12 +687,23 @@ mdb_scan_bind(duckdb::ClientContext &context,
   {
     names.emplace_back(
         std::string((*f)->field_name.str, (*f)->field_name.length));
-    return_types.push_back(field_to_logical_type(*f));
+    auto type= field_to_logical_type(*f);
+    if (type.id() == duckdb::LogicalTypeId::VARCHAR && (*f)->has_charset() &&
+        !get_thd_force_no_collation(tbl->in_use))
+    {
+      std::string warning;
+      const auto collation= get_duckdb_collation((*f)->charset(), warning);
+      if (collation != COLLATION_BINARY)
+        type= duckdb::LogicalType::VARCHAR_COLLATION(collation);
+    }
+    return_types.push_back(std::move(type));
   }
 
   auto data= duckdb::make_uniq<MdbScanBindData>();
   data->table_key= key;
   data->where_sql= external->where_sql;
+  data->filtered= external->filtered;
+  data->session_conditions= external->session_conditions;
   data->table= tbl;
   if (external->read_by_session)
   {
@@ -661,6 +725,7 @@ mdb_scan_init_global(duckdb::ClientContext &context,
   state->session_ctx= bind_data.session_ctx;
   state->column_ids= input.column_ids;
   state->where_sql= bind_data.where_sql;
+  state->session_conditions= bind_data.session_conditions;
   state->session_reads= bind_data.session_reads;
 
   return duckdb::unique_ptr<duckdb::GlobalTableFunctionState>(
@@ -779,8 +844,7 @@ duckdb::unique_ptr<duckdb::TableRef> mariadb_replacement_scan(
   children.push_back(
       duckdb::ConstantExpression::FromValue(duckdb::Value(key)));
   ref->function= duckdb::make_uniq<duckdb::FunctionExpression>(
-      external->keep_filters || external->read_by_session ? "_mdb_scan_direct"
-                                                          : "_mdb_scan",
+      "_mdb_scan",
       std::move(children));
   ref->alias= duckdb::Identifier(input.table_name);
 
@@ -796,32 +860,73 @@ duckdb::unique_ptr<duckdb::TableRef> mariadb_replacement_scan(
    Registration
    ---------------------------------------------------------------- */
 
+static bool rejects_null_column(const duckdb::Expression &filter)
+{
+  return filter.GetExpressionType() ==
+             duckdb::ExpressionType::OPERATOR_IS_NOT_NULL &&
+         filter.Cast<duckdb::BoundOperatorExpression>()
+                 .GetChildren()[0]
+                 ->GetExpressionClass() ==
+             duckdb::ExpressionClass::BOUND_COLUMN_REF;
+}
+
+static bool is_applied_by_scan(const duckdb::Expression &filter,
+                               const duckdb::LogicalGet &get,
+                               const std::vector<std::string> &filtered)
+{
+  size_t columns= 0;
+  bool applied= !filter.IsVolatile() && !rejects_null_column(filter);
+  duckdb::ExpressionIterator::VisitExpression<
+      duckdb::BoundColumnRefExpression>(
+      filter, [&](const duckdb::BoundColumnRefExpression &ref) {
+        columns++;
+        if (ref.Depth() || ref.Binding().table_index != get.table_index)
+        {
+          applied= false;
+          return;
+        }
+        const auto column=
+            get.GetColumnIds()[ref.Binding().column_index.GetIndex()]
+                .GetPrimaryIndex();
+        applied&= column < filtered.size() && !filtered[column].empty();
+      });
+  return applied && columns;
+}
+
+static void mdb_scan_take_filters(
+    duckdb::ClientContext &, duckdb::LogicalGet &get,
+    duckdb::FunctionData *data,
+    duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> &filters)
+{
+  const auto &filtered= data->Cast<MdbScanBindData>().filtered;
+  filters.erase(
+      std::remove_if(
+          filters.begin(), filters.end(),
+          [&](const duckdb::unique_ptr<duckdb::Expression> &filter) {
+            return is_applied_by_scan(*filter, get, filtered);
+          }),
+      filters.end());
+}
+
 void register_cross_engine_scan(duckdb::DatabaseInstance &db)
 {
   duckdb::TableFunction mdb_scan("_mdb_scan", {duckdb::LogicalType::VARCHAR},
                                  mdb_scan_function, mdb_scan_bind,
                                  mdb_scan_init_global);
   mdb_scan.projection_pushdown= true;
-  mdb_scan.filter_pushdown= true;
+  mdb_scan.filter_pushdown= false;
+  mdb_scan.pushdown_complex_filter= mdb_scan_take_filters;
 
   duckdb::CreateTableFunctionInfo info(std::move(mdb_scan));
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
   auto transaction= duckdb::CatalogTransaction::GetSystemTransaction(db);
   catalog.CreateFunction(transaction, info);
 
-  duckdb::TableFunction mdb_scan_direct(
-      "_mdb_scan_direct", {duckdb::LogicalType::VARCHAR}, mdb_scan_function,
-      mdb_scan_bind, mdb_scan_init_global);
-  mdb_scan_direct.projection_pushdown= true;
-  mdb_scan_direct.filter_pushdown= false;
-  duckdb::CreateTableFunctionInfo info_direct(std::move(mdb_scan_direct));
-  catalog.CreateFunction(transaction, info_direct);
-
   auto &config= duckdb::DBConfig::GetConfig(db);
   config.replacement_scans.emplace_back(mariadb_replacement_scan);
 
   sql_print_information("DuckDB: cross-engine scan registered "
-                        "(_mdb_scan + _mdb_scan_direct + replacement scan)");
+                        "(_mdb_scan + replacement scan)");
 }
 
 } /* namespace myduck */

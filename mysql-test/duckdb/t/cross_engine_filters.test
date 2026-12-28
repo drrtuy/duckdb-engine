@@ -1,0 +1,100 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # DuckDB may only drop a filter that the scan of the other table applies.
+--echo # The same statements run with table d in InnoDB and in DuckDB; a
+--echo # statement that was not pushed down would report a warning.
+--echo #
+--echo # Only what differs between the two runs is printed
+--write_file $MYSQLTEST_VARDIR/tmp/cross_engine_filters.sql
+CREATE DATABASE f;
+USE f;
+CREATE TABLE d (id INT PRIMARY KEY);
+INSERT INTO d VALUES (1),(2),(3),(4),(5);
+CREATE TABLE i (id INT PRIMARY KEY, y YEAR, dt DATE, s VARCHAR(20),
+num INT, KEY (num)) ENGINE=InnoDB;
+INSERT INTO i VALUES (1,99,'2024-01-01','abc',10), (2,0,'2024-01-02','x',20),
+(3,99,'2024-01-03','abc',10), (4,2024,'2023-12-31','x',20),
+(5,99,'2024-01-01','Abc',NULL);
+select d.id from d join i x on x.id=d.id where (x.y=99 and d.id<3) or (x.y=99 and d.id=3) order by 1;
+select d.id from d join i x on x.id=d.id join i z on z.id=d.id where (x.y<>99 and z.y<>99 and d.id<3) or (x.y<>99 and d.id=4) order by 1;
+select d.id from d join i x on x.id=d.id where (x.y<>99 and d.id<3) or (x.y<>99 and exists(select 1 from i z where z.id=d.id and z.y<>99)) order by 1;
+select d.id from d where d.id in (select x.id from i x join d e on e.id=x.id where (x.s='abc' and e.id<3) or (x.s='abc' and e.id=3)) order by 1;
+select d.id from d join i on (d.id=i.id and i.num=10) or (d.id=i.id and i.num=20) where i.s='x' order by 1;
+create table o (id int) engine=myisam;
+insert into o select d.id from d join i x on x.id=d.id where (x.y=99 and d.id<3) or (x.y=99 and d.id=3);
+select * from o order by 1;
+drop table o;
+select d.id from d join i on i.id=d.id where d.id=2 and i.num>0 order by 1;
+select d.id, i.id from d left join i on i.id=d.id and i.num=10 where d.id in (2,3) order by 1;
+select d.id from d join (select * from i where rand()<0) s on s.id=d.id;
+select d.id from d join i on i.id=d.id where rand()<0 union all select d.id from d join i x on x.id=d.id where x.num=10 order by 1;
+select d.id, x.id, z.id from d left join (i x left join i z on z.id=x.id+1) on x.id=d.id and z.num is null order by 1,2,3;
+select d.id, x.id, z.id from d join (i x left join i z on z.id=x.id+1) on x.id=d.id and coalesce(z.num,0)=0 order by 1,2,3;
+select d.id, x.id, z.id from d left join (i x left join i z on z.id=x.id and z.num=10) on x.id=d.id where z.num=10 order by 1,2,3;
+select d.id from d join (select id as k, id as kk from i) s on s.kk=d.id where s.k=2;
+select d.id from d join (select id as k, id as kk from i) s on s.kk=d.id and s.k=3;
+select d.id from d join (select id as other, y as yy from i) s on s.other=d.id where s.yy=99 order by 1;
+select d.id from d join (select 'x' as w, id from i) s on s.id=d.id where s.w='x' order by 1;
+select d.id from d left join (select id as k, y as s from i) s on s.k=d.id and s.s=99 where s.k is not null order by 1;
+with c as (select * from i where dt<'2024-01-01 00:00:01') select d.id from d join c x on x.id=d.id join c z on z.id=d.id+1 where x.dt<'2024-01-01 00:00:01' order by 1;
+with c as (select * from i where dt<'2024-01-01 00:00:01' limit 100) select d.id from d join c x on x.id=d.id join c z on z.id=d.id+1 where x.dt<'2024-01-01 00:00:01' order by 1;
+with c as (select * from i where y=99) select d.id from d join c x on x.id=d.id join c z on z.id=d.id+1 order by 1;
+with u as (select * from i where num=20) select d.id from d join i on i.id=d.id where i.num=10 order by 1;
+with u as (select * from i where num=20) select d.id from d join i x on x.id=d.id join i z on z.id=d.id+1 where x.num=10 and z.num=20 order by 1;
+set sql_mode='NO_BACKSLASH_ESCAPES';
+update i set s='c:\dir' where id=2;
+select d.id from d join i on i.id=d.id where i.s like 'c:\d%';
+set sql_mode=default;
+set div_precision_increment=8;
+select d.id from d join i on i.id=d.id where i.num/3=3.33333333 order by 1;
+set div_precision_increment=default;
+select d.id from d join i x on x.id=d.id join i z on z.id=d.id where x.y=99 order by 1;
+select d.id,z.id from d join i x on x.id=d.id join i z on z.id=d.id+1 where x.y=99 order by 1,2;
+select d.id,z.id from d join i x on x.id=d.id join i z on z.num=x.num where x.y=99 order by 1,2;
+select d.id,z.id from d join i x on x.id=d.id join i z on z.num=x.num where x.num=10 order by 1,2;
+select d.id,z.id from d join i x on x.id=d.id left join i z on z.id=x.id and z.num=20 where x.y=99 order by 1,2;
+with c as (select id,num from i) select d.id from d join c x on x.id=d.id join c z on z.id=d.id where x.num=10 order by 1;
+create table b (id int primary key, v int not null, c varchar(5) not null) engine=innodb;
+insert into b select seq, seq%3, concat('n',seq%3) from seq_1_to_9;
+create table sk (k varchar(9) primary key, id int, v int) engine=innodb;
+insert into sk select concat('k',id), id, v from b;
+select d.id, x.v, z.v from d join b x on x.id=d.id left join b z on z.id=x.id where x.v=1 order by 1;
+select d.id, x.v, z.v from d join sk x on x.id=d.id join sk z on z.k=x.k where x.v=1 order by 1;
+with c as (select id,c from b) select d.id from d join c x on x.id=d.id join c z on z.id=d.id where x.c='n1' order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and d.id in (select id from b) order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and d.id not in (select id from b) order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and exists (select 1 from b z where z.id=d.id and z.v=1) order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and not exists (select 1 from b z where z.id=d.id and z.v=2) order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and x.v=(select max(z.v) from b z where z.id=d.id) order by 1;
+select d.id from d join b x on x.id=d.id join (select distinct id from b) z on z.id=d.id where x.v=1 order by 1;
+select d.id, z.n from d join b x on x.id=d.id join (select id, count(*) n from b group by id) z on z.id=d.id where x.v=1 order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and d.id<=(select max(id) from b) order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and d.id in (select z.v from b z) order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 or d.id in (select id from b) order by 1;
+select d.id from d join b x on x.id=d.id where d.id in (select id from b z where z.v=1) or x.v=2 order by 1;
+select d.id, x.v, z.v from d left join b x on x.id=d.id and x.v=1 join b z on z.id=d.id order by 1;
+select d.id, z.v from d join b x on x.id=d.id left join b z on z.id=d.id+1 where x.v=1 order by 1;
+select d.id, z.v from d join b x on x.id=d.id left join b z on z.id=d.id where x.v=1 or z.v is null order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 union all select d.id from d join b z on z.id=d.id order by 1;
+select d.id from d join b x on x.id=d.id where x.v=1 and d.id in (select id from b group by id having count(*)>0) order by 1;
+select d.id from d join b x on x.id=d.id join b z on z.id=d.id where x.c='n1' and (z.c<>'n1' or d.id>100) order by 1;
+select d.id, z.id from d join b x on x.id=d.id left join b z on z.id=d.id and (z.c<>'n1' or d.id>100) where x.c='n1' order by 1;
+select d.id, z.id from d left join b x on x.id=d.id join b z on z.id=d.id where x.v=1 order by 1;
+with c as (select id,v from b) select d.id from d join c x on x.id=d.id join c z on z.id=d.id where x.v=1 order by 1;
+with c as (select * from i) select d.id from d join c x on x.id=d.id join c z on z.id=d.id where x.y=99 order by 1;
+DROP DATABASE f;
+EOF
+--exec $MYSQL -v --show-warnings --force --init-command="SET default_storage_engine=InnoDB" test < $MYSQLTEST_VARDIR/tmp/cross_engine_filters.sql > $MYSQLTEST_VARDIR/tmp/cross_engine_filters.InnoDB 2>&1
+--exec $MYSQL -v --show-warnings --force --init-command="SET default_storage_engine=DuckDB" test < $MYSQLTEST_VARDIR/tmp/cross_engine_filters.sql > $MYSQLTEST_VARDIR/tmp/cross_engine_filters.DuckDB 2>&1
+--error 0,1
+--exec grep "^ERROR" $MYSQLTEST_VARDIR/tmp/cross_engine_filters.InnoDB
+--error 0,1
+--exec diff -U1 --label InnoDB --label DuckDB $MYSQLTEST_VARDIR/tmp/cross_engine_filters.InnoDB $MYSQLTEST_VARDIR/tmp/cross_engine_filters.DuckDB
+--remove_file $MYSQLTEST_VARDIR/tmp/cross_engine_filters.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/cross_engine_filters.InnoDB
+--remove_file $MYSQLTEST_VARDIR/tmp/cross_engine_filters.DuckDB
+
+USE test;

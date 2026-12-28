@@ -73,11 +73,9 @@ mean more live state. This removes full-result materialization from the handler
 scan; it is neither per-tenant memory isolation nor a fixed per-query byte limit.
 See [the fallback path](architecture.md#path-5-table-scan-fallback-rnd_).
 
-The read-only variable snapshot applies to the top-level DuckDB AST only. A
-fiber-based external-table query uses a different THD whose user variables are
-not populated from that snapshot; the
-[known cross-engine predicate defect](mariadb-duckdb-incompatibilities.md#cross-engine-predicate-caveat)
-must not be mistaken for session-state isolation working correctly end to end.
+The read-only variable snapshot applies to the top-level DuckDB AST. A
+fiber-based external-table query uses a different THD without the user variables,
+so conditions with `@var` are left to DuckDB.
 
 ## Concurrency Implications
 

@@ -98,6 +98,18 @@ static bool item_to_time(THD *thd, Item *item, duckdb::dtime_t &out)
   return true;
 }
 
+String *text_as_utf8(String *text, String &buffer)
+{
+  const CHARSET_INFO *charset= text->charset();
+  if (charset == &my_charset_bin ||
+      (charset->state & MY_CS_UNICODE && charset->mbminlen == 1))
+    return text;
+  uint errors;
+  buffer.copy(text->ptr(), text->length(), charset, &my_charset_utf8mb4_bin,
+              &errors);
+  return &buffer;
+}
+
 static void write_text_to_vector(Item *item, duckdb::Vector &vec,
                                  duckdb::idx_t row)
 {
@@ -237,6 +249,8 @@ void write_item_to_vector(THD *thd, Item *item, duckdb::Vector &vec,
       duckdb::FlatVector::SetNull(vec, row, true);
       return;
     }
+    String converted;
+    s= text_as_utf8(s, converted);
     if (!duckdb::Value::StringIsValid(s->ptr(), s->length()))
       throw duckdb::ErrorManager::InvalidUnicodeError(
           std::string(s->ptr(), s->length()), "_mdb_scan");
@@ -428,12 +442,15 @@ int FiberScanState::init(TABLE *tbl,
     fiber_thd->start_time_sec_part= tbl->in_use->start_time_sec_part;
     fiber_thd->set_query_id(tbl->in_use->query_id);
     fiber_thd->variables.div_precincrement= variables.div_precincrement;
+    fiber_thd->variables.character_set_client= &my_charset_utf8mb4_general_ci;
+    fiber_thd->variables.collation_connection= variables.collation_connection;
     fiber_thd->variables.lock_wait_timeout= variables.lock_wait_timeout;
     fiber_thd->variables.option_bits|= OPTION_BIG_SELECTS | OPTION_AUTOCOMMIT;
     fiber_thd->variables.option_bits&= ~OPTION_NOT_AUTOCOMMIT;
     fiber_thd->server_status|= SERVER_STATUS_AUTOCOMMIT;
     fiber_thd->variables.tx_isolation= variables.tx_isolation;
     fiber_thd->tx_isolation= tbl->in_use->tx_isolation;
+    fiber_thd->update_charset();
     this->session= tbl->in_use;
     this->session_ctx= context;
     session_ctx->add_background_reader(session, fiber_thd);

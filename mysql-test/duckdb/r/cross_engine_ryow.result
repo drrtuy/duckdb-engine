@@ -141,6 +141,11 @@ CREATE TABLE hj (id INT PRIMARY KEY, id2 INT) ENGINE=InnoDB;
 INSERT INTO hj SELECT seq, seq FROM seq_1_to_5000;
 CREATE TEMPORARY TABLE tj ENGINE=InnoDB SELECT * FROM hj;
 CREATE TEMPORARY TABLE ta ENGINE=Aria SELECT * FROM hj;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
 SET duckdb_cross_engine_ryow= 1;
 SELECT COUNT(*), SUM(z) FROM
 (SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
@@ -148,6 +153,11 @@ FROM hd GROUP BY hd.id HAVING z > 10) x;
 COUNT(*)	SUM(z)
 4990	12502445
 SET duckdb_cross_engine_ryow= DEFAULT;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM tj WHERE tj.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
 SET duckdb_cross_engine_ryow= 1;
 SELECT COUNT(*), SUM(z) FROM
 (SELECT hd.id, (SELECT id2 FROM tj WHERE tj.id = hd.id) z
@@ -155,6 +165,11 @@ FROM hd GROUP BY hd.id HAVING z > 10) x;
 COUNT(*)	SUM(z)
 4990	12502445
 SET duckdb_cross_engine_ryow= DEFAULT;
+SELECT COUNT(*), SUM(z) FROM
+(SELECT hd.id, (SELECT id2 FROM ta WHERE ta.id = hd.id) z
+FROM hd GROUP BY hd.id HAVING z > 10) x;
+COUNT(*)	SUM(z)
+4990	12502445
 SET duckdb_cross_engine_ryow= 1;
 SELECT COUNT(*), SUM(z) FROM
 (SELECT hd.id, (SELECT id2 FROM ta WHERE ta.id = hd.id) z
@@ -162,11 +177,6 @@ FROM hd GROUP BY hd.id HAVING z > 10) x;
 COUNT(*)	SUM(z)
 4990	12502445
 SET duckdb_cross_engine_ryow= DEFAULT;
-SELECT COUNT(*), SUM(z) FROM
-(SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
-FROM hd GROUP BY hd.id HAVING z > 10) x;
-COUNT(*)	SUM(z)
-4990	12502445
 LOCK TABLES hd READ, hj READ;
 SELECT COUNT(*), SUM(z) FROM
 (SELECT hd.id, (SELECT id2 FROM hj WHERE hj.id = hd.id) z
@@ -175,7 +185,6 @@ COUNT(*)	SUM(z)
 4990	12502445
 UNLOCK TABLES;
 # No column of the table is used
-SET duckdb_cross_engine_ryow= 1;
 SELECT COUNT(*) FROM (SELECT id FROM hd WHERE id < 4) x, tj;
 COUNT(*)
 15000
@@ -191,7 +200,6 @@ SELECT COUNT(*) FROM hd JOIN tz USING (id);
 COUNT(*)
 2
 DROP TEMPORARY TABLE tz;
-SET duckdb_cross_engine_ryow= DEFAULT;
 # INSERT into a MERGE table reads its children
 CREATE TABLE m1 (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
 CREATE TABLE m2 LIKE m1;
@@ -210,5 +218,58 @@ SELECT COUNT(*) FROM mg;
 COUNT(*)
 6997
 DROP TABLE mg, mh, m1, m2, m3;
+# An INSERT that reads its own target
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
+CREATE TABLE s (id INT PRIMARY KEY, v INT) ENGINE=MEMORY;
+INSERT INTO s SELECT seq, seq FROM seq_1_to_3000;
+SET duckdb_cross_engine_ryow= 1;
+INSERT INTO s SELECT s.id + 10000, s.v FROM s JOIN hd ON hd.id = s.id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+SET duckdb_cross_engine_ryow= DEFAULT;
+INSERT INTO s SELECT s.id + 20000, s.v FROM s JOIN hd ON hd.id = s.id;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+SELECT COUNT(*), SUM(id), SUM(v) FROM s;
+COUNT(*)	SUM(id)	SUM(v)
+9000	103504500	13504500
+DROP TABLE s;
 USE test;
 DROP DATABASE ryow_scans;

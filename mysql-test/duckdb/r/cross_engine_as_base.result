@@ -1,0 +1,139 @@
+#
+# MariaDB decides the conditions on an external table: DuckDB must not
+# apply them again where its comparison differs
+#
+CREATE TABLE d (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO d VALUES (1), (2), (3);
+CREATE TABLE i (id INT PRIMARY KEY, y YEAR, dt DATE, a INET4, b INET6,
+s VARCHAR(20) CHARACTER SET utf8mb4, w VARCHAR(10) CHARACTER SET ucs2,
+KEY(y), KEY(s)) ENGINE=InnoDB;
+INSERT INTO i VALUES
+(1, 99, '2024-01-01', '9.0.0.1', '::1', 'O''Brien', 'ab'),
+(2, 0, '2024-01-02', '10.0.0.1', '2001:db8::1', 'a\\b', 'AB'),
+(3, 2024, '2024-01-03', '10.0.0.3', '::', 'Abc', 'c');
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.y=99 ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.a>'9.0.0.0' ORDER BY 1;
+id
+1
+2
+3
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.b='0:0::1' ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id
+WHERE i.dt<'2024-01-01 00:00:01' ORDER BY 1;
+id
+1
+SELECT d.id, i.id FROM d LEFT JOIN i ON i.id=d.id AND i.y=99 ORDER BY 1;
+id	id
+1	1
+2	NULL
+3	NULL
+SELECT d.id, i.id FROM d LEFT JOIN i ON i.id=d.id AND i.w='ab' ORDER BY 1;
+id	id
+1	1
+2	2
+3	NULL
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.y=99
+GROUP BY d.id, i.y HAVING i.y=99 ORDER BY 1;
+id
+1
+SELECT x.id FROM d JOIN (SELECT * FROM i) x ON x.id=d.id
+WHERE x.y=99 ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id
+WHERE i.y=99 AND i.id IN (SELECT id FROM d) ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i x ON x.id=d.id JOIN i z ON z.id=d.id
+WHERE x.y=99 AND z.y=99 ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s REGEXP '^a' ORDER BY 1;
+id
+2
+3
+# Constants and functions that the background scan can repeat
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s='O''Brien' ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s='a\\b' ORDER BY 1;
+id
+2
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.id=ABS(2) ORDER BY 1;
+id
+2
+SELECT d.id FROM d JOIN i ON i.id=d.id
+WHERE i.s=CONCAT('O''', 'Brien') ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id
+WHERE i.dt>=DATE'2024-01-01' + INTERVAL 1 DAY ORDER BY 1;
+id
+2
+3
+SELECT d.id FROM d JOIN i ON i.id=d.id
+WHERE i.dt<NOW() AND DAYNAME(i.dt)='Monday' ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.dt<CURRENT_DATE ORDER BY 1;
+id
+1
+2
+3
+SET sql_mode='NO_BACKSLASH_ESCAPES';
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s='a\b' ORDER BY 1;
+id
+2
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s='O''Brien' ORDER BY 1;
+id
+1
+SELECT d.id FROM d JOIN i ON i.id=d.id
+WHERE i.s='\'' OR 1=1 -- ';
+id
+SET sql_mode='ANSI_QUOTES';
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i."s"='O''Brien' ORDER BY 1;
+id
+1
+SET sql_mode=DEFAULT;
+PREPARE p FROM 'SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s=? ORDER BY 1';
+EXECUTE p USING 'O''Brien';
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
+DEALLOCATE PREPARE p;
+CREATE PROCEDURE pr(v VARCHAR(20))
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s=v ORDER BY 1$$
+CALL pr('O''Brien');
+id
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query source is not eligible for pushdown)
+DROP PROCEDURE pr;
+# DuckDB applies the conditions that the scan does not have
+SELECT d.id, x.id, z.id FROM d JOIN i x ON x.id=d.id JOIN i z ON z.id=d.id+2
+WHERE x.s='O''Brien' AND z.s='Abc' ORDER BY 1;
+id	id	id
+1	1	3
+SELECT x.id FROM d JOIN (SELECT id, s FROM i GROUP BY id, s) x ON x.id=d.id
+WHERE x.s='Abc' ORDER BY 1;
+id
+3
+SET @v='Abc';
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.s=@v ORDER BY 1;
+id
+3
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+SELECT d.id FROM d JOIN i ON i.id=d.id WHERE i.id=2 AND RAND()<2 ORDER BY 1;
+id
+2
+SELECT COUNT(*), MAX(i.y) FROM d JOIN i ON i.id=d.id
+GROUP BY i.s HAVING i.s='Abc' ORDER BY 1;
+COUNT(*)	MAX(i.y)
+1	2024
+DROP TABLE d, i;

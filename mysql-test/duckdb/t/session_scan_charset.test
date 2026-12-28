@@ -1,0 +1,30 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Text of other character sets in tables that the session reads itself:
+--echo # temporary ones, and all under LOCK TABLES. TEXT columns of all tables.
+--echo #
+
+set names utf8mb4;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table n(id int primary key, s varchar(20) character set utf8mb4) engine=$e;
+  insert into n values(1,'é'),(2,'Ã©'),(3,'ab');
+  create temporary table x(id int primary key, l varchar(20) character set latin1, u varchar(20) character set ucs2, c text character set cp1251, e enum('é','ü') character set latin1, b varbinary(10)) engine=innodb;
+  insert into x values(1,'é','ab','Привет','ü',0xE9),(2,'Ã©','é',null,'é','x'),(3,'','日本','','ü',null);
+  select n.id,x.l,x.u,x.c,x.e,hex(x.b) from n join x using(id) order by 1;
+  select n.id,x.id,x.l from n join x on x.l=n.s order by 1;
+  select n.id from n join x using(id) where x.c='привет';
+  create table y engine=innodb select id,l,u,c from x;
+  select n.id,y.l,y.u,y.c from n join y using(id) order by 1;
+  lock tables n read,y read;
+  select n.id,y.l,y.u,y.c from n join y using(id) order by 1;
+  unlock tables;
+  drop table n,y;
+  drop temporary table x;
+  dec $n;
+}
