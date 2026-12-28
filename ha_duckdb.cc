@@ -683,6 +683,9 @@ static void duckdb_drop_database(handlerton *hton, char *path)
 static int duckdb_discover_table_existence(handlerton *, const char *db,
                                            const char *table_name);
 
+static int duckdb_check_version(handlerton *, const char *path,
+                                const LEX_CUSTRING *version, ulonglong);
+
 static int duckdb_init_func(void *p)
 {
   DBUG_ENTER("duckdb_init_func");
@@ -707,6 +710,7 @@ static int duckdb_init_func(void *p)
   duckdb_hton->kill_query= duckdb_kill_query;
   duckdb_hton->drop_database= duckdb_drop_database;
   duckdb_hton->discover_table_existence= duckdb_discover_table_existence;
+  duckdb_hton->check_version= duckdb_check_version;
 
   duckdb_hton->create_select= create_duckdb_select_handler;
   duckdb_hton->create_unit= create_duckdb_unit_handler;
@@ -4959,6 +4963,45 @@ static int duckdb_discover_table_existence(handlerton *, const char *db,
   }
 }
 
+static std::string definition_version(const LEX_CUSTRING &version)
+{
+  static const char digits[]= "0123456789abcdef";
+  std::string hex;
+  for (size_t i= 0; i < version.length; i++)
+  {
+    hex+= digits[version.str[i] >> 4];
+    hex+= digits[version.str[i] & 15];
+  }
+  return hex;
+}
+
+static int duckdb_check_version(handlerton *, const char *path,
+                                const LEX_CUSTRING *version, ulonglong)
+{
+  DatabaseTableNames dt(path);
+  try
+  {
+    auto con= myduck::DuckdbManager::CreateConnection();
+    if (!con)
+      return 1;
+    auto result= myduck::duckdb_query(
+        *con, "SELECT count(*) FROM duckdb_tables() WHERE "
+              "database_name = current_database() AND lower(schema_name) = "
+              "lower(" + duckdb_name_literal(dt.db_name) +
+              ") AND lower(table_name) = lower(" +
+              duckdb_name_literal(dt.table_name) + ") AND comment = '" +
+              definition_version(*version) + "'");
+    if (result->HasError())
+      return 1;
+    auto chunk= result->Fetch();
+    return !chunk || !chunk->GetValue(0, 0).GetValue<int64_t>();
+  }
+  catch (const std::exception &)
+  {
+    return 1;
+  }
+}
+
 int ha_duckdb::delete_table(const char *name)
 {
   DBUG_ENTER("ha_duckdb::delete_table");
@@ -5564,9 +5607,6 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       (create_info->used_fields & HA_CREATE_USED_AUTO) &&
       create_info->auto_increment_value && autoinc_field;
 
-  if (convertors.empty() && !sets_next_id)
-    DBUG_RETURN(false);
-
   std::vector<std::string> statements;
   for (auto &conv : convertors)
   {
@@ -5578,8 +5618,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       statements.push_back(std::move(sql));
   }
 
-  if (statements.empty() && !sets_next_id)
-    DBUG_RETURN(false);
+  const bool changes= !statements.empty();
 
   /* A single MariaDB ALTER TABLE can produce multiple DuckDB statements.
      Execute the generated operations atomically on a dedicated connection. */
@@ -5594,7 +5633,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
   std::string pk_exprs;
   if (get_pk_index_exprs(*con, schema_name, table_name, pk_exprs))
     DBUG_RETURN(true);
-  if (!pk_exprs.empty() && !statements.empty())
+  if (changes && !pk_exprs.empty())
   {
     statements.insert(statements.begin(),
                       pk_index_drop_stmt(schema_name, table_name));
@@ -5655,6 +5694,19 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
       DBUG_RETURN(true);
     }
+  }
+
+  try
+  {
+    myduck::set_table_comment(
+        *con, schema_name, table_name,
+        definition_version(altered_table->s->tabledef_version));
+  }
+  catch (const std::exception &e)
+  {
+    myduck::duckdb_query(*con, "ROLLBACK");
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(true);
   }
 
   if (drops_autoinc &&

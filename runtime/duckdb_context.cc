@@ -37,6 +37,8 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/valid_checker.hpp"
 
 #include <algorithm>
@@ -183,6 +185,24 @@ void DuckdbThdContext::remove_background_reader(THD *reader)
 }
 
 static std::string quote_sql_string(const std::string &str);
+
+void set_table_comment(duckdb::Connection &connection, const std::string &db,
+                       const std::string &table, const std::string &comment)
+{
+  auto &context= *connection.context;
+  context.RunFunctionInTransaction([&]() {
+    const auto catalog= duckdb::DatabaseManager::GetDefaultDatabase(context);
+    duckdb::SetCommentInfo info(
+        duckdb::CatalogType::TABLE_ENTRY,
+        duckdb::QualifiedName(catalog, duckdb::Identifier(db),
+                              duckdb::Identifier(table)),
+        duckdb::Value(comment), duckdb::OnEntryNotFound::THROW_EXCEPTION);
+    auto &target= duckdb::Catalog::GetCatalog(context, catalog);
+    duckdb::MetaTransaction::Get(context).ModifyDatabase(
+        target.GetAttached(), duckdb::DatabaseModificationType::ALTER_TABLE);
+    target.Alter(context, info);
+  });
+}
 
 static void use_schema(duckdb::Connection &connection,
                        const std::string &schema)

@@ -1,0 +1,31 @@
+# A crash in ALTER TABLE before DuckDB changed the table keeps the old
+# definition
+CREATE DATABASE db_crash_inplace;
+USE db_crash_inplace;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,10), (2,20);
+connect  holder,localhost,root,,db_crash_inplace;
+BEGIN;
+SELECT * FROM t;
+id	v
+1	10
+2	20
+connect  altering,localhost,root,,db_crash_inplace;
+ALTER TABLE t ADD w INT DEFAULT 7, ALGORITHM=INPLACE;
+connection default;
+# Kill and restart
+disconnect holder;
+disconnect altering;
+SELECT * FROM t;
+id	v
+1	10
+2	20
+ALTER TABLE t ADD w INT DEFAULT 7, ALGORITHM=INPLACE;
+# A finished ALTER TABLE keeps the new definition
+# Kill and restart
+SELECT * FROM t;
+id	v	w
+1	10	7
+2	20	7
+DROP DATABASE db_crash_inplace;
+USE test;

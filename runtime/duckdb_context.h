@@ -121,6 +121,9 @@ enum class BatchState
   IN_MIX_BATCH
 };
 
+void set_table_comment(duckdb::Connection &connection, const std::string &db,
+                       const std::string &table, const std::string &comment);
+
 class DuckdbThdContext
 {
 public:

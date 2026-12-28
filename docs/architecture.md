@@ -562,6 +562,10 @@ the end of the copy, before the log closes. `CREATE TABLE` over a table that onl
 refused through `discover_table_existence`, before the log knows of it: the
 undo would drop that table.
 
+`ALTER TABLE` in place changes the DuckDB table and writes the version of the new
+definition into its comment, in one DuckDB transaction. After a crash the log
+asks `check_version` which definition DuckDB has.
+
 `CREATE TABLE`, and `ALTER TABLE` with a table copy, refuse a name that DuckDB
 already has. So rows left over from a crash do not come back in a new table.
 `DROP TABLE` removes such a table, or a view, if MariaDB has no DuckDB table of

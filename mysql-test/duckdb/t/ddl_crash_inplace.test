@@ -1,0 +1,29 @@
+--source ../include/have_duckdb.inc
+--source include/not_embedded.inc
+
+--echo # A crash in ALTER TABLE before DuckDB changed the table keeps the old
+--echo # definition
+CREATE DATABASE db_crash_inplace;
+USE db_crash_inplace;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,10), (2,20);
+connect (holder,localhost,root,,db_crash_inplace);
+BEGIN;
+SELECT * FROM t;
+connect (altering,localhost,root,,db_crash_inplace);
+send ALTER TABLE t ADD w INT DEFAULT 7, ALGORITHM=INPLACE;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Waiting for table metadata lock';
+--source include/wait_condition.inc
+--source include/kill_and_restart_mysqld.inc
+disconnect holder;
+disconnect altering;
+SELECT * FROM t;
+ALTER TABLE t ADD w INT DEFAULT 7, ALGORITHM=INPLACE;
+
+--echo # A finished ALTER TABLE keeps the new definition
+--source include/kill_and_restart_mysqld.inc
+SELECT * FROM t;
+DROP DATABASE db_crash_inplace;
+USE test;
