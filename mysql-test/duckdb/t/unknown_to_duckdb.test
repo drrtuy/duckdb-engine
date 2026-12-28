@@ -1,0 +1,94 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # A function or syntax that DuckDB does not have: MariaDB runs the query
+--echo #
+
+--disable_query_log
+create database d_both;
+create database i_both;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  let $db= `SELECT ELT($n, 'd_both', 'i_both')`;
+  eval create table $db.t(id int primary key, s varchar(20), i int, p decimal(10,2), d date, j json) engine=$e;
+  eval insert into $db.t values (1,'Abc',2,10.25,'2024-02-29','{"a":1,"b":["b"]}'), (2,'b',5,-3.50,'2025-12-31','[1,2]'), (3,null,null,null,null,null);
+  eval create table $db.n(id int primary key, name varchar(10)) engine=innodb;
+  eval insert into $db.n values (2,'two'), (5,'five');
+  dec $n;
+}
+--enable_query_log
+
+let $both_sql= $MTR_SUITE_DIR/include/unknown_to_duckdb.sql;
+--source ../include/both_engines.inc
+
+use d_both;
+--echo # DuckDB runs what it can, without a warning
+select id, lower(s), i+1 from t order by id;
+select id, abs(p), concat(s, '-', i), coalesce(i, 0), year(d), upper(left(s, 2)) from t order by id;
+show warnings;
+--echo # and MariaDB the rest
+--disable_warnings
+select id, crc32(s) from t order by id;
+--enable_warnings
+--replace_regex /execution \(.*\)/execution/
+show warnings;
+
+--echo # A transaction goes on after such a query
+begin;
+insert into t values (4,'d',1,1,'2024-01-01',null);
+--disable_warnings
+select id, crc32(s) from t order by id;
+--enable_warnings
+select count(*) from t;
+rollback;
+select count(*) from t;
+
+--echo # Prepared statements
+prepare p from 'select id, crc32(s) from t where id < ? order by id';
+set @a= 3;
+--disable_warnings
+execute p using @a;
+--enable_warnings
+prepare p from 'select id, lower(s) from t where id < ? order by id';
+execute p using @a;
+deallocate prepare p;
+
+--echo # A changed table is checked again
+create table a(id int primary key, s varchar(10), c varchar(10)) engine=duckdb;
+insert into a values (1,'x','x');
+select id, ifnull(sign(id),0), s=c from a where id=1;
+alter table a modify c varchar(10) collate utf8mb4_bin;
+begin;
+--disable_warnings
+select id, ifnull(sign(id),0), s=c from a where id=1;
+--enable_warnings
+select count(*) from a;
+rollback;
+
+--echo # A query with another type or scale is checked again
+create table w(id int primary key, x decimal(10,2), y decimal(38,20)) engine=duckdb;
+insert into w values (1,2.5,1.5);
+--disable_warnings
+select cast(x as decimal(30,2)) from w where id>0 and sign(id)>0;
+select cast(x as decimal(50,2)) from w where id>0 and sign(id)>0;
+select y*y from w where id=1;
+--enable_warnings
+
+--echo # A checked query is checked again after a rename, and for another user
+alter table w rename column x to z;
+--error ER_BAD_FIELD_ERROR
+select cast(x as decimal(30,2)) from w where id>0 and sign(id)>0;
+create user nobody_here@localhost;
+connect (nobody,localhost,nobody_here,,);
+--error ER_TABLEACCESS_DENIED_ERROR
+select y*y from d_both.w where id=1;
+connection default;
+disconnect nobody;
+drop user nobody_here@localhost;
+
+use test;
+drop database d_both;
+drop database i_both;

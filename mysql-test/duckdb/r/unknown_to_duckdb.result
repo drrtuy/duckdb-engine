@@ -1,0 +1,97 @@
+#
+# A function or syntax that DuckDB does not have: MariaDB runs the query
+#
+lines of output: 56
+use d_both;
+# DuckDB runs what it can, without a warning
+select id, lower(s), i+1 from t order by id;
+id	lower(s)	i+1
+1	abc	3
+2	b	6
+3	NULL	NULL
+select id, abs(p), concat(s, '-', i), coalesce(i, 0), year(d), upper(left(s, 2)) from t order by id;
+id	abs(p)	concat(s, '-', i)	coalesce(i, 0)	year(d)	upper(left(s, 2))
+1	10.25	Abc-2	2	2024	AB
+2	3.50	b-5	5	2025	B
+3	NULL	NULL	0	NULL	NULL
+show warnings;
+Level	Code	Message
+# and MariaDB the rest
+select id, crc32(s) from t order by id;
+id	crc32(s)
+1	224986914
+2	1908338681
+3	NULL
+show warnings;
+Level	Code	Message
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution
+# A transaction goes on after such a query
+begin;
+insert into t values (4,'d',1,1,'2024-01-01',null);
+select id, crc32(s) from t order by id;
+id	crc32(s)
+1	224986914
+2	1908338681
+3	NULL
+4	2564639436
+select count(*) from t;
+count(*)
+4
+rollback;
+select count(*) from t;
+count(*)
+3
+# Prepared statements
+prepare p from 'select id, crc32(s) from t where id < ? order by id';
+set @a= 3;
+execute p using @a;
+id	crc32(s)
+1	224986914
+2	1908338681
+prepare p from 'select id, lower(s) from t where id < ? order by id';
+execute p using @a;
+id	lower(s)
+1	abc
+2	b
+deallocate prepare p;
+# A changed table is checked again
+create table a(id int primary key, s varchar(10), c varchar(10)) engine=duckdb;
+insert into a values (1,'x','x');
+select id, ifnull(sign(id),0), s=c from a where id=1;
+id	ifnull(sign(id),0)	s=c
+1	1	1
+alter table a modify c varchar(10) collate utf8mb4_bin;
+begin;
+select id, ifnull(sign(id),0), s=c from a where id=1;
+id	ifnull(sign(id),0)	s=c
+1	1	1
+select count(*) from a;
+count(*)
+1
+rollback;
+# A query with another type or scale is checked again
+create table w(id int primary key, x decimal(10,2), y decimal(38,20)) engine=duckdb;
+insert into w values (1,2.5,1.5);
+select cast(x as decimal(30,2)) from w where id>0 and sign(id)>0;
+cast(x as decimal(30,2))
+2.50
+select cast(x as decimal(50,2)) from w where id>0 and sign(id)>0;
+cast(x as decimal(50,2))
+2.50
+select y*y from w where id=1;
+y*y
+2.25000000000000000000000000000000000000
+# A checked query is checked again after a rename, and for another user
+alter table w rename column x to z;
+select cast(x as decimal(30,2)) from w where id>0 and sign(id)>0;
+ERROR 42S22: Unknown column 'x' in 'SELECT'
+create user nobody_here@localhost;
+connect  nobody,localhost,nobody_here,,;
+select y*y from d_both.w where id=1;
+ERROR 42000: SELECT command denied to user 'nobody_here'@'localhost' for table `d_both`.`w`
+connection default;
+disconnect nobody;
+drop user nobody_here@localhost;
+use test;
+drop database d_both;
+drop database i_both;

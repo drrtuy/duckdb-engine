@@ -32,6 +32,11 @@
 #include "duckdb_timezone.h"
 #include "../ha_duckdb.h"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/valid_checker.hpp"
 
 #include <algorithm>
@@ -178,6 +183,82 @@ void DuckdbThdContext::remove_background_reader(THD *reader)
 }
 
 static std::string quote_sql_string(const std::string &str);
+
+static void use_schema(duckdb::Connection &connection,
+                       const std::string &schema)
+{
+  if (schema.empty())
+    return;
+
+  try
+  {
+    /* DuckDB leaves the schema by itself when the session drops it */
+    auto &context= *connection.context;
+    const auto &paths=
+        duckdb::ClientData::Get(context).catalog_search_path->GetSetPaths();
+    const std::string current=
+        paths.size() == 1 ? paths[0].GetSchema().GetIdentifierName() : "main";
+    if (duckdb::StringUtil::CIEquals(current, schema))
+      return;
+
+    /* A database without DuckDB tables has no schema, CREATE TABLE makes it */
+    bool exists= false;
+    context.RunFunctionInTransaction([&]() {
+      exists= duckdb::Catalog::GetSchema(
+                  context,
+                  duckdb::DatabaseManager::GetDefaultDatabase(context),
+                  duckdb::Identifier(schema),
+                  duckdb::OnEntryNotFound::RETURN_NULL) != nullptr;
+    });
+    if (!exists && current == "main")
+      return;
+    auto res= duckdb_query(
+        connection, "USE " + (exists ? quote_duckdb_identifier(schema) : "main"));
+    if (res->HasError())
+    {
+      sql_print_warning("DuckDB: USE failed: %s", res->GetError().c_str());
+      duckdb_query(connection, "USE main");
+    }
+  }
+  catch (const std::exception &e)
+  {
+    sql_print_warning("DuckDB: config_duckdb_env failed: %s", e.what());
+  }
+  catch (...)
+  {
+    sql_print_warning("DuckDB: config_duckdb_env failed: unknown exception");
+  }
+}
+
+duckdb::Connection &DuckdbThdContext::parse_connection()
+{
+  if (!m_parse_con)
+    m_parse_con= DuckdbManager::CreateConnection();
+  if (!m_parse_con)
+    throw duckdb::InvalidInputException("DuckDB connection is not available");
+  return *m_parse_con;
+}
+
+duckdb::Connection &
+DuckdbThdContext::bind_connection(THD *thd, const std::string &schema)
+{
+  auto &connection= parse_connection();
+  use_schema(connection, schema);
+  std::string warn_msg;
+  const std::string collation=
+      get_thd_force_no_collation(thd)
+          ? std::string(COLLATION_BINARY)
+          : get_duckdb_collation(thd->variables.collation_connection,
+                                 warn_msg);
+  if (collation != m_parse_collation)
+  {
+    auto set= connection.Query("SET default_collation = '" + collation + "'");
+    if (set->HasError())
+      set->GetErrorObject().Throw();
+    m_parse_collation= collation;
+  }
+  return connection;
+}
 
 void DuckdbThdContext::config_duckdb_env(const std::string &schema)
 {

@@ -32,6 +32,7 @@
 #include "duckdb_log.h"
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/planner/binder.hpp"
 
 namespace myduck
 {
@@ -316,6 +317,42 @@ duckdb_query(THD *thd, const std::string &query, bool need_config)
     return duckdb::make_uniq<duckdb::QueryResult>(
         duckdb::ErrorData("unknown exception"));
   }
+}
+
+/*
+  Finds out if DuckDB knows all functions and types of a query, on a
+  connection of its own: a failure can abort the session's transaction.
+  Parses the query if that is not done yet.
+*/
+bool duckdb_can_bind(THD *thd, const std::string &query, bool bind,
+                     duckdb::unique_ptr<duckdb::SQLStatement> &statement,
+                     std::string &error)
+{
+  try
+  {
+    auto &connection=
+        get_thd_context(thd)->bind_connection(thd, get_thd_schema(thd));
+    if (!statement)
+      statement= parse_mariadb_statement(connection, query);
+    if (!bind)
+      return true;
+    auto copy= statement->Copy();
+    auto &context= *connection.context;
+    context.RunFunctionInTransaction(
+        [&]() { duckdb::Binder::CreateBinder(context)->Bind(*copy); });
+    return true;
+  }
+  catch (std::exception &e)
+  {
+    error= duckdb::ErrorData(e).Message();
+  }
+  catch (...)
+  {
+    error= "unknown exception";
+  }
+  log_error(error);
+  error.resize(std::min(error.size(), error.find('\n')));
+  return false;
 }
 
 duckdb::unique_ptr<DuckdbChunkStream>
