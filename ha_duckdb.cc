@@ -3143,7 +3143,64 @@ int ha_duckdb::rnd_end()
   DBUG_RETURN(0);
 }
 
-void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
+static bool copies_table(const THD *thd)
+{
+  switch (thd->lex->sql_command)
+  {
+  case SQLCOM_ALTER_TABLE:
+  case SQLCOM_CREATE_INDEX:
+  case SQLCOM_DROP_INDEX:
+  case SQLCOM_OPTIMIZE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void report_lost_value(const Field *field)
+{
+  my_printf_error(ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,
+                  "DuckDB: a value of column '%s' cannot be converted",
+                  MYF(0), field->field_name.str);
+}
+
+/**
+  A stored value is no error, even if sql_mode refuses to write it now. A copy
+  of the table stops at a value that strict mode does not let into the column.
+*/
+class KeepsStoredValues
+{
+public:
+  KeepsStoredValues(THD *thd, bool copies)
+      : m_thd(thd), m_mode(thd->variables.sql_mode),
+        m_check(thd->count_cuted_fields), m_abort(thd->abort_on_warning)
+  {
+    thd->variables.sql_mode= (m_mode | MODE_INVALID_DATES) &
+                             ~(MODE_NO_ZERO_DATE | MODE_NO_ZERO_IN_DATE |
+                               MODE_STRICT_TRANS_TABLES |
+                               MODE_STRICT_ALL_TABLES);
+    if (copies)
+      thd->variables.sql_mode|= MODE_STRICT_ALL_TABLES;
+    thd->count_cuted_fields= copies ? CHECK_FIELD_WARN : CHECK_FIELD_IGNORE;
+    thd->abort_on_warning= copies;
+  }
+  ~KeepsStoredValues()
+  {
+    m_thd->variables.sql_mode= m_mode;
+    m_thd->count_cuted_fields= m_check;
+    m_thd->abort_on_warning= m_abort;
+  }
+  KeepsStoredValues(const KeepsStoredValues &)= delete;
+  KeepsStoredValues &operator=(const KeepsStoredValues &)= delete;
+
+private:
+  THD *m_thd;
+  const sql_mode_t m_mode;
+  const enum_check_fields m_check;
+  const bool m_abort;
+};
+
+bool ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
                           const std::vector<Field *> &fields, uchar *buf)
 {
   /* The server compares the unused NULL bits too when it looks for a row */
@@ -3151,11 +3208,24 @@ void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
     memcpy(table->null_flags, table->s->default_values, table->s->null_bytes);
   /* store the fields of a tuple */
   THD *thd= ha_thd();
+  const bool copies= copies_table(thd);
+  const KeepsStoredValues keeps(thd, copies);
   const size_t count= fields.size();
+  const Field *lost= nullptr;
   for (size_t col_idx= 0; col_idx < count; ++col_idx)
   {
     duckdb::Value value= chunk.data[col_idx].GetValue(row);
-    store_duckdb_field_in_mysql_format(fields[col_idx], value, thd);
+    Field *field= fields[col_idx];
+    /* An empty ENUM that the table has stays one */
+    const bool empty_enum= copies && field->real_type() == MYSQL_TYPE_ENUM &&
+                           !value.IsNull() && value.ToString().empty();
+    if (empty_enum)
+      thd->count_cuted_fields= CHECK_FIELD_IGNORE;
+    store_duckdb_field_in_mysql_format(field, value, thd);
+    if (empty_enum)
+      thd->count_cuted_fields= CHECK_FIELD_WARN;
+    if (copies && !duckdb_time_is_in_range(field, value))
+      lost= field;
   }
 
   /*
@@ -3175,6 +3245,9 @@ void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
     else
       memset(buf, 0, table->s->null_bytes);
   }
+  if (lost)
+    report_lost_value(lost);
+  return copies && thd->is_error();
 }
 
 bool ha_duckdb::fetch_matching_rows(NativeScan &scan)
@@ -3495,7 +3568,12 @@ int ha_duckdb::read_row(uchar *buf)
     current_row_index++;
 
     memset(buf, 0, table->s->reclength);
-    store_row(*current_chunk, current_row_index - 1, scan_state->fields, buf);
+    if (store_row(*current_chunk, current_row_index - 1, scan_state->fields,
+                  buf))
+    {
+      rnd_end();
+      DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+    }
     m_row_id= m_chunk_row_ids[current_row_index - 1];
   }
   catch (std::exception &e)
@@ -4793,6 +4871,19 @@ static bool commit_ddl(THD *thd)
   return true;
 }
 
+/**
+  DT has to run an ALTER with LOCK=NONE that the DT source could run. The
+  server refuses it for a copy in DuckDB, so ask for a shared lock.
+*/
+static void replace_lock_none(THD *thd, HA_CREATE_INFO *create_info)
+{
+  if (myduck::thd_is_replication_applier(thd) &&
+      thd_sql_command(thd) == SQLCOM_ALTER_TABLE && create_info->alter_info &&
+      create_info->alter_info->requested_lock ==
+          Alter_info::ALTER_TABLE_LOCK_NONE)
+    create_info->alter_info->requested_lock= Alter_info::ALTER_TABLE_LOCK_SHARED;
+}
+
 static bool creates_with_rows(THD *thd)
 {
   return thd->lex->sql_command == SQLCOM_CREATE_TABLE &&
@@ -4804,6 +4895,7 @@ int ha_duckdb::create(const char *name, TABLE *form,
 {
   DBUG_ENTER("ha_duckdb::create");
   THD *thd= ha_thd();
+  replace_lock_none(thd, create_info);
 
   int ret= duckdb_register_trx(thd);
   if (ret)
@@ -5584,10 +5676,48 @@ static inline bool database_changed(const char *old_schema,
   return strcasecmp(old_schema, new_schema) != 0;
 }
 
+/**
+  The server lets others write while it copies the rows to another engine, and
+  applies their changes to the copy. It can do so before DuckDB refuses their
+  COMMIT. This lock stays when the server gives up its own.
+*/
+static bool keep_out_writers(THD *thd, const TABLE *table)
+{
+  if (thd->lex->alter_info.requested_lock == Alter_info::ALTER_TABLE_LOCK_NONE &&
+      !myduck::thd_is_replication_applier(thd))
+  {
+    my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0), "LOCK=NONE",
+             "DUCKDB", "LOCK=SHARED");
+    return true;
+  }
+  MDL_request request;
+  MDL_REQUEST_INIT(&request, MDL_key::TABLE, table->s->db.str,
+                   table->s->table_name.str, MDL_SHARED_NO_WRITE,
+                   MDL_TRANSACTION);
+  return thd->mdl_context.acquire_lock(&request,
+                                       thd->variables.lock_wait_timeout);
+}
+
 bool ha_duckdb::can_switch_engines()
 {
   DBUG_ENTER("ha_duckdb::can_switch_engines");
   THD *thd= ha_thd();
+
+  /*
+    ALTER does not have its lock yet, and must read the rows that others commit
+    until then: do not keep the snapshot of this look.
+  */
+  struct OwnTransaction
+  {
+    myduck::DuckdbThdContext &ctx;
+    const bool own= !ctx.has_transaction();
+    ~OwnTransaction()
+    {
+      std::string error;
+      if (own && ctx.duckdb_trans_rollback(error))
+        sql_print_warning("DuckDB: rollback failed: %s", error.c_str());
+    }
+  } transaction{*get_duckdb_context(thd)};
 
   if (duckdb_register_trx(thd))
     DBUG_RETURN(false);
@@ -5616,7 +5746,7 @@ bool ha_duckdb::can_switch_engines()
                     MYF(0), name.c_str());
     DBUG_RETURN(false);
   }
-  DBUG_RETURN(true);
+  DBUG_RETURN(!keep_out_writers(thd, table));
 }
 
 static bool is_in_key(const TABLE *table, const Field *field)
@@ -6002,7 +6132,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     When adding a primary key, set NOT NULL on the corresponding columns
     in DuckDB (DuckDB doesn't have indexes, but needs the constraint).
   */
-  if (sql_flags & ALTER_ADD_INDEX)
+  if (handler_flags & ALTER_ADD_PK_INDEX)
   {
     convertor= std::make_unique<ChangeColumnForPrimaryKeyConvertor>(
         schema_name, table_name, altered_table);

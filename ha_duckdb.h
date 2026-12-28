@@ -132,7 +132,13 @@ public:
 
   ulonglong table_flags() const override
   {
-    return (HA_BINLOG_STMT_CAPABLE | HA_BINLOG_ROW_CAPABLE |
+#ifdef HA_NO_ONLINE_ALTER
+    /* The changes of other sessions would have to be found by key in the copy */
+    static constexpr ulonglong ONLINE_ALTER= HA_NO_ONLINE_ALTER;
+#else
+    static constexpr ulonglong ONLINE_ALTER= 0;
+#endif
+    return (ONLINE_ALTER | HA_BINLOG_STMT_CAPABLE | HA_BINLOG_ROW_CAPABLE |
             HA_NULL_IN_KEY | HA_CAN_INDEX_BLOBS |
             HA_PRIMARY_KEY_REQUIRED_FOR_DELETE |
             HA_PRIMARY_KEY_REQUIRED_FOR_POSITION |
@@ -321,7 +327,7 @@ private:
   void use_row_ids(NativeScan &scan);
   bool fetch_chunk();
   bool fetch_matching_rows(NativeScan &scan);
-  void store_row(const duckdb::DataChunk &chunk, size_t row,
+  bool store_row(const duckdb::DataChunk &chunk, size_t row,
                  const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;
   duckdb::weak_ptr<duckdb::RowGroupSegmentTree> m_loaded_row_groups;

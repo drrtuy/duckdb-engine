@@ -32,5 +32,7 @@
 
 extern handlerton *duckdb_hton;
 
+bool duckdb_time_is_in_range(Field *field, const duckdb::Value &value);
+
 void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
                                         THD *thd);

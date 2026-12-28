@@ -1,0 +1,36 @@
+# ALTER that has to copy a DuckDB table
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+ALTER TABLE t ENGINE=DuckDB;
+ALTER TABLE t ADD COLUMN b INT DEFAULT 5 AFTER id, ALGORITHM=COPY;
+ALTER ONLINE TABLE t MODIFY a BIGINT FIRST;
+ERROR 0A000: LOCK=NONE is not supported. Reason: DUCKDB. Try LOCK=SHARED
+ALTER TABLE t MODIFY a BIGINT FIRST;
+UPDATE t SET a = 7 WHERE id = 1;
+SHOW CREATE TABLE t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` bigint(20) DEFAULT NULL,
+  `id` int(11) NOT NULL,
+  `b` int(11) DEFAULT 5,
+  PRIMARY KEY (`id`)
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT * FROM t ORDER BY id;
+a	id	b
+7	1	5
+2	2	5
+# It waits for a session that has changed the table
+connect  writer, localhost, root,,;
+BEGIN;
+DELETE FROM t WHERE id = 2;
+INSERT INTO t VALUES (3, 3, 3);
+connection default;
+ALTER TABLE t MODIFY b INT FIRST;
+connection writer;
+COMMIT;
+connection default;
+SELECT * FROM t ORDER BY id;
+b	a	id
+5	7	1
+3	3	3
+DROP TABLE t;

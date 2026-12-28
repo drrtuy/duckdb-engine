@@ -497,7 +497,9 @@ A type changes in place only if every value stays the same (`changes_values()`
 in `ha_duckdb.cc`). For all other types, for names that columns swap, for a new
 `CHECK` and for an added column whose rows need different values, the server
 copies the table, so the values are those that MariaDB would give, with its
-errors and `sql_mode`.
+errors and `sql_mode`. Other sessions can read the table meanwhile but not write
+to it (`HA_NO_ONLINE_ALTER`), and `LOCK=NONE` gives error 1846. DT asks for a
+shared lock instead (`replace_lock_none()`).
 
 A copy continues the ids of `AUTO_INCREMENT` (`next_id()`, `return_ids()`).
 DuckDB cannot drop, rename or change a table that a FOREIGN KEY references, so
