@@ -34,6 +34,7 @@
 
 #include "duckdb_mysql_compat.h"
 #include "duckdb_mariadb_date.h"
+#include "duckdb_mariadb_json.h"
 #include "mariadb_dialect.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -2473,6 +2474,62 @@ static void week_format_func(duckdb::DataChunk &args,
                    duckdb::count_t(args.size()));
 }
 
+static duckdb::string_t substring_index(duckdb::string_t input,
+                                        duckdb::string_t delimiter,
+                                        int64_t count)
+{
+  const std::string_view text(input.GetData(), input.GetSize());
+  const std::string_view part(delimiter.GetData(), delimiter.GetSize());
+  if (part.empty() || count == 0 || count == INT64_MIN)
+    return duckdb::string_t("", 0);
+  int64_t wanted= count;
+  if (count < 0)
+  {
+    int64_t total= 0;
+    for (size_t found= text.find(part); found != std::string_view::npos;
+         found= text.find(part, found + part.size()))
+      total++;
+    if (count < -total)
+      return input;
+    wanted= total + count + 1;
+  }
+  size_t found= text.find(part);
+  while (found != std::string_view::npos && --wanted > 0)
+    found= text.find(part, found + part.size());
+  if (found == std::string_view::npos)
+    return input;
+  if (count > 0)
+    return duckdb::string_t(input.GetData(), (uint32_t) found);
+  return duckdb::string_t(input.GetData() + found + part.size(),
+                          (uint32_t) (text.size() - found - part.size()));
+}
+
+static void substring_index_func(duckdb::DataChunk &args,
+                                 duckdb::ExpressionState &,
+                                 duckdb::Vector &result)
+{
+  duckdb::TernaryExecutor::Execute<duckdb::string_t, duckdb::string_t,
+                                   int64_t, duckdb::string_t>(
+      args.data[0], args.data[1], args.data[2], result,
+      [&](duckdb::string_t input, duckdb::string_t delimiter, int64_t count) {
+        return duckdb::StringVector::AddString(
+            result, substring_index(input, delimiter, count));
+      });
+}
+
+static void register_substring_index_function(
+    duckdb::Catalog &catalog, duckdb::CatalogTransaction transaction)
+{
+  duckdb::ScalarFunction function(
+      "mariadb_substring_index",
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+       duckdb::LogicalType::BIGINT},
+      duckdb::LogicalType::VARCHAR, substring_index_func);
+  duckdb::CreateScalarFunctionInfo info(std::move(function));
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
 static void register_week_format(duckdb::Catalog &catalog,
                                  duckdb::CatalogTransaction transaction)
 {
@@ -2580,6 +2637,8 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_trim_functions(catalog, transaction);
   register_week_functions(catalog, transaction);
   register_week_format(catalog, transaction);
+  register_substring_index_function(catalog, transaction);
+  register_mariadb_json_functions(db);
   register_mariadb_date_functions(db);
   register_dow_functions(catalog, transaction);
   register_mariadb_datetime_function(catalog, transaction);

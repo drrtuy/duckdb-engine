@@ -36,6 +36,7 @@
 #include "duckdb_config.h"
 #include "duckdb_timezone.h"
 #include "duckdb_log.h"
+#include "duckdb_mariadb_json.h"
 #include "mariadb_dialect.h"
 #include "item_func.h"
 #include "sql_locale.h"
@@ -234,6 +235,225 @@ static bool time_zone_has_fixed_offset(THD *thd)
          !zone.compare(0, 4, "Etc/");
 }
 
+static bool is_function(Item_func *function, const char *name)
+{
+  return !strcmp(function->func_name(), name);
+}
+
+static bool prints_fixed_scale(Item_func *function)
+{
+  if (function->cmp_type() != DECIMAL_RESULT)
+    return false;
+  if (is_function(function, "decimal_typecast"))
+    return true;
+  if (!is_function(function, "round") && !is_function(function, "truncate"))
+    return false;
+  if (function->argument_count() != 2)
+    return false;
+  Item *scale= function->arguments()[1];
+  return scale->const_item() && !scale->is_expensive() && scale->val_int() == 1;
+}
+
+static bool shows_other_digits(Item *item, bool shown_as_is= true)
+{
+  item= item->real_item();
+  if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    if (item->type_handler() == &type_handler_bool ||
+        (shown_as_is && prints_fixed_scale(function)))
+      return false;
+  }
+  if (item->cmp_type() == REAL_RESULT &&
+      !(item->type() == Item::FUNC_ITEM &&
+        (is_function(static_cast<Item_func *>(item), "if") ||
+         is_function(static_cast<Item_func *>(item), "ifnull") ||
+         is_function(static_cast<Item_func *>(item), "coalesce"))))
+    return true;
+  if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    if (sum->sum_func() == Item_sum::AVG_FUNC ||
+        sum->sum_func() == Item_sum::AVG_DISTINCT_FUNC)
+      return true;
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      if (shows_other_digits(sum->get_arg(i), false))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  if (is_function(function, "/"))
+    return true;
+  const bool chooses= is_function(function, "if") ||
+                      is_function(function, "ifnull") ||
+                      is_function(function, "coalesce");
+  for (uint i= is_function(function, "if"); i < function->argument_count(); i++)
+    if (shows_other_digits(function->arguments()[i], shown_as_is && chooses))
+      return true;
+  return false;
+}
+
+static bool prints_fraction(Item *item)
+{
+  item= item->real_item();
+  const enum_field_types type= item->field_type();
+  return (type == MYSQL_TYPE_TIME || type == MYSQL_TYPE_DATETIME ||
+          type == MYSQL_TYPE_TIMESTAMP) &&
+         item->decimals > 0;
+}
+
+static bool writes_fraction(Item_func_or_sum *function, Item **arguments,
+                            uint count)
+{
+  if (function->cmp_type() != STRING_RESULT)
+    return false;
+  for (uint i= 0; i < count; i++)
+    if (prints_fraction(arguments[i]))
+      return true;
+  return false;
+}
+
+static bool unites_time_with_text(SELECT_LEX *sl)
+{
+  SELECT_LEX *first= sl->master_unit()->first_select();
+  if (sl == first)
+    return false;
+  List_iterator_fast<Item> items(sl->item_list), others(first->item_list);
+  Item *item, *other;
+  while ((item= items++) && (other= others++))
+    if ((prints_fraction(item) && other->cmp_type() == STRING_RESULT) ||
+        (prints_fraction(other) && item->cmp_type() == STRING_RESULT))
+      return true;
+  return false;
+}
+
+static bool compares_as_the_same_text(Item *item)
+{
+  item= item->real_item();
+  if (item->type() == Item::NULL_ITEM)
+    return true;
+  const bool constant= item->type() == Item::CONST_ITEM;
+  Field *column= item->type() == Item::FIELD_ITEM
+                     ? static_cast<Item_field *>(item)->field
+                     : nullptr;
+  if (column && column->table->s->tmp_table != NO_TMP_TABLE)
+    return false;
+  switch (item->field_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+    return (constant && item->type_handler() != &type_handler_bool) ||
+           (column && !(column->flags & ZEROFILL_FLAG));
+  case MYSQL_TYPE_STRING:
+  case MYSQL_TYPE_VARCHAR:
+  case MYSQL_TYPE_VAR_STRING:
+  case MYSQL_TYPE_TINY_BLOB:
+  case MYSQL_TYPE_BLOB:
+  case MYSQL_TYPE_MEDIUM_BLOB:
+  case MYSQL_TYPE_LONG_BLOB:
+    break;
+  default:
+    return false;
+  }
+  if (item->collation.collation == &my_charset_bin)
+    return false;
+  if (column)
+    return column->real_type() != MYSQL_TYPE_ENUM &&
+           column->real_type() != MYSQL_TYPE_SET;
+  if (constant)
+    return true;
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  bool known= false;
+  for (const char *name : {"lcase", "ucase", "trim", "ltrim", "rtrim", "left",
+                           "right", "substr", "concat", "concat_ws", "replace",
+                           "substring_index"})
+    known|= is_function(function, name);
+  if (!known)
+    return false;
+  for (uint i= 0; i < function->argument_count(); i++)
+    if (!compares_as_the_same_text(function->arguments()[i]))
+      return false;
+  return true;
+}
+
+static bool reads_escaped_json(Item_func *function)
+{
+  THD *thd= current_thd;
+  if (strncmp(function->func_name(), "json_", 5) || !function->argument_count() ||
+      !memchr(thd->query(), '\\', thd->query_length()))
+    return false;
+  Item *document= function->arguments()[0]->real_item();
+  return document->type() == Item::CONST_ITEM &&
+         document->cmp_type() == STRING_RESULT;
+}
+
+static bool uses_json_path_of_mariadb(Item_func *function)
+{
+  const char *name= function->func_name();
+  if (strcmp(name, "json_value") && strcmp(name, "json_extract"))
+    return false;
+  if (function->argument_count() != 2)
+    return true;
+  Item *path= function->arguments()[1]->real_item();
+  if (path->type() == Item::NULL_ITEM)
+    return false;
+  if (path->type() != Item::CONST_ITEM || path->cmp_type() != STRING_RESULT)
+    return true;
+  StringBuffer<64> buffer;
+  const String *value= path->val_str(&buffer);
+  return !value || !myduck::is_simple_json_path(
+                       std::string(value->ptr(), value->length()));
+}
+
+static bool has_short_year(Item *item)
+{
+  item= item->real_item();
+  if (item->type() != Item::CONST_ITEM || item->cmp_type() != STRING_RESULT)
+    return false;
+  StringBuffer<64> buffer;
+  const String *value= item->val_str(&buffer);
+  if (!value)
+    return false;
+  uint at= 0;
+  auto digits= [&]() {
+    const uint from= at;
+    while (at < value->length() &&
+           my_isdigit(&my_charset_latin1, value->ptr()[at]))
+      at++;
+    return at - from;
+  };
+  auto separator= [&]() {
+    return at < value->length() && value->ptr()[at] &&
+           strchr("-/.", value->ptr()[at++]);
+  };
+  const uint year= digits();
+  if (year != 1 && year != 2)
+    return false;
+  if (!separator())
+    return false;
+  const uint month= digits();
+  return (month == 1 || month == 2) && separator() && digits();
+}
+
+static bool reads_two_digit_year(Item_func *function)
+{
+  bool temporal= false, short_year= false;
+  for (uint i= 0; i < function->argument_count(); i++)
+  {
+    Item *argument= function->arguments()[i];
+    temporal|= argument->cmp_type() == TIME_RESULT;
+    short_year|= has_short_year(argument);
+  }
+  return temporal && short_year;
+}
+
 static bool is_a_date(Item *item)
 {
   return item->cmp_type() == TIME_RESULT &&
@@ -261,7 +481,7 @@ static bool formats_differently(Item_func *function)
   return false;
 }
 
-static bool computes_times_differently(Item *item, bool fixed_offset,
+static bool computes_differently(Item *item, bool fixed_offset,
                                        bool in_text= false)
 {
   if (!item)
@@ -269,7 +489,7 @@ static bool computes_times_differently(Item *item, bool fixed_offset,
   item= item->real_item();
   auto any= [&](Item **arguments, uint count) {
     for (uint i= 0; i < count; i++)
-      if (computes_times_differently(arguments[i], fixed_offset, in_text))
+      if (computes_differently(arguments[i], fixed_offset, in_text))
         return true;
     return false;
   };
@@ -278,19 +498,25 @@ static bool computes_times_differently(Item *item, bool fixed_offset,
     List_iterator_fast<Item> arguments(
         *static_cast<Item_cond *>(item)->argument_list());
     while (Item *argument= arguments++)
-      if (computes_times_differently(argument, fixed_offset, in_text))
+      if (computes_differently(argument, fixed_offset, in_text))
         return true;
     return false;
   }
   if (item->type() == Item::WINDOW_FUNC_ITEM)
-    return computes_times_differently(
+    return computes_differently(
         static_cast<Item_window_func *>(item)->window_func(), fixed_offset,
         in_text);
   if (item->type() == Item::SUM_FUNC_ITEM)
   {
     auto *sum= static_cast<Item_sum *>(item);
+    if (writes_fraction(
+            sum, sum->get_args(),
+            sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC
+                ? static_cast<Item_func_group_concat *>(sum)->get_count_field()
+                : sum->get_arg_count()))
+      return true;
     for (uint i= 0; i < sum->get_arg_count(); i++)
-      if (computes_times_differently(sum->get_arg(i), fixed_offset, in_text))
+      if (computes_differently(sum->get_arg(i), fixed_offset, in_text))
         return true;
     return false;
   }
@@ -309,6 +535,15 @@ static bool computes_times_differently(Item *item, bool fixed_offset,
       static_cast<Item_date_add_interval *>(function)->date_sub_interval &&
       query_mentions(current_thd, {"date_sub", "subdate"}))
     return true;
+  if (reads_escaped_json(function) || uses_json_path_of_mariadb(function))
+    return true;
+  if (reads_two_digit_year(function))
+    return true;
+  if (strcmp(name.str, "date_format") && strcmp(name.str, "dayname") &&
+      strcmp(name.str, "monthname") &&
+      writes_fraction(function, function->arguments(),
+                      function->argument_count()))
+    return true;
   if (!strcmp(name.str, "extract") &&
       static_cast<Item_extract *>(function)->int_type == INTERVAL_WEEK &&
       !is_a_date(function->arguments()[0]))
@@ -320,51 +555,62 @@ static bool computes_times_differently(Item *item, bool fixed_offset,
         return true;
   if (!strcmp(name.str, "date_format") && formats_differently(function))
     return true;
+  if (!strcmp(name.str, "strcmp") &&
+      !(compares_as_the_same_text(function->arguments()[0]) &&
+        compares_as_the_same_text(function->arguments()[1])))
+    return true;
+  if (!strcmp(name.str, "concat") || !strcmp(name.str, "concat_ws") ||
+      !strcmp(name.str, "cast_as_char"))
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (shows_other_digits(function->arguments()[i]))
+        return true;
   in_text= in_text || (function->cmp_type() == STRING_RESULT &&
                        strcmp(name.str, "date_format"));
   return any(function->arguments(), function->argument_count());
 }
 
-static bool computes_times_differently(const SQL_I_List<ORDER> *list,
+static bool computes_differently(const SQL_I_List<ORDER> *list,
                                        bool fixed_offset)
 {
   for (ORDER *order= list ? list->first : nullptr; order; order= order->next)
-    if (computes_times_differently(*order->item, fixed_offset))
+    if (computes_differently(*order->item, fixed_offset))
       return true;
   return false;
 }
 
-static bool joins_times_differently(List<TABLE_LIST> &tables,
+static bool joins_differently(List<TABLE_LIST> &tables,
                                     bool fixed_offset)
 {
   List_iterator<TABLE_LIST> li(tables);
   while (TABLE_LIST *tbl= li++)
-    if (computes_times_differently(tbl->on_expr, fixed_offset) ||
+    if (computes_differently(tbl->on_expr, fixed_offset) ||
         (tbl->nested_join &&
-         joins_times_differently(tbl->nested_join->join_list, fixed_offset)))
+         joins_differently(tbl->nested_join->join_list, fixed_offset)))
       return true;
   return false;
 }
 
-static bool query_computes_times_differently(THD *thd, bool fixed_offset)
+static bool query_computes_differently(THD *thd, bool fixed_offset)
 {
   for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
        sl= sl->next_select_in_list())
   {
+    if (unites_time_with_text(sl))
+      return true;
     List_iterator_fast<Item> items(sl->item_list);
     while (Item *item= items++)
-      if (computes_times_differently(item, fixed_offset))
+      if (computes_differently(item, fixed_offset))
         return true;
-    if (computes_times_differently(sl->where, fixed_offset) ||
-        computes_times_differently(sl->having, fixed_offset) ||
-        computes_times_differently(&sl->group_list, fixed_offset) ||
-        computes_times_differently(&sl->order_list, fixed_offset) ||
-        joins_times_differently(sl->top_join_list, fixed_offset))
+    if (computes_differently(sl->where, fixed_offset) ||
+        computes_differently(sl->having, fixed_offset) ||
+        computes_differently(&sl->group_list, fixed_offset) ||
+        computes_differently(&sl->order_list, fixed_offset) ||
+        joins_differently(sl->top_join_list, fixed_offset))
       return true;
     List_iterator_fast<Window_spec> windows(sl->window_specs);
     while (Window_spec *window= windows++)
-      if (computes_times_differently(window->partition_list, fixed_offset) ||
-          computes_times_differently(window->order_list, fixed_offset))
+      if (computes_differently(window->partition_list, fixed_offset) ||
+          computes_differently(window->order_list, fixed_offset))
         return true;
   }
   return false;
@@ -372,13 +618,21 @@ static bool query_computes_times_differently(THD *thd, bool fixed_offset)
 
 bool duckdb_dml_differs_from_mariadb(THD *thd)
 {
+  const bool fixed_offset= time_zone_has_fixed_offset(thd);
   if (query_names_days(thd) || query_extracts_week(thd) ||
-      query_computes_times_differently(thd, false))
+      query_computes_differently(thd, fixed_offset))
     return true;
+  List_iterator_fast<Item> fields(thd->lex->first_select_lex()->item_list);
   List_iterator_fast<Item> values(thd->lex->value_list);
   while (Item *value= values++)
-    if (computes_times_differently(value, false))
+  {
+    Item *field= fields++;
+    if (field && field->cmp_type() == STRING_RESULT && prints_fraction(value))
       return true;
+    if (computes_differently(value, fixed_offset,
+                             !field || field->cmp_type() == STRING_RESULT))
+      return true;
+  }
   return false;
 }
 
@@ -1743,9 +1997,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "query references invisible fields");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
-    if (query_computes_times_differently(thd,
+    if (query_computes_differently(thd,
                                          time_zone_has_fixed_offset(thd)))
-      return reject_select_pushdown(thd, "time arithmetic differs in DuckDB");
+      return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     std::string query;
     if (!extract_source_query(thd, query))
@@ -1816,9 +2070,9 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       return reject_select_pushdown(thd, "query references invisible fields");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
-    if (query_computes_times_differently(thd,
+    if (query_computes_differently(thd,
                                          time_zone_has_fixed_offset(thd)))
-      return reject_select_pushdown(thd, "time arithmetic differs in DuckDB");
+      return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
       return reject_select_pushdown(thd, "query unit is being prepared");

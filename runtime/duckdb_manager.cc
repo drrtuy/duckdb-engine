@@ -32,6 +32,7 @@
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
 #include "duckdb_row_claims.h"
+#include "duckdb_null_order.h"
 #include "duckdb_time_cast.h"
 #include "duckdb_macro.h"
 #include "duckdb_mariadb_tz.h"
@@ -103,6 +104,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   register_mariadb_compat_functions(instance);
   register_row_claims(instance);
   register_mariadb_casts(instance);
+  register_null_order_optimizer(instance);
   register_mariadb_time_zone_functions(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);
@@ -270,6 +272,7 @@ bool DuckdbManager::Initialize()
     init_query("SET allow_community_extensions=false");
     /* MariaDB returns NULL (with a warning) for x DIV 0 and x MOD 0. */
     init_query("SET GLOBAL error_on_division_by_zero=false");
+    init_query("SET GLOBAL default_null_order='nulls_first_on_asc_last_on_desc'");
 
     /*
       Register MariaDB-compatible SQL macros for functions that DuckDB
@@ -310,14 +313,13 @@ bool DuckdbManager::Initialize()
                "base64(encode(x))");
     /* substring_index(str, delim, count) */
     create_macro(*con, "substring_index", "(s, d, c) AS "
-               "CASE WHEN c > 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), 1, c), d) "
-               "WHEN c < 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), c, NULL), d) "
-               "ELSE '' END");
-    /* strcmp(s1, s2) — returns 0, -1 or 1 */
+               "mariadb_substring_index(s, d, c)");
+    /* strcmp(s1, s2) — returns 0, -1 or 1, for numbers as text, too */
     create_macro(*con, "strcmp", "(a, b) AS "
-               "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 ELSE 1 END");
+               "CASE WHEN a::VARCHAR = b::VARCHAR THEN 0 "
+               "WHEN a::VARCHAR < b::VARCHAR THEN -1 "
+               "WHEN a IS NOT NULL AND b IS NOT NULL THEN 1 END");
+    create_macro(*con, "json_value", "(j, p) AS mariadb_json_value(j, p)");
     create_macro(*con, "mid", "(s, p, n := NULL) AS "
                "CASE WHEN n IS NULL THEN substr(s, p) "
                "ELSE substr(s, p, n) END");
