@@ -1,0 +1,78 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # ADD COLUMN gives the old rows the same value as InnoDB
+--echo #
+
+CREATE DATABASE db_add_default;
+USE db_add_default;
+CREATE SEQUENCE s;
+SET @old_sql_mode= @@sql_mode;
+SET sql_mode= '';
+SET time_zone= '+09:00';
+SET timestamp= 1700000000.123456;
+
+let $engine= DuckDB;
+while ($engine)
+{
+  eval CREATE TABLE t (id INT PRIMARY KEY) ENGINE=$engine;
+  INSERT INTO t VALUES (1),(2);
+  ALTER TABLE t
+    ADD COLUMN c_text TEXT DEFAULT 'it''s',
+    ADD COLUMN c_blob BLOB DEFAULT x'00FF41',
+    ADD COLUMN c_long LONGTEXT NOT NULL DEFAULT 'z',
+    ADD COLUMN c_empty TEXT NOT NULL,
+    ADD COLUMN c_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    ADD COLUMN c_ts6 TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    ADD COLUMN c_upd TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP,
+    ADD COLUMN c_const TIMESTAMP NULL DEFAULT '2021-06-01 12:00:00',
+    ADD COLUMN c_now DATETIME DEFAULT NOW(),
+    ADD COLUMN c_day DATE DEFAULT CURDATE(),
+    ADD COLUMN c_expr INT DEFAULT (1 + 2),
+    ADD COLUMN c_bin VARBINARY(5) NOT NULL DEFAULT x'00FF41',
+    ADD COLUMN c_bit BIT(4) DEFAULT b'101',
+    ADD COLUMN c_null INT;
+  --echo # Values that need a table copy
+  ALTER TABLE t ADD COLUMN c_zero DATETIME NOT NULL;
+  ALTER TABLE t ADD COLUMN c_zerots TIMESTAMP NOT NULL;
+  ALTER TABLE t ADD COLUMN c_neg TIME DEFAULT '-100:00:01';
+  ALTER TABLE t ADD COLUMN c_seq INT DEFAULT NEXTVAL(s);
+  ALTER TABLE t ADD COLUMN c_uuid VARCHAR(40) DEFAULT (UUID());
+  if ($engine == DuckDB)
+  {
+    --error ER_ALTER_OPERATION_NOT_SUPPORTED
+    ALTER TABLE t ADD COLUMN c_inp VARCHAR(40) DEFAULT (UUID()), ALGORITHM=INPLACE;
+  }
+  INSERT INTO t (id) VALUES (3);
+  SET time_zone= '-03:00';
+  --vertical_results
+  SELECT id, c_text, HEX(c_blob), c_long, c_empty, c_ts, c_ts6, c_upd, c_const, c_now, c_day, c_expr, HEX(c_bin), HEX(c_bit), c_null, c_zero, c_zerots, c_neg, c_seq > 0, LENGTH(c_uuid) FROM t ORDER BY id;
+  --horizontal_results
+  SELECT COUNT(DISTINCT c_seq), COUNT(DISTINCT c_uuid) FROM t;
+  SET time_zone= '+09:00';
+  DROP TABLE t;
+  if ($engine == InnoDB)
+  {
+    let $engine= ;
+  }
+  if ($engine == DuckDB)
+  {
+    let $engine= InnoDB;
+  }
+}
+
+--echo # Expressions that DuckDB does not know, and a default from another column
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+ALTER TABLE t ADD COLUMN a INT DEFAULT (7 DIV 2), ADD COLUMN b VARCHAR(9) DEFAULT (LPAD(5,3,0));
+ALTER TABLE t ADD COLUMN c INT DEFAULT (id * 2);
+INSERT INTO t (id) VALUES (2);
+CREATE TABLE t2 LIKE t;
+INSERT INTO t2 (id) VALUES (3);
+SELECT * FROM t ORDER BY id;
+SELECT * FROM t2;
+DROP TABLE t, t2;
+
+SET sql_mode= @old_sql_mode;
+DROP DATABASE db_add_default;

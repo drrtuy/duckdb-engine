@@ -54,15 +54,6 @@ SELECT id, a FROM t2 ORDER BY id;
 CREATE TABLE t3 (id INT PRIMARY KEY, a INT) ENGINE=DuckDB;
 SELECT run_in_duckdb("SELECT count(*) FROM duckdb_sequences() WHERE schema_name = 'db_autoinc' AND sequence_name = 'mdb_autoinc_t3'");
 
---echo # AUTO_INCREMENT is accepted by CREATE TABLE only; seeding an existing
---echo # column from its current maximum is not implemented.
---error ER_TABLE_CANT_HANDLE_AUTO_INCREMENT
-ALTER TABLE t3 MODIFY COLUMN id INT AUTO_INCREMENT;
---error ER_TABLE_CANT_HANDLE_AUTO_INCREMENT
-ALTER TABLE t3 ADD COLUMN b INT AUTO_INCREMENT UNIQUE;
---echo # The rejected ALTER must leave the table untouched.
-SHOW CREATE TABLE t3;
-
 --echo # --- setval() is available (upstream DuckDB since v2.0.0) -------------
 SELECT run_in_duckdb("CREATE SEQUENCE db_autoinc.check_setval");
 SELECT run_in_duckdb("SELECT setval('db_autoinc.check_setval', 42)");

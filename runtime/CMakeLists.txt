@@ -8,6 +8,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_checkpoint.cc
   duckdb_mariadb_date.cc
   duckdb_mariadb_json.cc
+  duckdb_foreign_key_tables.cc
   duckdb_query.cc
   duckdb_row_claims.cc
   duckdb_null_order.cc

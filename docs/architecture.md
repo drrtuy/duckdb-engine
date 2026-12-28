@@ -493,6 +493,23 @@ commit_inplace_alter_table()
   → all generated operations execute in one explicit DuckDB transaction
 ```
 
+A type changes in place only if every value stays the same (`changes_values()`
+in `ha_duckdb.cc`). For all other types, for names that columns swap, for a new
+`CHECK` and for an added column whose rows need different values, the server
+copies the table, so the values are those that MariaDB would give, with its
+errors and `sql_mode`.
+
+A copy continues the ids of `AUTO_INCREMENT` (`next_id()`, `return_ids()`).
+DuckDB cannot drop, rename or change a table that a FOREIGN KEY references, so
+the copy of a table with FOREIGN KEYs gets them when it takes the place of the
+table: `replace_table()` in `runtime/duckdb_foreign_key_tables.cc` creates the
+tables that depend on it again, with their rows, in one DuckDB transaction.
+Before it begins, `lock_changed_tables()` waits for the transactions that write
+to those tables or to their parents. A transaction that began before such an
+ALTER of a parent ended and then writes to its child gets error 1213 and has to
+be run again.
+Such a table cannot be renamed, and a column that a key uses cannot be dropped.
+
 Table partitioning is disabled with `HTON_NO_PARTITION`; both
 `CREATE TABLE ... PARTITION BY` and `ALTER TABLE ... PARTITION BY` are rejected
 before MariaDB creates a partition handler or starts the table-copy protocol.
@@ -1041,7 +1058,7 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
   RESTRICT / NO ACTION, MATCH FULL / PARTIAL, self-references, parents in
   another database or not in DuckDB, parents whose `PRIMARY KEY` uses a
   case- or accent-insensitive collation index, `ADD FOREIGN KEY`,
-  copy-ALTER and engine switch of a child or parent, renaming either, and a
+  engine switch of a child or parent, renaming either, and a
   multi-table `DROP TABLE` that drops a parent before its child or without
   it.
 - **Limitation.** Deleting a child row and then its parent row in one
