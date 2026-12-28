@@ -32,6 +32,7 @@
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
 #include "duckdb_row_claims.h"
+#include "duckdb_time_cast.h"
 #include "duckdb_macro.h"
 #include "duckdb_mariadb_tz.h"
 #include "mariadb_dialect.h"
@@ -101,6 +102,7 @@ duckdb::DuckDB *open_database(const std::string &path,
   auto &instance= *empty->instance;
   register_mariadb_compat_functions(instance);
   register_row_claims(instance);
+  register_mariadb_casts(instance);
   register_mariadb_time_zone_functions(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);
@@ -287,6 +289,14 @@ bool DuckdbManager::Initialize()
                "timezone('UTC', now())::TIME");
     create_macro(*con, "utc_date", "() AS "
                "timezone('UTC', now())::DATE");
+    create_macro(*con, "hour",
+                 "(t) AS system.main.hour(mariadb_unsigned_time(t))");
+    create_macro(*con, "minute",
+                 "(t) AS system.main.minute(mariadb_unsigned_time(t))");
+    create_macro(*con, "second",
+                 "(t) AS system.main.second(mariadb_unsigned_time(t))");
+    create_macro(*con, "microsecond",
+                 "(t) AS system.main.microsecond(mariadb_unsigned_time(t))");
     /* time_to_sec(t) — seconds since midnight */
     create_macro(*con, "time_to_sec", "(t) AS "
                "(date_part('hour', t)*3600 + date_part('minute', t)*60 "

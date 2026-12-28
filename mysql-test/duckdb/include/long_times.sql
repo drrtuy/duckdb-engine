@@ -1,0 +1,15 @@
+select * from t order by id;
+select concat(x,''), cast(x as char) from t order by id;
+select group_concat(x order by id) from t;
+select id from t where x = '-12:30:00';
+select id from t where x between '-13:00:00' and '25:00:00' order by id;
+select id, coalesce(x,'-01:00:00') from t order by id;
+select id, ifnull(x, '-100:00:00') from t order by id;
+select greatest(x,'-30:00:00') from t order by id;
+select id, case when id>1 then x else time'-00:00:01' end from t order by id;
+select id, time '-30:00:00' from t order by id;
+select id, cast('-01:00:00' as time) from t order by id;
+select min(x), max(x) from t;
+select x, count(*) from t group by x order by 1;
+select to_days('x') from t;
+select to_days(concat(id,'')) from t order by id;

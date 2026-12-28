@@ -261,6 +261,8 @@ private:
   std::unique_ptr<KeyProbe> m_key_probe;
   bool new_primary_key(THD *thd);
   bool m_reports_duplicates= false;
+  ulonglong m_time_keys_query_id= 0;
+  std::vector<int64_t> m_time_keys;
   bool m_changes_found_row= false;
   int find_duplicate(THD *thd);
   int read_key(THD *thd, const std::vector<Field *> &fields,
@@ -311,6 +313,8 @@ private:
   bool can_name_rows();
   bool can_read_again();
   bool needs_single_rows();
+  int refuse_time_key();
+  bool is_in_printed_key(THD *thd, Field *field, bool *is_key);
   void find_row_of_event(NativeScan &scan);
   void read_by_row_ids(NativeScan &scan, const std::string &query);
   void use_row_ids(NativeScan &scan);

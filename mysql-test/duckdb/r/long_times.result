@@ -1,0 +1,113 @@
+#
+# TIME beyond a day or below zero: DuckDB answers, and stays usable
+#
+lines of output: 64
+use d_both;
+# JSON of TIME values
+select id, json_object('a', x), json_array(x, x) from t order by id;
+id	json_object('a', x)	json_array(x, x)
+1	{"a":"10:00:00"}	["10:00:00","10:00:00"]
+2	{"a":"-12:30:00"}	["-12:30:00","-12:30:00"]
+3	{"a":"838:59:59"}	["838:59:59","838:59:59"]
+4	{"a":"-838:59:59"}	["-838:59:59","-838:59:59"]
+select json_arrayagg(x), json_objectagg(id,x) from t where id>1 and id<3;
+json_arrayagg(x)	json_objectagg(id,x)
+["-12:30:00"]	{"2":"-12:30:00"}
+# A negative constant in UPDATE
+update t set x='-01:00:00' where id=1;
+update t set x='30:00:00' where x='-12:30:00';
+select * from t order by id;
+id	x	y
+1	-01:00:00	01:02:03.500000
+2	30:00:00	-00:00:01.500000
+3	838:59:59	838:59:59.000000
+4	-838:59:59	25:00:00.000000
+# A time without end is an error of the query only
+select unix_timestamp(if(id=1, cast('infinity' as date), '2024-01-01')) from t;
+ERROR HY000: Got error 122 'Conversion Error: Date and time not in timestamp range' from DuckDB
+# The hour of a negative TIME has no sign
+select id, hour(x), minute(x), second(y), microsecond(y) from t order by id;
+id	hour(x)	minute(x)	second(y)	microsecond(y)
+1	1	0	3	3500000
+2	30	0	1	1500000
+3	838	59	59	59000000
+4	838	59	0	0
+# and time_to_sec() keeps it
+select id, time_to_sec(x) from t order by id;
+id	time_to_sec(x)
+1	-3600
+2	108000
+3	3020399
+4	-3020399
+select id from t where time_to_sec(x) < 0 order by id;
+id
+1
+4
+# A TIME mixed with JSON
+create table m(id int primary key, x time, j json) engine=duckdb;
+insert into m values (1,'13:00:00','[1]'),(2,'-800:00:00',null),(3,'838:59:59',null);
+select id, coalesce(j,x), if(id=1,j,x), greatest(j,x) from m order by id;
+select j from m where id=1 union all select x from m where id>1;
+select json_valid(x), json_type(x), json_keys(x), json_contains(x,'1') from m;
+select count(*) from m;
+count(*)
+3
+# A key column takes no TIME that DuckDB cannot print
+create table k(a int, x time, primary key(a,x)) engine=duckdb;
+insert into k values (1,'99:59:59');
+insert into k values (2,'100:00:00'),(2,'100:00:00');
+ERROR HY000: Got error 168 'a TIME below 00:00:00 or over 99:59:59 cannot be stored in a PRIMARY KEY or FOREIGN KEY column' from DuckDB
+insert into k values (2,'-01:00:00');
+ERROR HY000: Got error 168 'a TIME below 00:00:00 or over 99:59:59 cannot be stored in a PRIMARY KEY or FOREIGN KEY column' from DuckDB
+update k set x='838:59:59';
+ERROR HY000: Got error 168 'a TIME below 00:00:00 or over 99:59:59 cannot be stored in a PRIMARY KEY or FOREIGN KEY column' from DuckDB
+set global duckdb_require_primary_key= 0;
+create table e(a int, x time not null) engine=duckdb;
+insert into e values (1,'-01:00:00'),(2,'-01:00:00');
+alter table e add primary key(x);
+ERROR HY000: Got error 168 'a TIME below 00:00:00 or over 99:59:59 cannot be stored in a PRIMARY KEY or FOREIGN KEY column' from DuckDB
+select count(*) from e;
+count(*)
+2
+create table p(x time primary key) engine=duckdb;
+create table c(id int primary key, x time, foreign key(x) references p(x)) engine=duckdb;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+insert into c values (1,'838:59:59');
+ERROR HY000: Got error 168 'a TIME below 00:00:00 or over 99:59:59 cannot be stored in a PRIMARY KEY or FOREIGN KEY column' from DuckDB
+select count(*) from c;
+count(*)
+0
+# A parent that has its PRIMARY KEY in DuckDB only
+create table h(a int, x time not null) engine=duckdb;
+create table i(id int primary key, x time, foreign key(x) references h(x)) engine=duckdb;
+insert into h values (1,'838:59:59');
+ERROR HY000: Got error 168 'a TIME below 00:00:00 or over 99:59:59 cannot be stored in a PRIMARY KEY or FOREIGN KEY column' from DuckDB
+insert into h values (2,'01:00:00');
+update h set x='-01:00:00';
+ERROR HY000: Got error 168 'a TIME below 00:00:00 or over 99:59:59 cannot be stored in a PRIMARY KEY or FOREIGN KEY column' from DuckDB
+select * from h;
+a	x
+2	01:00:00
+# Another column of a table with a FOREIGN KEY is not limited
+create table r(id int primary key) engine=duckdb;
+create table o(id int primary key, x time, rid int, key(x), foreign key(rid) references r(id)) engine=duckdb;
+insert into o values (1,'838:59:59',null),(2,'838:59:59',null);
+update o set x='-800:00:00' where id=1;
+select * from o order by id;
+id	x	rid
+1	-800:00:00	NULL
+2	838:59:59	NULL
+set global duckdb_require_primary_key= default;
+select * from k;
+a	x
+1	99:59:59
+connect  other,localhost,root,,d_both;
+select count(*) from t;
+count(*)
+4
+connection default;
+disconnect other;
+use test;
+drop database d_both;
+drop database i_both;

@@ -1256,10 +1256,18 @@ static void to_days_varchar_func(duckdb::DataChunk &args,
 {
   duckdb::UnaryExecutor::Execute<duckdb::string_t, int64_t>(
       args.data[0], result, args.size(),
-      [](duckdb::string_t s) -> int64_t {
-        duckdb::date_t d=
-            duckdb::Date::FromCString(s.GetData(), s.GetSize());
-        return (int64_t) duckdb::Date::EpochDays(d) + MC_TO_DAYS_EPOCH_OFFSET;
+      [](duckdb::string_t s) -> duckdb::optional<int64_t> {
+        MYSQL_TIME time;
+        MYSQL_TIME_STATUS status;
+        my_time_status_init(&status);
+        duckdb::date_t date;
+        if (str_to_datetime_or_date(s.GetData(), s.GetSize(), &time, 0,
+                                    &status) ||
+            !duckdb::Date::TryFromDate((int32_t) time.year, (int32_t) time.month,
+                                       (int32_t) time.day, date))
+          return {};
+        return (int64_t) duckdb::Date::EpochDays(date) +
+               MC_TO_DAYS_EPOCH_OFFSET;
       });
 }
 
@@ -1453,25 +1461,29 @@ static void register_mariadb_datetime_function(
 {
   using duckdb::LogicalType;
   duckdb::ScalarFunctionSet set("mariadb_datetime");
-  set.AddFunction(duckdb::ScalarFunction(
+  auto add= [&](duckdb::ScalarFunction function) {
+    function.SetFallible();
+    set.AddFunction(std::move(function));
+  };
+  add(duckdb::ScalarFunction(
       {LogicalType::TIMESTAMP_TZ, LogicalType::DATE}, LogicalType::TIMESTAMP_TZ,
       mariadb_datetime_identity_func));
-  set.AddFunction(duckdb::ScalarFunction(
+  add(duckdb::ScalarFunction(
       {LogicalType::TIMESTAMP, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_identity_func));
-  set.AddFunction(duckdb::ScalarFunction(
+  add(duckdb::ScalarFunction(
       {LogicalType::DATE, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_date_func));
-  set.AddFunction(duckdb::ScalarFunction(
+  add(duckdb::ScalarFunction(
       {LogicalType::TIME, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_time_func));
-  set.AddFunction(duckdb::ScalarFunction(
+  add(duckdb::ScalarFunction(
       {LogicalType::BIGINT, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_bigint_func));
-  set.AddFunction(duckdb::ScalarFunction(
+  add(duckdb::ScalarFunction(
       {LogicalType::DOUBLE, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_double_func));
-  set.AddFunction(duckdb::ScalarFunction(
+  add(duckdb::ScalarFunction(
       {LogicalType::VARCHAR, LogicalType::DATE}, LogicalType::TIMESTAMP,
       mariadb_datetime_varchar_func));
   duckdb::CreateScalarFunctionInfo info(std::move(set));

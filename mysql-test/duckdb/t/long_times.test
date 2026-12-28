@@ -1,0 +1,106 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # TIME beyond a day or below zero: DuckDB answers, and stays usable
+--echo #
+
+--disable_query_log
+create database d_both;
+create database i_both;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  let $db= `SELECT ELT($n, 'd_both', 'i_both')`;
+  eval create table $db.t(id int primary key, x time, y time(6)) engine=$e;
+  eval insert into $db.t values (1,'10:00:00','01:02:03.5'),(2,'-12:30:00','-00:00:01.5'),(3,'838:59:59','838:59:59'),(4,'-838:59:59','25:00:00');
+  dec $n;
+}
+--enable_query_log
+
+let $both_sql= $MTR_SUITE_DIR/include/long_times.sql;
+--source ../include/both_engines.inc
+
+use d_both;
+--echo # JSON of TIME values
+select id, json_object('a', x), json_array(x, x) from t order by id;
+--disable_warnings
+select json_arrayagg(x), json_objectagg(id,x) from t where id>1 and id<3;
+--enable_warnings
+--echo # A negative constant in UPDATE
+update t set x='-01:00:00' where id=1;
+update t set x='30:00:00' where x='-12:30:00';
+select * from t order by id;
+
+--echo # A time without end is an error of the query only
+--replace_regex /: '.*' from DuckDB/: from DuckDB/
+--error ER_GET_ERRMSG
+select unix_timestamp(if(id=1, cast('infinity' as date), '2024-01-01')) from t;
+
+--echo # The hour of a negative TIME has no sign
+select id, hour(x), minute(x), second(y), microsecond(y) from t order by id;
+--echo # and time_to_sec() keeps it
+select id, time_to_sec(x) from t order by id;
+select id from t where time_to_sec(x) < 0 order by id;
+
+--echo # A TIME mixed with JSON
+create table m(id int primary key, x time, j json) engine=duckdb;
+insert into m values (1,'13:00:00','[1]'),(2,'-800:00:00',null),(3,'838:59:59',null);
+--disable_result_log
+select id, coalesce(j,x), if(id=1,j,x), greatest(j,x) from m order by id;
+select j from m where id=1 union all select x from m where id>1;
+select json_valid(x), json_type(x), json_keys(x), json_contains(x,'1') from m;
+--enable_result_log
+select count(*) from m;
+
+--echo # A key column takes no TIME that DuckDB cannot print
+create table k(a int, x time, primary key(a,x)) engine=duckdb;
+insert into k values (1,'99:59:59');
+--error ER_GET_ERRMSG
+insert into k values (2,'100:00:00'),(2,'100:00:00');
+--error ER_GET_ERRMSG
+insert into k values (2,'-01:00:00');
+--error ER_GET_ERRMSG
+update k set x='838:59:59';
+set global duckdb_require_primary_key= 0;
+create table e(a int, x time not null) engine=duckdb;
+insert into e values (1,'-01:00:00'),(2,'-01:00:00');
+--error ER_GET_ERRMSG
+alter table e add primary key(x);
+select count(*) from e;
+create table p(x time primary key) engine=duckdb;
+create table c(id int primary key, x time, foreign key(x) references p(x)) engine=duckdb;
+--error ER_GET_ERRMSG
+insert into c values (1,'838:59:59');
+select count(*) from c;
+--echo # A parent that has its PRIMARY KEY in DuckDB only
+create table h(a int, x time not null) engine=duckdb;
+--disable_warnings
+create table i(id int primary key, x time, foreign key(x) references h(x)) engine=duckdb;
+--enable_warnings
+--error ER_GET_ERRMSG
+insert into h values (1,'838:59:59');
+insert into h values (2,'01:00:00');
+--error ER_GET_ERRMSG
+update h set x='-01:00:00';
+select * from h;
+--echo # Another column of a table with a FOREIGN KEY is not limited
+create table r(id int primary key) engine=duckdb;
+--disable_warnings
+create table o(id int primary key, x time, rid int, key(x), foreign key(rid) references r(id)) engine=duckdb;
+--enable_warnings
+insert into o values (1,'838:59:59',null),(2,'838:59:59',null);
+update o set x='-800:00:00' where id=1;
+select * from o order by id;
+set global duckdb_require_primary_key= default;
+select * from k;
+
+connect (other,localhost,root,,d_both);
+select count(*) from t;
+connection default;
+disconnect other;
+
+use test;
+drop database d_both;
+drop database i_both;
