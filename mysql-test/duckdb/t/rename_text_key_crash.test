@@ -1,0 +1,120 @@
+--source ../include/have_duckdb.inc
+--source include/not_embedded.inc
+--source include/have_innodb.inc
+--source include/have_case_sensitive_file_system.inc
+
+--echo # DuckDB opens again after RENAME of tables with a text key and a crash
+
+CREATE TABLE a (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b LIKE a;
+CREATE TABLE c LIKE a;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO a VALUES ('a', 1);
+INSERT INTO b VALUES ('b', 2);
+INSERT INTO c VALUES ('c', 3);
+
+--echo # A swap, a circle, a table that gets its name back, and another engine
+RENAME TABLE a TO tmp, i TO i2, b TO a, c TO b, tmp TO c, i2 TO i;
+RENAME TABLE a TO tmp, tmp TO tmp2, tmp2 TO a;
+--error ER_NO_SUCH_TABLE
+RENAME TABLE a TO tmp, b TO a, tmp TO b, missing TO m;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+ALTER TABLE b ADD COLUMN x INT;
+
+--source include/kill_and_restart_mysqld.inc
+
+SELECT * FROM a;
+SELECT * FROM b;
+SELECT * FROM c;
+--error ER_GET_ERRMSG
+INSERT INTO a VALUES ('C', 0);
+--error ER_GET_ERRMSG
+INSERT INTO b VALUES ('B', 0, 0);
+--error ER_GET_ERRMSG
+INSERT INTO c VALUES ('A', 0);
+--echo # Without autocommit a failed list is committed with its undo
+SET autocommit=0;
+--error ER_TABLE_EXISTS_ERROR
+RENAME TABLE a TO tmp, tmp TO tmp2, b TO c;
+--error ER_TABLE_EXISTS_ERROR
+RENAME TABLE a TO tmp, b TO c, tmp TO a, a TO z;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+SET autocommit=1;
+--error ER_GET_ERRMSG
+INSERT INTO a VALUES ('C', 0);
+--source include/kill_and_restart_mysqld.inc
+SELECT * FROM a;
+--error ER_GET_ERRMSG
+INSERT INTO a VALUES ('C', 0);
+DROP TABLE a, b, c, i;
+
+--echo #
+--echo # The key stays if the last rename is not reached
+--echo #
+CREATE DATABASE keys_stay;
+USE keys_stay;
+CREATE TABLE a (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b LIKE a;
+CREATE TABLE T (id INT) ENGINE=InnoDB;
+CREATE TABLE x (id INT) ENGINE=InnoDB;
+CREATE TABLE i (id INT) ENGINE=InnoDB;
+INSERT INTO a VALUES ('a');
+INSERT INTO b VALUES ('b');
+--echo # Another table whose name differs only in case is renamed next
+RENAME TABLE a TO t, T TO u;
+--error ER_GET_ERRMSG
+INSERT INTO t VALUES ('A');
+RENAME TABLE t TO a;
+--echo # The undo renames DuckDB tables back
+--error ER_TABLE_EXISTS_ERROR
+RENAME TABLE a TO t, b TO c, t TO x, c TO b;
+--error ER_GET_ERRMSG
+INSERT INTO a VALUES ('A');
+--error ER_GET_ERRMSG
+INSERT INTO b VALUES ('B');
+--echo # The first rename is committed before the last one fails
+--error ER_TABLE_EXISTS_ERROR
+RENAME TABLE a TO t, i TO T, t TO b;
+--error ER_GET_ERRMSG
+INSERT INTO a VALUES ('A');
+--source include/kill_and_restart_mysqld.inc
+--error ER_GET_ERRMSG
+INSERT INTO a VALUES ('A');
+--error ER_GET_ERRMSG
+INSERT INTO b VALUES ('B');
+DROP DATABASE keys_stay;
+
+--echo #
+--echo # A crash in the middle of a list brings all the old names back
+--echo #
+CREATE DATABASE midway;
+USE midway;
+CREATE TABLE a (k INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT) ENGINE=InnoDB STATS_PERSISTENT=1;
+INSERT INTO a VALUES (1);
+INSERT INTO b VALUES ('b');
+connect (holder,localhost,root,,midway);
+BEGIN;
+--disable_result_log
+SELECT * FROM mysql.innodb_table_stats FOR UPDATE;
+--enable_result_log
+connect (renamer,localhost,root,,midway);
+send RENAME TABLE a TO x, b TO y, i TO j;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.innodb_trx
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+--source include/kill_and_restart_mysqld.inc
+disconnect holder;
+disconnect renamer;
+SHOW TABLES;
+SELECT * FROM a;
+SELECT * FROM b;
+--error ER_GET_ERRMSG
+INSERT INTO a VALUES (1);
+--error ER_GET_ERRMSG
+INSERT INTO b VALUES ('B');
+DROP DATABASE midway;
+USE test;

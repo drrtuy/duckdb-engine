@@ -1,0 +1,120 @@
+# DuckDB opens again after RENAME of tables with a text key and a crash
+CREATE TABLE a (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE b LIKE a;
+CREATE TABLE c LIKE a;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO a VALUES ('a', 1);
+INSERT INTO b VALUES ('b', 2);
+INSERT INTO c VALUES ('c', 3);
+# A swap, a circle, a table that gets its name back, and another engine
+RENAME TABLE a TO tmp, i TO i2, b TO a, c TO b, tmp TO c, i2 TO i;
+RENAME TABLE a TO tmp, tmp TO tmp2, tmp2 TO a;
+RENAME TABLE a TO tmp, b TO a, tmp TO b, missing TO m;
+ERROR 42S02: Table 'test.missing' doesn't exist
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+ALTER TABLE b ADD COLUMN x INT;
+# Kill and restart
+SELECT * FROM a;
+k	v
+c	3
+SELECT * FROM b;
+k	v	x
+b	2	NULL
+SELECT * FROM c;
+k	v
+a	1
+INSERT INTO a VALUES ('C', 0);
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): c" violates unique constraint.' from DuckDB
+INSERT INTO b VALUES ('B', 0, 0);
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+INSERT INTO c VALUES ('A', 0);
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+# Without autocommit a failed list is committed with its undo
+SET autocommit=0;
+RENAME TABLE a TO tmp, tmp TO tmp2, b TO c;
+ERROR 42S01: Table 'c' already exists
+RENAME TABLE a TO tmp, b TO c, tmp TO a, a TO z;
+ERROR 42S01: Table 'c' already exists
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;
+SET autocommit=1;
+INSERT INTO a VALUES ('C', 0);
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): c" violates unique constraint.' from DuckDB
+# Kill and restart
+SELECT * FROM a;
+k	v
+c	3
+INSERT INTO a VALUES ('C', 0);
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): c" violates unique constraint.' from DuckDB
+DROP TABLE a, b, c, i;
+#
+# The key stays if the last rename is not reached
+#
+CREATE DATABASE keys_stay;
+USE keys_stay;
+CREATE TABLE a (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b LIKE a;
+CREATE TABLE T (id INT) ENGINE=InnoDB;
+CREATE TABLE x (id INT) ENGINE=InnoDB;
+CREATE TABLE i (id INT) ENGINE=InnoDB;
+INSERT INTO a VALUES ('a');
+INSERT INTO b VALUES ('b');
+# Another table whose name differs only in case is renamed next
+RENAME TABLE a TO t, T TO u;
+INSERT INTO t VALUES ('A');
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+RENAME TABLE t TO a;
+# The undo renames DuckDB tables back
+RENAME TABLE a TO t, b TO c, t TO x, c TO b;
+ERROR 42S01: Table 'x' already exists
+INSERT INTO a VALUES ('A');
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+INSERT INTO b VALUES ('B');
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+# The first rename is committed before the last one fails
+RENAME TABLE a TO t, i TO T, t TO b;
+ERROR 42S01: Table 'b' already exists
+INSERT INTO a VALUES ('A');
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+# Kill and restart
+INSERT INTO a VALUES ('A');
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): a" violates unique constraint.' from DuckDB
+INSERT INTO b VALUES ('B');
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+DROP DATABASE keys_stay;
+#
+# A crash in the middle of a list brings all the old names back
+#
+CREATE DATABASE midway;
+USE midway;
+CREATE TABLE a (k INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE b (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT) ENGINE=InnoDB STATS_PERSISTENT=1;
+INSERT INTO a VALUES (1);
+INSERT INTO b VALUES ('b');
+connect  holder,localhost,root,,midway;
+BEGIN;
+SELECT * FROM mysql.innodb_table_stats FOR UPDATE;
+connect  renamer,localhost,root,,midway;
+RENAME TABLE a TO x, b TO y, i TO j;
+connection default;
+# Kill and restart
+disconnect holder;
+disconnect renamer;
+SHOW TABLES;
+Tables_in_midway
+a
+b
+i
+SELECT * FROM a;
+k
+1
+SELECT * FROM b;
+k
+b
+INSERT INTO a VALUES (1);
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "k: 1" violates primary key constraint.' from DuckDB
+INSERT INTO b VALUES ('B');
+ERROR HY000: Got error 168 'Constraint Error: Duplicate key "lower(strip_accents(k)): b" violates unique constraint.' from DuckDB
+DROP DATABASE midway;
+USE test;
