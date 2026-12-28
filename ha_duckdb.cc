@@ -2638,9 +2638,16 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   }
   refused_rename= {};
 
+  const bool alone= thd->lex->sql_command == SQLCOM_RENAME_TABLE ||
+                    thd->lex->sql_command == SQLCOM_END;
+
   /* Every failure below leaves DuckDB unchanged: record it for the undo. */
   auto fail= [&]() {
     refused_rename= {thd, thd->query_id, from, to};
+    std::string rollback_msg;
+    if (alone && get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg))
+      sql_print_warning("DuckDB: rollback of a failed rename failed: %s",
+                        rollback_msg.c_str());
     return HA_DUCKDB_RENAME_ERROR;
   };
 
@@ -2649,6 +2656,26 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   myduck::CdcStage::RetainBreak(old_t.db_name, old_t.table_name);
   myduck::CdcStage::RetainBreak(new_t.db_name, new_t.table_name);
   get_duckdb_context(thd)->fk_tables().clear();
+
+  if (thd->lex->sql_command == SQLCOM_END)
+  {
+    auto names= [](const DatabaseTableNames &t) {
+      return "count(*) FILTER (lower(schema_name)=lower(" +
+             duckdb_name_literal(t.db_name) + ") AND table_name=" +
+             duckdb_name_literal(t.table_name) + ")";
+    };
+    auto found= myduck::duckdb_query(
+        get_duckdb_context(thd)->get_connection(),
+        "SELECT " + names(old_t) + ", " + names(new_t) +
+            " FROM duckdb_tables()");
+    if (!found->HasError())
+    {
+      auto row= found->Fetch();
+      if (row && !row->GetValue(0, 0).GetValue<int64_t>() &&
+          row->GetValue(1, 0).GetValue<int64_t>())
+        DBUG_RETURN(0);
+    }
+  }
 
   auto convertor= std::make_unique<RenameTableConvertor>(
       old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
@@ -2703,6 +2730,11 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   if (query_result->HasError())
   {
     push_duckdb_query_error(query_result->GetError());
+    DBUG_RETURN(fail());
+  }
+  if (alone && ctx->duckdb_trans_commit(error_msg))
+  {
+    push_duckdb_query_error(error_msg);
     DBUG_RETURN(fail());
   }
 
