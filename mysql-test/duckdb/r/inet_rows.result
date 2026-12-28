@@ -1,0 +1,17 @@
+#
+# MariaDB reads INET values of a DuckDB table and writes them
+#
+CREATE DATABASE d_inet;
+USE d_inet;
+CREATE TABLE n (id INT PRIMARY KEY, a INET6, b INET4) ENGINE=DuckDB;
+INSERT INTO n VALUES (1, '2001:db8::1', '10.0.0.1'), (2, NULL, NULL);
+SELECT id, a, b FROM n WHERE crc32(id) > 0;
+id	a	b
+1	2001:db8::1	10.0.0.1
+2	NULL	NULL
+UPDATE n SET a = '0:0::2', b = '1.1.1.1' WHERE id = 2;
+SELECT id FROM n WHERE a = '::2';
+id
+2
+USE test;
+DROP DATABASE d_inet;

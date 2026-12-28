@@ -3723,18 +3723,15 @@ bool ha_duckdb::enforces_primary_key()
 bool ha_duckdb::can_name_rows()
 {
   if (m_names_rows < 0)
-    m_names_rows= !has_inet_column(table) &&
-                  (table->s->primary_key == MAX_KEY
-                       ? names_rows_by_id(table)
-                       : enforces_primary_key());
+    m_names_rows= table->s->primary_key == MAX_KEY
+                      ? !has_inet_column(table) && names_rows_by_id(table)
+                      : enforces_primary_key();
   return m_names_rows;
 }
 
 bool ha_duckdb::can_read_again()
 {
-  if (table->reginfo.lock_type >= TL_FIRST_WRITE)
-    return can_name_rows();
-  return !has_inet_column(table);
+  return table->reginfo.lock_type < TL_FIRST_WRITE || can_name_rows();
 }
 
 bool ha_duckdb::needs_single_rows()
@@ -3827,6 +3824,15 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   DBUG_RETURN(0);
 }
 
+static bool assigns_address(List<Item> *update_fields)
+{
+  List_iterator_fast<Item> fields(*update_fields);
+  while (Item *field= fields++)
+    if (!strncasecmp(field->type_handler()->name().ptr(), "inet", 4))
+      return true;
+  return false;
+}
+
 int ha_duckdb::direct_update_rows_init(List<Item> *update_fields)
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
@@ -3839,7 +3845,8 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields)
         (is_in_printed_key(ha_thd(), field, &is_key) || is_key))
       DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   }
-  DBUG_RETURN(duckdb_dml_differs_from_mariadb(ha_thd()) || needs_single_rows()
+  DBUG_RETURN(duckdb_dml_differs_from_mariadb(ha_thd()) ||
+                      assigns_address(update_fields) || needs_single_rows()
                   ? HA_ERR_WRONG_COMMAND
                   : 0);
 }

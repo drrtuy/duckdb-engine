@@ -102,7 +102,7 @@ SELECT c FROM p WHERE id=1 AND sleep(0)=0;
 SET GLOBAL duckdb_ignore_pk= @saved_ignore;
 DROP TABLE s, p;
 
---echo # Rows without a primary key are found again, rows with an INET column are not
+--echo # Rows are found again, a row with an INET column by its primary key
 SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
 SET GLOBAL duckdb_require_primary_key= OFF;
 CREATE TABLE k (id INT, c INT) ENGINE=DuckDB;
@@ -114,10 +114,7 @@ SELECT * FROM k ORDER BY id;
 SET GLOBAL duckdb_require_primary_key= @saved_require;
 CREATE TABLE i (id INT PRIMARY KEY, a INET6) ENGINE=DuckDB;
 INSERT INTO i VALUES (1,'::1');
---disable_result_log
---error ER_ILLEGAL_HA
 SELECT a FROM i WHERE id=1 AND sleep(0)=0;
---enable_result_log
 DROP TABLE k, i, m;
 
 --echo # A key that DuckDB compares other than MariaDB cannot find all its rows
