@@ -1,0 +1,61 @@
+# A crash in the middle of DROP TABLE leaves no table behind in DuckDB
+CREATE DATABASE db_crash;
+USE db_crash;
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=DuckDB;
+CREATE TABLE b (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT) ENGINE=InnoDB STATS_PERSISTENT=1;
+INSERT INTO a VALUES (), ();
+INSERT INTO b VALUES ('b');
+connect  holder,localhost,root,,db_crash;
+BEGIN;
+SELECT * FROM mysql.innodb_table_stats FOR UPDATE;
+connect  dropper,localhost,root,,db_crash;
+DROP TABLE a, b, i;
+connection default;
+# Kill and restart
+disconnect holder;
+disconnect dropper;
+SHOW TABLES;
+Tables_in_db_crash
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'db_crash'");
+run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'db_crash'")
+count_star()	
+BIGINT	
+[ Rows: 1]
+0
+
+
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=DuckDB;
+CREATE TABLE b (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO a VALUES ();
+INSERT INTO b VALUES ('B');
+SELECT * FROM a;
+id
+1
+SELECT * FROM b;
+k
+B
+# CREATE over a table that only DuckDB has is refused before the server
+# logs anything, so no undo can drop it
+SELECT run_in_duckdb("CREATE TABLE db_crash.only_duck AS SELECT 7 AS id");
+CREATE TABLE only_duck (id INT) ENGINE=DuckDB;
+ERROR 42S01: DuckDB still has a table 'db_crash.only_duck' that MariaDB does not know. DROP TABLE removes it; if MariaDB has another table of this name, rename that one first
+SET default_storage_engine= DuckDB;
+CREATE TABLE only_duck (id INT);
+ERROR 42S01: DuckDB still has a table 'db_crash.only_duck' that MariaDB does not know. DROP TABLE removes it; if MariaDB has another table of this name, rename that one first
+CREATE TABLE only_duck LIKE a;
+ERROR 42S01: DuckDB still has a table 'db_crash.only_duck' that MariaDB does not know. DROP TABLE removes it; if MariaDB has another table of this name, rename that one first
+SET default_storage_engine= DEFAULT;
+CREATE TABLE only_duck (id INT) ENGINE=InnoDB;
+SELECT run_in_duckdb("SELECT id FROM db_crash.only_duck");
+run_in_duckdb("SELECT id FROM db_crash.only_duck")
+id	
+INTEGER	
+[ Rows: 1]
+7
+
+
+DROP TABLE only_duck;
+DROP TABLE only_duck;
+DROP DATABASE db_crash;
+USE test;

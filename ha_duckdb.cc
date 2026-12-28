@@ -286,14 +286,6 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
 
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
-    if (!rollback_trx && thd->lex->sql_command == SQLCOM_DROP_TABLE &&
-        !thd->lex->tmp_table() && !ctx->duckdb_trans_invalidated())
-    {
-      if (!ctx->duckdb_trans_commit(error_msg))
-        return 0;
-      sql_print_warning("DuckDB: commit of dropped tables failed: %s",
-                        error_msg.c_str());
-    }
     if (ctx->duckdb_trans_rollback(error_msg))
     {
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
@@ -688,6 +680,9 @@ static void duckdb_drop_database(handlerton *hton, char *path)
 
 /* ----- Handlerton init ----- */
 
+static int duckdb_discover_table_existence(handlerton *, const char *db,
+                                           const char *table_name);
+
 static int duckdb_init_func(void *p)
 {
   DBUG_ENTER("duckdb_init_func");
@@ -711,6 +706,7 @@ static int duckdb_init_func(void *p)
   duckdb_hton->close_connection= duckdb_close_connection;
   duckdb_hton->kill_query= duckdb_kill_query;
   duckdb_hton->drop_database= duckdb_drop_database;
+  duckdb_hton->discover_table_existence= duckdb_discover_table_existence;
 
   duckdb_hton->create_select= create_duckdb_select_handler;
   duckdb_hton->create_unit= create_duckdb_unit_handler;
@@ -3628,6 +3624,8 @@ ha_rows ha_duckdb::records()
   DBUG_RETURN(10);
 }
 
+static bool commit_ddl(THD *thd);
+
 int ha_duckdb::extra(enum ha_extra_function operation)
 {
   DBUG_ENTER("ha_duckdb::extra");
@@ -3640,6 +3638,10 @@ int ha_duckdb::extra(enum ha_extra_function operation)
     ctx->set_in_copy_ddl(true);
     break;
   case HA_EXTRA_END_COPY:
+    ctx->set_in_copy_ddl(false);
+    if (thd->lex->sql_command == SQLCOM_CREATE_TABLE && commit_ddl(thd))
+      DBUG_RETURN(HA_ERR_GENERIC);
+    break;
   case HA_EXTRA_ABORT_COPY:
     ctx->set_in_copy_ddl(false);
     break;
@@ -4652,6 +4654,23 @@ static bool refuse_taken_name(THD *thd, const DatabaseTableNames &dt)
   }
 }
 
+static bool commit_ddl(THD *thd)
+{
+  std::string error_msg;
+  auto *ctx= get_duckdb_context(thd);
+  if (!ctx->flush_appenders(error_msg) && !ctx->duckdb_trans_commit(error_msg))
+    return false;
+  push_duckdb_query_error(error_msg);
+  ctx->duckdb_trans_rollback(error_msg);
+  return true;
+}
+
+static bool creates_with_rows(THD *thd)
+{
+  return thd->lex->sql_command == SQLCOM_CREATE_TABLE &&
+         thd->lex->first_select_lex()->item_list.elements;
+}
+
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
 {
@@ -4775,6 +4794,9 @@ int ha_duckdb::create(const char *name, TABLE *form,
       }
     }
   }
+
+  if (!creates_with_rows(thd) && commit_ddl(thd))
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
 
   DBUG_RETURN(0);
 }
@@ -4904,6 +4926,39 @@ static bool server_has_files(const DatabaseTableNames &dt)
   return !access(path, F_OK);
 }
 
+static int duckdb_discover_table_existence(handlerton *, const char *db,
+                                           const char *table_name)
+{
+  char path[FN_REFLEN + 1];
+  build_table_filename(path, sizeof(path) - 1, db, table_name, reg_ext, 0);
+  if (!access(path, F_OK))
+    return 1;
+  THD *thd= current_thd;
+  if (!thd || thd->lex->sql_command != SQLCOM_CREATE_TABLE ||
+      thd->lex->tmp_table() ||
+      !strncmp(table_name, "#sql", 4))
+    return 0;
+  const auto &create= thd->lex->create_info;
+  if (!create.like() &&
+      (create.used_fields & HA_CREATE_USED_ENGINE
+           ? create.db_type
+           : ha_default_handlerton(thd)) != duckdb_hton)
+    return 0;
+  try
+  {
+    const auto found= myduck::find_in_catalog(
+        get_duckdb_context(thd)->get_connection(), db, table_name);
+    if (!found.taken || !found.exact)
+      return 0;
+    report_name_taken(db, table_name, found);
+    return 1;
+  }
+  catch (const std::exception &)
+  {
+    return 0;
+  }
+}
+
 int ha_duckdb::delete_table(const char *name)
 {
   DBUG_ENTER("ha_duckdb::delete_table");
@@ -4912,6 +4967,14 @@ int ha_duckdb::delete_table(const char *name)
   int ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
+
+  if (get_duckdb_context(thd)->duckdb_trans_invalidated())
+  {
+    std::string rollback_msg;
+    if (get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg) ||
+        (ret= duckdb_register_trx(thd)))
+      DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
 
   DatabaseTableNames dt(name);
   myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
@@ -5029,6 +5092,9 @@ int ha_duckdb::delete_table(const char *name)
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
   }
 
+  if (commit_ddl(thd))
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+
   DBUG_RETURN(0);
 }
 
@@ -5112,14 +5178,11 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   }
   refused_rename= {};
 
-  const bool alone= thd->lex->sql_command == SQLCOM_RENAME_TABLE ||
-                    thd->lex->sql_command == SQLCOM_END;
-
   /* Every failure below leaves DuckDB unchanged: record it for the undo. */
   auto fail= [&]() {
     refused_rename= {thd, thd->query_id, from, to};
     std::string rollback_msg;
-    if (alone && get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg))
+    if (get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg))
       sql_print_warning("DuckDB: rollback of a failed rename failed: %s",
                         rollback_msg.c_str());
     return HA_DUCKDB_RENAME_ERROR;
@@ -5226,7 +5289,7 @@ int ha_duckdb::rename_table(const char *from, const char *to)
     push_duckdb_query_error(query_result->GetError());
     DBUG_RETURN(fail());
   }
-  if (alone && ctx->duckdb_trans_commit(error_msg))
+  if (ctx->duckdb_trans_commit(error_msg))
   {
     push_duckdb_query_error(error_msg);
     DBUG_RETURN(fail());

@@ -555,6 +555,13 @@ drops a table that MariaDB does not know in one of them, `DROP TABLE` takes a
 metadata lock on the name in the others, without waiting: a table of that name
 there may be in the middle of a rename.
 
+MariaDB's DDL log decides what a crash leaves. So every step of `CREATE`,
+`DROP` and `RENAME` commits in DuckDB at once, and the log's undo or redo after
+a restart does the rest. `CREATE TABLE ... SELECT` commits with its rows at
+the end of the copy, before the log closes. `CREATE TABLE` over a table that only DuckDB has is
+refused through `discover_table_existence`, before the log knows of it: the
+undo would drop that table.
+
 `CREATE TABLE`, and `ALTER TABLE` with a table copy, refuse a name that DuckDB
 already has. So rows left over from a crash do not come back in a new table.
 `DROP TABLE` removes such a table, or a view, if MariaDB has no DuckDB table of

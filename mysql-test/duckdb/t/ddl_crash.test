@@ -1,0 +1,54 @@
+--source ../include/have_duckdb.inc
+--source include/not_embedded.inc
+--source include/have_innodb.inc
+
+--echo # A crash in the middle of DROP TABLE leaves no table behind in DuckDB
+CREATE DATABASE db_crash;
+USE db_crash;
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=DuckDB;
+CREATE TABLE b (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE i (id INT) ENGINE=InnoDB STATS_PERSISTENT=1;
+INSERT INTO a VALUES (), ();
+INSERT INTO b VALUES ('b');
+connect (holder,localhost,root,,db_crash);
+BEGIN;
+--disable_result_log
+SELECT * FROM mysql.innodb_table_stats FOR UPDATE;
+--enable_result_log
+connect (dropper,localhost,root,,db_crash);
+send DROP TABLE a, b, i;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.innodb_trx
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+--source include/kill_and_restart_mysqld.inc
+disconnect holder;
+disconnect dropper;
+SHOW TABLES;
+SELECT run_in_duckdb("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'db_crash'");
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=DuckDB;
+CREATE TABLE b (k VARCHAR(20) COLLATE utf8mb4_general_ci PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO a VALUES ();
+INSERT INTO b VALUES ('B');
+SELECT * FROM a;
+SELECT * FROM b;
+
+--echo # CREATE over a table that only DuckDB has is refused before the server
+--echo # logs anything, so no undo can drop it
+--disable_result_log
+SELECT run_in_duckdb("CREATE TABLE db_crash.only_duck AS SELECT 7 AS id");
+--enable_result_log
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE only_duck (id INT) ENGINE=DuckDB;
+SET default_storage_engine= DuckDB;
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE only_duck (id INT);
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE only_duck LIKE a;
+SET default_storage_engine= DEFAULT;
+CREATE TABLE only_duck (id INT) ENGINE=InnoDB;
+SELECT run_in_duckdb("SELECT id FROM db_crash.only_duck");
+DROP TABLE only_duck;
+DROP TABLE only_duck;
+DROP DATABASE db_crash;
+USE test;
