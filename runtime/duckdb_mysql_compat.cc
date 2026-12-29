@@ -2533,9 +2533,11 @@ mariadb_like_bind_expression(duckdb::FunctionBindExpressionInput &input)
     return nullptr;
   input.children.push_back(
       duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value("\\")));
-  return (INVERT ? duckdb::NotLikeEscapeFun::GetFunction()
-                 : duckdb::LikeEscapeFun::GetFunction())
-      .Bind(input.context, std::move(input.children));
+  auto function= INVERT ? duckdb::NotLikeEscapeFun::GetFunction()
+                        : duckdb::LikeEscapeFun::GetFunction();
+  function.SetCollationHandling(
+      duckdb::FunctionCollationHandling::IGNORE_COLLATIONS);
+  return function.Bind(input.context, std::move(input.children));
 }
 
 static void register_like_functions(duckdb::Catalog &catalog,
