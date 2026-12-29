@@ -1,0 +1,71 @@
+--source ../include/have_duckdb.inc
+
+CREATE TABLE d (id INT PRIMARY KEY, grp INT, v DOUBLE, i INT, dec_v DECIMAL(10, 2)) ENGINE=DuckDB;
+CREATE TABLE inn (id INT PRIMARY KEY, grp INT, v DOUBLE, i INT, dec_v DECIMAL(10, 2)) ENGINE=InnoDB;
+
+INSERT INTO d VALUES
+  (1, 1, 2, 2, 2.00),
+  (2, 1, 4, 4, 4.00),
+  (3, 1, 9, 9, 9.00),
+  (4, 2, 10, 10, 10.00),
+  (5, 2, NULL, NULL, NULL),
+  (6, 3, NULL, NULL, NULL);
+INSERT INTO inn SELECT * FROM d;
+
+--echo # Issue #52 reproduction: STD(), STDDEV(), and VARIANCE() must return population values
+SELECT ROUND(STD(v), 6), ROUND(STDDEV(v), 6), ROUND(STDDEV_POP(v), 6), ROUND(STDDEV_SAMP(v), 6),
+       ROUND(VARIANCE(v), 6), ROUND(VAR_POP(v), 6), ROUND(VAR_SAMP(v), 6)
+FROM d WHERE grp = 1;
+
+SELECT ROUND(STD(v), 6), ROUND(STDDEV(v), 6), ROUND(STDDEV_POP(v), 6), ROUND(STDDEV_SAMP(v), 6),
+       ROUND(VARIANCE(v), 6), ROUND(VAR_POP(v), 6), ROUND(VAR_SAMP(v), 6)
+FROM inn WHERE grp = 1;
+
+--echo # Default column names preserved
+SELECT STD(v), STDDEV(v), STDDEV_POP(v), VARIANCE(v), VAR_POP(v)
+FROM d WHERE id = 1;
+
+SELECT STD(v), STDDEV(v), STDDEV_POP(v), VARIANCE(v), VAR_POP(v)
+FROM inn WHERE id = 1;
+
+--echo # Group by: multiple rows, single non-NULL row (returns 0, not NULL), and all-NULL group
+SELECT grp,
+       ROUND(STD(v), 6) AS s1, ROUND(STDDEV(v), 6) AS s2, ROUND(STDDEV_POP(v), 6) AS sp, ROUND(STDDEV_SAMP(v), 6) AS ss,
+       ROUND(VARIANCE(v), 6) AS v1, ROUND(VAR_POP(v), 6) AS vp, ROUND(VAR_SAMP(v), 6) AS vs
+FROM d GROUP BY grp ORDER BY grp;
+
+SELECT grp,
+       ROUND(STD(v), 6) AS s1, ROUND(STDDEV(v), 6) AS s2, ROUND(STDDEV_POP(v), 6) AS sp, ROUND(STDDEV_SAMP(v), 6) AS ss,
+       ROUND(VARIANCE(v), 6) AS v1, ROUND(VAR_POP(v), 6) AS vp, ROUND(VAR_SAMP(v), 6) AS vs
+FROM inn GROUP BY grp ORDER BY grp;
+
+--echo # Empty input returns NULL
+SELECT STD(v), STDDEV(v), VARIANCE(v) FROM d WHERE id < 0;
+SELECT STD(v), STDDEV(v), VARIANCE(v) FROM inn WHERE id < 0;
+
+--echo # Integer and DECIMAL columns, HAVING, and window functions
+SELECT ROUND(STD(i), 6), ROUND(STDDEV(dec_v), 6), ROUND(VARIANCE(i), 6), ROUND(VARIANCE(dec_v), 6)
+FROM d WHERE grp = 1;
+
+SELECT ROUND(STD(i), 6), ROUND(STDDEV(dec_v), 6), ROUND(VARIANCE(i), 6), ROUND(VARIANCE(dec_v), 6)
+FROM inn WHERE grp = 1;
+
+SELECT grp, ROUND(STD(v), 6) AS s, ROUND(VARIANCE(v), 6) AS var_v
+FROM d GROUP BY grp HAVING STD(v) > 0 AND VARIANCE(v) > 0 ORDER BY grp;
+
+SELECT grp, ROUND(STD(v), 6) AS s, ROUND(VARIANCE(v), 6) AS var_v
+FROM inn GROUP BY grp HAVING STD(v) > 0 AND VARIANCE(v) > 0 ORDER BY grp;
+
+SELECT id,
+       ROUND(STD(v) OVER (PARTITION BY grp), 6) AS w_std,
+       ROUND(STDDEV(v) OVER (PARTITION BY grp), 6) AS w_stddev,
+       ROUND(VARIANCE(v) OVER (PARTITION BY grp), 6) AS w_var
+FROM d WHERE grp <= 2 ORDER BY id;
+
+SELECT id,
+       ROUND(STD(v) OVER (PARTITION BY grp), 6) AS w_std,
+       ROUND(STDDEV(v) OVER (PARTITION BY grp), 6) AS w_stddev,
+       ROUND(VARIANCE(v) OVER (PARTITION BY grp), 6) AS w_var
+FROM inn WHERE grp <= 2 ORDER BY id;
+
+DROP TABLE d, inn;

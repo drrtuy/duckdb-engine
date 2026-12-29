@@ -63,8 +63,10 @@
 #include "duckdb/common/types/string_type.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar/strftime_format.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include <random>
 #include "duckdb/function/scalar/regexp.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -1870,6 +1872,36 @@ static void copy_scalar_function_set(duckdb::Catalog &catalog,
   catalog.CreateFunction(transaction, info);
 }
 
+static void copy_aggregate_function_set(duckdb::Catalog &catalog,
+                                        duckdb::CatalogTransaction transaction,
+                                        const char *from, const char *to)
+{
+  auto &schema= catalog.GetSchema(transaction, duckdb::Identifier(DEFAULT_SCHEMA));
+  auto entry= schema.GetEntry(transaction,
+                              duckdb::CatalogType::AGGREGATE_FUNCTION_ENTRY,
+                              duckdb::Identifier(from));
+  if (!entry)
+    throw duckdb::InternalException("function %s is missing", from);
+  auto &source= entry->Cast<duckdb::AggregateFunctionCatalogEntry>();
+  duckdb::AggregateFunctionSet set(to);
+  for (auto &function : source.functions.functions)
+    set.AddFunction(function);
+  duckdb::CreateAggregateFunctionInfo info(std::move(set));
+  info.descriptions= source.descriptions;
+  info.alias_of= duckdb::Identifier(from);
+  info.internal= true;
+  info.on_conflict= duckdb::OnCreateConflict::REPLACE_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
+static void register_stddev_variance_functions(
+    duckdb::Catalog &catalog, duckdb::CatalogTransaction transaction)
+{
+  copy_aggregate_function_set(catalog, transaction, "stddev_pop", "std");
+  copy_aggregate_function_set(catalog, transaction, "stddev_pop", "stddev");
+  copy_aggregate_function_set(catalog, transaction, "var_pop", "variance");
+}
+
 static void register_date_number_arith_functions(
     duckdb::Catalog &catalog, duckdb::CatalogTransaction transaction)
 {
@@ -2492,6 +2524,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_mariadb_datetime_function(catalog, transaction);
   register_str_to_date_rand_functions(catalog, transaction);
   register_date_number_arith_functions(catalog, transaction);
+  register_stddev_variance_functions(catalog, transaction);
   register_mariadb_xor_function(db);
 
   sql_print_information(
@@ -2499,7 +2532,8 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
       "(concat, octet_length, length, ascii, ord, hex, oct, bin, locate, "
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
-      "weekday, mariadb_datetime, str_to_date, rand, date +/- number)");
+      "weekday, mariadb_datetime, str_to_date, rand, date +/- number, "
+      "std, stddev, variance)");
 }
 
 } /* namespace myduck */
