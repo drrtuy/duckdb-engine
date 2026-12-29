@@ -41,6 +41,7 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `subtime(TIMESTAMP/TIME, VARCHAR)` | Same as addtime | Custom implementation |
 | `rtrim(VARCHAR, VARCHAR)` | DuckDB removes individual chars from set; MariaDB removes substring | Overridden for substring semantics |
 | `ltrim(VARCHAR, VARCHAR)` | Same as rtrim | Overridden for substring semantics |
+| `LIKE` / `NOT LIKE` (`~~` / `!~~`) | DuckDB has no default `LIKE` escape character; MariaDB defaults to `\` | Overridden so patterns with `\` (or non-constant patterns) bind to `like_escape` / `not_like_escape` with `\` as the escape character, while constant patterns without `\` keep DuckDB's `LikeMatcher` and prefix/suffix/contains optimizations |
 | `regexp_instr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |
 | `regexp_replace(VARCHAR, VARCHAR, VARCHAR)` | DuckDB has it but with different overload set | Custom 3-arg implementation using RE2 |
 | `regexp_substr(VARCHAR, VARCHAR)` | Not in DuckDB | Custom implementation using RE2 |
