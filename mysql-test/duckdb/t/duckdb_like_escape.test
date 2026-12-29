@@ -1,4 +1,5 @@
 --source ../include/have_duckdb.inc
+--source ../include/utf8mb4_test_db.inc
 
 --echo # Issue #53 reproduction: backslash is the default escape character for LIKE / NOT LIKE
 CREATE TABLE lk (id INT PRIMARY KEY, s VARCHAR(20)) ENGINE=DuckDB;
@@ -67,3 +68,4 @@ SELECT id, s FROM lk ORDER BY id;
 SELECT id, s FROM lk_inno ORDER BY id;
 
 DROP TABLE lk, lk_inno, lk_ext, lk_ext_inno;
+--source ../include/restore_test_db.inc
