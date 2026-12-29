@@ -69,6 +69,7 @@
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include <random>
 #include "duckdb/function/scalar/regexp.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "re2/re2.h"
 
@@ -2504,6 +2505,64 @@ static void register_dow_functions(duckdb::Catalog &catalog,
   }
 }
 
+template <bool INVERT>
+static duckdb::unique_ptr<duckdb::FunctionData>
+mariadb_like_bind(duckdb::BindScalarFunctionInput &input)
+{
+  static const auto native_bind=
+      (INVERT ? duckdb::NotLikeFun::GetFunction()
+              : duckdb::LikeFun::GetFunction())
+          .GetBindCallback();
+  if (!input.HasBinder())
+    return native_bind ? native_bind(input) : nullptr;
+  auto constant= input.TryGetConstant(1);
+  if (constant && (constant->IsNull() ||
+                   duckdb::StringValue::Get(*constant).find('\\') ==
+                       std::string::npos))
+    return native_bind ? native_bind(input) : nullptr;
+  input.GetBoundFunction().SetName(INVERT ? "not_like_escape" : "like_escape");
+  return nullptr;
+}
+
+template <bool INVERT>
+static duckdb::unique_ptr<duckdb::Expression>
+mariadb_like_bind_expression(duckdb::FunctionBindExpressionInput &input)
+{
+  if (input.bound_function.GetName() !=
+      (INVERT ? "not_like_escape" : "like_escape"))
+    return nullptr;
+  input.children.push_back(
+      duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value("\\")));
+  return (INVERT ? duckdb::NotLikeEscapeFun::GetFunction()
+                 : duckdb::LikeEscapeFun::GetFunction())
+      .Bind(input.context, std::move(input.children));
+}
+
+static void register_like_functions(duckdb::Catalog &catalog,
+                                    duckdb::CatalogTransaction transaction)
+{
+  {
+    auto function= duckdb::LikeFun::GetFunction();
+    function.SetBindCallback(mariadb_like_bind<false>);
+    function.SetBindExpressionCallback(mariadb_like_bind_expression<false>);
+    duckdb::ScalarFunctionSet set("~~");
+    set.AddFunction(std::move(function));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+  {
+    auto function= duckdb::NotLikeFun::GetFunction();
+    function.SetBindCallback(mariadb_like_bind<true>);
+    function.SetBindExpressionCallback(mariadb_like_bind_expression<true>);
+    duckdb::ScalarFunctionSet set("!~~");
+    set.AddFunction(std::move(function));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+}
+
 void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
 {
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
@@ -2525,6 +2584,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_str_to_date_rand_functions(catalog, transaction);
   register_date_number_arith_functions(catalog, transaction);
   register_stddev_variance_functions(catalog, transaction);
+  register_like_functions(catalog, transaction);
   register_mariadb_xor_function(db);
 
   sql_print_information(
@@ -2533,7 +2593,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
       "weekday, mariadb_datetime, str_to_date, rand, date +/- number, "
-      "std, stddev, variance)");
+      "std, stddev, variance, like, not like)");
 }
 
 } /* namespace myduck */

@@ -1,0 +1,116 @@
+# Issue #53 reproduction: backslash is the default escape character for LIKE / NOT LIKE
+CREATE TABLE lk (id INT PRIMARY KEY, s VARCHAR(20)) ENGINE=DuckDB;
+CREATE TABLE lk_inno (id INT PRIMARY KEY, s VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO lk VALUES (1,'a_b'),(2,'axb'),(3,'10%'),(4,'100');
+INSERT INTO lk_inno SELECT * FROM lk;
+SELECT id FROM lk WHERE s LIKE 'a\_b' ORDER BY id;
+id
+1
+SELECT id FROM lk_inno WHERE s LIKE 'a\_b' ORDER BY id;
+id
+1
+SELECT id FROM lk WHERE s LIKE '10\%' ORDER BY id;
+id
+3
+SELECT id FROM lk_inno WHERE s LIKE '10\%' ORDER BY id;
+id
+3
+SELECT id FROM lk WHERE s NOT LIKE 'a\_b' ORDER BY id;
+id
+2
+3
+4
+SELECT id FROM lk_inno WHERE s NOT LIKE 'a\_b' ORDER BY id;
+id
+2
+3
+4
+SELECT id FROM lk WHERE s NOT LIKE '10\%' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM lk_inno WHERE s NOT LIKE '10\%' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM lk WHERE s LIKE 'a|_b' ESCAPE '|' ORDER BY id;
+id
+1
+SELECT id FROM lk_inno WHERE s LIKE 'a|_b' ESCAPE '|' ORDER BY id;
+id
+1
+# Case-insensitive collation and non-constant pattern column
+CREATE TABLE lk_ext (
+id INT PRIMARY KEY,
+s VARCHAR(20) COLLATE utf8mb4_general_ci,
+s_bin VARCHAR(20) COLLATE utf8mb4_bin,
+pat VARCHAR(20) COLLATE utf8mb4_general_ci
+) ENGINE=DuckDB;
+CREATE TABLE lk_ext_inno (
+id INT PRIMARY KEY,
+s VARCHAR(20) COLLATE utf8mb4_general_ci,
+s_bin VARCHAR(20) COLLATE utf8mb4_bin,
+pat VARCHAR(20) COLLATE utf8mb4_general_ci
+) ENGINE=InnoDB;
+INSERT INTO lk_ext VALUES
+(1, 'A_B', 'A_B', 'a\_b'),
+(2, 'AXB', 'AXB', 'a\_b'),
+(3, '10%', '10%', '10\%'),
+(4, '100', '100', '10\%');
+INSERT INTO lk_ext_inno SELECT * FROM lk_ext;
+SELECT id FROM lk_ext WHERE s LIKE 'a\_b' ORDER BY id;
+id
+1
+SELECT id FROM lk_ext_inno WHERE s LIKE 'a\_b' ORDER BY id;
+id
+1
+SELECT id FROM lk_ext WHERE s_bin LIKE 'a\_b' ORDER BY id;
+id
+SELECT id FROM lk_ext_inno WHERE s_bin LIKE 'a\_b' ORDER BY id;
+id
+SELECT id FROM lk_ext WHERE s LIKE pat ORDER BY id;
+id
+1
+3
+SELECT id FROM lk_ext_inno WHERE s LIKE pat ORDER BY id;
+id
+1
+3
+SELECT id FROM lk_ext WHERE s NOT LIKE pat ORDER BY id;
+id
+2
+4
+SELECT id FROM lk_ext_inno WHERE s NOT LIKE pat ORDER BY id;
+id
+2
+4
+# UPDATE and DELETE with escaped LIKE patterns
+UPDATE lk SET s = 'updated' WHERE s LIKE '10\%';
+UPDATE lk_inno SET s = 'updated' WHERE s LIKE '10\%';
+SELECT id, s FROM lk ORDER BY id;
+id	s
+1	a_b
+2	axb
+3	updated
+4	100
+SELECT id, s FROM lk_inno ORDER BY id;
+id	s
+1	a_b
+2	axb
+3	updated
+4	100
+DELETE FROM lk WHERE s LIKE 'a\_b';
+DELETE FROM lk_inno WHERE s LIKE 'a\_b';
+SELECT id, s FROM lk ORDER BY id;
+id	s
+2	axb
+3	updated
+4	100
+SELECT id, s FROM lk_inno ORDER BY id;
+id	s
+2	axb
+3	updated
+4	100
+DROP TABLE lk, lk_inno, lk_ext, lk_ext_inno;
