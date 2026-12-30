@@ -31,9 +31,11 @@
   SHOW CREATE TABLE.
 
   Reads go through a DuckDB view named like the MariaDB table, so the
-  SELECT pushdown needs no special case.  INSERT goes to the Iceberg table
-  directly (every transaction is one Iceberg snapshot).  UPDATE, DELETE,
-  TRUNCATE and ALTER TABLE are refused.
+  SELECT pushdown needs no special case.  Lake tables are read-only: every
+  write (INSERT, REPLACE, LOAD DATA, UPDATE, DELETE, TRUNCATE) and ALTER
+  TABLE is refused, and the catalog is attached READ_ONLY, so MariaDB never
+  changes the data or the schema of the Iceberg table.  DROP and RENAME act
+  on the mapping only.
 */
 
 #pragma once
@@ -114,8 +116,8 @@ bool lake_view_exists(duckdb::Connection &con, const std::string &db,
 std::string lake_literal(const std::string &s);
 
 /*
-  The ATTACH statement of a catalog.  An empty secret means a catalog that
-  needs no authorisation (AUTHORIZATION_TYPE 'none').
+  The ATTACH statement of a catalog, always READ_ONLY.  An empty secret
+  means a catalog that needs no authorisation (AUTHORIZATION_TYPE 'none').
 */
 std::string lake_attach_sql(const std::string &catalog,
                             const std::string &warehouse,

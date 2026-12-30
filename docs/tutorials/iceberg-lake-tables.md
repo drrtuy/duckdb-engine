@@ -13,8 +13,10 @@ CREATE TABLE events (...) ENGINE=DuckDB
 
 * Reads are pushed down to DuckDB's Iceberg scan, so aggregations, joins with InnoDB tables and
   everything else the engine pushes down work as on any DuckDB table.
-* `INSERT` writes to the Iceberg table. `UPDATE`, `DELETE`, `TRUNCATE` and `ALTER TABLE` are
-  refused.
+* Lake tables are read-only. MariaDB never changes the data or the schema of the Iceberg table:
+  `INSERT`, `REPLACE`, `LOAD DATA`, `UPDATE`, `DELETE`, `TRUNCATE` and `ALTER TABLE` are refused, and
+  the catalog is attached read-only inside DuckDB. Other Iceberg clients write the table; MariaDB
+  sees their commits on the next query.
 * Endpoint and credentials never reach the table definition (`.frm`, `SHOW CREATE TABLE`). An
   administrator registers a *catalog* once, with a DuckDB secret that holds the credentials.
 * `DROP TABLE` drops the mapping only; the Iceberg table and its data stay.
@@ -44,15 +46,17 @@ versions need.
 ## Start an Iceberg REST catalog
 
 ```sh
-mkdir -p /tmp/iceberg-warehouse && chmod 777 /tmp/iceberg-warehouse
-docker run -d --name iceberg-rest -p 8181:8181 \
+mkdir -p /tmp/iceberg-warehouse
+docker run -d --name iceberg-rest -p 8181:8181 --user $(id -u):$(id -g) \
   -v /tmp/iceberg-warehouse:/tmp/iceberg-warehouse \
   -e CATALOG_WAREHOUSE=/tmp/iceberg-warehouse \
   apache/iceberg-rest-fixture
 ```
 
-The data files are written by `mariadbd` itself, so the server's OS user must be able to write to the
-warehouse directory (a local directory here, an object-store path in production).
+`mariadbd` only reads the table's metadata and data files, so the server's OS user needs read access
+to the warehouse (a local directory here, an object-store path in production) and no write access.
+`--user` makes the catalog write its files as you, so that the client that creates the table below can
+add data files next to them.
 
 ## Configure MariaDB
 
@@ -95,17 +99,42 @@ secret is stored in `duckdb_lake_secret_directory`. A catalog that is down at st
 skipped, and the server still starts. Once it is reachable again, run the same
 `duckdb_lake_attach()` call to attach it without a restart.
 
-## Create an Iceberg table and map it
+## Create an Iceberg table with another client
 
-Mapping needs an existing Iceberg table. Create one through the catalog with the administrative
-`run_in_duckdb()` (the catalog is attached as `__lake_<name>` inside DuckDB), or with any other
-Iceberg client:
+Mapping needs an existing Iceberg table, and MariaDB does not create or fill one. Use any Iceberg
+client that can write: Spark, Trino, Flink, or [PyIceberg](https://py.iceberg.apache.org/) as here.
 
-```sql
-SELECT run_in_duckdb('CREATE SCHEMA __lake_lake.demo');
-SELECT run_in_duckdb('CREATE TABLE __lake_lake.demo.events
-  (id INTEGER, name VARCHAR, amount DOUBLE, created TIMESTAMP)');
+```sh
+python3 -m venv venv && venv/bin/pip install 'pyiceberg[pyarrow]'
+venv/bin/python create_events.py
 ```
+
+```python
+# create_events.py
+import datetime
+import pyarrow as pa
+from pyiceberg.catalog import load_catalog
+
+catalog = load_catalog("lake", type="rest", uri="http://127.0.0.1:8181", warehouse="warehouse")
+catalog.create_namespace("demo")
+schema = pa.schema([
+    ("id", pa.int32()),
+    ("name", pa.string()),
+    ("amount", pa.float64()),
+    ("created", pa.timestamp("us")),
+])
+events = catalog.create_table("demo.events", schema=schema)
+events.append(pa.table({
+    "id": [1, 2, 3],
+    "name": ["signup", "purchase", "purchase"],
+    "amount": [0.0, 49.5, 120.25],
+    "created": [datetime.datetime(2026, 12, 1, 10, 0, 0),
+                datetime.datetime(2026, 12, 2, 11, 30, 0),
+                datetime.datetime(2026, 12, 3, 9, 15, 0)],
+}, schema=schema))
+```
+
+## Map the table
 
 Map it. The MariaDB columns must match the Iceberg ones in number, order, name and DuckDB type;
 `CREATE TABLE` fails with the first difference otherwise. The mapping needs `SUPER` like the catalog
@@ -132,14 +161,23 @@ Create Table: CREATE TABLE `events` (
 
 No endpoint, user or password appears in it.
 
-## Insert and query
+## Query
 
 ```sql
-INSERT INTO events VALUES
-  (1,'signup',0,'2026-12-01 10:00:00'),
-  (2,'purchase',49.5,'2026-12-02 11:30:00'),
-  (3,'purchase',120.25,'2026-12-03 09:15:00');
+SELECT * FROM events ORDER BY id;
+```
 
+```text
++------+----------+--------+---------------------+
+| id   | name     | amount | created             |
++------+----------+--------+---------------------+
+|    1 | signup   |      0 | 2026-12-01 10:00:00 |
+|    2 | purchase |   49.5 | 2026-12-02 11:30:00 |
+|    3 | purchase | 120.25 | 2026-12-03 09:15:00 |
++------+----------+--------+---------------------+
+```
+
+```sql
 SELECT name, count(*) AS c, sum(amount) AS total FROM events GROUP BY name ORDER BY name;
 ```
 
@@ -152,10 +190,8 @@ SELECT name, count(*) AS c, sum(amount) AS total FROM events GROUP BY name ORDER
 +----------+---+--------+
 ```
 
-A multi-row `INSERT`, `INSERT ... SELECT` or `LOAD DATA` sends its rows to Iceberg in batches of up
-to 5000 rows (or 8 MiB), one data file and one snapshot per batch. A single-row `INSERT` is one
-snapshot. Rows become visible and durable at `COMMIT`; `ROLLBACK` discards them. Prefer a few large
-inserts over many small ones to keep the table's file count down.
+Each query reads the table's current snapshot, so rows another client commits show up without any
+action in MariaDB.
 
 Lake tables join with InnoDB tables like any other DuckDB table:
 
@@ -196,32 +232,57 @@ SELECT run_in_duckdb('EXPLAIN SELECT name, sum(amount) FROM demo.events
 ╰───────────────────────────────╯
 ```
 
-The snapshots the inserts created:
+## Writes are refused
+
+Nothing MariaDB runs changes the Iceberg table. A statement that would write is refused when it
+locks the table, before any row is read or buffered, so it fails the same way with no rows to write:
 
 ```sql
-SELECT run_in_duckdb('SELECT snapshot_id, sequence_number, timestamp_ms
+INSERT INTO events VALUES (4,'refund',-10,'2026-12-04 08:00:00');
+-- ERROR 1036 (HY000): Table 'events' is read only
+INSERT INTO events SELECT * FROM staging;   -- also REPLACE and LOAD DATA
+-- ERROR 1036 (HY000): Table 'events' is read only
+UPDATE events SET name = 'x' WHERE id = 1;
+-- ERROR 1036 (HY000): Table 'events' is read only
+DELETE FROM events WHERE id = 1;
+-- ERROR 1036 (HY000): Table 'events' is read only
+TRUNCATE TABLE events;
+-- ERROR 1036 (HY000): Table 'events' is read only
+ALTER TABLE events ADD COLUMN z INT;
+-- ERROR 1296 (HY000): Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and
+-- re-create the mapping instead' from DuckDB
+```
+
+The catalog itself is attached with DuckDB's `READ_ONLY` option, so the administrative
+`run_in_duckdb()` cannot write through it either:
+
+```sql
+SELECT run_in_duckdb('INSERT INTO __lake_lake.demo.events VALUES (4, ''refund'', -10, NULL)');
+```
+
+```text
+Invalid Input Error: Cannot execute statement of type "INSERT" on database "__lake_lake" which is attached in read-only mode!
+```
+
+The table still has the one snapshot PyIceberg committed:
+
+```sql
+SELECT run_in_duckdb('SELECT snapshot_id, sequence_number
                       FROM iceberg_snapshots(''__lake_lake.demo.events'')');
 ```
 
-## What is refused
-
-```sql
-UPDATE events SET name = 'x' WHERE id = 1;  -- UPDATE is not supported on Iceberg lake tables (INSERT only)
-DELETE FROM events WHERE id = 1;            -- DELETE is not supported ...
-TRUNCATE TABLE events;                      -- TRUNCATE is not supported ...
-ALTER TABLE events ADD COLUMN z INT;        -- ALTER TABLE is not supported ...; drop and re-create the mapping
-```
-
-`RENAME TABLE` works inside one database. `DROP TABLE` removes the mapping; the Iceberg table and its
-data stay, and the same `CREATE TABLE` maps them again. `duckdb_lake_detach('lake')` is refused while
+`RENAME TABLE` (or `ALTER TABLE ... RENAME TO`) works inside one database and renames the mapping.
+`DROP TABLE` removes the mapping; the Iceberg table and its data stay, and the same `CREATE TABLE`
+maps them again. When the Iceberg schema changes, drop the mapping and create it again with the new
+columns. `duckdb_lake_detach('lake')` is refused while
 a mapping still uses the catalog, and `duckdb_lake_secret_drop()` while a catalog uses the secret.
 
 ## Security notes
 
 * Every `duckdb_lake_*` function, and `CREATE TABLE ... LAKE_*`, needs `SUPER`. Anyone with the
-  `SELECT` and `INSERT` privileges on a mapped table can read and append to the Iceberg table with
-  those privileges. MariaDB grants are the only access control on the lake side: the catalog
-  credential belongs to the server, not to the user.
+  `SELECT` privilege on a mapped table can read the Iceberg table. No MariaDB privilege allows a
+  write. MariaDB grants are the only access control on the lake side: the catalog credential belongs
+  to the server, not to the user.
 * Catalog and token URLs must match `duckdb_remote_url_prefixes`, like remote file reads. Redirects
   followed by the HTTP client are not covered, so list only hosts you trust.
 * Secrets live in `duckdb_lake_secret_directory`, readable by the server's OS user only. Do not put
@@ -230,13 +291,18 @@ a mapping still uses the catalog, and `duckdb_lake_secret_drop()` while a catalo
   [`security-model.md`](../security-model.md)). Run them from a session with the general log off, or
   rotate the credential afterwards.
 * The `iceberg` and `avro` extensions are linked statically; the server never downloads extensions.
-* `run_in_duckdb()` can reach everything the catalog's credential can. Keep it disabled on shared
+* `run_in_duckdb()` can read everything the catalog's credential can. Keep it disabled on shared
   servers.
+* The read-only attachment is a second barrier, not the access control of the lake: give the
+  server a catalog credential that can only read where the catalog supports it.
 
 ## Limits of this first version
 
-* Insert only; no schema evolution and no time travel. Replicating writes to a lake table (binlog
-  events) was not tested.
+* Read-only; no schema evolution and no time travel.
+* A statement the SELECT pushdown declines (a MariaDB view over the table, `CREATE TABLE ... SELECT`,
+  `mariadb-dump`) reads the whole table through the handler and filters in MariaDB.
+* `mariadb-dump` writes the mapping and the rows as `INSERT` statements, which a lake table refuses
+  on restore. Dump lake tables with `--no-data`, or leave them out with `--ignore-table`.
 * The column types of the mapping must be exactly the Iceberg types, compared as DuckDB spells them
   (`DATETIME` is `TIMESTAMP`); string collations are ignored.
 * The REST catalog's own authorization is not mirrored in MariaDB; see the security notes.

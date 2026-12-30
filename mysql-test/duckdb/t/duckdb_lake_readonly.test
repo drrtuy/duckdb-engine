@@ -1,0 +1,279 @@
+--source ../include/have_duckdb.inc
+--source include/not_msan.inc
+--source include/not_embedded.inc
+
+#
+# Iceberg lake tables (MDEV-41384), feature on: MariaDB reads the Iceberg
+# table and never changes its data or schema.
+#
+# Needs a build with -DWITH_DUCKDB_LAKE=ON and an Iceberg REST catalog that
+# another Iceberg client has filled (MariaDB cannot):
+#
+#   docker run -d -p 8181:8181 --user $(id -u):$(id -g) \
+#     -v /tmp/iceberg-warehouse:/tmp/iceberg-warehouse \
+#     -e CATALOG_WAREHOUSE=/tmp/iceberg-warehouse apache/iceberg-rest-fixture
+#   python mysql-test/duckdb/include/lake_fixture.py http://127.0.0.1:8181
+#   DUCKDB_LAKE_TEST_URI=http://127.0.0.1:8181 ./run_mtr.sh duckdb_lake_readonly
+#
+# The test is skipped without DUCKDB_LAKE_TEST_URI.
+#
+
+--let $lake_uri= $DUCKDB_LAKE_TEST_URI
+if (!$lake_uri)
+{
+  --skip Needs an Iceberg REST catalog in DUCKDB_LAKE_TEST_URI (see the test)
+}
+if (`SELECT duckdb_loaded_extensions() NOT LIKE '%iceberg%'`)
+{
+  --skip Needs a build with -DWITH_DUCKDB_LAKE=ON
+}
+
+# What the REST catalog says about the table, asked without DuckDB: any
+# commit to an Iceberg table changes its metadata location.
+--let LAKE_STATE_FILE= $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.inc
+--let LAKE_STATE_NAME= lake_state_start
+--write_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.pl
+use strict;
+use HTTP::Tiny;
+my $url= "$ENV{DUCKDB_LAKE_TEST_URI}/v1/namespaces/mtr_lake/tables/events";
+my $res= HTTP::Tiny->new(timeout => 30)->get($url);
+my $state= '';
+if ($res->{success} &&
+    $res->{content} =~ /"metadata-location"\s*:\s*"([^"]+)"/)
+{
+  $state= $1;
+  $state.= " snapshot $1"
+    if $res->{content} =~ /"current-snapshot-id"\s*:\s*(-?\d+)/;
+}
+open(my $out, '>', $ENV{LAKE_STATE_FILE}) or die "$ENV{LAKE_STATE_FILE}: $!";
+print $out "--let \$$ENV{LAKE_STATE_NAME}= $state\n";
+close($out);
+EOF
+--exec perl $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.pl
+--source $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.inc
+if (!$lake_state_start)
+{
+  --remove_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.pl
+  --remove_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.inc
+  --skip No table mtr_lake.events in the catalog; run include/lake_fixture.py
+}
+
+# The parameters hold the catalog's address: do not print them
+--let $restart_noprint= 1
+--let $restart_parameters= --duckdb-lake-enabled=ON --duckdb-remote-url-prefixes=$lake_uri/
+--source include/restart_mysqld.inc
+
+--echo #
+--echo # 1) Attach the catalog and map the Iceberg table
+--echo #
+--replace_result $lake_uri LAKE_URI
+eval SELECT duckdb_lake_attach('mtr_lake', 'warehouse', '$lake_uri', '');
+
+CREATE TABLE lake_events (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+  ENGINE=DuckDB CHARSET=utf8mb4
+  LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+SHOW CREATE TABLE lake_events;
+
+SELECT * FROM lake_events ORDER BY id;
+SELECT name, COUNT(*) AS c, SUM(amount) AS total FROM lake_events
+  GROUP BY name ORDER BY name;
+
+CREATE TABLE lake_src (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+  ENGINE=InnoDB CHARSET=utf8mb4;
+CREATE TABLE lake_empty LIKE lake_src;
+INSERT INTO lake_src VALUES (10, 'refund', -5, '2026-12-04 00:00:00'),
+                            (11, 'refund', -6, '2026-12-05 00:00:00');
+CREATE TABLE lake_kinds (name VARCHAR(50) PRIMARY KEY, label VARCHAR(20))
+  ENGINE=InnoDB CHARSET=utf8mb4;
+INSERT INTO lake_kinds VALUES ('purchase', 'money'), ('signup', 'growth');
+
+--echo #
+--echo # 2) Every write is refused, with or without rows to write
+--echo #
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events VALUES (5, 'x', 1, '2026-12-06 00:00:00');
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events (id) VALUES (5);
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events VALUES (5, 'x', 1, NULL), (6, 'y', 2, NULL), (7, 'z', 3, NULL);
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events SELECT * FROM lake_src;
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events SELECT * FROM lake_empty;
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events SELECT * FROM lake_events;
+--error ER_OPEN_AS_READONLY
+INSERT IGNORE INTO lake_events VALUES (5, 'x', 1, NULL);
+--error ER_OPEN_AS_READONLY
+REPLACE INTO lake_events VALUES (1, 'x', 1, NULL);
+
+--write_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_load.csv
+8,loaded,1.5,2026-12-07 00:00:00
+9,loaded,2.5,2026-12-08 00:00:00
+EOF
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--error ER_OPEN_AS_READONLY
+eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/duckdb_lake_load.csv'
+  INTO TABLE lake_events FIELDS TERMINATED BY ',';
+--remove_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_load.csv
+
+--error ER_OPEN_AS_READONLY
+UPDATE lake_events SET name = 'x' WHERE id = 1;
+--error ER_OPEN_AS_READONLY
+UPDATE lake_events SET name = 'x' WHERE id = -1;
+--error ER_OPEN_AS_READONLY
+UPDATE lake_events e JOIN lake_kinds k ON e.name = k.name SET e.amount = 0;
+--error ER_OPEN_AS_READONLY
+DELETE FROM lake_events WHERE id = 1;
+--error ER_OPEN_AS_READONLY
+DELETE FROM lake_events;
+--error ER_OPEN_AS_READONLY
+DELETE e FROM lake_events e JOIN lake_kinds k ON e.name = k.name;
+--error ER_OPEN_AS_READONLY
+TRUNCATE TABLE lake_events;
+--error ER_OPEN_AS_READONLY
+LOCK TABLES lake_events WRITE;
+
+--echo # ... also inside a transaction, which stays usable
+BEGIN;
+INSERT INTO lake_src VALUES (12, 'kept', 0, NULL);
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events SELECT * FROM lake_src;
+--error ER_OPEN_AS_READONLY
+DELETE FROM lake_events;
+COMMIT;
+SELECT COUNT(*) FROM lake_src;
+
+--echo # ... and a multi-table statement that only reads the lake table works
+UPDATE lake_kinds k JOIN lake_events e ON e.name = k.name SET k.label = UPPER(k.label)
+  WHERE e.id = 1;
+SELECT * FROM lake_kinds ORDER BY name;
+
+--echo #
+--echo # 3) ALTER TABLE is refused, whatever the algorithm (but a plain
+--echo #    rename, which is RENAME TABLE: see 7)
+--echo #
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events ADD COLUMN z INT;
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events ADD COLUMN z INT, ALGORITHM=COPY;
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events ADD COLUMN z INT, ALGORITHM=INPLACE;
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events DROP COLUMN amount;
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events MODIFY name VARCHAR(100);
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events COMMENT = 'c', ALGORITHM=COPY;
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events ENGINE=InnoDB;
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events LAKE_TABLE='other';
+--error ER_GET_ERRMSG
+ALTER TABLE lake_events FORCE;
+--echo # ... and no other table becomes a lake table
+--error ER_GET_ERRMSG
+ALTER TABLE lake_src ENGINE=DuckDB
+  LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+--error ER_OPEN_AS_READONLY
+CREATE TABLE lake_ctas (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+  ENGINE=DuckDB CHARSET=utf8mb4
+  LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events'
+  AS SELECT * FROM lake_src;
+SHOW CREATE TABLE lake_events;
+SHOW CREATE TABLE lake_src;
+
+--echo #
+--echo # 4) A user with every table privilege cannot write either, and the
+--echo #    catalog is attached read-only inside DuckDB
+--echo #
+CREATE USER lake_writer@localhost;
+GRANT ALL ON test.* TO lake_writer@localhost;
+--connect(lake_con, localhost, lake_writer,, test)
+SELECT COUNT(*) FROM lake_events;
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_events VALUES (5, 'x', 1, NULL);
+--error ER_OPEN_AS_READONLY
+DELETE FROM lake_events;
+--disconnect lake_con
+--connection default
+DROP USER lake_writer@localhost;
+
+--echo # run_in_duckdb() returns DuckDB's refusal as its result
+SELECT run_in_duckdb('INSERT INTO __lake_mtr_lake.mtr_lake.events VALUES (5, ''x'', 1, NULL)');
+SELECT run_in_duckdb('DELETE FROM __lake_mtr_lake.mtr_lake.events');
+SELECT run_in_duckdb('CREATE TABLE __lake_mtr_lake.mtr_lake.created_here (id INTEGER)');
+SELECT run_in_duckdb('DROP TABLE __lake_mtr_lake.mtr_lake.events');
+
+--echo #
+--echo # 5) Reads the SELECT pushdown declines go through the handler
+--echo #
+--disable_warnings
+CREATE VIEW lake_view AS SELECT id, name FROM lake_events WHERE amount > 0;
+SELECT * FROM lake_view ORDER BY id;
+SELECT id FROM lake_events WHERE name = "purchase" ORDER BY id;
+CREATE TABLE lake_copy ENGINE=InnoDB AS SELECT * FROM lake_events;
+SELECT * FROM lake_copy ORDER BY id;
+INSERT INTO lake_empty SELECT * FROM lake_events WHERE id <= 2;
+SELECT COUNT(*) FROM lake_empty;
+SELECT a.id, b.id FROM lake_events a JOIN lake_events b ON a.id = b.id + SLEEP(0)
+  ORDER BY a.id;
+--enable_warnings
+--echo # mariadb-dump reads the table: one INSERT per row in its output
+--exec $MYSQL_DUMP --compact --skip-extended-insert test lake_events > $MYSQLTEST_VARDIR/tmp/duckdb_lake_dump.sql
+--exec grep -c "^INSERT INTO .lake_events. VALUES" $MYSQLTEST_VARDIR/tmp/duckdb_lake_dump.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_dump.sql
+DROP VIEW lake_view;
+
+--echo #
+--echo # 6) The Iceberg table is unchanged
+--echo #
+SELECT * FROM lake_events ORDER BY id;
+SELECT run_in_duckdb('SELECT count(*) FROM iceberg_snapshots(''__lake_mtr_lake.mtr_lake.events'')') AS snapshots;
+--let LAKE_STATE_NAME= lake_state_end
+--exec perl $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.pl
+--source $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.inc
+if ($lake_state_end != $lake_state_start)
+{
+  --echo Before: $lake_state_start
+  --echo After:  $lake_state_end
+  --die The Iceberg table was changed
+}
+--echo # The catalog reports the metadata location and snapshot of the start
+
+--echo #
+--echo # 7) RENAME and DROP act on the mapping only
+--echo #
+RENAME TABLE lake_events TO lake_moved;
+ALTER TABLE lake_moved RENAME TO lake_renamed;
+SELECT COUNT(*) FROM lake_renamed;
+--error ER_OPEN_AS_READONLY
+INSERT INTO lake_renamed (id) VALUES (5);
+DROP TABLE lake_renamed;
+--error ER_NO_SUCH_TABLE
+SELECT COUNT(*) FROM lake_renamed;
+CREATE TABLE lake_events (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+  ENGINE=DuckDB CHARSET=utf8mb4
+  LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+SELECT COUNT(*) FROM lake_events;
+--exec perl $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.pl
+--source $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.inc
+if ($lake_state_end != $lake_state_start)
+{
+  --die RENAME or DROP changed the Iceberg table
+}
+
+--echo #
+--echo # Cleanup
+--echo #
+DROP TABLE lake_events, lake_src, lake_empty, lake_kinds, lake_copy;
+SELECT duckdb_lake_detach('mtr_lake');
+--remove_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.pl
+--remove_file $MYSQLTEST_VARDIR/tmp/duckdb_lake_state.inc
+# No secret was stored: leave the data directory as it was, so that the
+# server does not start with the directory in @@ignore_db_dirs
+--let $lake_datadir= `SELECT @@datadir`
+--rmdir $lake_datadir/.duckdb_lake_secrets
+--let $restart_parameters=
+--let $restart_noprint= 0
+--source include/restart_mysqld.inc

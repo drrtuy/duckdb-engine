@@ -40,6 +40,12 @@
 extern my_bool duckdb_lake_enabled;
 extern char *duckdb_lake_secret_directory;
 
+/* sql_show.cc; not declared in the plugin SDK headers (as in ha_rocksdb.cc) */
+void ignore_db_dirs_append(const char *dirname_arg);
+
+/* The default secret directory, inside the data directory. */
+static const char LAKE_SECRET_DIRECTORY[]= ".duckdb_lake_secrets";
+
 namespace myduck
 {
 
@@ -66,7 +72,8 @@ std::string lake_attach_sql(const std::string &catalog,
     sql+= "AUTHORIZATION_TYPE 'none', ";
   else
     sql+= "SECRET " + quote_duckdb_identifier(secret) + ", ";
-  return sql + "URI " + lake_literal(uri) + ")";
+  /* READ_ONLY: DuckDB itself refuses to write through the catalog. */
+  return sql + "URI " + lake_literal(uri) + ", READ_ONLY)";
 }
 
 static bool run(duckdb::Connection &con, const std::string &sql,
@@ -231,6 +238,19 @@ bool lake_view_exists(duckdb::Connection &con, const std::string &db,
 
 void lake_init(duckdb::Connection &con)
 {
+  /*
+    A directory of the data directory is a database to the server, and the
+    default secret directory is not a valid name for one: every SHOW
+    DATABASES would log an error.  The directory of an earlier run stays
+    when the feature is turned off, so it is ignored then as well.  Has an
+    effect while the server starts, which is when this runs.
+  */
+  std::string default_dir=
+      std::string(mysql_real_data_home) + LAKE_SECRET_DIRECTORY;
+  struct stat st;
+  if (duckdb_lake_enabled || stat(default_dir.c_str(), &st) == 0)
+    ignore_db_dirs_append(LAKE_SECRET_DIRECTORY);
+
   if (!duckdb_lake_enabled)
     return;
   if (!lake_compiled_in())
@@ -238,14 +258,14 @@ void lake_init(duckdb::Connection &con)
         "duckdb_lake_enabled=ON needs a build with -DWITH_DUCKDB_LAKE=ON");
 
   /* Persistent secrets: a private directory, readable by mysqld only. */
-  std::string dir= duckdb_lake_secret_directory && *duckdb_lake_secret_directory
-                       ? duckdb_lake_secret_directory
-                       : std::string(mysql_real_data_home) +
-                             ".duckdb_lake_secrets";
+  std::string dir;
+  if (duckdb_lake_secret_directory && *duckdb_lake_secret_directory)
+    dir= duckdb_lake_secret_directory;
+  else
+    dir= default_dir;
   if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
     throw std::runtime_error("cannot create duckdb_lake_secret_directory '" +
                              dir + "': " + strerror(errno));
-  struct stat st;
   if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
       (st.st_mode & 077) != 0)
     throw std::runtime_error("duckdb_lake_secret_directory '" + dir +

@@ -29,7 +29,6 @@
 #include "my_decimal.h"
 #include "tztime.h"
 #include "duckdb_timezone.h"
-#include "duckdb_lake.h"
 
 namespace myduck { extern my_bool use_double_for_decimal; }
 
@@ -245,15 +244,6 @@ static inline void append_table_name(TABLE *table, String &query)
     created by ha_duckdb::create(). The normalized_path correctly contains
     the temp name.
   */
-  /* Iceberg lake table: insert into the lake table, not the view. */
-  myduck::LakeTarget lake;
-  if (myduck::lake_target(table->s, lake))
-  {
-    std::string target= myduck::lake_qualified(lake);
-    query.append(target.c_str(), target.length());
-    return;
-  }
-
   DatabaseTableNames dt(table->s->normalized_path.str);
   append_quoted_identifier(query, dt.db_name.c_str(), dt.db_name.length());
   query.append(STRING_WITH_LEN("."));
@@ -336,9 +326,11 @@ void InsertConvertor::generate_prefix(String &query)
   append_table_name(m_table, query);
 }
 
-static void append_insert_columns(String &query,
-                                  const std::vector<Field *> &fields)
+void InsertConvertor::generate_fields_and_values(String &query)
 {
+  std::vector<Field *> fields;
+  get_write_fields(m_table, fields);
+
   if (fields.size())
   {
     query.append(STRING_WITH_LEN(" ("));
@@ -351,12 +343,8 @@ static void append_insert_columns(String &query,
     query.length(query.length() - sizeof_trailing_comma);
     query.append(STRING_WITH_LEN(")"));
   }
-}
 
-static void append_insert_tuple(String &query,
-                                const std::vector<Field *> &fields)
-{
-  query.append(STRING_WITH_LEN("("));
+  query.append(STRING_WITH_LEN(" VALUES ("));
   for (auto field : fields)
   {
     append_field_value_to_sql(query, field);
@@ -364,42 +352,6 @@ static void append_insert_tuple(String &query,
   }
   query.length(query.length() - sizeof_trailing_comma);
   query.append(STRING_WITH_LEN(")"));
-}
-
-void InsertConvertor::generate_fields_and_values(String &query)
-{
-  std::vector<Field *> fields;
-  get_write_fields(m_table, fields);
-
-  append_insert_columns(query, fields);
-  query.append(STRING_WITH_LEN(" VALUES "));
-  append_insert_tuple(query, fields);
-}
-
-std::string InsertConvertor::batch_prefix()
-{
-  char buffer[128];
-  String query(buffer, sizeof(buffer), &my_charset_bin);
-  query.length(0);
-  std::vector<Field *> fields;
-  get_write_fields(m_table, fields);
-
-  generate_prefix(query);
-  append_insert_columns(query, fields);
-  query.append(STRING_WITH_LEN(" VALUES "));
-  return std::string(query.c_ptr_safe(), query.length());
-}
-
-std::string InsertConvertor::batch_tuple()
-{
-  char buffer[128];
-  String query(buffer, sizeof(buffer), &my_charset_bin);
-  query.length(0);
-  std::vector<Field *> fields;
-  get_write_fields(m_table, fields);
-
-  append_insert_tuple(query, fields);
-  return std::string(query.c_ptr_safe(), query.length());
 }
 
 void UpdateConvertor::generate_prefix(String &query)

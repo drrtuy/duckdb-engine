@@ -57,9 +57,34 @@ static inline bool set_option(const char *opt)
   return opt && *opt;
 }
 
+/*
+  The parsed table options of a share.  MariaDB 12.3 renamed
+  TABLE_SHARE::option_struct to option_struct_table (MDEV-37815); take
+  whichever member the server headers declare instead of guessing from
+  MYSQL_VERSION_ID.
+*/
+template <typename Share>
+static auto share_options(const Share *share, int)
+    -> decltype(share->option_struct_table)
+{
+  return share->option_struct_table;
+}
+
+template <typename Share>
+static auto share_options(const Share *share, long)
+    -> decltype(share->option_struct)
+{
+  return share->option_struct;
+}
+
+static const ha_table_option_struct *lake_options(const TABLE_SHARE *share)
+{
+  return share ? share_options(share, 0) : nullptr;
+}
+
 bool lake_target(const TABLE_SHARE *share, LakeTarget &out)
 {
-  const ha_table_option_struct *o= share ? share->option_struct : nullptr;
+  const ha_table_option_struct *o= lake_options(share);
   if (!o || !set_option(o->lake_catalog))
     return false;
   out.catalog= o->lake_catalog;
@@ -77,7 +102,7 @@ std::string lake_qualified(const LakeTarget &t)
 
 std::string lake_check_options(const TABLE_SHARE *share)
 {
-  const ha_table_option_struct *o= share ? share->option_struct : nullptr;
+  const ha_table_option_struct *o= lake_options(share);
   if (!o)
     return "";
   bool c= set_option(o->lake_catalog), s= set_option(o->lake_schema),

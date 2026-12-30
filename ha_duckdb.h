@@ -146,8 +146,6 @@ public:
   int close(void) override;
 
   int write_row(const uchar *buf) override;
-  void start_bulk_insert(ha_rows rows, uint flags) override;
-  int end_bulk_insert() override;
   void get_auto_increment(ulonglong offset, ulonglong increment,
                           ulonglong nb_desired_values, ulonglong *first_value,
                           ulonglong *nb_reserved_values) override;
@@ -209,16 +207,11 @@ public:
 private:
   struct NativeScan;
   std::unique_ptr<NativeScan> scan_state;
+  void open_lake_scan(const std::string &schema_name,
+                      const std::string &table_name);
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;
   MY_BITMAP m_blob_map;
-
-  /* Iceberg lake tables: rows of a multi-row INSERT are sent in batches. */
-  bool m_lake_bulk{false};
-  std::string m_lake_prefix;
-  std::string m_lake_rows;
-  size_t m_lake_count{0};
-  int flush_lake_rows(THD *thd);
   bool m_first_write{true};
 };
 

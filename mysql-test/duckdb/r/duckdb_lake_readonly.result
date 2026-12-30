@@ -1,0 +1,249 @@
+# restart: with restart_parameters
+#
+# 1) Attach the catalog and map the Iceberg table
+#
+SELECT duckdb_lake_attach('mtr_lake', 'warehouse', 'LAKE_URI', '');
+duckdb_lake_attach('mtr_lake', 'warehouse', 'LAKE_URI', '')
+OK
+CREATE TABLE lake_events (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+SHOW CREATE TABLE lake_events;
+Table	Create Table
+lake_events	CREATE TABLE `lake_events` (
+  `id` int(11) DEFAULT NULL,
+  `name` varchar(50) DEFAULT NULL,
+  `amount` double DEFAULT NULL,
+  `created` datetime(6) DEFAULT NULL
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci `LAKE_CATALOG`='mtr_lake' `LAKE_SCHEMA`='mtr_lake' `LAKE_TABLE`='events'
+SELECT * FROM lake_events ORDER BY id;
+id	name	amount	created
+1	signup	0	2026-12-01 10:00:00.000000
+2	purchase	49.5	2026-12-02 11:30:00.000000
+3	purchase	120.25	2026-12-03 09:15:00.000000
+4	NULL	NULL	NULL
+SELECT name, COUNT(*) AS c, SUM(amount) AS total FROM lake_events
+GROUP BY name ORDER BY name;
+name	c	total
+purchase	2	169.75
+signup	1	0
+NULL	1	NULL
+CREATE TABLE lake_src (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+ENGINE=InnoDB CHARSET=utf8mb4;
+CREATE TABLE lake_empty LIKE lake_src;
+INSERT INTO lake_src VALUES (10, 'refund', -5, '2026-12-04 00:00:00'),
+(11, 'refund', -6, '2026-12-05 00:00:00');
+CREATE TABLE lake_kinds (name VARCHAR(50) PRIMARY KEY, label VARCHAR(20))
+ENGINE=InnoDB CHARSET=utf8mb4;
+INSERT INTO lake_kinds VALUES ('purchase', 'money'), ('signup', 'growth');
+#
+# 2) Every write is refused, with or without rows to write
+#
+INSERT INTO lake_events VALUES (5, 'x', 1, '2026-12-06 00:00:00');
+ERROR HY000: Table 'lake_events' is read only
+INSERT INTO lake_events (id) VALUES (5);
+ERROR HY000: Table 'lake_events' is read only
+INSERT INTO lake_events VALUES (5, 'x', 1, NULL), (6, 'y', 2, NULL), (7, 'z', 3, NULL);
+ERROR HY000: Table 'lake_events' is read only
+INSERT INTO lake_events SELECT * FROM lake_src;
+ERROR HY000: Table 'lake_events' is read only
+INSERT INTO lake_events SELECT * FROM lake_empty;
+ERROR HY000: Table 'lake_events' is read only
+INSERT INTO lake_events SELECT * FROM lake_events;
+ERROR HY000: Table 'lake_events' is read only
+INSERT IGNORE INTO lake_events VALUES (5, 'x', 1, NULL);
+ERROR HY000: Table 'lake_events' is read only
+REPLACE INTO lake_events VALUES (1, 'x', 1, NULL);
+ERROR HY000: Table 'lake_events' is read only
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/duckdb_lake_load.csv'
+  INTO TABLE lake_events FIELDS TERMINATED BY ',';
+ERROR HY000: Table 'lake_events' is read only
+UPDATE lake_events SET name = 'x' WHERE id = 1;
+ERROR HY000: Table 'lake_events' is read only
+UPDATE lake_events SET name = 'x' WHERE id = -1;
+ERROR HY000: Table 'lake_events' is read only
+UPDATE lake_events e JOIN lake_kinds k ON e.name = k.name SET e.amount = 0;
+ERROR HY000: Table 'lake_events' is read only
+DELETE FROM lake_events WHERE id = 1;
+ERROR HY000: Table 'lake_events' is read only
+DELETE FROM lake_events;
+ERROR HY000: Table 'lake_events' is read only
+DELETE e FROM lake_events e JOIN lake_kinds k ON e.name = k.name;
+ERROR HY000: Table 'lake_events' is read only
+TRUNCATE TABLE lake_events;
+ERROR HY000: Table 'lake_events' is read only
+LOCK TABLES lake_events WRITE;
+ERROR HY000: Table 'lake_events' is read only
+# ... also inside a transaction, which stays usable
+BEGIN;
+INSERT INTO lake_src VALUES (12, 'kept', 0, NULL);
+INSERT INTO lake_events SELECT * FROM lake_src;
+ERROR HY000: Table 'lake_events' is read only
+DELETE FROM lake_events;
+ERROR HY000: Table 'lake_events' is read only
+COMMIT;
+SELECT COUNT(*) FROM lake_src;
+COUNT(*)
+3
+# ... and a multi-table statement that only reads the lake table works
+UPDATE lake_kinds k JOIN lake_events e ON e.name = k.name SET k.label = UPPER(k.label)
+WHERE e.id = 1;
+SELECT * FROM lake_kinds ORDER BY name;
+name	label
+purchase	money
+signup	GROWTH
+#
+# 3) ALTER TABLE is refused, whatever the algorithm (but a plain
+#    rename, which is RENAME TABLE: see 7)
+#
+ALTER TABLE lake_events ADD COLUMN z INT;
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events ADD COLUMN z INT, ALGORITHM=COPY;
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events ADD COLUMN z INT, ALGORITHM=INPLACE;
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events DROP COLUMN amount;
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events MODIFY name VARCHAR(100);
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events COMMENT = 'c', ALGORITHM=COPY;
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events ENGINE=InnoDB;
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events LAKE_TABLE='other';
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+ALTER TABLE lake_events FORCE;
+ERROR HY000: Got error 168 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+# ... and no other table becomes a lake table
+ALTER TABLE lake_src ENGINE=DuckDB
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+ERROR HY000: Got error 140 'ALTER TABLE is not supported on Iceberg lake tables; drop and re-create the mapping instead' from DuckDB
+CREATE TABLE lake_ctas (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events'
+  AS SELECT * FROM lake_src;
+ERROR HY000: Table 'lake_ctas' is read only
+SHOW CREATE TABLE lake_events;
+Table	Create Table
+lake_events	CREATE TABLE `lake_events` (
+  `id` int(11) DEFAULT NULL,
+  `name` varchar(50) DEFAULT NULL,
+  `amount` double DEFAULT NULL,
+  `created` datetime(6) DEFAULT NULL
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci `LAKE_CATALOG`='mtr_lake' `LAKE_SCHEMA`='mtr_lake' `LAKE_TABLE`='events'
+SHOW CREATE TABLE lake_src;
+Table	Create Table
+lake_src	CREATE TABLE `lake_src` (
+  `id` int(11) DEFAULT NULL,
+  `name` varchar(50) DEFAULT NULL,
+  `amount` double DEFAULT NULL,
+  `created` datetime(6) DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+#
+# 4) A user with every table privilege cannot write either, and the
+#    catalog is attached read-only inside DuckDB
+#
+CREATE USER lake_writer@localhost;
+GRANT ALL ON test.* TO lake_writer@localhost;
+connect lake_con, localhost, lake_writer,, test;
+SELECT COUNT(*) FROM lake_events;
+COUNT(*)
+4
+INSERT INTO lake_events VALUES (5, 'x', 1, NULL);
+ERROR HY000: Table 'lake_events' is read only
+DELETE FROM lake_events;
+ERROR HY000: Table 'lake_events' is read only
+disconnect lake_con;
+connection default;
+DROP USER lake_writer@localhost;
+# run_in_duckdb() returns DuckDB's refusal as its result
+SELECT run_in_duckdb('INSERT INTO __lake_mtr_lake.mtr_lake.events VALUES (5, ''x'', 1, NULL)');
+run_in_duckdb('INSERT INTO __lake_mtr_lake.mtr_lake.events VALUES (5, ''x'', 1, NULL)')
+Invalid Input Error: Cannot execute statement of type "INSERT" on database "__lake_mtr_lake" which is attached in read-only mode!
+SELECT run_in_duckdb('DELETE FROM __lake_mtr_lake.mtr_lake.events');
+run_in_duckdb('DELETE FROM __lake_mtr_lake.mtr_lake.events')
+Invalid Input Error: Cannot execute statement of type "DELETE" on database "__lake_mtr_lake" which is attached in read-only mode!
+SELECT run_in_duckdb('CREATE TABLE __lake_mtr_lake.mtr_lake.created_here (id INTEGER)');
+run_in_duckdb('CREATE TABLE __lake_mtr_lake.mtr_lake.created_here (id INTEGER)')
+Invalid Input Error: Cannot execute statement of type "CREATE" on database "__lake_mtr_lake" which is attached in read-only mode!
+SELECT run_in_duckdb('DROP TABLE __lake_mtr_lake.mtr_lake.events');
+run_in_duckdb('DROP TABLE __lake_mtr_lake.mtr_lake.events')
+Invalid Input Error: Cannot execute statement of type "DROP" on database "__lake_mtr_lake" which is attached in read-only mode!
+#
+# 5) Reads the SELECT pushdown declines go through the handler
+#
+CREATE VIEW lake_view AS SELECT id, name FROM lake_events WHERE amount > 0;
+SELECT * FROM lake_view ORDER BY id;
+id	name
+2	purchase
+3	purchase
+SELECT id FROM lake_events WHERE name = "purchase" ORDER BY id;
+id
+2
+3
+CREATE TABLE lake_copy ENGINE=InnoDB AS SELECT * FROM lake_events;
+SELECT * FROM lake_copy ORDER BY id;
+id	name	amount	created
+1	signup	0	2026-12-01 10:00:00.000000
+2	purchase	49.5	2026-12-02 11:30:00.000000
+3	purchase	120.25	2026-12-03 09:15:00.000000
+4	NULL	NULL	NULL
+INSERT INTO lake_empty SELECT * FROM lake_events WHERE id <= 2;
+SELECT COUNT(*) FROM lake_empty;
+COUNT(*)
+2
+SELECT a.id, b.id FROM lake_events a JOIN lake_events b ON a.id = b.id + SLEEP(0)
+ORDER BY a.id;
+id	id
+1	1
+2	2
+3	3
+4	4
+# mariadb-dump reads the table: one INSERT per row in its output
+4
+DROP VIEW lake_view;
+#
+# 6) The Iceberg table is unchanged
+#
+SELECT * FROM lake_events ORDER BY id;
+id	name	amount	created
+1	signup	0	2026-12-01 10:00:00.000000
+2	purchase	49.5	2026-12-02 11:30:00.000000
+3	purchase	120.25	2026-12-03 09:15:00.000000
+4	NULL	NULL	NULL
+SELECT run_in_duckdb('SELECT count(*) FROM iceberg_snapshots(''__lake_mtr_lake.mtr_lake.events'')') AS snapshots;
+snapshots
+count_star()	
+BIGINT	
+[ Rows: 1]
+1
+
+
+# The catalog reports the metadata location and snapshot of the start
+#
+# 7) RENAME and DROP act on the mapping only
+#
+RENAME TABLE lake_events TO lake_moved;
+ALTER TABLE lake_moved RENAME TO lake_renamed;
+SELECT COUNT(*) FROM lake_renamed;
+COUNT(*)
+4
+INSERT INTO lake_renamed (id) VALUES (5);
+ERROR HY000: Table 'lake_renamed' is read only
+DROP TABLE lake_renamed;
+SELECT COUNT(*) FROM lake_renamed;
+ERROR 42S02: Table 'test.lake_renamed' doesn't exist
+CREATE TABLE lake_events (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+SELECT COUNT(*) FROM lake_events;
+COUNT(*)
+4
+#
+# Cleanup
+#
+DROP TABLE lake_events, lake_src, lake_empty, lake_kinds, lake_copy;
+SELECT duckdb_lake_detach('mtr_lake');
+duckdb_lake_detach('mtr_lake')
+OK
+# restart
