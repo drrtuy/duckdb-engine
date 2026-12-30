@@ -2625,6 +2625,28 @@ static const With_element *enclosing_cte(const TABLE_LIST *table)
   return unit ? unit->with_element : nullptr;
 }
 
+static bool is_kept_as_cte(THD *thd, const TABLE_LIST *table)
+{
+  for (SELECT_LEX *select= table->select_lex; select;
+       select= select->outer_select())
+  {
+    const SELECT_LEX_UNIT *unit= select->master_unit();
+    if (!unit->with_element)
+      continue;
+    if (unit->with_element->is_recursive)
+      return true;
+    for (SELECT_LEX *other= thd->lex->all_selects_list; other;
+         other= other->next_select_in_list())
+    {
+      const SELECT_LEX_UNIT *other_unit= other->master_unit();
+      if (other_unit->with_element == unit->with_element &&
+          (other_unit != unit || other->first_inner_unit()))
+        return true;
+    }
+  }
+  return false;
+}
+
 static std::vector<External_use *>
 written_uses(const std::vector<External_use *> &uses)
 {
@@ -3382,8 +3404,9 @@ static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd)
   for (const Scan_conditions &scan : external_scan_conditions(thd))
   {
     TABLE_LIST *tbl= scan.table;
+    const bool kept_as_cte= is_kept_as_cte(thd, tbl);
     std::vector<Item *> own;
-    if (enclosing_cte(tbl))
+    if (kept_as_cte)
       split_conjunction(tbl->select_lex->where, own);
     const bool by_session= is_read_by_session(thd, tbl);
     const std::vector<Printed_condition> evaluated=
@@ -3397,7 +3420,7 @@ static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd)
         continue;
       for (Item *item : condition.items)
       {
-        if (enclosing_cte(tbl) &&
+        if (kept_as_cte &&
             std::find(own.begin(), own.end(), item) == own.end())
           continue;
         const std::vector<Field *> columns= columns_of(item);

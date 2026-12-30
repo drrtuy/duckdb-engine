@@ -37,4 +37,6 @@ INSERT INTO y VALUES (1,1970),(2,1970),(3,2001);
 WITH c AS (SELECT * FROM y WHERE yr=70), e AS (SELECT * FROM y), y AS (SELECT * FROM d) SELECT COUNT(*), SUM(e.id) FROM d JOIN c ON c.id=d.id JOIN e ON e.yr=c.yr;
 WITH y AS (SELECT * FROM test.y WHERE yr=70) SELECT COUNT(*), SUM(e.id) FROM d JOIN y ON y.id=d.id JOIN test.y e ON e.yr=y.yr;
 
+--echo # A CTE used once is read like a subquery, without a fallback to MariaDB
+WITH c AS (SELECT * FROM y) SELECT COUNT(*), SUM(c.id) FROM d JOIN c ON c.id=d.id WHERE c.yr=70;
 DROP TABLE d, i, y;
