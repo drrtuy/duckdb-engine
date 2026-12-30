@@ -53,7 +53,12 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 
 #include <cmath>
 #include <mutex>
@@ -2605,13 +2610,19 @@ struct External_use
   std::vector<Item *> session_conditions;
 };
 
-static const With_element *enclosing_cte(const TABLE_LIST *table)
+static const SELECT_LEX_UNIT *enclosing_cte_unit(const TABLE_LIST *table)
 {
   for (SELECT_LEX *select= table->select_lex; select;
        select= select->outer_select())
-    if (With_element *cte= select->master_unit()->with_element)
-      return cte;
+    if (select->master_unit()->with_element)
+      return select->master_unit();
   return nullptr;
+}
+
+static const With_element *enclosing_cte(const TABLE_LIST *table)
+{
+  const SELECT_LEX_UNIT *unit= enclosing_cte_unit(table);
+  return unit ? unit->with_element : nullptr;
 }
 
 static std::vector<External_use *>
@@ -2634,22 +2645,85 @@ written_uses(const std::vector<External_use *> &uses)
 }
 
 static void collect_table_refs(duckdb::QueryNode &node,
-                               std::vector<duckdb::BaseTableRef *> &refs)
+                               std::vector<duckdb::BaseTableRef *> &refs,
+                               std::set<std::string> ctes= {})
 {
-  std::function<void(duckdb::unique_ptr<duckdb::ParsedExpression> &)> visit=
-      [&](duckdb::unique_ptr<duckdb::ParsedExpression> &expr) {
-        if (expr->GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY)
-          collect_table_refs(*expr->Cast<duckdb::SubqueryExpression>()
-                                  .SubqueryMutable()
-                                  ->node,
-                             refs);
-        duckdb::ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+  using Expression= duckdb::unique_ptr<duckdb::ParsedExpression>;
+  for (auto &cte : node.cte_map.map)
+  {
+    const std::string name=
+        duckdb::StringUtil::Lower(cte.first.GetIdentifierName());
+    if (cte.second->query_node)
+    {
+      auto visible= ctes;
+      if (cte.second->query_node->type ==
+          duckdb::QueryNodeType::RECURSIVE_CTE_NODE)
+        visible.insert(name);
+      collect_table_refs(*cte.second->query_node, refs, visible);
+    }
+    ctes.insert(name);
+  }
+
+  std::function<void(Expression &)> visit= [&](Expression &expr) {
+    if (expr->GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY)
+      collect_table_refs(*expr->Cast<duckdb::SubqueryExpression>()
+                              .SubqueryMutable()
+                              ->node,
+                         refs, ctes);
+    duckdb::ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+  };
+  std::function<void(duckdb::TableRef &)> visit_table=
+      [&](duckdb::TableRef &ref) {
+        if (ref.type == duckdb::TableReferenceType::JOIN)
+        {
+          auto &join= ref.Cast<duckdb::JoinRef>();
+          visit_table(*join.left);
+          visit_table(*join.right);
+          if (join.condition)
+            visit(join.condition);
+        }
+        else if (ref.type == duckdb::TableReferenceType::SUBQUERY)
+          collect_table_refs(*ref.Cast<duckdb::SubqueryRef>().subquery->node,
+                             refs, ctes);
+        else if (ref.type == duckdb::TableReferenceType::BASE_TABLE)
+        {
+          auto &table= ref.Cast<duckdb::BaseTableRef>();
+          if (!table.GetQualifiedName().Schema().empty() ||
+              !ctes.count(duckdb::StringUtil::Lower(
+                  table.Table().GetIdentifierName())))
+            refs.push_back(&table);
+        }
+        else
+          duckdb::ParsedExpressionIterator::EnumerateTableRefChildren(
+              ref, visit, [](duckdb::TableRef &) {});
       };
-  duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
-      node, visit, [&](duckdb::TableRef &ref) {
-        if (ref.type == duckdb::TableReferenceType::BASE_TABLE)
-          refs.push_back(&ref.Cast<duckdb::BaseTableRef>());
-      });
+
+  if (node.type == duckdb::QueryNodeType::SELECT_NODE)
+  {
+    auto &select= node.Cast<duckdb::SelectNode>();
+    for (Expression &expr : select.select_list)
+      visit(expr);
+    for (Expression &expr : select.groups.group_expressions)
+      visit(expr);
+    for (Expression *expr :
+         {&select.where_clause, &select.having, &select.qualify})
+      if (*expr)
+        visit(*expr);
+    if (select.from_table)
+      visit_table(*select.from_table);
+  }
+  else if (node.type == duckdb::QueryNodeType::SET_OPERATION_NODE)
+  {
+    for (auto &child : node.Cast<duckdb::SetOperationNode>().children)
+      collect_table_refs(*child, refs, ctes);
+  }
+  else if (node.type == duckdb::QueryNodeType::RECURSIVE_CTE_NODE)
+  {
+    auto &recursive= node.Cast<duckdb::RecursiveCTENode>();
+    collect_table_refs(*recursive.left, refs, ctes);
+    collect_table_refs(*recursive.right, refs, ctes);
+  }
+  duckdb::ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, visit);
 }
 
 static bool name_each_use(const std::string &default_db,
@@ -2657,6 +2731,13 @@ static bool name_each_use(const std::string &default_db,
                           const std::vector<duckdb::BaseTableRef *> &all_refs,
                           std::vector<External_use *> &uses)
 {
+  for (const External_use *use : uses)
+    for (const External_use *other : uses)
+      if (enclosing_cte(use->table) &&
+          enclosing_cte(use->table) == enclosing_cte(other->table) &&
+          enclosing_cte_unit(use->table) != enclosing_cte_unit(other->table))
+        return false;
+
   std::vector<duckdb::BaseTableRef *> refs;
   for (auto *ref : all_refs)
   {
@@ -2681,7 +2762,11 @@ static bool name_each_use(const std::string &default_db,
   }
   for (size_t i= 0; i < refs.size(); i++)
   {
-    uses[i]->name= "\x01" + std::to_string(i);
+    size_t same= 0;
+    while (uses[same]->where != uses[i]->where ||
+           uses[same]->filtered != uses[i]->filtered)
+      same++;
+    uses[i]->name= "\x01" + std::to_string(same);
     if (refs[i]->alias.empty())
       refs[i]->alias= refs[i]->Table();
     refs[i]->SetTable(duckdb::Identifier(
@@ -3147,16 +3232,17 @@ register_external_tables(THD *thd, const std::string &query,
   for (auto &table : tables)
   {
     std::vector<External_use *> same;
-    bool any_filtered= false, differ= false;
+    bool any_condition= false, differ= false;
     for (size_t i : table.second)
     {
       same.push_back(&uses[i]);
+      any_condition|= !uses[i].by_session && !uses[i].where.empty();
       for (const std::string &column : uses[i].filtered)
-        any_filtered|= !column.empty();
+        any_condition|= !column.empty();
       differ|= uses[i].where != same[0]->where ||
                uses[i].filtered != same[0]->filtered;
     }
-    if (same.size() < 2 || !any_filtered || !differ)
+    if (same.size() < 2 || !any_condition || !differ)
       continue;
     if (!statement)
     {
@@ -3191,15 +3277,6 @@ register_external_tables(THD *thd, const std::string &query,
                                     use.by_session, use.filtered,
                                     use.session_conditions, use.name);
   }
-}
-
-static const SELECT_LEX_UNIT *enclosing_cte_unit(const TABLE_LIST *table)
-{
-  for (SELECT_LEX *select= table->select_lex; select;
-       select= select->outer_select())
-    if (select->master_unit()->with_element)
-      return select->master_unit();
-  return nullptr;
 }
 
 static bool has_integer_constants(Item *item)
