@@ -62,7 +62,6 @@ add data files next to them.
 
 ```ini
 [mysqld]
-plugin-maturity=gamma
 plugin-load-add=ha_duckdb.so
 plugin-load-add=DUCKDB_LAKE_SECRET_CREATE=ha_duckdb.so
 plugin-load-add=DUCKDB_LAKE_SECRET_CREATE_TOKEN=ha_duckdb.so
@@ -98,6 +97,18 @@ The catalog is recorded in the DuckDB database and attached again every time the
 secret is stored in `duckdb_lake_secret_directory`. A catalog that is down at startup is logged and
 skipped, and the server still starts. Once it is reachable again, run the same
 `duckdb_lake_attach()` call to attach it without a restart.
+
+`duckdb_remote_url_prefixes` is asked again at every start. A catalog whose endpoint, or whose
+secret's OAuth2 token endpoint, is no longer in the list is not contacted: the server logs
+`lake catalog '...' is not attached` and starts without it, and reads of its tables fail. The
+registration stays, so listing the prefix again and restarting brings the catalog back. Removing a
+prefix while the server runs does not detach a catalog that is already attached; restart, or call
+`duckdb_lake_detach()`.
+
+A table needs a catalog: there is no `LAKE_*` option that maps a table by the path of its metadata
+file, although DuckDB can read one that way (`iceberg_scan('<table path>')`). A storage path has no
+REST endpoint for the allow-list above, and takes its credentials from an object-store secret
+instead of the catalog's.
 
 ## Create an Iceberg table with another client
 
@@ -272,6 +283,8 @@ SELECT run_in_duckdb('SELECT snapshot_id, sequence_number
 ```
 
 `RENAME TABLE` (or `ALTER TABLE ... RENAME TO`) works inside one database and renames the mapping.
+Like the rename of any other DuckDB table it is committed at once, also with `autocommit=0`, and is
+not undone by `ROLLBACK`.
 `DROP TABLE` removes the mapping; the Iceberg table and its data stay, and the same `CREATE TABLE`
 maps them again. When the Iceberg schema changes, drop the mapping and create it again with the new
 columns. `duckdb_lake_detach('lake')` is refused while
@@ -283,13 +296,16 @@ a mapping still uses the catalog, and `duckdb_lake_secret_drop()` while a catalo
   `SELECT` privilege on a mapped table can read the Iceberg table. No MariaDB privilege allows a
   write. MariaDB grants are the only access control on the lake side: the catalog credential belongs
   to the server, not to the user.
-* Catalog and token URLs must match `duckdb_remote_url_prefixes`, like remote file reads. Redirects
-  followed by the HTTP client are not covered, so list only hosts you trust.
+* Catalog and token URLs must match `duckdb_remote_url_prefixes`, like remote file reads, when they
+  are registered and again at every server start. Redirects followed by the HTTP client are not
+  covered, so list only hosts you trust.
 * Secrets live in `duckdb_lake_secret_directory`, readable by the server's OS user only. Do not put
   that directory under a backup that is less protected than the data directory.
-* The function arguments, including client secrets and tokens, appear in the general query log, as presigned URLs do for `duckdb_load_*` (see
-  [`security-model.md`](../security-model.md)). Run them from a session with the general log off, or
-  rotate the credential afterwards.
+* The function arguments, including client secrets and tokens, are part of the SQL statement, so
+  they appear wherever the server records statements: the general query log, the slow query log, an
+  audit plugin (see [`security-model.md`](../security-model.md)). Run them from a session with the
+  general log off, or rotate the credential afterwards. The engine's own `duckdb_log_options` query
+  logging does not write them.
 * The `iceberg` and `avro` extensions are linked statically; the server never downloads extensions.
 * `run_in_duckdb()` can read everything the catalog's credential can. Keep it disabled on shared
   servers.
@@ -304,7 +320,12 @@ a mapping still uses the catalog, and `duckdb_lake_secret_drop()` while a catalo
 * `mariadb-dump` writes the mapping and the rows as `INSERT` statements, which a lake table refuses
   on restore. Dump lake tables with `--no-data`, or leave them out with `--ignore-table`.
 * The column types of the mapping must be exactly the Iceberg types, compared as DuckDB spells them
-  (`DATETIME` is `TIMESTAMP`); string collations are ignored.
+  (`DATETIME` is `TIMESTAMP`); string collations are ignored. A column is otherwise checked like
+  that of any DuckDB table: string columns must be `utf8mb4`, `utf8mb3` or `ascii`, and there are no
+  invisible, generated or `AUTO_INCREMENT` columns.
+* `KILL QUERY` and `max_statement_time` stop a read through the handler as they stop a pushed-down
+  `SELECT`. A request to the catalog or the object store that is already on the wire is not cut
+  short; the statement ends when it returns.
 * The REST catalog's own authorization is not mirrored in MariaDB; see the security notes.
 * Verified here against Apache's `iceberg-rest-fixture` with a local warehouse directory and OAuth2
   credentials. Object stores (S3) need DuckDB's `httpfs` extension in the build and a matching

@@ -24,6 +24,8 @@
 #include "sql_class.h"
 #include "table.h"
 
+#include <cctype>
+
 namespace myduck
 {
 
@@ -45,6 +47,116 @@ bool lake_name_valid(const std::string &name)
           (c >= '0' && c <= '9') || c == '_'))
       return false;
   return true;
+}
+
+UrlPrefixMatch remote_url_prefix_match(const std::string &list,
+                                       const std::string &url)
+{
+  bool any= false;
+  for (size_t pos= 0; pos <= list.size();)
+  {
+    size_t comma= list.find(',', pos);
+    if (comma == std::string::npos)
+      comma= list.size();
+    size_t b= pos, e= comma;
+    while (b < e && list[b] == ' ')
+      b++;
+    while (e > b && list[e - 1] == ' ')
+      e--;
+    pos= comma + 1;
+    if (e == b)
+      continue;
+    any= true;
+    size_t n= e - b;
+    if (url.compare(0, n, list, b, n) == 0 &&
+        (list[e - 1] == '/' || url.size() == n))
+      return UrlPrefixMatch::ALLOWED;
+  }
+  return any ? UrlPrefixMatch::NOT_LISTED : UrlPrefixMatch::LIST_EMPTY;
+}
+
+bool has_dotdot_component(const std::string &path)
+{
+  for (size_t pos= 0; pos <= path.size();)
+  {
+    size_t next= path.find_first_of("/\\", pos);
+    if (next == std::string::npos)
+      next= path.size();
+    if (path.compare(pos, next - pos, "..") == 0)
+      return true;
+    pos= next + 1;
+  }
+  return false;
+}
+
+bool url_has_dotdot(const std::string &url)
+{
+  std::string s;
+  for (size_t i= 0; i < url.size(); i++)
+  {
+    if (url[i] == '%' && i + 2 < url.size())
+    {
+      std::string hex= url.substr(i + 1, 2);
+      for (char &c : hex)
+        c= (char) tolower((unsigned char) c);
+      if (hex == "2e" || hex == "2f" || hex == "5c")
+      {
+        s+= hex == "2e" ? '.' : '/';
+        i+= 2;
+        continue;
+      }
+    }
+    s+= url[i];
+  }
+  return has_dotdot_component(s);
+}
+
+LakeEndpoint lake_check_endpoint(const std::string &url,
+                                 const std::string &prefixes)
+{
+  if (url.empty())
+    return LakeEndpoint::INVALID;
+  for (unsigned char c : url)
+    if (c < 0x20 || c == 0x7f || c == '`')
+      return LakeEndpoint::INVALID;
+  std::string scheme= url.substr(0, 8);
+  for (char &c : scheme)
+    c= (char) tolower((unsigned char) c);
+  if (scheme.compare(0, 7, "http://") != 0 && scheme != "https://")
+    return LakeEndpoint::SCHEME;
+  if (url_has_dotdot(url))
+    return LakeEndpoint::DOTDOT;
+  switch (remote_url_prefix_match(prefixes,
+                                  url.back() == '/' ? url : url + "/"))
+  {
+  case UrlPrefixMatch::ALLOWED:
+    return LakeEndpoint::OK;
+  case UrlPrefixMatch::NOT_LISTED:
+    return LakeEndpoint::NOT_LISTED;
+  case UrlPrefixMatch::LIST_EMPTY:
+    break;
+  }
+  return LakeEndpoint::LIST_EMPTY;
+}
+
+const char *lake_endpoint_reason(LakeEndpoint result)
+{
+  switch (result)
+  {
+  case LakeEndpoint::OK:
+    return "allowed";
+  case LakeEndpoint::INVALID:
+    return "not a valid URL";
+  case LakeEndpoint::SCHEME:
+    return "not an http:// or https:// URL";
+  case LakeEndpoint::DOTDOT:
+    return "contains '..'";
+  case LakeEndpoint::NOT_LISTED:
+    return "not in duckdb_remote_url_prefixes";
+  case LakeEndpoint::LIST_EMPTY:
+    break;
+  }
+  return "duckdb_remote_url_prefixes is empty";
 }
 
 std::string lake_alias(const std::string &catalog)

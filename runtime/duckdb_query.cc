@@ -353,7 +353,8 @@ duckdb_stream_mariadb_query(THD *thd, const std::string &query, std::string &err
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>
-duckdb_query_interruptible(THD *thd, const std::string &sql)
+duckdb_query_interruptible(THD *thd, const std::string &sql,
+                           const char *logged)
 {
   if (!DuckdbManager::IsInitialized())
     return duckdb::make_uniq<duckdb::QueryResult>(
@@ -376,7 +377,7 @@ duckdb_query_interruptible(THD *thd, const std::string &sql)
     return duckdb::make_uniq<duckdb::QueryResult>(
         duckdb::ErrorData("unknown exception"));
   }
-  log_query(sql);
+  log_query(logged ? logged : sql);
 
   duckdb::unique_ptr<duckdb::QueryResult> res;
   ctx->begin_interruptible(connection.get());

@@ -70,6 +70,52 @@ bool lake_compiled_in();
 /* Catalog, secret and lake names: [A-Za-z0-9_]{1,48}. */
 bool lake_name_valid(const std::string &name);
 
+/*
+  Matching of a URL against the duckdb_remote_url_prefixes list.  A prefix
+  matches only if it ends with '/' (or equals the whole URL), so each entry
+  pins a host: https://host would otherwise also accept
+  https://host.evil.com/ or https://host@evil/.
+*/
+enum class UrlPrefixMatch
+{
+  ALLOWED,
+  NOT_LISTED,
+  LIST_EMPTY
+};
+UrlPrefixMatch remote_url_prefix_match(const std::string &prefixes,
+                                       const std::string &url);
+
+/* Whether a path has a ".." component ('/' and '\' separate). */
+bool has_dotdot_component(const std::string &path);
+
+/*
+  A remote server may normalize "/a/../b" (also percent-encoded) to "/b",
+  which would escape the path of a duckdb_remote_url_prefixes entry.
+*/
+bool url_has_dotdot(const std::string &url);
+
+/*
+  Whether a catalog or OAuth2 token endpoint may be contacted: these receive
+  the credentials, so they get the same allow-list as remote file reads.
+  Only http(s) is accepted, and no '..'.  Asked when the endpoint is
+  registered (duckdb_udf_wrappers.cc) and again with the list of the day
+  when it is restored at startup (lake_init()): a prefix the administrator
+  removed is not contacted after the restart.
+*/
+enum class LakeEndpoint
+{
+  OK,
+  INVALID,
+  SCHEME,
+  DOTDOT,
+  NOT_LISTED,
+  LIST_EMPTY
+};
+LakeEndpoint lake_check_endpoint(const std::string &url,
+                                 const std::string &prefixes);
+/* For a log line; the SQL functions raise their own errors. */
+const char *lake_endpoint_reason(LakeEndpoint result);
+
 /* The DuckDB database name a registered catalog is attached as. */
 std::string lake_alias(const std::string &catalog);
 
@@ -99,7 +145,8 @@ bool lake_catalog_registered(duckdb::Connection &con,
 /*
   Compare the MariaDB columns with the Iceberg table's.  The columns must
   match in count, order, name (case-insensitive) and DuckDB type.
-  Returns an empty string when they match.
+  Returns an empty string when they match.  The caller has validated the
+  MariaDB fields themselves (create_lake_table() in ha_duckdb.cc).
 */
 std::string lake_check_columns(duckdb::Connection &con, TABLE *form,
                                const LakeTarget &target);
@@ -125,8 +172,9 @@ std::string lake_attach_sql(const std::string &catalog,
 
 /*
   Plugin initialisation: create the registry and re-attach the registered
-  catalogs.  A catalog that cannot be attached is logged and skipped; its
-  tables fail when used, the server still starts.
+  catalogs.  A catalog that cannot be attached, or whose endpoint (or the
+  token endpoint of its secret) duckdb_remote_url_prefixes no longer allows,
+  is logged and skipped; its tables fail when used, the server still starts.
 */
 void lake_init(duckdb::Connection &con);
 

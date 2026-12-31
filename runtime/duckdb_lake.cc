@@ -39,6 +39,7 @@
 
 extern my_bool duckdb_lake_enabled;
 extern char *duckdb_lake_secret_directory;
+extern char *duckdb_remote_url_prefixes;
 
 /* sql_show.cc; not declared in the plugin SDK headers (as in ha_rocksdb.cc) */
 void ignore_db_dirs_append(const char *dirname_arg);
@@ -192,10 +193,6 @@ std::string lake_check_columns(duckdb::Connection &con, TABLE *form,
   for (uint i= 0; i < form->s->fields; i++)
   {
     Field *f= form->field[i];
-    if (f->vcol_info)
-      return "generated columns are not supported on lake tables";
-    if (f->flags & AUTO_INCREMENT_FLAG)
-      return "AUTO_INCREMENT is not supported on lake tables";
     std::string name(f->field_name.str, f->field_name.length);
     std::string lake_name= lake[i][0].ToString();
     std::string lake_type= normalize_type(lake[i][1].ToString());
@@ -234,6 +231,34 @@ bool lake_view_exists(duckdb::Connection &con, const std::string &db,
                        "internal AND database_name = current_database() AND "
                        "schema_name = " + lake_literal(db) +
                        " AND view_name = " + lake_literal(table)) > 0;
+}
+
+/*
+  The OAuth2 token endpoint a secret was created with
+  (duckdb_lake_secret_create()); empty for a bearer-token secret, which has
+  none.  DuckDB lists the secret as "key=value;..." with the sensitive
+  values redacted; the endpoint is not one of them.  Returns false when the
+  secret cannot be read.
+*/
+static bool lake_secret_token_uri(duckdb::Connection &con,
+                                  const std::string &secret, std::string &uri)
+{
+  static const char KEY[]= ";oauth2_server_uri=";
+  uri.clear();
+  auto res= con.Query("SELECT secret_string FROM duckdb_secrets() WHERE "
+                      "name = " + lake_literal(secret));
+  if (!res || res->HasError())
+    return false;
+  Rows rows= fetch_rows(*res);
+  if (rows.empty() || rows[0][0].IsNull())
+    return false;
+  std::string text= rows[0][0].ToString();
+  size_t at= text.find(KEY);
+  if (at == std::string::npos)
+    return true;
+  at+= sizeof(KEY) - 1;
+  uri= text.substr(at, text.find(';', at) - at);
+  return true;
 }
 
 void lake_init(duckdb::Connection &con)
@@ -288,13 +313,48 @@ void lake_init(duckdb::Connection &con)
                        ".catalogs ORDER BY name");
   if (!rows || rows->HasError())
     throw std::runtime_error("cannot read the lake registry");
+  /*
+    The registry holds what duckdb_remote_url_prefixes allowed when the
+    catalog was attached.  The list may have changed since: ask it again,
+    so that an endpoint the administrator removed (or every endpoint, with
+    an empty list) is not contacted by this server any more.  Set from the
+    configuration by now; no session can change it yet.
+  */
+  std::string prefixes=
+      duckdb_remote_url_prefixes ? duckdb_remote_url_prefixes : "";
   for (const auto &row : fetch_rows(*rows))
   {
     std::string name= row[0].ToString();
     if (!lake_name_valid(name))
       continue;
-    if (run(con, lake_attach_sql(name, row[1].ToString(), row[2].ToString(),
-                                 row[3].ToString()), &err))
+    std::string uri= row[2].ToString(), secret= row[3].ToString();
+    LakeEndpoint allowed= lake_check_endpoint(uri, prefixes);
+    if (allowed != LakeEndpoint::OK)
+    {
+      sql_print_warning("DuckDB: lake catalog '%s' is not attached: its "
+                        "endpoint is refused: %s", name.c_str(),
+                        lake_endpoint_reason(allowed));
+      continue;
+    }
+    /* Attaching with the secret asks its token endpoint for a token. */
+    std::string token_uri;
+    if (!secret.empty() && !lake_secret_token_uri(con, secret, token_uri))
+    {
+      sql_print_warning("DuckDB: lake catalog '%s' is not attached: cannot "
+                        "read its secret '%s'", name.c_str(), secret.c_str());
+      continue;
+    }
+    if (!token_uri.empty() &&
+        (allowed= lake_check_endpoint(token_uri, prefixes)) !=
+            LakeEndpoint::OK)
+    {
+      sql_print_warning("DuckDB: lake catalog '%s' is not attached: the "
+                        "OAuth2 endpoint of its secret '%s' is refused: %s",
+                        name.c_str(), secret.c_str(),
+                        lake_endpoint_reason(allowed));
+      continue;
+    }
+    if (run(con, lake_attach_sql(name, row[1].ToString(), uri, secret), &err))
       sql_print_information("DuckDB: lake catalog '%s' attached",
                             name.c_str());
     else

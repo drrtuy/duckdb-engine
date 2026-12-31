@@ -151,11 +151,35 @@ void DuckdbThdContext::end_interruptible()
   m_interruptible= nullptr;
 }
 
+void DuckdbThdContext::begin_scan_interruptible(THD *thd,
+                                                duckdb::Connection *con)
+{
+  std::lock_guard<std::mutex> guard(m_interrupt_mutex);
+  m_interruptible_scans.push_back(con);
+  /*
+    THD::awake() sets the flag before it calls interrupt(), which takes the
+    mutex: a kill is either seen here or finds the connection in the list.
+  */
+  if (thd->killed)
+    con->Interrupt();
+}
+
+void DuckdbThdContext::end_scan_interruptible(duckdb::Connection *con)
+{
+  std::lock_guard<std::mutex> guard(m_interrupt_mutex);
+  auto it= std::find(m_interruptible_scans.begin(),
+                     m_interruptible_scans.end(), con);
+  if (it != m_interruptible_scans.end())
+    m_interruptible_scans.erase(it);
+}
+
 void DuckdbThdContext::interrupt()
 {
   std::lock_guard<std::mutex> guard(m_interrupt_mutex);
   if (m_interruptible)
     m_interruptible->Interrupt();
+  for (duckdb::Connection *scan : m_interruptible_scans)
+    scan->Interrupt();
   for (THD *reader : m_background_readers)
     kill_background_reader(reader);
 }

@@ -207,7 +207,7 @@ public:
 private:
   struct NativeScan;
   std::unique_ptr<NativeScan> scan_state;
-  void open_lake_scan(const std::string &schema_name,
+  void open_lake_scan(THD *thd, const std::string &schema_name,
                       const std::string &table_name);
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;

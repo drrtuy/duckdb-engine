@@ -240,6 +240,228 @@ SELECT COUNT(*) FROM lake_events;
 COUNT(*)
 4
 #
+# 8) A rename is committed by itself, like that of any other table:
+#    with autocommit=0 the handler scan (a connection of its own) and
+#    another session see the new name, and ROLLBACK does not undo it
+#
+connect lake_reader, localhost, root,, test;
+connection default;
+SET autocommit= 0;
+RENAME TABLE lake_events TO lake_ac;
+SELECT COUNT(*) FROM lake_ac;
+COUNT(*)
+4
+SELECT COUNT(*) FROM lake_ac WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+connection lake_reader;
+SELECT COUNT(*) FROM lake_ac;
+COUNT(*)
+4
+SELECT COUNT(*) FROM lake_ac WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+connection default;
+ROLLBACK;
+SELECT COUNT(*) FROM lake_ac WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+ALTER TABLE lake_ac RENAME TO lake_ac2;
+SELECT COUNT(*) FROM lake_ac2 WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+connection lake_reader;
+SELECT COUNT(*) FROM lake_ac2 WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+connection default;
+ROLLBACK;
+SELECT COUNT(*) FROM lake_ac2;
+COUNT(*)
+4
+SET autocommit= 1;
+# A later rename of the list fails: the server renames the lake table
+# back, and DuckDB follows
+RENAME TABLE lake_ac2 TO lake_ac3, lake_missing TO lake_missing2;
+ERROR 42S02: Table 'test.lake_missing' doesn't exist
+SELECT COUNT(*) FROM lake_ac2 WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+connection lake_reader;
+SELECT COUNT(*) FROM lake_ac2 WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+SELECT COUNT(*) FROM lake_ac3;
+ERROR 42S02: Table 'test.lake_ac3' doesn't exist
+connection default;
+# The rename of the lake table itself fails: its error is reported, the
+# renames before it are undone and nothing changed in DuckDB
+CREATE DATABASE lake_other;
+RENAME TABLE lake_src TO lake_src2, lake_ac2 TO lake_other.lake_ac2;
+ERROR HY000: Got error 168 'a lake table cannot be moved to another database' from DuckDB
+ALTER TABLE lake_ac2 RENAME TO lake_other.lake_ac2;
+ERROR HY000: Got error 168 'a lake table cannot be moved to another database' from DuckDB
+SET autocommit= 0;
+RENAME TABLE lake_ac2 TO lake_other.lake_ac2;
+ERROR HY000: Got error 168 'a lake table cannot be moved to another database' from DuckDB
+SET autocommit= 1;
+SELECT COUNT(*) FROM lake_src;
+COUNT(*)
+3
+SELECT COUNT(*) FROM lake_ac2;
+COUNT(*)
+4
+SELECT COUNT(*) FROM lake_ac2 WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+connection lake_reader;
+SELECT COUNT(*) FROM lake_ac2 WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+connection default;
+DROP DATABASE lake_other;
+RENAME TABLE lake_ac2 TO lake_events;
+connection lake_reader;
+SELECT COUNT(*) FROM lake_events WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+disconnect lake_reader;
+connection default;
+#
+# 9) A column is validated like that of any other DuckDB table: the
+#    reader stores DuckDB's UTF-8 text in the column's character set
+#
+CREATE TABLE lake_bad (id INT, name VARCHAR(50) CHARACTER SET latin1, amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'non-utf8 charset'
+CREATE TABLE lake_bad (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=latin1
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'non-utf8 charset'
+CREATE TABLE lake_bad (id INT, name VARCHAR(50) INVISIBLE, amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+ERROR HY000: Table storage engine 'DuckDB' does not support the create option 'INVISIBLE column'
+CREATE TABLE lake_bad (id INT, name VARCHAR(50) AS (CONCAT(id, 'x')), amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+ERROR HY000: DUCKDB storage engine does not support generated columns
+SELECT COUNT(*) FROM lake_bad;
+ERROR 42S02: Table 'test.lake_bad' doesn't exist
+# ... while utf8mb3 and ascii columns are fine
+CREATE TABLE lake_ok (id INT, name VARCHAR(50) CHARACTER SET utf8mb3, amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=ascii
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+SELECT id, name FROM lake_ok WHERE id + SLEEP(0) = 2;
+id	name
+2	purchase
+DROP TABLE lake_ok;
+#
+# 10) KILL QUERY and max_statement_time reach a read through the handler
+#     while it is inside DuckDB.  The view of the mapping is replaced by
+#     one whose first row takes DuckDB very long
+#
+CREATE TABLE lake_slow (id INT, name VARCHAR(50), amount DOUBLE, created DATETIME(6))
+ENGINE=DuckDB CHARSET=utf8mb4
+LAKE_CATALOG='mtr_lake' LAKE_SCHEMA='mtr_lake' LAKE_TABLE='events';
+SELECT run_in_duckdb('CREATE OR REPLACE VIEW test.lake_slow AS SELECT e.id, e.name, e.amount, e.created FROM __lake_mtr_lake.mtr_lake.events e WHERE (SELECT count(*) FROM range(1000000) a, range(1000000) b WHERE (a.range * 7 + b.range) % 1000003 = 5) >= 0');
+# max_statement_time
+SET max_statement_time= 0.5;
+SELECT COUNT(*) FROM lake_slow WHERE id + SLEEP(0) >= 0;
+ERROR 70100: Query execution was interrupted (max_statement_time exceeded)
+SET max_statement_time= 0;
+SELECT COUNT(*) FROM lake_events WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+# KILL QUERY
+connect lake_killed, localhost, root,, test;
+SELECT COUNT(*) FROM lake_slow WHERE id + SLEEP(0) >= 0;
+connection default;
+KILL QUERY LAKE_KILLED_ID;
+connection lake_killed;
+ERROR 70100: Query execution was interrupted
+# The session, and a second scan next to an open one, work afterwards
+SELECT COUNT(*) FROM lake_events WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+SELECT COUNT(*) FROM lake_events a JOIN lake_events b ON a.id = b.id + SLEEP(0);
+COUNT(*)
+4
+# KILL QUERY of an idle session does not leak into its next read
+connection default;
+KILL QUERY LAKE_KILLED_ID;
+connection lake_killed;
+SELECT COUNT(*) FROM lake_events WHERE id + SLEEP(0) >= 0;
+COUNT(*)
+4
+disconnect lake_killed;
+connection default;
+DROP TABLE lake_slow;
+#
+# 11) A registered catalog is restored only if duckdb_remote_url_prefixes
+#     still allows its endpoint when the server starts
+#
+call mtr.add_suppression("DuckDB: lake catalog 'mtr_lake' is not attached");
+# Another prefix: the endpoint is no longer listed
+# restart: with restart_parameters
+FOUND 1 /lake catalog 'mtr_lake' is not attached: its endpoint is refused: not in duckdb_remote_url_prefixes/ in mysqld.1.err
+SELECT run_in_duckdb('SELECT count(*) AS attached FROM duckdb_databases() WHERE database_name = ''__lake_mtr_lake''') AS catalog;
+catalog
+attached	
+BIGINT	
+[ Rows: 1]
+0
+
+
+SELECT COUNT(*) FROM lake_events;
+ERROR HY000: Got error <the catalog is not attached> from DuckDB
+# An empty list: no remote endpoint at all
+# restart: with restart_parameters
+FOUND 1 /lake catalog 'mtr_lake' is not attached: its endpoint is refused: duckdb_remote_url_prefixes is empty/ in mysqld.1.err
+SELECT run_in_duckdb('SELECT count(*) AS attached FROM duckdb_databases() WHERE database_name = ''__lake_mtr_lake''') AS catalog;
+catalog
+attached	
+BIGINT	
+[ Rows: 1]
+0
+
+
+SELECT COUNT(*) FROM lake_events;
+ERROR HY000: Got error <the catalog is not attached> from DuckDB
+# ... and it cannot be attached by hand either
+SELECT duckdb_lake_attach('mtr_lake', 'warehouse', 'LAKE_URI', '');
+ERROR HY000: The MariaDB server is running with the --duckdb-remote-url-prefixes='' option so it cannot execute this statement
+# The registration is kept: allowed again, the catalog is back
+# restart: with restart_parameters
+SELECT run_in_duckdb('SELECT count(*) AS attached FROM duckdb_databases() WHERE database_name = ''__lake_mtr_lake''') AS catalog;
+catalog
+attached	
+BIGINT	
+[ Rows: 1]
+1
+
+
+SELECT COUNT(*) FROM lake_events;
+COUNT(*)
+4
+#
+# 12) The credential of a secret is not written to the error log by
+#     duckdb_log_options query logging
+#
+SET @lake_log_options= @@GLOBAL.duckdb_log_options;
+SET GLOBAL duckdb_log_options= 'DUCKDB_QUERY';
+SELECT duckdb_lake_secret_create_token('mtr_lake_secret', 'mtr-lake-token-not-for-the-log');
+duckdb_lake_secret_create_token('mtr_lake_secret', 'mtr-lake-token-not-for-the-log')
+OK
+SELECT duckdb_lake_secret_drop('mtr_lake_secret');
+duckdb_lake_secret_drop('mtr_lake_secret')
+OK
+SET GLOBAL duckdb_log_options= @lake_log_options;
+NOT FOUND /mtr-lake-token-not-for-the-log/ in mysqld.1.err
+FOUND 1 /DuckDB query: CREATE OR REPLACE PERSISTENT SECRET \(credentials not logged\)/ in mysqld.1.err
+FOUND 1 /DuckDB query: DROP PERSISTENT SECRET IF EXISTS "mtr_lake_secret"/ in mysqld.1.err
+#
 # Cleanup
 #
 DROP TABLE lake_events, lake_src, lake_empty, lake_kinds, lake_copy;

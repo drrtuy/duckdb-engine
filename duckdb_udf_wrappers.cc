@@ -267,82 +267,38 @@ bool check_file_io_allowed(THD *thd)
   to reach internal endpoints (SSRF), for example a cloud metadata service.
   Redirects followed by the HTTP client are not covered, so list only hosts
   you trust.  Raises the error itself and returns false when not allowed.
+  The matching itself is myduck::remote_url_prefix_match()
+  (common/duckdb_lake.cc), shared with the restore of lake catalogs.
 */
-bool url_allowed(const std::string &url)
+std::string remote_url_prefixes()
 {
   std::string list;
   mysql_mutex_lock(&LOCK_global_system_variables);
   if (duckdb_remote_url_prefixes)
     list= duckdb_remote_url_prefixes;
   mysql_mutex_unlock(&LOCK_global_system_variables);
+  return list;
+}
 
-  bool any= false;
-  for (size_t pos= 0; pos <= list.size();)
+bool url_allowed(const std::string &url)
+{
+  switch (myduck::remote_url_prefix_match(remote_url_prefixes(), url))
   {
-    size_t comma= list.find(',', pos);
-    if (comma == std::string::npos)
-      comma= list.size();
-    size_t b= pos, e= comma;
-    while (b < e && list[b] == ' ')
-      b++;
-    while (e > b && list[e - 1] == ' ')
-      e--;
-    pos= comma + 1;
-    if (e == b)
-      continue;
-    any= true;
-    size_t n= e - b;
-    if (url.compare(0, n, list, b, n) == 0 &&
-        (list[e - 1] == '/' || url.size() == n))
-      return true;
-  }
-  if (any)
+  case myduck::UrlPrefixMatch::ALLOWED:
+    return true;
+  case myduck::UrlPrefixMatch::NOT_LISTED:
     fail("URL is not in duckdb_remote_url_prefixes");
-  else
+    break;
+  case myduck::UrlPrefixMatch::LIST_EMPTY:
     my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0),
              "--duckdb-remote-url-prefixes=''");
-  return false;
-}
-
-bool has_dotdot_component(const std::string &path)
-{
-  for (size_t pos= 0; pos <= path.size();)
-  {
-    size_t next= path.find_first_of("/\\", pos);
-    if (next == std::string::npos)
-      next= path.size();
-    if (path.compare(pos, next - pos, "..") == 0)
-      return true;
-    pos= next + 1;
+    break;
   }
   return false;
 }
 
-/*
-  A remote server may normalize "/a/../b" (also percent-encoded) to "/b",
-  which would escape the path of a duckdb_remote_url_prefixes entry.
-*/
-bool url_has_dotdot(const std::string &url)
-{
-  std::string s;
-  for (size_t i= 0; i < url.size(); i++)
-  {
-    if (url[i] == '%' && i + 2 < url.size())
-    {
-      std::string hex= url.substr(i + 1, 2);
-      for (char &c : hex)
-        c= (char) tolower((unsigned char) c);
-      if (hex == "2e" || hex == "2f" || hex == "5c")
-      {
-        s+= hex == "2e" ? '.' : '/';
-        i+= 2;
-        continue;
-      }
-    }
-    s+= url[i];
-  }
-  return has_dotdot_component(s);
-}
+using myduck::has_dotdot_component;
+using myduck::url_has_dotdot;
 
 /* Validate a source or destination path (local file or allowed URL). */
 bool check_io_path(const std::string &path, bool for_write)
@@ -394,9 +350,10 @@ bool check_io_path(const std::string &path, bool for_write)
   Run SQL in DuckDB and store its first cell in *first (NULL when there are
   no rows).  On failure raises an error and returns true.
 */
-bool run_sql(THD *thd, const std::string &sql, duckdb::Value *first= nullptr)
+bool run_sql(THD *thd, const std::string &sql, duckdb::Value *first= nullptr,
+             const char *logged= nullptr)
 {
-  auto res= myduck::duckdb_query_interruptible(thd, sql);
+  auto res= myduck::duckdb_query_interruptible(thd, sql, logged);
   if (res->HasError())
   {
     report_duckdb_error(thd, res->GetError());
@@ -614,21 +571,30 @@ bool lake_check_secret_text(const char *what, const std::string &v)
 /*
   Catalog and token endpoints receive the credentials, so they get the same
   allow-list as remote file reads (duckdb_remote_url_prefixes); an entry
-  must end with '/'.  Only http(s) is accepted, and no '..'.
+  must end with '/'.  Only http(s) is accepted, and no '..'.  The rule is
+  myduck::lake_check_endpoint(), which lake_init() applies again at startup.
 */
 bool lake_check_url(const char *what, const std::string &url)
 {
-  if (url.empty() || has_bad_chars(url))
-    return fail((std::string(what) + " is not a valid URL").c_str());
-  std::string lower= url.substr(0, 8);
-  for (char &c : lower)
-    c= (char) tolower((unsigned char) c);
-  if (lower.compare(0, 7, "http://") != 0 && lower != "https://")
-    return fail((std::string(what) + " must be an http:// or https:// URL")
-                    .c_str());
-  if (url_has_dotdot(url))
-    return fail((std::string(what) + " must not contain '..'").c_str());
-  return !url_allowed(url.back() == '/' ? url : url + "/");
+  std::string name(what);
+  switch (myduck::lake_check_endpoint(url, remote_url_prefixes()))
+  {
+  case myduck::LakeEndpoint::OK:
+    return false;
+  case myduck::LakeEndpoint::INVALID:
+    return fail((name + " is not a valid URL").c_str());
+  case myduck::LakeEndpoint::SCHEME:
+    return fail((name + " must be an http:// or https:// URL").c_str());
+  case myduck::LakeEndpoint::DOTDOT:
+    return fail((name + " must not contain '..'").c_str());
+  case myduck::LakeEndpoint::NOT_LISTED:
+    return fail("URL is not in duckdb_remote_url_prefixes");
+  case myduck::LakeEndpoint::LIST_EMPTY:
+    break;
+  }
+  my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0),
+           "--duckdb-remote-url-prefixes=''");
+  return true;
 }
 
 bool lake_secret_exists(THD *thd, const std::string &name, bool &exists)
@@ -646,6 +612,13 @@ std::string lake_registry()
   return quote_duckdb_identifier(myduck::LAKE_REGISTRY_SCHEMA) + ".catalogs";
 }
 
+/*
+  The statements below carry the credential: duckdb_log_options query
+  logging writes this to the error log instead of them.
+*/
+const char LAKE_SECRET_LOGGED[]=
+    "CREATE OR REPLACE PERSISTENT SECRET (credentials not logged)";
+
 /* duckdb_lake_secret_create(name, client_id, client_secret, token_url) */
 bool fn_lake_secret_create(THD *thd, const Args &a, FnResult &out)
 {
@@ -658,7 +631,8 @@ bool fn_lake_secret_create(THD *thd, const Args &a, FnResult &out)
                        quote_duckdb_identifier(a[0]) +
                        " IN LOCAL_FILE (TYPE iceberg, CLIENT_ID " +
                        literal(a[1]) + ", CLIENT_SECRET " + literal(a[2]) +
-                       ", OAUTH2_SERVER_URI " + literal(a[3]) + ")"))
+                       ", OAUTH2_SERVER_URI " + literal(a[3]) + ")",
+              nullptr, LAKE_SECRET_LOGGED))
     return true;
   out.str= "OK";
   return false;
@@ -673,7 +647,8 @@ bool fn_lake_secret_create_token(THD *thd, const Args &a, FnResult &out)
   if (run_sql(thd, "CREATE OR REPLACE PERSISTENT SECRET " +
                        quote_duckdb_identifier(a[0]) +
                        " IN LOCAL_FILE (TYPE iceberg, TOKEN " +
-                       literal(a[1]) + ")"))
+                       literal(a[1]) + ")",
+              nullptr, LAKE_SECRET_LOGGED))
     return true;
   out.str= "OK";
   return false;

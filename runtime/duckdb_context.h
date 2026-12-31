@@ -394,8 +394,21 @@ public:
   void add_background_reader(THD *thd, THD *reader);
   void remove_background_reader(THD *reader);
 
+  /*
+    A scan on a connection of its own (a lake table read through the
+    handler, ha_duckdb::open_lake_scan()) is a second kind of target: a
+    statement may have several of them open and interleave their fetches,
+    also next to the window above.  Each one is a target only while it is
+    inside DuckDB; use ScanInterruptWindow.  A kill that arrived before
+    begin is delivered there.
+  */
+  void begin_scan_interruptible(THD *thd, duckdb::Connection *con);
+  void end_scan_interruptible(duckdb::Connection *con);
+
 private:
   std::mutex m_interrupt_mutex;
+  /** Scan connections that are inside DuckDB right now */
+  std::vector<duckdb::Connection *> m_interruptible_scans;
   std::vector<THD *> m_background_readers;
   std::shared_ptr<duckdb::Connection> m_con;
   /** The connection a kill interrupts; null outside the window */
@@ -420,6 +433,27 @@ private:
   std::string m_system_timezone;  /* value of MARIADB_SYSTEM_TZ_VAR */
   bool m_tz_rules_set= false;     /* MARIADB_TZ_RULES_VAR is set */
   std::string m_collation;
+};
+
+/*
+  Makes KILL QUERY / max_statement_time reach `con` while the caller is
+  inside DuckDB with it (Submit or Fetch of a scan), and never afterwards.
+*/
+class ScanInterruptWindow
+{
+public:
+  ScanInterruptWindow(DuckdbThdContext *ctx, THD *thd, duckdb::Connection *con)
+      : m_ctx(ctx), m_con(con)
+  {
+    m_ctx->begin_scan_interruptible(thd, m_con);
+  }
+  ~ScanInterruptWindow() { m_ctx->end_scan_interruptible(m_con); }
+  ScanInterruptWindow(const ScanInterruptWindow &)= delete;
+  ScanInterruptWindow &operator=(const ScanInterruptWindow &)= delete;
+
+private:
+  DuckdbThdContext *m_ctx;
+  duckdb::Connection *m_con;
 };
 
 /** Return the THD's DuckDB context, creating it on first use. */

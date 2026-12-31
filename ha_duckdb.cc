@@ -1321,7 +1321,7 @@ int ha_duckdb::index_last(uchar *)
   SELECT pushdown declines (MariaDB views, CREATE TABLE ... SELECT,
   mariadb-dump, ...).  Throws on failure.
 */
-void ha_duckdb::open_lake_scan(const std::string &schema_name,
+void ha_duckdb::open_lake_scan(THD *thd, const std::string &schema_name,
                                const std::string &table_name)
 {
   auto scan= std::make_unique<NativeScan>();
@@ -1340,13 +1340,26 @@ void ha_duckdb::open_lake_scan(const std::string &schema_name,
   if (!scan->lake_connection)
     throw std::runtime_error("cannot open a DuckDB connection");
   std::string error;
-  scan->lake_stream= myduck::duckdb_stream_mariadb_query(
-      *scan->lake_connection,
-      "SELECT " + columns + " FROM " + quote_duckdb_identifier(schema_name) +
-          "." + quote_duckdb_identifier(table_name),
-      error);
+  {
+    /*
+      Binding the view asks the catalog, over the network.  The connection
+      is a target of KILL QUERY / max_statement_time here and in each fetch
+      of rnd_next(), not in between: the statement may have other scans
+      open.
+    */
+    myduck::ScanInterruptWindow window(get_duckdb_context(thd), thd,
+                                       scan->lake_connection.get());
+    scan->lake_stream= myduck::duckdb_stream_mariadb_query(
+        *scan->lake_connection,
+        "SELECT " + columns + " FROM " + quote_duckdb_identifier(schema_name) +
+            "." + quote_duckdb_identifier(table_name),
+        error);
+  }
   if (!scan->lake_stream)
     throw std::runtime_error(error);
+  /* DuckDB drops an interrupt that is pending when a query starts. */
+  if (thd_killed(thd))
+    throw std::runtime_error("Query interrupted");
   current_chunk= std::make_unique<duckdb::DataChunk>();
   scan_state= std::move(scan);
 }
@@ -1384,7 +1397,7 @@ int ha_duckdb::rnd_init(bool)
   {
     auto &context= *ctx->get_connection().context;
     if (is_lake_share(table->s))
-      open_lake_scan(schema_name, table_name);
+      open_lake_scan(thd, schema_name, table_name);
     else
       context.RunFunctionInTransaction([&]() {
         auto &entry= duckdb::Catalog::GetEntry<duckdb::TableCatalogEntry>(
@@ -1469,9 +1482,13 @@ int ha_duckdb::rnd_next(uchar *buf)
     {
       /* Null at the end of the stream and on an execution error. */
       duckdb::unique_ptr<duckdb::DataChunk> chunk;
-      do
-        chunk= scan_state->lake_stream->Fetch();
-      while (chunk && chunk->size() == 0);
+      {
+        myduck::ScanInterruptWindow window(get_duckdb_context(thd), thd,
+                                           scan_state->lake_connection.get());
+        do
+          chunk= scan_state->lake_stream->Fetch();
+        while (chunk && chunk->size() == 0);
+      }
       if (!chunk && scan_state->lake_stream->HasError())
         throw std::runtime_error(scan_state->lake_stream->GetError());
       current_row_index= 0;
@@ -2409,6 +2426,23 @@ static int create_lake_table(THD *thd, TABLE *form,
     return HA_DUCKDB_CREATE_ERROR;
   if (form->s->keys)
     return fail("indexes are not supported on lake tables");
+  /*
+    The fields, before the catalog is asked anything.  There is no
+    CreateTableConvertor::check() on this path, so apply what it applies to
+    a column: a non-UTF-8 column would pass the type comparison (it maps to
+    VARCHAR) and then receive DuckDB's UTF-8 bytes as if they were in its
+    own character set.  FieldConvertor::check() assumes no generated column
+    and reports its own error.
+  */
+  for (Field **field= form->field; *field; ++field)
+  {
+    if ((*field)->vcol_info)
+      return fail("generated columns are not supported on lake tables");
+    if ((*field)->flags & AUTO_INCREMENT_FLAG)
+      return fail("AUTO_INCREMENT is not supported on lake tables");
+    if (FieldConvertor(*field, ddl_error_context::CREATE).check())
+      return HA_DUCKDB_CREATE_ERROR;
+  }
 
   auto *ctx= get_duckdb_context(thd);
   duckdb::Connection &con= ctx->get_connection();
@@ -2868,10 +2902,13 @@ int ha_duckdb::rename_table(const char *from, const char *to)
              duckdb_name_literal(t.db_name) + ") AND table_name=" +
              duckdb_name_literal(t.table_name) + ")";
     };
+    /* A lake table is a view (see below), so look at those as well. */
     auto found= myduck::duckdb_query(
         get_duckdb_context(thd)->get_connection(),
         "SELECT " + names(old_t) + ", " + names(new_t) +
-            " FROM duckdb_tables()");
+            " FROM (SELECT schema_name, table_name FROM duckdb_tables() "
+            "UNION ALL SELECT schema_name, view_name FROM duckdb_views() "
+            "WHERE NOT internal)");
     if (!found->HasError())
     {
       auto row= found->Fetch();
@@ -2881,41 +2918,46 @@ int ha_duckdb::rename_table(const char *from, const char *to)
     }
   }
 
-  {
-    auto *lctx= get_duckdb_context(thd);
-    if (myduck::lake_view_exists(lctx->get_connection(), old_t.db_name,
-                                 old_t.table_name))
-    {
-      if (old_t.db_name != new_t.db_name)
-      {
-        my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_RENAME_ERROR,
-                 "a lake table cannot be moved to another database",
-                 "DuckDB");
-        DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
-      }
-      auto vres= myduck::duckdb_query(
-          lctx->get_connection(),
-          "ALTER VIEW " + quote_duckdb_identifier(old_t.db_name) + "." +
-              quote_duckdb_identifier(old_t.table_name) + " RENAME TO " +
-              quote_duckdb_identifier(new_t.table_name));
-      DBUG_RETURN(vres->HasError() ? HA_DUCKDB_RENAME_ERROR : 0);
-    }
-  }
-
-  auto convertor= std::make_unique<RenameTableConvertor>(
-      old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
-
-  if (convertor->check())
-    DBUG_RETURN(fail());
+  auto *ctx= get_duckdb_context(thd);
+  std::string query;
 
   /*
-    DuckDB renames an FK child without complaint, but its parent keeps a
-    constraint that names the old child, and every later DML on the parent
-    fails. A referenced parent it refuses itself, but with an error that
-    aborts its transaction and hides the refusal behind the undo's error.
-    Refuse both before calling DuckDB.
+    A lake table is a view: only its name changes here, never the Iceberg
+    table.  It has no keys and no FOREIGN KEY, so the checks of a stored
+    table do not apply, but the rename is executed, committed and, when it
+    fails, recorded exactly like any other one below.  The scan of a lake
+    table runs on a connection of its own (open_lake_scan()), which sees the
+    new name only once it is committed.
   */
+  const bool lake= myduck::lake_view_exists(
+      ctx->get_connection(), old_t.db_name, old_t.table_name);
+  if (lake)
   {
+    if (old_t.db_name != new_t.db_name)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_RENAME_ERROR,
+               "a lake table cannot be moved to another database", "DuckDB");
+      DBUG_RETURN(fail());
+    }
+    query= "ALTER VIEW " + quote_duckdb_identifier(old_t.db_name) + "." +
+           quote_duckdb_identifier(old_t.table_name) + " RENAME TO " +
+           quote_duckdb_identifier(new_t.table_name);
+  }
+  else
+  {
+    auto convertor= std::make_unique<RenameTableConvertor>(
+        old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
+
+    if (convertor->check())
+      DBUG_RETURN(fail());
+
+    /*
+      DuckDB renames an FK child without complaint, but its parent keeps a
+      constraint that names the old child, and every later DML on the parent
+      fails. A referenced parent it refuses itself, but with an error that
+      aborts its transaction and hides the refusal behind the undo's error.
+      Refuse both before calling DuckDB.
+    */
     int64_t as_child= 0, as_parent= 0;
     if (duckdb_fk_count(thd, old_t.db_name, old_t.table_name, true, {},
                         &as_child) ||
@@ -2930,11 +2972,10 @@ int ha_duckdb::rename_table(const char *from, const char *to)
                       as_child > 0 ? "is the child of" : "is referenced by");
       DBUG_RETURN(fail());
     }
+
+    query= convertor->translate();
   }
 
-  std::string query= convertor->translate();
-
-  auto *ctx= get_duckdb_context(thd);
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
   {
@@ -2942,13 +2983,16 @@ int ha_duckdb::rename_table(const char *from, const char *to)
     DBUG_RETURN(fail());
   }
 
-  std::string pk_exprs;
-  if (get_pk_index_exprs(ctx->get_connection(), old_t.db_name,
-                         old_t.table_name, pk_exprs))
-    DBUG_RETURN(fail());
-  if (!pk_exprs.empty())
-    query= pk_index_drop_stmt(old_t.db_name, old_t.table_name) + query +
-           pk_index_create_stmt(new_t.db_name, new_t.table_name, pk_exprs);
+  if (!lake)
+  {
+    std::string pk_exprs;
+    if (get_pk_index_exprs(ctx->get_connection(), old_t.db_name,
+                           old_t.table_name, pk_exprs))
+      DBUG_RETURN(fail());
+    if (!pk_exprs.empty())
+      query= pk_index_drop_stmt(old_t.db_name, old_t.table_name) + query +
+             pk_index_create_stmt(new_t.db_name, new_t.table_name, pk_exprs);
+  }
 
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
