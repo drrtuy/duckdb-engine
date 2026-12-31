@@ -1,0 +1,61 @@
+--source ../include/have_duckdb.inc
+--source include/not_msan.inc
+
+--echo #
+--echo # Iceberg lake tables (MDEV-41384) are off by default:
+--echo # duckdb_lake_enabled=OFF.  Table options are validated, but nothing
+--echo # is mapped, and the catalog functions refuse to run.
+--echo #
+
+SELECT @@global.duckdb_lake_enabled;
+
+--echo #
+--echo # 1) The catalog and secret functions need the feature
+--echo #
+--error ER_OPTION_PREVENTS_STATEMENT
+SELECT duckdb_lake_attach('lake', 'warehouse', 'http://127.0.0.1:8181', '');
+--error ER_OPTION_PREVENTS_STATEMENT
+SELECT duckdb_lake_detach('lake');
+--error ER_OPTION_PREVENTS_STATEMENT
+SELECT duckdb_lake_secret_create('s', 'id', 'secret', 'http://127.0.0.1:8181/v1/oauth/tokens');
+--error ER_OPTION_PREVENTS_STATEMENT
+SELECT duckdb_lake_secret_create_token('s', 'token');
+--error ER_OPTION_PREVENTS_STATEMENT
+SELECT duckdb_lake_secret_drop('s');
+
+--echo #
+--echo # 2) ... and the SUPER privilege, checked first
+--echo #
+CREATE USER lake_user@localhost;
+GRANT ALL ON test.* TO lake_user@localhost;
+--connect(lake_con, localhost, lake_user,, test)
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SELECT duckdb_lake_attach('lake', 'warehouse', 'http://127.0.0.1:8181', '');
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SELECT duckdb_lake_secret_create_token('s', 'token');
+--disconnect lake_con
+--connection default
+DROP USER lake_user@localhost;
+
+--echo #
+--echo # 3) LAKE_* table options: all three or none, valid catalog name
+--echo #
+--error ER_GET_ERRMSG
+CREATE TABLE lake_partial (id INT) ENGINE=DuckDB CHARSET=utf8mb4 LAKE_CATALOG='lake';
+--error ER_GET_ERRMSG
+CREATE TABLE lake_badname (id INT) ENGINE=DuckDB CHARSET=utf8mb4
+  LAKE_CATALOG='a-b' LAKE_SCHEMA='demo' LAKE_TABLE='events';
+--error ER_GET_ERRMSG
+CREATE TABLE lake_off (id INT) ENGINE=DuckDB CHARSET=utf8mb4
+  LAKE_CATALOG='lake' LAKE_SCHEMA='demo' LAKE_TABLE='events';
+SHOW TABLES;
+
+--echo #
+--echo # 4) Ordinary tables are unaffected and show no lake options
+--echo #
+CREATE TABLE plain (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE=DuckDB CHARSET=utf8mb4;
+INSERT INTO plain VALUES (1, 'a'), (2, 'b');
+UPDATE plain SET v = 'c' WHERE id = 2;
+SELECT * FROM plain ORDER BY id;
+SHOW CREATE TABLE plain;
+DROP TABLE plain;

@@ -39,6 +39,8 @@ CREATE TABLE peg_dest (v VARCHAR(30)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO peg_dest SELECT CONVERT /* source */ (id, CHAR) FROM peg_t ORDER BY id LIMIT 1,2;
 SELECT * FROM peg_dest ORDER BY v;
 
+--echo # DuckDB's type suggestion depends on the linked extensions (lake build)
+--replace_regex /Did you mean "[A-Za-z_.]+"\?/Did you mean "SUGGESTION"?/
 --error ER_GET_ERRMSG
 SELECT CONVERT(v, UNSIGNED) FROM peg_t;
 --error ER_GET_ERRMSG

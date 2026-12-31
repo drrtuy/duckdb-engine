@@ -39,6 +39,7 @@
 #include "sql_class.h"
 #include "sql_table.h"
 #include "sql_acl.h"
+#include "privilege.h"
 #include "sql_parse.h"
 
 #include "duckdb_manager.h"
@@ -48,6 +49,7 @@
 #include "duckdb_config.h"
 #include "duckdb_foreign_key.h"
 #include "duckdb_types.h"
+#include "duckdb_lake.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
 #include "dml_convertor.h"
@@ -572,6 +574,49 @@ static void duckdb_drop_database(handlerton *hton, char *path)
   DBUG_VOID_RETURN;
 }
 
+/* ----- Iceberg lake tables (common/duckdb_lake.h) ----- */
+
+my_bool duckdb_lake_enabled= FALSE;
+char *duckdb_lake_secret_directory= NULL;
+
+static ha_create_table_option duckdb_table_option_list[]= {
+    HA_TOPTION_STRING("LAKE_CATALOG", lake_catalog),
+    HA_TOPTION_STRING("LAKE_SCHEMA", lake_schema),
+    HA_TOPTION_STRING("LAKE_TABLE", lake_table), HA_TOPTION_END};
+
+static bool is_lake_share(const TABLE_SHARE *share)
+{
+  myduck::LakeTarget lake;
+  return myduck::lake_target(share, lake);
+}
+
+static const char LAKE_ALTER_REFUSED[]=
+    "ALTER TABLE is not supported on Iceberg lake tables; drop and "
+    "re-create the mapping instead";
+
+/*
+  Lake tables are read-only: MariaDB never changes the data or the schema
+  of the Iceberg table.  Called when a statement locks the table
+  (external_lock() / start_stmt()), so a write is refused before the
+  transaction is registered and before any row reaches the handler; a
+  statement that would write no row is refused as well.  ALTER TABLE is
+  refused whatever lock it takes.  Returns 0 for an ordinary table.
+*/
+static int lake_refuse_write(THD *thd, const TABLE_SHARE *share,
+                             bool write_lock)
+{
+  if (!is_lake_share(share))
+    return 0;
+  if (thd_sql_command(thd) == SQLCOM_ALTER_TABLE)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, LAKE_ALTER_REFUSED,
+             "DuckDB");
+    return HA_ERR_WRONG_COMMAND;
+  }
+  /* The server reports it: ER_OPEN_AS_READONLY, "Table '...' is read only" */
+  return write_lock ? HA_ERR_TABLE_READONLY : 0;
+}
+
 /* ----- Handlerton init ----- */
 
 static int duckdb_init_func(void *p)
@@ -600,6 +645,7 @@ static int duckdb_init_func(void *p)
 
   duckdb_hton->create_select= create_duckdb_select_handler;
   duckdb_hton->create_unit= create_duckdb_unit_handler;
+  duckdb_hton->table_options= duckdb_table_option_list;
 
   if (myduck::DuckdbManager::CreateInstance())
   {
@@ -662,6 +708,15 @@ struct ha_duckdb::NativeScan
   duckdb::shared_ptr<duckdb::DataTable> storage;
   duckdb::TableScanState cursor;
   std::vector<Field *> fields;
+  /*
+    Iceberg lake table: it has no DuckDB storage, so the scan is a stream
+    over its view, on a connection of its own.  Several scans of one
+    statement stay independent that way, and none of them ends a stream
+    the statement has open on the session's connection.  The connection is
+    declared first: the stream must be destroyed before it.
+  */
+  std::shared_ptr<duckdb::Connection> lake_connection;
+  duckdb::unique_ptr<myduck::DuckdbChunkStream> lake_stream;
 };
 
 ha_duckdb::ha_duckdb(handlerton *hton, TABLE_SHARE *table_arg)
@@ -902,6 +957,11 @@ int ha_duckdb::write_row(const uchar *buf)
   THD *thd= ha_thd();
 
   DBUG_ASSERT(table_share != nullptr && table != nullptr);
+
+  /* Backstop of lake_refuse_write(): no row is ever written to the lake. */
+  if (is_lake_share(table->s))
+    DBUG_RETURN(HA_ERR_TABLE_READONLY);
+
   MY_BITMAP *org_bitmap= dbug_tmp_use_all_columns(table, &table->read_set);
 
   ret= duckdb_register_trx(thd);
@@ -1115,6 +1175,9 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   int ret= 0;
   THD *thd= ha_thd();
 
+  if (is_lake_share(table->s))
+    DBUG_RETURN(HA_ERR_TABLE_READONLY);
+
   /*
     The batch path writes the whole record[0] as the new row version, so
     a replicated UPDATE needs a complete after-image. Rows_log_event::
@@ -1179,6 +1242,9 @@ int ha_duckdb::delete_row(const uchar *)
   DBUG_ENTER("ha_duckdb::delete_row");
   int ret= 0;
   THD *thd= ha_thd();
+
+  if (is_lake_share(table->s))
+    DBUG_RETURN(HA_ERR_TABLE_READONLY);
 
   ret= duckdb_register_trx(thd);
   if (ret)
@@ -1250,6 +1316,54 @@ int ha_duckdb::index_last(uchar *)
 
 /* ----- Table scan (rnd_*) ----- */
 
+/*
+  Scan of an Iceberg lake table through the handler, for the statements the
+  SELECT pushdown declines (MariaDB views, CREATE TABLE ... SELECT,
+  mariadb-dump, ...).  Throws on failure.
+*/
+void ha_duckdb::open_lake_scan(THD *thd, const std::string &schema_name,
+                               const std::string &table_name)
+{
+  auto scan= std::make_unique<NativeScan>();
+  std::string columns;
+  for (Field **field= table->field; *field; ++field)
+  {
+    if ((*field)->invisible >= INVISIBLE_SYSTEM)
+      continue;
+    if (!columns.empty())
+      columns+= ", ";
+    columns+= quote_duckdb_identifier((*field)->field_name.str,
+                                      (*field)->field_name.length);
+    scan->fields.push_back(*field);
+  }
+  scan->lake_connection= myduck::DuckdbManager::CreateConnection();
+  if (!scan->lake_connection)
+    throw std::runtime_error("cannot open a DuckDB connection");
+  std::string error;
+  {
+    /*
+      Binding the view asks the catalog, over the network.  The connection
+      is a target of KILL QUERY / max_statement_time here and in each fetch
+      of rnd_next(), not in between: the statement may have other scans
+      open.
+    */
+    myduck::ScanInterruptWindow window(get_duckdb_context(thd), thd,
+                                       scan->lake_connection.get());
+    scan->lake_stream= myduck::duckdb_stream_mariadb_query(
+        *scan->lake_connection,
+        "SELECT " + columns + " FROM " + quote_duckdb_identifier(schema_name) +
+            "." + quote_duckdb_identifier(table_name),
+        error);
+  }
+  if (!scan->lake_stream)
+    throw std::runtime_error(error);
+  /* DuckDB drops an interrupt that is pending when a query starts. */
+  if (thd_killed(thd))
+    throw std::runtime_error("Query interrupted");
+  current_chunk= std::make_unique<duckdb::DataChunk>();
+  scan_state= std::move(scan);
+}
+
 int ha_duckdb::rnd_init(bool)
 {
   DBUG_ENTER("ha_duckdb::rnd_init");
@@ -1282,35 +1396,38 @@ int ha_duckdb::rnd_init(bool)
   try
   {
     auto &context= *ctx->get_connection().context;
-    context.RunFunctionInTransaction([&]() {
-      auto &entry= duckdb::Catalog::GetEntry<duckdb::TableCatalogEntry>(
-          context, duckdb::QualifiedName(duckdb::Identifier::InvalidCatalog(),
-                                         duckdb::Identifier(schema_name),
-                                         duckdb::Identifier(table_name)));
-      auto scan= std::make_unique<NativeScan>();
-      scan->storage= entry.GetStorage().shared_from_this();
-      auto &transaction= duckdb::DuckTransaction::Get(
-          context, scan->storage->GetAttached());
-      scan->cursor.checkpoint_lock=
-          transaction.SharedLockTable(*scan->storage->GetDataTableInfo());
-      duckdb::vector<duckdb::StorageIndex> columns;
-      duckdb::vector<duckdb::LogicalType> types;
-      for (Field **field= table->field; *field; ++field)
-      {
-        if ((*field)->invisible >= INVISIBLE_SYSTEM)
-          continue;
-        auto &column= entry.GetColumn(duckdb::Identifier(std::string(
-            (*field)->field_name.str, (*field)->field_name.length)));
-        columns.emplace_back(column.StorageOid());
-        types.push_back(column.Type());
-        scan->fields.push_back(*field);
-      }
-      auto chunk= std::make_unique<duckdb::DataChunk>();
-      chunk->Initialize(context, types);
-      scan->storage->InitializeScan(context, transaction, scan->cursor, columns);
-      current_chunk= std::move(chunk);
-      scan_state= std::move(scan);
-    });
+    if (is_lake_share(table->s))
+      open_lake_scan(thd, schema_name, table_name);
+    else
+      context.RunFunctionInTransaction([&]() {
+        auto &entry= duckdb::Catalog::GetEntry<duckdb::TableCatalogEntry>(
+            context, duckdb::QualifiedName(duckdb::Identifier::InvalidCatalog(),
+                                           duckdb::Identifier(schema_name),
+                                           duckdb::Identifier(table_name)));
+        auto scan= std::make_unique<NativeScan>();
+        scan->storage= entry.GetStorage().shared_from_this();
+        auto &transaction= duckdb::DuckTransaction::Get(
+            context, scan->storage->GetAttached());
+        scan->cursor.checkpoint_lock=
+            transaction.SharedLockTable(*scan->storage->GetDataTableInfo());
+        duckdb::vector<duckdb::StorageIndex> columns;
+        duckdb::vector<duckdb::LogicalType> types;
+        for (Field **field= table->field; *field; ++field)
+        {
+          if ((*field)->invisible >= INVISIBLE_SYSTEM)
+            continue;
+          auto &column= entry.GetColumn(duckdb::Identifier(std::string(
+              (*field)->field_name.str, (*field)->field_name.length)));
+          columns.emplace_back(column.StorageOid());
+          types.push_back(column.Type());
+          scan->fields.push_back(*field);
+        }
+        auto chunk= std::make_unique<duckdb::DataChunk>();
+        chunk->Initialize(context, types);
+        scan->storage->InitializeScan(context, transaction, scan->cursor, columns);
+        current_chunk= std::move(chunk);
+        scan_state= std::move(scan);
+      });
   }
   catch (std::exception &e)
   {
@@ -1361,7 +1478,25 @@ int ha_duckdb::rnd_next(uchar *buf)
   try
   {
     /* fetch new chunk when current chunk is empty */
-    if (current_row_index >= current_chunk->size())
+    if (current_row_index >= current_chunk->size() && scan_state->lake_stream)
+    {
+      /* Null at the end of the stream and on an execution error. */
+      duckdb::unique_ptr<duckdb::DataChunk> chunk;
+      {
+        myduck::ScanInterruptWindow window(get_duckdb_context(thd), thd,
+                                           scan_state->lake_connection.get());
+        do
+          chunk= scan_state->lake_stream->Fetch();
+        while (chunk && chunk->size() == 0);
+      }
+      if (!chunk && scan_state->lake_stream->HasError())
+        throw std::runtime_error(scan_state->lake_stream->GetError());
+      current_row_index= 0;
+      if (!chunk)
+        DBUG_RETURN(HA_ERR_END_OF_FILE);
+      current_chunk.reset(chunk.release());
+    }
+    else if (current_row_index >= current_chunk->size())
     {
       auto &context= *get_duckdb_context(thd)->get_connection().context;
       context.RunFunctionInTransaction([&]() {
@@ -1505,6 +1640,9 @@ int ha_duckdb::delete_all_rows()
   int ret= 0;
   THD *thd= ha_thd();
 
+  if (is_lake_share(table->s))
+    DBUG_RETURN(HA_ERR_TABLE_READONLY);
+
   ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
@@ -1539,6 +1677,8 @@ const COND *ha_duckdb::cond_push(const COND *)
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
+  if (is_lake_share(table->s))
+    DBUG_RETURN(HA_ERR_TABLE_READONLY);
   DBUG_RETURN(0);
 }
 
@@ -1614,6 +1754,8 @@ int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
                                        __attribute__((unused)))
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
+  if (is_lake_share(table->s))
+    DBUG_RETURN(HA_ERR_TABLE_READONLY);
   DBUG_RETURN(0);
 }
 
@@ -1705,6 +1847,9 @@ int ha_duckdb::start_stmt(THD *thd, thr_lock_type lock_type)
     my_error(ER_NOT_SUPPORTED_YET, MYF(0), "locking SELECT");
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   }
+  if (int refused= lake_refuse_write(thd, table->s,
+                                     lock_type >= TL_FIRST_WRITE))
+    DBUG_RETURN(refused);
   /* DuckDB does not support XA transactions. Reject DML early. */
   if (myduck::reject_xa_if_active(thd))
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
@@ -1724,6 +1869,9 @@ int ha_duckdb::external_lock(THD *thd, int lock_type)
       my_error(ER_NOT_SUPPORTED_YET, MYF(0), "locking SELECT");
       DBUG_RETURN(HA_ERR_WRONG_COMMAND);
     }
+
+    if (int refused= lake_refuse_write(thd, table->s, lock_type == F_WRLCK))
+      DBUG_RETURN(refused);
 
     /* DuckDB does not support XA transactions. Reject DML early. */
     if (myduck::reject_xa_if_active(thd))
@@ -2252,6 +2400,70 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
   return false;
 }
 
+/*
+  CREATE TABLE ... LAKE_CATALOG=.. LAKE_SCHEMA=.. LAKE_TABLE=..: map an
+  existing Iceberg table.  The mapping is a DuckDB view over the table
+  attached for the catalog; nothing is created in the lake.  It exposes lake
+  data under a MariaDB name, so it needs the SUPER privilege like the
+  functions that register catalogs.
+*/
+static int create_lake_table(THD *thd, TABLE *form,
+                             const DatabaseTableNames &dt,
+                             const myduck::LakeTarget &lake)
+{
+  auto fail= [](const std::string &msg) {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_CREATE_ERROR, msg.c_str(),
+             "DuckDB");
+    return HA_DUCKDB_CREATE_ERROR;
+  };
+
+  if (!duckdb_lake_enabled)
+    return fail("lake tables need --duckdb-lake-enabled=ON");
+  /* ALTER TABLE ... ALGORITHM=COPY, or ALTER of another table into one. */
+  if (thd_sql_command(thd) == SQLCOM_ALTER_TABLE)
+    return fail(LAKE_ALTER_REFUSED);
+  if (check_global_access(thd, SUPER_ACL))
+    return HA_DUCKDB_CREATE_ERROR;
+  if (form->s->keys)
+    return fail("indexes are not supported on lake tables");
+  /*
+    The fields, before the catalog is asked anything.  There is no
+    CreateTableConvertor::check() on this path, so apply what it applies to
+    a column: a non-UTF-8 column would pass the type comparison (it maps to
+    VARCHAR) and then receive DuckDB's UTF-8 bytes as if they were in its
+    own character set.  FieldConvertor::check() assumes no generated column
+    and reports its own error.
+  */
+  for (Field **field= form->field; *field; ++field)
+  {
+    if ((*field)->vcol_info)
+      return fail("generated columns are not supported on lake tables");
+    if ((*field)->flags & AUTO_INCREMENT_FLAG)
+      return fail("AUTO_INCREMENT is not supported on lake tables");
+    if (FieldConvertor(*field, ddl_error_context::CREATE).check())
+      return HA_DUCKDB_CREATE_ERROR;
+  }
+
+  auto *ctx= get_duckdb_context(thd);
+  duckdb::Connection &con= ctx->get_connection();
+  if (!myduck::lake_catalog_registered(con, lake.catalog))
+    return fail("lake catalog '" + lake.catalog +
+                "' is not registered; see duckdb_lake_attach()");
+
+  std::string mismatch= myduck::lake_check_columns(con, form, lake);
+  if (!mismatch.empty())
+    return fail(mismatch);
+
+  auto res= myduck::duckdb_query(con,
+      myduck::lake_view_sql(form, dt.db_name, dt.table_name, lake));
+  if (res->HasError())
+  {
+    push_duckdb_query_error(res->GetError());
+    return HA_DUCKDB_CREATE_ERROR;
+  }
+  return 0;
+}
+
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
 {
@@ -2264,6 +2476,18 @@ int ha_duckdb::create(const char *name, TABLE *form,
 
   DatabaseTableNames dt(name);
   myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
+
+  std::string lake_error= myduck::lake_check_options(form->s);
+  if (!lake_error.empty())
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_CREATE_ERROR,
+             lake_error.c_str(), "DuckDB");
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+  }
+  myduck::LakeTarget lake;
+  if (myduck::lake_target(form->s, lake))
+    DBUG_RETURN(create_lake_table(thd, form, dt, lake));
+
   CreateTableConvertor convertor(thd, form, create_info, dt.db_name,
                                  dt.table_name);
 
@@ -2508,11 +2732,25 @@ int ha_duckdb::delete_table(const char *name)
     }
   }
 
+  auto *ctx= get_duckdb_context(thd);
+
+  /* A lake table is a view; dropping it never touches the Iceberg table. */
+  if (myduck::lake_view_exists(ctx->get_connection(), dt.db_name,
+                               dt.table_name))
+  {
+    auto view_result= myduck::duckdb_query(
+        ctx->get_connection(),
+        "DROP VIEW IF EXISTS " + quote_duckdb_identifier(dt.db_name) + "." +
+            quote_duckdb_identifier(dt.table_name));
+    if (view_result == nullptr || view_result->HasError())
+      DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+    DBUG_RETURN(0);
+  }
+
   std::string query= "DROP TABLE IF EXISTS " +
                      quote_duckdb_identifier(dt.db_name) + "." +
                      quote_duckdb_identifier(dt.table_name);
 
-  auto *ctx= get_duckdb_context(thd);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
   if (query_result == nullptr)
@@ -2664,10 +2902,13 @@ int ha_duckdb::rename_table(const char *from, const char *to)
              duckdb_name_literal(t.db_name) + ") AND table_name=" +
              duckdb_name_literal(t.table_name) + ")";
     };
+    /* A lake table is a view (see below), so look at those as well. */
     auto found= myduck::duckdb_query(
         get_duckdb_context(thd)->get_connection(),
         "SELECT " + names(old_t) + ", " + names(new_t) +
-            " FROM duckdb_tables()");
+            " FROM (SELECT schema_name, table_name FROM duckdb_tables() "
+            "UNION ALL SELECT schema_name, view_name FROM duckdb_views() "
+            "WHERE NOT internal)");
     if (!found->HasError())
     {
       auto row= found->Fetch();
@@ -2677,20 +2918,46 @@ int ha_duckdb::rename_table(const char *from, const char *to)
     }
   }
 
-  auto convertor= std::make_unique<RenameTableConvertor>(
-      old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
-
-  if (convertor->check())
-    DBUG_RETURN(fail());
+  auto *ctx= get_duckdb_context(thd);
+  std::string query;
 
   /*
-    DuckDB renames an FK child without complaint, but its parent keeps a
-    constraint that names the old child, and every later DML on the parent
-    fails. A referenced parent it refuses itself, but with an error that
-    aborts its transaction and hides the refusal behind the undo's error.
-    Refuse both before calling DuckDB.
+    A lake table is a view: only its name changes here, never the Iceberg
+    table.  It has no keys and no FOREIGN KEY, so the checks of a stored
+    table do not apply, but the rename is executed, committed and, when it
+    fails, recorded exactly like any other one below.  The scan of a lake
+    table runs on a connection of its own (open_lake_scan()), which sees the
+    new name only once it is committed.
   */
+  const bool lake= myduck::lake_view_exists(
+      ctx->get_connection(), old_t.db_name, old_t.table_name);
+  if (lake)
   {
+    if (old_t.db_name != new_t.db_name)
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_RENAME_ERROR,
+               "a lake table cannot be moved to another database", "DuckDB");
+      DBUG_RETURN(fail());
+    }
+    query= "ALTER VIEW " + quote_duckdb_identifier(old_t.db_name) + "." +
+           quote_duckdb_identifier(old_t.table_name) + " RENAME TO " +
+           quote_duckdb_identifier(new_t.table_name);
+  }
+  else
+  {
+    auto convertor= std::make_unique<RenameTableConvertor>(
+        old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
+
+    if (convertor->check())
+      DBUG_RETURN(fail());
+
+    /*
+      DuckDB renames an FK child without complaint, but its parent keeps a
+      constraint that names the old child, and every later DML on the parent
+      fails. A referenced parent it refuses itself, but with an error that
+      aborts its transaction and hides the refusal behind the undo's error.
+      Refuse both before calling DuckDB.
+    */
     int64_t as_child= 0, as_parent= 0;
     if (duckdb_fk_count(thd, old_t.db_name, old_t.table_name, true, {},
                         &as_child) ||
@@ -2705,11 +2972,10 @@ int ha_duckdb::rename_table(const char *from, const char *to)
                       as_child > 0 ? "is the child of" : "is referenced by");
       DBUG_RETURN(fail());
     }
+
+    query= convertor->translate();
   }
 
-  std::string query= convertor->translate();
-
-  auto *ctx= get_duckdb_context(thd);
   std::string error_msg;
   if (ctx->flush_appenders(error_msg))
   {
@@ -2717,13 +2983,16 @@ int ha_duckdb::rename_table(const char *from, const char *to)
     DBUG_RETURN(fail());
   }
 
-  std::string pk_exprs;
-  if (get_pk_index_exprs(ctx->get_connection(), old_t.db_name,
-                         old_t.table_name, pk_exprs))
-    DBUG_RETURN(fail());
-  if (!pk_exprs.empty())
-    query= pk_index_drop_stmt(old_t.db_name, old_t.table_name) + query +
-           pk_index_create_stmt(new_t.db_name, new_t.table_name, pk_exprs);
+  if (!lake)
+  {
+    std::string pk_exprs;
+    if (get_pk_index_exprs(ctx->get_connection(), old_t.db_name,
+                           old_t.table_name, pk_exprs))
+      DBUG_RETURN(fail());
+    if (!pk_exprs.empty())
+      query= pk_index_drop_stmt(old_t.db_name, old_t.table_name) + query +
+             pk_index_create_stmt(new_t.db_name, new_t.table_name, pk_exprs);
+  }
 
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
@@ -2745,6 +3014,9 @@ int ha_duckdb::truncate()
 {
   DBUG_ENTER("ha_duckdb::truncate");
   THD *thd= ha_thd();
+
+  if (is_lake_share(table->s))
+    DBUG_RETURN(HA_ERR_TABLE_READONLY);
 
   int ret= duckdb_register_trx(thd);
   if (ret)
@@ -2819,6 +3091,13 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
                                             Alter_inplace_info *ha_alter_info)
 {
   DBUG_ENTER("ha_duckdb::check_if_supported_inplace_alter");
+
+  if (is_lake_share(table->s) || is_lake_share(altered_table->s))
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, LAKE_ALTER_REFUSED,
+             "DuckDB");
+    DBUG_RETURN(HA_ALTER_ERROR);
+  }
 
   if (database_changed(table->s->db.str, altered_table->s->db.str))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
@@ -3069,6 +3348,21 @@ static MYSQL_SYSVAR_STR(remote_url_prefixes, duckdb_remote_url_prefixes,
                         "Comma-separated list of https://, http:// or s3:// "
                         "URL prefixes the duckdb_load_* functions may read "
                         "from. Empty (the default) disables remote reads",
+                        NULL, NULL, "");
+
+/* ---- Iceberg lake tables (MDEV-41384, common/duckdb_lake.h) ---- */
+
+static MYSQL_SYSVAR_BOOL(lake_enabled, duckdb_lake_enabled,
+                         PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+                         "Enable Iceberg lake tables and the duckdb_lake_* "
+                         "functions (needs a build with WITH_DUCKDB_LAKE)",
+                         NULL, NULL, FALSE);
+static MYSQL_SYSVAR_STR(lake_secret_directory, duckdb_lake_secret_directory,
+                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG |
+                            PLUGIN_VAR_MEMALLOC,
+                        "Directory (mode 0700) holding the persistent DuckDB "
+                        "secrets of lake catalogs. Empty: .duckdb_lake_secrets "
+                        "in the data directory",
                         NULL, NULL, "");
 
 /* ---- Quack (MDEV-41383, see Quack.MD) ---- */
@@ -3346,6 +3640,7 @@ static struct st_mysql_sys_var *duckdb_system_variables[]= {
     MYSQL_SYSVAR(require_primary_key), MYSQL_SYSVAR(ignore_pk),
     MYSQL_SYSVAR(appender_allocator_flush_threshold),
     MYSQL_SYSVAR(log_options),
+    MYSQL_SYSVAR(lake_enabled), MYSQL_SYSVAR(lake_secret_directory),
     /* Session proxy */
     MYSQL_SYSVAR(merge_join_threshold), MYSQL_SYSVAR(force_no_collation),
     MYSQL_SYSVAR(explain_output), MYSQL_SYSVAR(disabled_optimizers),
@@ -3413,7 +3708,17 @@ extern Plugin_function plugin_descriptor_function_quack_bridge_test;
   X(duckdb_setting, "DUCKDB_SETTING",                                         \
     "Return the value of a DuckDB setting")                                   \
   X(duckdb_loaded_extensions, "DUCKDB_LOADED_EXTENSIONS",                     \
-    "List the loaded DuckDB extensions")
+    "List the loaded DuckDB extensions")                                      \
+  X(duckdb_lake_secret_create, "DUCKDB_LAKE_SECRET_CREATE",                   \
+    "Store OAuth2 client credentials for an Iceberg catalog (SUPER)")         \
+  X(duckdb_lake_secret_create_token, "DUCKDB_LAKE_SECRET_CREATE_TOKEN",       \
+    "Store a bearer token for an Iceberg catalog (SUPER)")                    \
+  X(duckdb_lake_secret_drop, "DUCKDB_LAKE_SECRET_DROP",                       \
+    "Remove the stored credentials of an Iceberg catalog (SUPER)")            \
+  X(duckdb_lake_attach, "DUCKDB_LAKE_ATTACH",                                 \
+    "Register and attach an Iceberg REST catalog (SUPER)")                    \
+  X(duckdb_lake_detach, "DUCKDB_LAKE_DETACH",                                 \
+    "Detach and unregister an Iceberg REST catalog (SUPER)")
 
 #define DUCKDB_DECLARE_FN(SYM, NAME, DESC)                                    \
   extern Plugin_function plugin_descriptor_function_##SYM;

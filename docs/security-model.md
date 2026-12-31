@@ -313,6 +313,7 @@ fixed DuckDB statement from validated arguments:
 | `duckdb_export_database(dir)` | `duckdb_allow_file_io=ON`, `FILE`, `SUPER` |
 | `duckdb_checkpoint([force])`, `duckdb_file_size()`, `duckdb_setting(name)`, `duckdb_loaded_extensions()`, `duckdb_analyze()` | `SUPER` |
 | `duckdb_analyze(table)` | table `SELECT` and `INSERT` |
+| `duckdb_lake_secret_create(name, client_id, client_secret, token_url)`, `duckdb_lake_secret_create_token(name, token)`, `duckdb_lake_secret_drop(name)`, `duckdb_lake_attach(catalog, warehouse, uri, secret)`, `duckdb_lake_detach(catalog)` | `duckdb_lake_enabled=ON` (startup-only, needs a `WITH_DUCKDB_LAKE` build), `SUPER`, a writable server; URLs in `duckdb_remote_url_prefixes` |
 
 **Tables.** The target of a load, export or `duckdb_analyze(table)` must be an
 existing `ENGINE=DuckDB` table, so a broad grant cannot reach other DuckDB
@@ -356,9 +357,61 @@ without it they are refused with an error saying so.
 
 **Arguments** containing control characters or backticks are rejected, all
 arguments are converted to utf8mb4, string literals and identifiers are
-quoted by the wrapper, no credentials are accepted as arguments, and DuckDB
-exceptions become normal errors. `duckdb_setting()` refuses names that look
-like credentials.
+quoted by the wrapper, and DuckDB exceptions become normal errors. No
+credentials are accepted as arguments, with one exception: the two
+`duckdb_lake_secret_create*()` functions below. `duckdb_setting()` refuses
+names that look like credentials.
+
+**Iceberg lake catalogs** (MDEV-41384, `fn_lake_*` in
+`duckdb_udf_wrappers.cc`; off unless the server starts with
+`duckdb_lake_enabled=ON`). The five functions register the REST catalogs
+that `CREATE TABLE ... LAKE_CATALOG=` maps tables of, and store the
+credentials the server presents to them. They change server-wide state, so
+each one needs `SUPER`, is refused inside an open transaction and honours
+`read_only`; `CREATE TABLE ... LAKE_*` needs `SUPER` as well, because it
+exposes lake data under a MariaDB name. After that, MariaDB table grants are
+the only access control: whoever may `SELECT` a mapped table reads with the
+server's catalog credential.
+
+- *Names* of catalogs and secrets match `[A-Za-z0-9_]{1,48}`.
+- *Endpoints.* The catalog URI and the OAuth2 token URL receive the
+  credential, so they must be `http://` or `https://`, contain no `..`, and
+  start with an entry of `duckdb_remote_url_prefixes`, as remote reads must.
+  The rule is `lake_check_endpoint()` in `common/duckdb_lake.cc`. It is
+  applied when a function is called and again by `lake_init()`
+  (`runtime/duckdb_lake.cc`) at every server start, to the catalog URI in
+  the registry and to the token URL stored in the catalog's secret: a
+  catalog that the list of the day does not allow is skipped with a warning
+  and never contacted, and an empty list restores none. The list is not
+  re-applied to a catalog that is already attached when it changes at
+  runtime; that takes a restart or `duckdb_lake_detach()`. Redirects are not
+  covered.
+- *Credentials are arguments.* `duckdb_lake_secret_create()` takes an OAuth2
+  client id and client secret, `duckdb_lake_secret_create_token()` a bearer
+  token. They are part of the SQL statement, so the server's statement logs
+  record them like any other statement text: the general query log, the slow
+  query log and audit plugins. Call them from a session with those logs off,
+  or rotate the credential afterwards. The engine's own
+  `duckdb_log_options` query logging writes a fixed line for these two
+  statements instead of their text. A plain `SELECT` of a function is not
+  written to the binary log, so a replica needs its own secrets and
+  catalogs.
+- *Storage.* The secret becomes a DuckDB persistent secret, a file in
+  `duckdb_lake_secret_directory` (default `.duckdb_lake_secrets` in the data
+  directory), which `lake_init()` creates with mode `0700` and refuses to
+  use with any group or other permission bit. The credential is stored
+  there unencrypted, readable by the server's OS user; protect backups of
+  that directory like the data directory. The catalog registry
+  (`__mdb_lake.catalogs` in the DuckDB database) holds the catalog name,
+  warehouse, URI and secret name, never a credential, and none of it reaches
+  the `.frm` file or `SHOW CREATE TABLE`. `duckdb_secrets()` lists the
+  secret with the credential redacted.
+- *Read-only.* Catalogs are attached `READ_ONLY` and the handler refuses
+  every write and `ALTER` of a lake table, so no MariaDB privilege changes an
+  Iceberg table. This does not replace a catalog credential that can only
+  read.
+- `run_in_duckdb()`, where enabled, reaches every attached catalog with the
+  server's credential, whatever the MariaDB table grants say.
 
 There is no import counterpart: `IMPORT DATABASE` would create tables that
 exist only in DuckDB, without MariaDB table definitions.
@@ -380,6 +433,7 @@ exist only in DuckDB, without MariaDB table definitions.
   changing the setting.
 - With `duckdb_log_options` query logging enabled, statements are written to
   the error log in full, including presigned URLs, which carry credentials.
+  The statements that create a lake secret are the exception (above).
 - `duckdb_checkpoint(1)` runs `FORCE CHECKPOINT`, which aborts every running
   DuckDB transaction, including other users'. `duckdb_checkpoint()` runs a
   plain `CHECKPOINT`, which fails instead.
