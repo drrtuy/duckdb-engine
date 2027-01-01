@@ -30,10 +30,14 @@
 #undef UNKNOWN
 #include "duckdb_charset_collation.h"
 #include "duckdb_config.h"
+#include "duckdb_timezone.h"
+#include "../runtime/duckdb_query.h"
 #include "mariadb_lexical_guard.h" /* myduck::mariadb_query_has_lexical_mismatch */
 #include "sql_class.h"
 #include "sql_alter.h"
 #include "sql_table.h" /* primary_key_name */
+#include "sql_time.h"
+#include "tztime.h"
 
 /* ----- Helpers ----- */
 
@@ -89,7 +93,7 @@ static bool is_name_changed(const Create_field *new_field,
 {
   if (new_field->change.str == nullptr)
     return false;
-  return strcasecmp(new_field->field_name.str, new_field->change.str) != 0;
+  return strcmp(new_field->field_name.str, new_field->change.str) != 0;
 }
 
 /** Find the associated field in the new table. */
@@ -229,10 +233,16 @@ static void note_sequence_default_omitted(const char *column)
   sequence-default handling. The fixed flags reflect Item::print() output, which
   backslash-escapes unconditionally and quotes identifiers with backticks.
 */
-static bool expr_default_is_unsafe(const std::string &expr)
+static bool expr_default_is_unsafe(const Field *field, const std::string &expr)
 {
-  return myduck::mariadb_query_has_lexical_mismatch(expr, /*backslash*/ true,
-                                                    /*ansi_quotes*/ false);
+  if (myduck::mariadb_query_has_lexical_mismatch(expr, /*backslash*/ true,
+                                                 /*ansi_quotes*/ false))
+    return true;
+  /* The text is MariaDB's: DuckDB may not know the syntax or the function */
+  return myduck::duckdb_query("CREATE TEMPORARY TABLE default_check (c " +
+                              FieldConvertor::convert_type(field) +
+                              " DEFAULT (" + expr + "))")
+      ->HasError();
 }
 
 static void note_expr_default_omitted(const char *column)
@@ -301,7 +311,7 @@ std::string pk_index_exprs(const TABLE *table, bool *collated)
   return exprs;
 }
 
-static std::string pk_index_name(const std::string &table_name)
+std::string pk_index_name(const std::string &table_name)
 {
   return "mdb_pk_" + table_name;
 }
@@ -337,15 +347,6 @@ std::string pk_index_drop_stmt(const std::string &schema_name,
          quote_duckdb_identifier(pk_index_name(table_name)) + ";";
 }
 
-std::string pk_index_lookup_stmt(const std::string &schema_name,
-                                 const std::string &table_name)
-{
-  return "SELECT comment FROM duckdb_indexes() WHERE schema_name = " +
-         duckdb_string_literal(schema_name) + " AND index_name = " +
-         duckdb_string_literal(pk_index_name(table_name)) +
-         " AND comment IS NOT NULL";
-}
-
 /** Reference to the auto-increment sequence usable as a nextval() argument. */
 static std::string autoinc_nextval_expr(const std::string &schema_name,
                                         const std::string &sequence_name)
@@ -370,6 +371,26 @@ static std::string autoinc_nextval_expr(const std::string &schema_name,
   return "nextval('" + escaped + "')";
 }
 
+static bool has_duckdb_constant(Field *field)
+{
+  MYSQL_TIME tm;
+  switch (field->type())
+  {
+  case MYSQL_TYPE_TIMESTAMP:
+    return myduck::get_timestamp_epoch_us(field) !=
+           myduck::zero_timestamp_epoch_us;
+  case MYSQL_TYPE_DATE:
+  case MYSQL_TYPE_DATETIME:
+    return !field->get_date(&tm, date_mode_t(0)) && tm.year && tm.month &&
+           tm.day;
+  case MYSQL_TYPE_TIME:
+    return !field->get_date(&tm, date_mode_t(0)) && !tm.neg && !tm.day &&
+           tm.hour < 24;
+  default:
+    return true;
+  }
+}
+
 /**
   Read the literal default value of a field from the default record and
   return it as a string suitable for DuckDB SQL.
@@ -382,7 +403,7 @@ static std::string autoinc_nextval_expr(const std::string &schema_name,
                   record[0])
   @param cast_bit Add an explicit BLOB cast for BIT fields
   @return         Default value string, or "NULL" if field is null at default
-                  record
+                  record or DuckDB has no constant for the value
 */
 static std::string get_field_default_for_duckdb(Field *field,
                                                 my_ptrdiff_t offset,
@@ -391,11 +412,29 @@ static std::string get_field_default_for_duckdb(Field *field,
   field->move_field_offset(offset);
 
   std::string default_value;
-  if (field->is_null())
+  if (field->is_null() || !has_duckdb_constant(field))
   {
     default_value= "NULL";
   }
-  else if (field->type() == MYSQL_TYPE_BIT)
+  else if (field->type() == MYSQL_TYPE_TIMESTAMP)
+  {
+    const long long epoch_us= myduck::get_timestamp_epoch_us(field);
+    MYSQL_TIME tm;
+    my_tz_OFFSET0->gmt_sec_to_TIME(&tm, (my_time_t) (epoch_us / 1000000LL));
+    tm.second_part= (ulong) (epoch_us % 1000000LL);
+    char str[MAX_DATE_STRING_REP_LENGTH];
+    const int length= my_datetime_to_str(&tm, str, field->decimals());
+    default_value= "'" + std::string(str, length) + "+00'";
+  }
+  else if (field->type() == MYSQL_TYPE_FLOAT ||
+           field->type() == MYSQL_TYPE_DOUBLE)
+  {
+    char str[64];
+    snprintf(str, sizeof(str), "'%.*g'",
+             field->type() == MYSQL_TYPE_FLOAT ? 9 : 17, field->val_real());
+    default_value= str;
+  }
+  else if (FieldConvertor::convert_type(field) == "BLOB")
   {
     /* BIT maps to blob in DuckDB: '\xHH\xHH...'::BLOB */
     char vbuf[MAX_FIELD_WIDTH];
@@ -473,8 +512,8 @@ static void append_stmt_alter_table(std::ostringstream &output,
                                     const std::string &schema_name,
                                     const std::string &table_name)
 {
-  output << "USE " << quote_duckdb_identifier(schema_name) << ";";
-  output << ALTER_TABLE_OP_STR << quote_duckdb_identifier(table_name);
+  output << ALTER_TABLE_OP_STR << quote_duckdb_identifier(schema_name) << "."
+         << quote_duckdb_identifier(table_name);
 }
 
 static void append_stmt_column_add(std::ostringstream &output,
@@ -596,19 +635,17 @@ static void append_stmt_table_rename(std::ostringstream &output,
 
 bool FieldConvertor::check()
 {
-  /*
-    AUTO_INCREMENT is supported by CREATE TABLE only. Adding it to an
-    existing table would require seeding the sequence from the current
-    column maximum, which is not implemented yet.
-  */
-  if ((m_field->flags & AUTO_INCREMENT_FLAG) &&
-      m_ctx != ddl_error_context::CREATE)
+  /* Names of the columns that batched rows have, see DeltaAppender */
+  if (m_new_name && !strncasecmp(m_field->field_name.str, "#mdb_", 5))
   {
-    /*
-      Same error the server raised while HA_NO_AUTO_INCREMENT was set, so
-      that the rejection stays indistinguishable from before.
-    */
-    my_error(ER_TABLE_CANT_HANDLE_AUTO_INCREMENT, MYF(0), "DUCKDB");
+    my_printf_error(ER_WRONG_COLUMN_NAME,
+                    "Incorrect column name '%s': DuckDB reserves the prefix "
+                    "#mdb_%s",
+                    MYF(0), m_field->field_name.str,
+                    m_ctx == ddl_error_context::CREATE &&
+                            current_thd->lex->sql_command != SQLCOM_CREATE_TABLE
+                        ? ", use RENAME COLUMN to change it"
+                        : "");
     return true;
   }
 
@@ -676,7 +713,7 @@ std::string FieldConvertor::translate()
           get_default_expr_from_vcol_defs(field->table->s, field->field_index);
       if (has_mariadb_sequence_func(expr_str))
         note_sequence_default_omitted(field->field_name.str);
-      else if (!expr_str.empty() && expr_default_is_unsafe(expr_str))
+      else if (!expr_str.empty() && expr_default_is_unsafe(field, expr_str))
         note_expr_default_omitted(field->field_name.str);
       else if (!expr_str.empty())
         result << " DEFAULT (" << expr_str << ")";
@@ -822,20 +859,6 @@ bool CreateTableConvertor::check()
   {
     if (FieldConvertor(field, ddl_error_context::CREATE).check())
       return true;
-  }
-
-  /*
-    An ALTER using ALGORITHM=COPY builds a shadow table through create(), so
-    it arrives here rather than through the ALTER convertors. Reject
-    AUTO_INCREMENT on that path: the new sequence would start at 1 while the
-    copied rows already hold larger ids, silently handing out duplicates.
-    Seeding from the current column maximum is not implemented.
-  */
-  if (m_thd->lex->sql_command != SQLCOM_CREATE_TABLE &&
-      find_autoinc_field(m_table))
-  {
-    my_error(ER_TABLE_CANT_HANDLE_AUTO_INCREMENT, MYF(0), "DUCKDB");
-    return true;
   }
 
   /* Check PK. */
@@ -995,8 +1018,6 @@ std::string CreateTableConvertor::translate()
   result << "CREATE SCHEMA IF NOT EXISTS "
          << quote_duckdb_identifier(m_schema_name) << ";";
 
-  result << "USE " << quote_duckdb_identifier(m_schema_name) << ";";
-
   /*
     The sequence must exist before the table, because the AUTO_INCREMENT
     column default resolves it at CREATE TABLE bind time.
@@ -1022,7 +1043,8 @@ std::string CreateTableConvertor::translate()
      Always use IF NOT EXISTS for safety in DuckDB. */
   result << IF_NOT_EXISTS_STR;
 
-  result << quote_duckdb_identifier(m_table_name);
+  result << quote_duckdb_identifier(m_schema_name) << "."
+         << quote_duckdb_identifier(m_table_name);
   result << " (";
 
   append_column_definition(result);
@@ -1105,6 +1127,46 @@ void AddColumnConvertor::prepare_columns()
   }
 }
 
+/**
+  The value that an added column has in the rows that are already there, as a
+  constant that DuckDB can cast to the type of the column.
+
+  @return "" if the rows need different values or there is no such constant
+*/
+static std::string added_column_value(Field *field)
+{
+  if (field->default_value &&
+      field->default_value->flags & ~(VCOL_SESSION_FUNC | VCOL_TIME_FUNC))
+    return "";
+
+  TABLE *table= field->table;
+  MY_BITMAP *old_maps[2];
+  dbug_tmp_use_all_columns(table, old_maps, &table->read_set,
+                           &table->write_set);
+  std::string value;
+  const int error= field->set_default();
+  if ((!error || error == 3) &&
+      (field->is_null() || has_duckdb_constant(field)))
+    value= get_field_default_for_duckdb(field, 0, false);
+  dbug_tmp_restore_column_maps(&table->read_set, &table->write_set, old_maps);
+  return value;
+}
+
+bool AddColumnConvertor::has_constant_values(const TABLE *altered_table,
+                                             Alter_info *alter_info)
+{
+  List_iterator<Create_field> it(alter_info->create_list);
+  while (Create_field *new_field= it++)
+  {
+    if (new_field->field)
+      continue;
+    Field *field= find_field(new_field, altered_table);
+    if (field && added_column_value(field).empty())
+      return false;
+  }
+  return true;
+}
+
 bool AddColumnConvertor::check()
 {
   for (auto &pair : m_columns_to_add)
@@ -1127,42 +1189,13 @@ std::string AddColumnConvertor::translate()
 
     std::string type= FieldConvertor::convert_type(field);
 
-    bool has_default= false;
-    std::string default_value= "NULL";
-
-    if (new_field->on_update != nullptr)
-    {
-      has_default= true;
-      default_value= "CURRENT_TIMESTAMP";
-    }
-    else if (!(field->flags & NO_DEFAULT_VALUE_FLAG))
-    {
-      /*
-        A sequence default must not be forwarded. Every other default,
-        including a constant-foldable expression, keeps using the value
-        MariaDB already materialised in default_values.
-      */
-      if (is_sequence_default(field))
-        note_sequence_default_omitted(field->field_name.str);
-      else
-      {
-        my_ptrdiff_t offset=
-            field->table->s->default_values - field->table->record[0];
-        has_default= true;
-        default_value= get_field_default_for_duckdb(field, offset, false);
-      }
-    }
-    else if (field->flags & NOT_NULL_FLAG)
-    {
-      my_ptrdiff_t offset=
-          field->table->s->default_values - field->table->record[0];
-      has_default= true;
-      default_value= get_field_default_for_duckdb(field, offset, false);
-    }
-
+    const std::string value= added_column_value(field);
     append_stmt_column_add(result, m_schema_name, m_table_name,
-                           new_field->field_name.str, type, has_default,
-                           default_value);
+                           new_field->field_name.str, type, true, value);
+
+    if (field->default_value && field->default_value->flags)
+      append_stmt_column_drop_default(result, m_schema_name, m_table_name,
+                                      new_field->field_name.str);
   }
 
   for (auto &pair : m_columns_to_set_not_null)
@@ -1430,7 +1463,7 @@ std::string ChangeColumnDefaultConvertor::translate()
     Field *field= pair.second;
 
     std::string expr= get_expr_default_text(field);
-    if (!expr.empty() && expr_default_is_unsafe(expr))
+    if (!expr.empty() && expr_default_is_unsafe(field, expr))
     {
       /* Unsafe expression text: omit it and clear any prior DuckDB default. */
       note_expr_default_omitted(field->field_name.str);
@@ -1514,7 +1547,9 @@ bool ChangeColumnConvertor::check()
   for (auto &pair : m_columns)
   {
     Field *new_field= pair.second;
-    if (FieldConvertor(new_field).check())
+    if (FieldConvertor(new_field, ddl_error_context::ALTER,
+                       is_name_changed(pair.first, pair.first->field))
+            .check())
       return true;
   }
   return false;
@@ -1549,7 +1584,8 @@ std::string ChangeColumnConvertor::translate()
   {
     Create_field *new_field= pair.first;
     Field *field= pair.second;
-    bool drop_default= ((new_field->flags & NO_DEFAULT_VALUE_FLAG) != 0);
+    bool drop_default= (new_field->flags & NO_DEFAULT_VALUE_FLAG) &&
+                       !(new_field->flags & AUTO_INCREMENT_FLAG);
 
     /* Drop default value. */
     if (drop_default)
@@ -1559,7 +1595,8 @@ std::string ChangeColumnConvertor::translate()
       continue;
     }
 
-    if (!field || (field->flags & NO_DEFAULT_VALUE_FLAG))
+    if (!field ||
+        (field->flags & (NO_DEFAULT_VALUE_FLAG | AUTO_INCREMENT_FLAG)))
       continue;
 
     std::string new_expr= get_expr_default_text(field);
@@ -1580,7 +1617,7 @@ std::string ChangeColumnConvertor::translate()
       continue;
     }
 
-    if (!new_expr.empty() && expr_default_is_unsafe(new_expr))
+    if (!new_expr.empty() && expr_default_is_unsafe(field, new_expr))
     {
       /* Unsafe expression text: omit it and clear any prior DuckDB default. */
       note_expr_default_omitted(new_field->field_name.str);

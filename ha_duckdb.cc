@@ -21,6 +21,8 @@
 #include "ha_duckdb.h"
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <cctype>
 #include <string>
 #include <utility>
@@ -45,6 +47,7 @@
 
 #include "duckdb_manager.h"
 #include "dt_stage.h"
+#include "duckdb_charset_collation.h"
 #include "duckdb_context.h"
 #include "duckdb_query.h"
 #include "duckdb_config.h"
@@ -57,7 +60,9 @@
 #include "duckdb_autoinc.h"
 #include "duckdb_row_claims.h"
 #include "duckdb_checkpoint.h"
+#include "duckdb_foreign_key_tables.h"
 #include "duckdb_types.h"
+#include "duckdb_names.h"
 #include "duckdb_select.h"
 #include "ddl_convertor.h"
 #include "dml_convertor.h"
@@ -679,6 +684,12 @@ static void duckdb_drop_database(handlerton *hton, char *path)
 
 /* ----- Handlerton init ----- */
 
+static int duckdb_discover_table_existence(handlerton *, const char *db,
+                                           const char *table_name);
+
+static int duckdb_check_version(handlerton *, const char *path,
+                                const LEX_CUSTRING *version, ulonglong);
+
 static int duckdb_init_func(void *p)
 {
   DBUG_ENTER("duckdb_init_func");
@@ -702,6 +713,8 @@ static int duckdb_init_func(void *p)
   duckdb_hton->close_connection= duckdb_close_connection;
   duckdb_hton->kill_query= duckdb_kill_query;
   duckdb_hton->drop_database= duckdb_drop_database;
+  duckdb_hton->discover_table_existence= duckdb_discover_table_existence;
+  duckdb_hton->check_version= duckdb_check_version;
 
   duckdb_hton->create_select= create_duckdb_select_handler;
   duckdb_hton->create_unit= create_duckdb_unit_handler;
@@ -2227,6 +2240,53 @@ void ha_duckdb::move_sequence()
   mysql_mutex_unlock(&share->autoinc_refill_mutex);
 }
 
+void ha_duckdb::update_create_info(HA_CREATE_INFO *create_info)
+{
+  if (!(create_info->used_fields & HA_CREATE_USED_AUTO))
+  {
+    info(HA_STATUS_AUTO);
+    create_info->auto_increment_value= stats.auto_increment_value;
+  }
+}
+
+/** Return reserved ids that no row got. No other session may use the table. */
+void ha_duckdb::return_ids(duckdb::Connection &con)
+{
+  const Duckdb_share::Autoinc_range cached= share->autoinc_range.exchange({0, 0});
+  if (cached.next >= cached.end)
+    return;
+  THD *thd= ha_thd();
+  const DatabaseTableNames dt(table->s->normalized_path.str);
+  const std::string sequence= autoinc_sequence_of(thd, dt.db_name, dt.table_name);
+  ulonglong next= 0;
+  std::vector<ulonglong> ids;
+  if (!sequence.empty() &&
+      !sequence_position(con, dt.db_name, sequence, next) &&
+      next == cached.end)
+    query_ids(con,
+              "SELECT setval(" + sequence_literal(dt.db_name, sequence) + ", " +
+                  std::to_string(cached.next) + ", false)",
+              ids);
+  share->sequence_next.store(0);
+}
+
+/** The lowest id that a row without an id can get, 0 if not known */
+ulonglong ha_duckdb::next_id()
+{
+  const Duckdb_share::Autoinc_range cached= share->autoinc_range.load();
+  if (cached.next < cached.end)
+    return cached.next;
+  THD *thd= ha_thd();
+  const DatabaseTableNames dt(table->s->normalized_path.str);
+  const std::string sequence= autoinc_sequence_of(thd, dt.db_name, dt.table_name);
+  ulonglong next= 0;
+  if (sequence.empty() ||
+      sequence_position(get_duckdb_context(thd)->get_connection(), dt.db_name,
+                        sequence, next))
+    return 0;
+  return next;
+}
+
 void ha_duckdb::start_bulk_insert(ha_rows, uint)
 {
   m_in_bulk_insert= true;
@@ -3083,7 +3143,64 @@ int ha_duckdb::rnd_end()
   DBUG_RETURN(0);
 }
 
-void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
+static bool copies_table(const THD *thd)
+{
+  switch (thd->lex->sql_command)
+  {
+  case SQLCOM_ALTER_TABLE:
+  case SQLCOM_CREATE_INDEX:
+  case SQLCOM_DROP_INDEX:
+  case SQLCOM_OPTIMIZE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void report_lost_value(const Field *field)
+{
+  my_printf_error(ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,
+                  "DuckDB: a value of column '%s' cannot be converted",
+                  MYF(0), field->field_name.str);
+}
+
+/**
+  A stored value is no error, even if sql_mode refuses to write it now. A copy
+  of the table stops at a value that strict mode does not let into the column.
+*/
+class KeepsStoredValues
+{
+public:
+  KeepsStoredValues(THD *thd, bool copies)
+      : m_thd(thd), m_mode(thd->variables.sql_mode),
+        m_check(thd->count_cuted_fields), m_abort(thd->abort_on_warning)
+  {
+    thd->variables.sql_mode= (m_mode | MODE_INVALID_DATES) &
+                             ~(MODE_NO_ZERO_DATE | MODE_NO_ZERO_IN_DATE |
+                               MODE_STRICT_TRANS_TABLES |
+                               MODE_STRICT_ALL_TABLES);
+    if (copies)
+      thd->variables.sql_mode|= MODE_STRICT_ALL_TABLES;
+    thd->count_cuted_fields= copies ? CHECK_FIELD_WARN : CHECK_FIELD_IGNORE;
+    thd->abort_on_warning= copies;
+  }
+  ~KeepsStoredValues()
+  {
+    m_thd->variables.sql_mode= m_mode;
+    m_thd->count_cuted_fields= m_check;
+    m_thd->abort_on_warning= m_abort;
+  }
+  KeepsStoredValues(const KeepsStoredValues &)= delete;
+  KeepsStoredValues &operator=(const KeepsStoredValues &)= delete;
+
+private:
+  THD *m_thd;
+  const sql_mode_t m_mode;
+  const enum_check_fields m_check;
+  const bool m_abort;
+};
+
+bool ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
                           const std::vector<Field *> &fields, uchar *buf)
 {
   /* The server compares the unused NULL bits too when it looks for a row */
@@ -3091,11 +3208,24 @@ void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
     memcpy(table->null_flags, table->s->default_values, table->s->null_bytes);
   /* store the fields of a tuple */
   THD *thd= ha_thd();
+  const bool copies= copies_table(thd);
+  const KeepsStoredValues keeps(thd, copies);
   const size_t count= fields.size();
+  const Field *lost= nullptr;
   for (size_t col_idx= 0; col_idx < count; ++col_idx)
   {
     duckdb::Value value= chunk.data[col_idx].GetValue(row);
-    store_duckdb_field_in_mysql_format(fields[col_idx], value, thd);
+    Field *field= fields[col_idx];
+    /* An empty ENUM that the table has stays one */
+    const bool empty_enum= copies && field->real_type() == MYSQL_TYPE_ENUM &&
+                           !value.IsNull() && value.ToString().empty();
+    if (empty_enum)
+      thd->count_cuted_fields= CHECK_FIELD_IGNORE;
+    store_duckdb_field_in_mysql_format(field, value, thd);
+    if (empty_enum)
+      thd->count_cuted_fields= CHECK_FIELD_WARN;
+    if (copies && !duckdb_time_is_in_range(field, value))
+      lost= field;
   }
 
   /*
@@ -3115,6 +3245,9 @@ void ha_duckdb::store_row(const duckdb::DataChunk &chunk, size_t row,
     else
       memset(buf, 0, table->s->null_bytes);
   }
+  if (lost)
+    report_lost_value(lost);
+  return copies && thd->is_error();
 }
 
 bool ha_duckdb::fetch_matching_rows(NativeScan &scan)
@@ -3435,7 +3568,12 @@ int ha_duckdb::read_row(uchar *buf)
     current_row_index++;
 
     memset(buf, 0, table->s->reclength);
-    store_row(*current_chunk, current_row_index - 1, scan_state->fields, buf);
+    if (store_row(*current_chunk, current_row_index - 1, scan_state->fields,
+                  buf))
+    {
+      rnd_end();
+      DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+    }
     m_row_id= m_chunk_row_ids[current_row_index - 1];
   }
   catch (std::exception &e)
@@ -3587,6 +3725,8 @@ int ha_duckdb::info(uint flag)
   DBUG_ENTER("ha_duckdb::info");
   if ((flag & HA_STATUS_ERRKEY) && m_duplicate)
     errkey= table->s->primary_key;
+  if ((flag & HA_STATUS_AUTO) && table->found_next_number_field)
+    stats.auto_increment_value= next_id();
   if (flag & HA_STATUS_VARIABLE)
   {
     /* Retrieve variable info, such as row counts and file lengths */
@@ -3619,6 +3759,8 @@ ha_rows ha_duckdb::records()
   DBUG_RETURN(10);
 }
 
+static bool commit_ddl(THD *thd);
+
 int ha_duckdb::extra(enum ha_extra_function operation)
 {
   DBUG_ENTER("ha_duckdb::extra");
@@ -3631,6 +3773,12 @@ int ha_duckdb::extra(enum ha_extra_function operation)
     ctx->set_in_copy_ddl(true);
     break;
   case HA_EXTRA_END_COPY:
+    ctx->set_in_copy_ddl(false);
+    if (table->found_next_number_field)
+      return_ids(ctx->get_connection());
+    if (thd->lex->sql_command == SQLCOM_CREATE_TABLE && commit_ddl(thd))
+      DBUG_RETURN(HA_ERR_GENERIC);
+    break;
   case HA_EXTRA_ABORT_COPY:
     ctx->set_in_copy_ddl(false);
     break;
@@ -4184,9 +4332,8 @@ int ha_duckdb::refuse_time_key()
 static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk)
 {
   auto *ctx= get_duckdb_context(thd);
-  const std::string db(table->s->db.str, table->s->db.length);
-  const std::string name(table->s->table_name.str, table->s->table_name.length);
-  std::string key= db + "." + name;
+  const DatabaseTableNames dt(table->s->normalized_path.str);
+  std::string key= dt.db_name + "." + dt.table_name;
   for (auto &c : key)
     c= my_tolower(system_charset_info, c);
 
@@ -4199,7 +4346,8 @@ static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk)
   }
 
   std::vector<int64_t> counts(1);
-  if (duckdb_query_counts(thd, duckdb_foreign_key_count_query(db, name),
+  if (duckdb_query_counts(thd, duckdb_foreign_key_count_query(dt.db_name,
+                                                         dt.table_name),
                           &counts))
     return true;
   *in_fk= counts[0] > 0;
@@ -4209,19 +4357,18 @@ static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk)
 
 /**
   ALTER TABLE reaches create() for the shadow table of an ALGORITHM=COPY
-  alter, where check_if_supported_inplace_alter() is not consulted.
+  alter, where check_if_supported_inplace_alter() is not consulted. The server
+  does not know the FOREIGN KEYs, so refuse here what they do not allow.
 
-  - Adding a FOREIGN KEY by ALTER is not supported.
-  - ha_duckdb does not report existing foreign keys to the server, so a COPY
-    alter would rebuild the table without them. Reject it, for a child and
-    for a referenced parent (whose rebuild would fail on the dependency and
-    leave the shadow table behind).
-
+  @param[out] new_names  the new names of renamed columns, see
+                         note_foreign_keys()
   @return true on error, the error is reported.
 */
-static bool check_alter_foreign_keys(THD *thd,
-                                     const HA_CREATE_INFO *create_info)
+static bool check_alter_foreign_keys(
+    THD *thd, const HA_CREATE_INFO *create_info, const DatabaseTableNames &dt,
+    std::map<std::string, std::string> *new_names, bool *has_keys)
 {
+  *has_keys= false;
   if (thd->lex->sql_command == SQLCOM_CREATE_TABLE ||
       !create_info->alter_info)
     return false;
@@ -4237,55 +4384,226 @@ static bool check_alter_foreign_keys(THD *thd,
     }
   }
 
-  TABLE_LIST *src= thd->lex->query_tables;
-  DBUG_ASSERT(src && src->db.str && src->table_name.str);
-  if (!src || !src->db.str || !src->table_name.str)
+  const TABLE_LIST *src= thd->lex->query_tables;
+  if (!src || !src->table || src->table->file->ht != duckdb_hton)
+    return false;
+  const DatabaseTableNames source(src->table->s->normalized_path.str);
+  auto &con= get_duckdb_context(thd)->get_connection();
+  try
   {
-    my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
-                    "DuckDB: cannot find the table being altered to check "
-                    "it for FOREIGN KEYs",
-                    MYF(0));
-    return true;
-  }
+    *has_keys=
+        myduck::has_foreign_keys(con, source.db_name, source.table_name);
+    if (!*has_keys)
+      return false;
+    if (create_info->alter_info->flags & ALTER_RENAME ||
+        source.db_name != dt.db_name)
+    {
+      my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                      "DuckDB: cannot rename '%s': it takes part in a "
+                      "FOREIGN KEY",
+                      MYF(0), source.table_name.c_str());
+      return true;
+    }
 
-  std::vector<int64_t> counts(1);
-  if (duckdb_query_counts(
-          thd,
-          "SELECT count(*) FROM duckdb_constraints() WHERE "
-          "lower(schema_name)=" +
-              duckdb_lower_literal(std::string(src->db.str, src->db.length)) +
-              " AND lower(table_name)=" +
-              duckdb_lower_literal(
-                  std::string(src->table_name.str, src->table_name.length)) +
-              " AND constraint_type='FOREIGN KEY'",
-          &counts))
-    return true;
-  /*
-    duckdb_constraints() lists an FK only under its child table, so a
-    referenced parent is found through referenced_table.
-  */
-  std::vector<int64_t> parent_counts(1);
-  if (duckdb_query_counts(
-          thd,
-          "SELECT count(*) FROM duckdb_constraints() WHERE "
-          "lower(schema_name)=" +
-              duckdb_lower_literal(std::string(src->db.str, src->db.length)) +
-              " AND constraint_type='FOREIGN KEY' AND "
-              "lower(referenced_table)=" +
-              duckdb_lower_literal(
-                  std::string(src->table_name.str, src->table_name.length)),
-          &parent_counts))
-    return true;
-  if (counts[0] > 0 || parent_counts[0] > 0)
+    std::set<std::string> kept;
+    List_iterator<Create_field> columns(create_info->alter_info->create_list);
+    while (const Create_field *column= columns++)
+    {
+      if (!column->field)
+        continue;
+      const std::string old_name=
+          duckdb::StringUtil::Lower(column->field->field_name.str);
+      kept.insert(old_name);
+      if (!system_charset_info->strnncoll(
+              column->field->field_name.str, column->field->field_name.length,
+              column->field_name.str, column->field_name.length))
+        continue;
+      (*new_names)[old_name]= column->field_name.str;
+    }
+    for (const bool as_child : {true, false})
+      for (const auto &column : myduck::foreign_key_columns(
+               con, source.db_name, source.table_name, as_child))
+        if (!kept.count(duckdb::StringUtil::Lower(column)))
+        {
+          my_printf_error(as_child ? ER_FK_COLUMN_CANNOT_DROP
+                                   : ER_FK_COLUMN_CANNOT_DROP_CHILD,
+                          "Cannot drop column '%s': a FOREIGN KEY uses it",
+                          MYF(0), column.c_str());
+          return true;
+        }
+    return false;
+  }
+  catch (const std::exception &e)
   {
-    my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
-                    "DuckDB: ALTER TABLE of '%s' that takes part in a "
-                    "FOREIGN KEY needs a table rebuild, which would drop "
-                    "the constraint or fail on the dependency",
-                    MYF(0), src->table_name.str);
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
     return true;
   }
-  return false;
+}
+
+/**
+  Keep other sessions from writing to the tables that change with this one. A
+  DuckDB transaction sees what was committed before it began, so this must come
+  before the transaction that replaces the table.
+*/
+static bool lock_changed_tables(THD *thd, const std::string &db,
+                                const std::string &table)
+{
+  auto con= myduck::DuckdbManager::CreateConnection();
+  if (!con)
+    return true;
+  for (std::vector<std::string> locked;;)
+  {
+    const auto tables= myduck::changed_with_table(*con, db, table);
+    if (tables == locked)
+      return false;
+    locked= tables;
+    MDL_request_list locks;
+    for (std::string name : tables)
+    {
+      std::string lock_db= db;
+      if (lower_case_table_names)
+      {
+        name= duckdb::StringUtil::Lower(name);
+        lock_db= duckdb::StringUtil::Lower(db);
+      }
+      MDL_request *request= new (thd->mem_root) MDL_request;
+      MDL_REQUEST_INIT(request, MDL_key::TABLE, lock_db.c_str(), name.c_str(),
+                       MDL_SHARED_NO_WRITE, MDL_TRANSACTION);
+      locks.push_front(request);
+    }
+    if (!locks.is_empty() &&
+        thd->mdl_context.acquire_locks(&locks,
+                                       thd->variables.lock_wait_timeout))
+      return true;
+  }
+}
+
+/**
+  Put the copy that ALTER TABLE made of a table with FOREIGN KEYs in the place
+  of the table, in the open transaction.
+*/
+static bool replace_table(duckdb::Connection &con, const std::string &db,
+                          const std::string &table, const std::string &copy)
+{
+  try
+  {
+    const std::string sequence= myduck::find_autoinc_sequence(con, db, table);
+    myduck::replace_table(con, db, table, copy);
+    std::string error;
+    if (!sequence.empty() &&
+        drop_table_sequence(con, db, table, sequence, error))
+    {
+      push_duckdb_query_error(error);
+      return true;
+    }
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    return true;
+  }
+}
+
+/**
+  Key expressions of the unique index that stands in for the primary key of
+  a table (see pk_index_exprs() in ddl_convertor.h); left empty if the table
+  has no such index.
+  @return true on error, which is reported
+*/
+static bool get_pk_index_exprs(duckdb::Connection &con,
+                               const std::string &schema_name,
+                               const std::string &table_name,
+                               std::string &exprs)
+{
+  try
+  {
+    exprs= myduck::key_index(con, schema_name, table_name);
+    return false;
+  }
+  catch (const std::exception &e)
+  {
+    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+             duckdb::ErrorData(e).Message().c_str(), "DuckDB");
+    return true;
+  }
+}
+
+static bool lock_parents(THD *thd, const HA_CREATE_INFO *create_info,
+                         const std::string &schema_name,
+                         const std::string &table_name)
+{
+  if (!create_info->alter_info)
+    return false;
+  MDL_request_list parent_locks;
+  List_iterator<Key> pre(create_info->alter_info->key_list);
+  Key *pk;
+  while ((pk= pre++))
+  {
+    if (pk->type != Key::FOREIGN_KEY || pk->old)
+      continue;
+    auto *pfk= static_cast<Foreign_key *>(pk);
+    std::string pdb= pfk->ref_db.str
+                         ? std::string(pfk->ref_db.str, pfk->ref_db.length)
+                         : schema_name;
+    std::string ptable(pfk->ref_table.str, pfk->ref_table.length);
+    /* The checks below refuse these two cases. */
+    if (!same_name(pdb, schema_name) || same_name(ptable, table_name))
+      continue;
+
+    TABLE_LIST parent;
+    LEX_CSTRING parent_db= {pdb.c_str(), pdb.length()};
+    LEX_CSTRING parent_name= {ptable.c_str(), ptable.length()};
+    parent.init_one_table(&parent_db, &parent_name, nullptr, TL_IGNORE);
+    if (check_some_access(thd, COL_DML_ACLS | REFERENCES_ACL, &parent) ||
+        parent.grant.want_privilege)
+    {
+      my_error(ER_TABLEACCESS_DENIED_ERROR, MYF(0), "REFERENCES",
+               thd->security_ctx->priv_user, thd->security_ctx->host_or_ip,
+               pdb.c_str(), ptable.c_str());
+      return true;
+    }
+
+    /* The names are copied by the request; lower case as the server does */
+    if (lower_case_table_names)
+    {
+      for (auto &c : pdb)
+        c= my_tolower(system_charset_info, c);
+      for (auto &c : ptable)
+        c= my_tolower(system_charset_info, c);
+    }
+    MDL_request *req= new (thd->mem_root) MDL_request;
+    MDL_REQUEST_INIT(req, MDL_key::TABLE, pdb.c_str(), ptable.c_str(),
+                     MDL_SHARED_NO_WRITE, MDL_TRANSACTION);
+    parent_locks.push_front(req);
+  }
+  return !parent_locks.is_empty() &&
+         thd->mdl_context.acquire_locks(&parent_locks,
+                                        thd->variables.lock_wait_timeout);
+}
+
+static bool lock_own_parents(THD *thd, duckdb::Connection &con,
+                             const std::string &db_name,
+                             const std::string &table_name,
+                             enum_mdl_type type)
+{
+  MDL_request_list locks;
+  for (std::string name : myduck::parents_of(con, db_name, table_name))
+  {
+    std::string db= db_name;
+    if (lower_case_table_names)
+    {
+      name= duckdb::StringUtil::Lower(name);
+      db= duckdb::StringUtil::Lower(db);
+    }
+    MDL_request *request= new (thd->mem_root) MDL_request;
+    MDL_REQUEST_INIT(request, MDL_key::TABLE, db.c_str(), name.c_str(),
+                     type, MDL_TRANSACTION);
+    locks.push_front(request);
+  }
+  return !locks.is_empty() &&
+         thd->mdl_context.acquire_locks(&locks,
+                                        thd->variables.lock_wait_timeout);
 }
 
 /**
@@ -4345,54 +4663,8 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
     several parents in the same order. The locks last to the end of the
     transaction.
   */
-  {
-    MDL_request_list parent_locks;
-    List_iterator<Key> pre(create_info->alter_info->key_list);
-    Key *pk;
-    while ((pk= pre++))
-    {
-      if (pk->type != Key::FOREIGN_KEY || pk->old)
-        continue;
-      auto *pfk= static_cast<Foreign_key *>(pk);
-      std::string pdb= pfk->ref_db.str
-                           ? std::string(pfk->ref_db.str, pfk->ref_db.length)
-                           : schema_name;
-      std::string ptable(pfk->ref_table.str, pfk->ref_table.length);
-      /* The checks below refuse these two cases. */
-      if (!same_name(pdb, schema_name) || same_name(ptable, table_name))
-        continue;
-
-      TABLE_LIST parent;
-      LEX_CSTRING parent_db= {pdb.c_str(), pdb.length()};
-      LEX_CSTRING parent_name= {ptable.c_str(), ptable.length()};
-      parent.init_one_table(&parent_db, &parent_name, nullptr, TL_IGNORE);
-      if (check_some_access(thd, COL_DML_ACLS | REFERENCES_ACL, &parent) ||
-          parent.grant.want_privilege)
-      {
-        my_error(ER_TABLEACCESS_DENIED_ERROR, MYF(0), "REFERENCES",
-                 thd->security_ctx->priv_user, thd->security_ctx->host_or_ip,
-                 pdb.c_str(), ptable.c_str());
-        return true;
-      }
-
-      /* The names are copied by the request; lower case as the server does */
-      if (lower_case_table_names)
-      {
-        for (auto &c : pdb)
-          c= my_tolower(system_charset_info, c);
-        for (auto &c : ptable)
-          c= my_tolower(system_charset_info, c);
-      }
-      MDL_request *req= new (thd->mem_root) MDL_request;
-      MDL_REQUEST_INIT(req, MDL_key::TABLE, pdb.c_str(), ptable.c_str(),
-                       MDL_SHARED_NO_WRITE, MDL_TRANSACTION);
-      parent_locks.push_front(req);
-    }
-    if (!parent_locks.is_empty() &&
-        thd->mdl_context.acquire_locks(&parent_locks,
-                                       thd->variables.lock_wait_timeout))
-      return true;
-  }
+  if (lock_parents(thd, create_info, schema_name, table_name))
+    return true;
 
   List_iterator<Key> it(create_info->alter_info->key_list);
   Key *key;
@@ -4487,7 +4759,8 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
         " WHERE schema_name=" + duckdb_name_literal(ref_db) +
         " AND table_name=" + duckdb_name_literal(ref_table);
     const std::string constraints= "FROM duckdb_constraints()" + where;
-    std::vector<int64_t> counts(4);
+    std::vector<int64_t> counts(3);
+    std::string parent_index;
     if (duckdb_query_counts(
             thd,
             "SELECT (SELECT count(*) FROM duckdb_tables()" + where +
@@ -4496,11 +4769,7 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
                 " AND list_sort(list_transform(constraint_column_names,"
                 " lambda x: lower(x))) = list_sort([" + names_lower + "])),"
                 " (SELECT count(*) " + constraints +
-                " AND constraint_type='PRIMARY KEY'),"
-                " (SELECT count(*) FROM duckdb_indexes()" + where +
-                " AND index_name=" +
-                duckdb_name_literal("mdb_pk_" + ref_table) +
-                " AND comment IS NOT NULL)",
+                " AND constraint_type='PRIMARY KEY')",
             &counts))
       return true;
 
@@ -4524,7 +4793,10 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
                       ref_db.c_str(), ref_table.c_str());
       return true;
     }
-    if (counts[3] > 0)
+    if (get_pk_index_exprs(ctx->get_connection(), ref_db, ref_table,
+                           parent_index))
+      return true;
+    if (!parent_index.empty())
     {
       my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
                       "DuckDB: FOREIGN KEY on '%s' references '%s.%s', whose "
@@ -4579,17 +4851,117 @@ static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
   return false;
 }
 
+static void report_name_taken(const std::string &db, const std::string &table,
+                              const myduck::CatalogName &found)
+{
+  const char *kind= found.view ? "view" : "table";
+  if (!found.exact && myduck::table_in_server(found.db, found.table))
+    my_printf_error(ER_TABLE_EXISTS_ERROR,
+                    "DuckDB does not tell '%s.%s' from its %s '%s.%s': it "
+                    "compares names without case",
+                    MYF(0), db.c_str(), table.c_str(), kind, found.db.c_str(),
+                    found.table.c_str());
+  else
+    my_printf_error(ER_TABLE_EXISTS_ERROR,
+                    "DuckDB still has a %s '%s.%s' that MariaDB does not "
+                    "know. DROP TABLE removes it; if MariaDB has another table "
+                    "of this name, rename that one first",
+                    MYF(0), kind, found.exact ? db.c_str() : found.db.c_str(),
+                    found.exact ? table.c_str() : found.table.c_str());
+}
+
+/** The name that a table being created has after the statement */
+static std::string lasting_name(THD *thd, const DatabaseTableNames &dt)
+{
+  if (!duckdb::StringUtil::StartsWith(dt.table_name, "#sql-alter"))
+    return dt.table_name;
+  if (thd->lex->alter_info.flags & ALTER_RENAME)
+  {
+    const std::string name(thd->lex->name.str, thd->lex->name.length);
+    return lower_case_table_names ? duckdb::StringUtil::Lower(name) : name;
+  }
+  const TABLE_LIST *source= thd->lex->first_select_lex()->table_list.first;
+  return source && source->table
+             ? DatabaseTableNames(source->table->s->normalized_path.str)
+                   .table_name
+             : dt.table_name;
+}
+
+static bool refuse_taken_name(THD *thd, const DatabaseTableNames &dt)
+{
+  const std::string name= lasting_name(thd, dt);
+  if (duckdb::StringUtil::StartsWith(dt.table_name, "#sql-alter"))
+  {
+    const TABLE_LIST *source= thd->lex->first_select_lex()->table_list.first;
+    if (!source || !source->table)
+      return false;
+    const DatabaseTableNames old_t(source->table->s->normalized_path.str);
+    if (source->table->file->ht == duckdb_hton && dt.db_name == old_t.db_name &&
+        name == old_t.table_name)
+      return false;
+  }
+  try
+  {
+    const auto found= myduck::find_in_catalog(
+        get_duckdb_context(thd)->get_connection(), dt.db_name, name);
+    if (found.taken)
+      report_name_taken(dt.db_name, name, found);
+    return found.taken;
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    return true;
+  }
+}
+
+static bool commit_ddl(THD *thd)
+{
+  std::string error_msg;
+  auto *ctx= get_duckdb_context(thd);
+  if (!ctx->flush_appenders(error_msg) && !ctx->duckdb_trans_commit(error_msg))
+    return false;
+  push_duckdb_query_error(error_msg);
+  ctx->duckdb_trans_rollback(error_msg);
+  return true;
+}
+
+/**
+  DT has to run an ALTER with LOCK=NONE that the DT source could run. The
+  server refuses it for a copy in DuckDB, so ask for a shared lock.
+*/
+static void replace_lock_none(THD *thd, HA_CREATE_INFO *create_info)
+{
+  if (myduck::thd_is_replication_applier(thd) &&
+      thd_sql_command(thd) == SQLCOM_ALTER_TABLE && create_info->alter_info &&
+      create_info->alter_info->requested_lock ==
+          Alter_info::ALTER_TABLE_LOCK_NONE)
+    create_info->alter_info->requested_lock= Alter_info::ALTER_TABLE_LOCK_SHARED;
+}
+
+static bool creates_with_rows(THD *thd)
+{
+  return thd->lex->sql_command == SQLCOM_CREATE_TABLE &&
+         thd->lex->first_select_lex()->item_list.elements;
+}
+
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
 {
   DBUG_ENTER("ha_duckdb::create");
   THD *thd= ha_thd();
+  replace_lock_none(thd, create_info);
+
+  DatabaseTableNames dt(name);
+  if (thd->lex->sql_command == SQLCOM_CREATE_TABLE &&
+      !get_duckdb_context(thd)->has_transaction() &&
+      lock_parents(thd, create_info, dt.db_name, dt.table_name))
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
 
   int ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
 
-  DatabaseTableNames dt(name);
   myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
   CreateTableConvertor convertor(thd, form, create_info, dt.db_name,
                                  dt.table_name);
@@ -4597,7 +4969,11 @@ int ha_duckdb::create(const char *name, TABLE *form,
   /* Before convertor.check(): an ADD FOREIGN KEY by ALTER is reported as
      such, not through the CREATE-time checks of the shadow table. */
   std::vector<std::string> fk_notes;
-  if (check_alter_foreign_keys(thd, create_info) || convertor.check())
+  std::map<std::string, std::string> new_names;
+  bool has_foreign_keys= false;
+  if (check_alter_foreign_keys(thd, create_info, dt, &new_names,
+                               &has_foreign_keys) ||
+      convertor.check())
     DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
 
   /*
@@ -4621,6 +4997,9 @@ int ha_duckdb::create(const char *name, TABLE *form,
                           note.c_str());
   };
 
+  if (refuse_taken_name(thd, dt))
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+
   duckdb::ExceptionType err_type= duckdb::ExceptionType::INVALID;
   if (ensure_fk_parent_keys(thd, create_info, dt.db_name, dt.table_name,
                             &fk_notes, &err_type))
@@ -4640,7 +5019,8 @@ int ha_duckdb::create(const char *name, TABLE *form,
     {
       bool replace= false;
       const std::string sequence= myduck::choose_autoinc_sequence(
-          ctx->get_connection(), dt.db_name, dt.table_name, &replace);
+          ctx->get_connection(), dt.db_name, dt.table_name,
+          lasting_name(thd, dt), &replace);
       convertor.set_autoinc_sequence(sequence, replace);
     }
     catch (const std::exception &e)
@@ -4668,6 +5048,21 @@ int ha_duckdb::create(const char *name, TABLE *form,
     push_duckdb_query_error(query_result->GetError());
     report_leftover_keys(query_result->GetErrorType());
     DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+  }
+
+  if (has_foreign_keys)
+  {
+    try
+    {
+      myduck::note_foreign_keys(ctx->get_connection(), dt.db_name,
+                                lasting_name(thd, dt), dt.table_name,
+                                new_names);
+    }
+    catch (const std::exception &e)
+    {
+      push_duckdb_query_error(duckdb::ErrorData(e).Message());
+      DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+    }
   }
 
   /*
@@ -4699,6 +5094,9 @@ int ha_duckdb::create(const char *name, TABLE *form,
       }
     }
   }
+
+  if (!creates_with_rows(thd) && commit_ddl(thd))
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
 
   DBUG_RETURN(0);
 }
@@ -4820,19 +5218,139 @@ static bool check_multi_drop(THD *thd)
   return cached.verdict != 0;
 }
 
+static bool server_has_files(const DatabaseTableNames &dt)
+{
+  char path[FN_REFLEN + 1];
+  build_table_filename(path, sizeof(path) - 1, dt.db_name.c_str(),
+                       dt.table_name.c_str(), reg_ext, 0);
+  return !access(path, F_OK);
+}
+
+static int duckdb_discover_table_existence(handlerton *, const char *db,
+                                           const char *table_name)
+{
+  char path[FN_REFLEN + 1];
+  build_table_filename(path, sizeof(path) - 1, db, table_name, reg_ext, 0);
+  if (!access(path, F_OK))
+    return 1;
+  THD *thd= current_thd;
+  if (!thd || thd->lex->sql_command != SQLCOM_CREATE_TABLE ||
+      thd->lex->tmp_table() ||
+      !strncmp(table_name, "#sql", 4))
+    return 0;
+  const auto &create= thd->lex->create_info;
+  if (!create.like() &&
+      (create.used_fields & HA_CREATE_USED_ENGINE
+           ? create.db_type
+           : ha_default_handlerton(thd)) != duckdb_hton)
+    return 0;
+  try
+  {
+    const auto found= myduck::find_in_catalog(
+        get_duckdb_context(thd)->get_connection(), db, table_name);
+    if (!found.taken || !found.exact)
+      return 0;
+    report_name_taken(db, table_name, found);
+    return 1;
+  }
+  catch (const std::exception &)
+  {
+    return 0;
+  }
+}
+
+static std::string definition_version(const LEX_CUSTRING &version)
+{
+  return myduck::hex(std::string(
+      reinterpret_cast<const char *>(version.str), version.length));
+}
+
+static int duckdb_check_version(handlerton *, const char *path,
+                                const LEX_CUSTRING *version, ulonglong)
+{
+  DatabaseTableNames dt(path);
+  try
+  {
+    auto con= myduck::DuckdbManager::CreateConnection();
+    if (!con)
+      return 1;
+    auto result= myduck::duckdb_query(
+        *con, "SELECT count(*) FROM duckdb_tables() WHERE "
+              "database_name = current_database() AND lower(schema_name) = "
+              "lower(" + duckdb_name_literal(dt.db_name) +
+              ") AND lower(table_name) = lower(" +
+              duckdb_name_literal(dt.table_name) + ") AND comment = '" +
+              definition_version(*version) + "'");
+    if (result->HasError())
+      return 1;
+    auto chunk= result->Fetch();
+    return !chunk || !chunk->GetValue(0, 0).GetValue<int64_t>();
+  }
+  catch (const std::exception &)
+  {
+    return 1;
+  }
+}
+
 int ha_duckdb::delete_table(const char *name)
 {
   DBUG_ENTER("ha_duckdb::delete_table");
   THD *thd= ha_thd();
 
+  if (auto *context= get_duckdb_context(thd); !context->has_transaction())
+  {
+    const DatabaseTableNames child(name);
+    try
+    {
+      if (lock_own_parents(thd, context->get_connection(), child.db_name,
+                           child.table_name, MDL_SHARED_NO_WRITE))
+        DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+    }
+    catch (const std::exception &e)
+    {
+      push_duckdb_query_error(duckdb::ErrorData(e).Message());
+      DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+    }
+  }
+
   int ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
+
+  if (get_duckdb_context(thd)->duckdb_trans_invalidated())
+  {
+    std::string rollback_msg;
+    if (get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg) ||
+        (ret= duckdb_register_trx(thd)))
+      DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
 
   DatabaseTableNames dt(name);
   myduck::CdcStage::RetainBreak(dt.db_name, dt.table_name);
   /* The FK lookups of the transaction, see table_in_foreign_key() */
   get_duckdb_context(thd)->fk_tables().clear();
+
+  bool view= false;
+  try
+  {
+    const bool unknown=
+        !duckdb::StringUtil::StartsWith(dt.table_name, "#sql") &&
+        !server_has_files(dt);
+    if (unknown &&
+        !myduck::lock_twin_names(thd, dt.db_name, dt.table_name))
+      DBUG_RETURN(HA_ERR_NO_SUCH_TABLE);
+    const auto found= myduck::find_in_catalog(
+        get_duckdb_context(thd)->get_connection(), dt.db_name, dt.table_name);
+    if ((found.taken ? !found.exact : unknown) ||
+        (unknown && thd->lex->sql_command == SQLCOM_DROP_SEQUENCE))
+      DBUG_RETURN(HA_ERR_NO_SUCH_TABLE);
+    view= found.view;
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
 
   if (thd->lex->sql_command == SQLCOM_DROP_TABLE &&
       !thd->lex->tmp_table() && thd->lex->query_tables &&
@@ -4861,14 +5379,15 @@ int ha_duckdb::delete_table(const char *name)
     }
   }
 
-  std::string query= "DROP TABLE IF EXISTS " +
+  std::string query= std::string(view ? "DROP VIEW IF EXISTS "
+                                      : "DROP TABLE IF EXISTS ") +
                      quote_duckdb_identifier(dt.db_name) + "." +
                      quote_duckdb_identifier(dt.table_name);
 
   auto *ctx= get_duckdb_context(thd);
   std::string sequence, seq_error;
-  if (find_table_sequence(ctx->get_connection(), dt.db_name, dt.table_name,
-                          sequence, seq_error))
+  if (!view && find_table_sequence(ctx->get_connection(), dt.db_name,
+                                   dt.table_name, sequence, seq_error))
   {
     push_duckdb_query_error(seq_error);
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
@@ -4908,6 +5427,12 @@ int ha_duckdb::delete_table(const char *name)
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
   }
 
+  if (view)
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
+                        "DuckDB: dropped the view '%s.%s', which MariaDB did "
+                        "not know",
+                        dt.db_name.c_str(), dt.table_name.c_str());
+
   /* The AUTO_INCREMENT sequence goes after the table, see the helper. */
   if (drop_table_sequence(ctx->get_connection(), dt.db_name, dt.table_name,
                           sequence, seq_error))
@@ -4915,6 +5440,9 @@ int ha_duckdb::delete_table(const char *name)
     push_duckdb_query_error(seq_error);
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
   }
+
+  if (commit_ddl(thd))
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
 
   DBUG_RETURN(0);
 }
@@ -4931,49 +5459,6 @@ static thread_local struct RefusedRename
   std::string from, to;
 } refused_rename;
 
-/**
-  Key expressions of the unique index that stands in for the primary key of
-  a table (see pk_index_exprs() in ddl_convertor.h); left empty if the table
-  has no such index.
-  @return true on error, which is reported
-*/
-static bool get_pk_index_exprs(duckdb::Connection &con,
-                               const std::string &schema_name,
-                               const std::string &table_name,
-                               std::string &exprs)
-{
-  auto result= myduck::duckdb_query(
-      con, pk_index_lookup_stmt(schema_name, table_name));
-  if (result->HasError())
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
-             result->GetError().c_str(), "DuckDB");
-    return true;
-  }
-  try
-  {
-    auto chunk= result->Fetch();
-    if (chunk && chunk->size())
-    {
-      auto val= chunk->GetValue(0, 0);
-      if (!val.IsNull())
-        exprs= val.GetValue<std::string>();
-    }
-    return false;
-  }
-  catch (const std::exception &e)
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, e.what(), "DuckDB");
-    return true;
-  }
-  catch (...)
-  {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, "unknown exception",
-             "DuckDB");
-    return true;
-  }
-}
-
 int ha_duckdb::rename_table(const char *from, const char *to)
 {
   DBUG_ENTER("ha_duckdb::rename_table");
@@ -4982,6 +5467,14 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   int ret= duckdb_register_trx(thd);
   if (ret)
     DBUG_RETURN(ret);
+
+  if (get_duckdb_context(thd)->duckdb_trans_invalidated())
+  {
+    std::string rollback_msg;
+    if (get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg) ||
+        (ret= duckdb_register_trx(thd)))
+      DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+  }
 
   /*
     When a rename of RENAME TABLE or CREATE OR REPLACE fails, the server
@@ -4999,14 +5492,11 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   }
   refused_rename= {};
 
-  const bool alone= thd->lex->sql_command == SQLCOM_RENAME_TABLE ||
-                    thd->lex->sql_command == SQLCOM_END;
-
   /* Every failure below leaves DuckDB unchanged: record it for the undo. */
   auto fail= [&]() {
     refused_rename= {thd, thd->query_id, from, to};
     std::string rollback_msg;
-    if (alone && get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg))
+    if (get_duckdb_context(thd)->duckdb_trans_rollback(rollback_msg))
       sql_print_warning("DuckDB: rollback of a failed rename failed: %s",
                         rollback_msg.c_str());
     return HA_DUCKDB_RENAME_ERROR;
@@ -5018,7 +5508,24 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   myduck::CdcStage::RetainBreak(new_t.db_name, new_t.table_name);
   get_duckdb_context(thd)->fk_tables().clear();
 
-  if (thd->lex->sql_command == SQLCOM_END)
+  auto &con= get_duckdb_context(thd)->get_connection();
+  bool replaces= false;
+  try
+  {
+    if (duckdb::StringUtil::StartsWith(new_t.table_name, "#sql-backup") &&
+        myduck::has_foreign_keys(con, old_t.db_name, old_t.table_name))
+      DBUG_RETURN(0);
+    replaces= myduck::has_noted_foreign_keys(con, old_t.db_name,
+                                             old_t.table_name);
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(fail());
+  }
+
+  if (thd->lex->sql_command == SQLCOM_END ||
+      duckdb::StringUtil::StartsWith(old_t.table_name, "#sql-backup"))
   {
     auto names= [](const DatabaseTableNames &t) {
       return "count(*) FILTER (lower(schema_name)=lower(" +
@@ -5038,11 +5545,58 @@ int ha_duckdb::rename_table(const char *from, const char *to)
     }
   }
 
+  if (replaces)
+  {
+    auto *ctx= get_duckdb_context(thd);
+    std::string error_msg;
+    if (ctx->flush_appenders(error_msg))
+    {
+      push_duckdb_query_error(error_msg);
+      DBUG_RETURN(fail());
+    }
+    if (ctx->duckdb_trans_rollback(error_msg) ||
+        lock_changed_tables(thd, old_t.db_name, new_t.table_name) ||
+        ctx->duckdb_trans_begin(error_msg))
+    {
+      if (!error_msg.empty())
+        push_duckdb_query_error(error_msg);
+      DBUG_RETURN(fail());
+    }
+    if (replace_table(con, old_t.db_name, new_t.table_name, old_t.table_name))
+      DBUG_RETURN(fail());
+    if (ctx->duckdb_trans_commit(error_msg))
+    {
+      push_duckdb_query_error(error_msg);
+      DBUG_RETURN(fail());
+    }
+    DBUG_RETURN(0);
+  }
+
   auto convertor= std::make_unique<RenameTableConvertor>(
       old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
 
   if (convertor->check())
     DBUG_RETURN(fail());
+
+  if (!duckdb::StringUtil::CIEquals(old_t.table_name, new_t.table_name))
+  {
+    try
+    {
+      const auto found= myduck::find_in_catalog(
+          get_duckdb_context(thd)->get_connection(), new_t.db_name,
+          new_t.table_name);
+      if (found.taken)
+      {
+        report_name_taken(new_t.db_name, new_t.table_name, found);
+        DBUG_RETURN(fail());
+      }
+    }
+    catch (const std::exception &e)
+    {
+      push_duckdb_query_error(duckdb::ErrorData(e).Message());
+      DBUG_RETURN(fail());
+    }
+  }
 
   /*
     DuckDB renames an FK child without complaint, but its parent keeps a
@@ -5093,7 +5647,7 @@ int ha_duckdb::rename_table(const char *from, const char *to)
     push_duckdb_query_error(query_result->GetError());
     DBUG_RETURN(fail());
   }
-  if (alone && ctx->duckdb_trans_commit(error_msg))
+  if (ctx->duckdb_trans_commit(error_msg))
   {
     push_duckdb_query_error(error_msg);
     DBUG_RETURN(fail());
@@ -5155,10 +5709,48 @@ static inline bool database_changed(const char *old_schema,
   return strcasecmp(old_schema, new_schema) != 0;
 }
 
+/**
+  The server lets others write while it copies the rows to another engine, and
+  applies their changes to the copy. It can do so before DuckDB refuses their
+  COMMIT. This lock stays when the server gives up its own.
+*/
+static bool keep_out_writers(THD *thd, const TABLE *table)
+{
+  if (thd->lex->alter_info.requested_lock == Alter_info::ALTER_TABLE_LOCK_NONE &&
+      !myduck::thd_is_replication_applier(thd))
+  {
+    my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0), "LOCK=NONE",
+             "DUCKDB", "LOCK=SHARED");
+    return true;
+  }
+  MDL_request request;
+  MDL_REQUEST_INIT(&request, MDL_key::TABLE, table->s->db.str,
+                   table->s->table_name.str, MDL_SHARED_NO_WRITE,
+                   MDL_TRANSACTION);
+  return thd->mdl_context.acquire_lock(&request,
+                                       thd->variables.lock_wait_timeout);
+}
+
 bool ha_duckdb::can_switch_engines()
 {
   DBUG_ENTER("ha_duckdb::can_switch_engines");
   THD *thd= ha_thd();
+
+  /*
+    ALTER does not have its lock yet, and must read the rows that others commit
+    until then: do not keep the snapshot of this look.
+  */
+  struct OwnTransaction
+  {
+    myduck::DuckdbThdContext &ctx;
+    const bool own= !ctx.has_transaction();
+    ~OwnTransaction()
+    {
+      std::string error;
+      if (own && ctx.duckdb_trans_rollback(error))
+        sql_print_warning("DuckDB: rollback failed: %s", error.c_str());
+    }
+  } transaction{*get_duckdb_context(thd)};
 
   if (duckdb_register_trx(thd))
     DBUG_RETURN(false);
@@ -5187,7 +5779,195 @@ bool ha_duckdb::can_switch_engines()
                     MYF(0), name.c_str());
     DBUG_RETURN(false);
   }
-  DBUG_RETURN(true);
+  DBUG_RETURN(!keep_out_writers(thd, table));
+}
+
+static bool is_in_key(const TABLE *table, const Field *field)
+{
+  const uint key= table->s->primary_key;
+  if (key == MAX_KEY)
+    return false;
+  const KEY &pk= table->key_info[key];
+  for (uint i= 0; i < pk.user_defined_key_parts; i++)
+    if (pk.key_part[i].field->field_index == field->field_index)
+      return true;
+  return false;
+}
+
+/**
+  Whether every value of the old column has the same value in the new one, so
+  that DuckDB can change the type. MariaDB rounds, cuts and refuses other values
+  in its own way, which also depends on sql_mode and on the time zone. In strict
+  mode both refuse a number that is out of range.
+*/
+static bool keeps_values(THD *thd, const Field *from, const Field *to,
+                         bool strict)
+{
+  const auto *type= from->type_handler(), *new_type= to->type_handler();
+  const auto is_integer= [](const Field *field) {
+    return field->result_type() == INT_RESULT &&
+           field->cmp_type() == INT_RESULT && field->type() != MYSQL_TYPE_BIT &&
+           field->type() != MYSQL_TYPE_YEAR;
+  };
+  const auto is_text= [](const Field *field) {
+    return field->has_charset() &&
+           (field->real_type() == MYSQL_TYPE_VARCHAR ||
+            field->real_type() == MYSQL_TYPE_STRING ||
+            field->real_type() == MYSQL_TYPE_BLOB);
+  };
+
+  if (is_integer(from) && to->type() == MYSQL_TYPE_DOUBLE)
+    return to->decimals() == NOT_FIXED_DEC && !to->is_unsigned();
+  if (is_integer(from) && is_integer(to))
+    /* DuckDB stores a MEDIUMINT as INTEGER and does not know its range */
+    return (strict && to->type() != MYSQL_TYPE_INT24) ||
+           (from->is_unsigned() == to->is_unsigned()
+                ? from->pack_length() <= to->pack_length()
+                : from->is_unsigned() &&
+                      from->pack_length() < to->pack_length());
+
+  if (is_text(from) && is_text(to))
+  {
+    const std::string old_cs(from->charset()->cs_name.str),
+        new_cs(to->charset()->cs_name.str);
+    const auto characters= [](const Field *field) {
+      return field->real_type() == MYSQL_TYPE_BLOB
+                 ? field->field_length
+                 : field->field_length / field->charset()->mbmaxlen;
+    };
+    const bool pads=
+        thd->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH;
+    return (old_cs == new_cs || old_cs == "ascii" || new_cs == "utf8mb4") &&
+           (from->real_type() == MYSQL_TYPE_STRING
+                ? !pads || to->real_type() == MYSQL_TYPE_STRING
+                : to->real_type() != MYSQL_TYPE_STRING) &&
+           (to->real_type() == MYSQL_TYPE_BLOB
+                ? from->field_length <= to->field_length
+                : characters(from) <= characters(to));
+  }
+
+  if (type != new_type)
+    return false;
+  if (from->real_type() == MYSQL_TYPE_ENUM ||
+      from->real_type() == MYSQL_TYPE_SET)
+  {
+    StringBuffer<MAX_FIELD_WIDTH> old_members, new_members;
+    from->sql_type(old_members);
+    to->sql_type(new_members);
+    std::string warning;
+    return from->real_type() == to->real_type() &&
+           old_members.length() == new_members.length() &&
+           !memcmp(old_members.ptr(), new_members.ptr(),
+                   old_members.length()) &&
+           myduck::get_duckdb_collation(from->charset(), warning) ==
+               myduck::get_duckdb_collation(to->charset(), warning);
+  }
+  if (from->real_type() == MYSQL_TYPE_NEWDECIMAL)
+  {
+    const uint digits= static_cast<const Field_new_decimal *>(from)->precision,
+               new_digits=
+                   static_cast<const Field_new_decimal *>(to)->precision;
+    return from->is_unsigned() == to->is_unsigned() && new_digits <= 38 &&
+           from->decimals() <= to->decimals() &&
+           digits - from->decimals() <= new_digits - to->decimals();
+  }
+  return from->cmp_type() == TIME_RESULT && from->decimals() <= to->decimals();
+}
+
+/** Whether MariaDB has to copy the rows to get the values it would give */
+static bool changes_values(THD *thd, const TABLE *table,
+                           const TABLE *altered_table,
+                           const Alter_inplace_info *ha_alter_info)
+{
+  Alter_info *alter_info= ha_alter_info->alter_info;
+  const bool strict= thd->is_strict_mode() && !ha_alter_info->ignore;
+  List_iterator<Create_field> it(alter_info->create_list);
+  std::string nulls;
+  for (uint i= 0; const Create_field *column= it++; i++)
+  {
+    const Field *old= column->field, *field= altered_table->field[i];
+    /* DuckDB makes one change after the other */
+    for (Field **other= table->field; *other; other++)
+      if (*other != old &&
+          !strcasecmp((*other)->field_name.str, field->field_name.str))
+        return true;
+    if ((field->flags & AUTO_INCREMENT_FLAG) &&
+        (!old || !(old->flags & AUTO_INCREMENT_FLAG)))
+      return true;
+    if (!old)
+      continue;
+    if (!old->is_equal(*column) &&
+        ((field->flags & AUTO_INCREMENT_FLAG) || field->check_constraint ||
+         is_in_key(table, old) ||
+         !keeps_values(thd, old, field, strict)))
+      return true;
+    if (!(old->flags & NOT_NULL_FLAG) && (field->flags & NOT_NULL_FLAG))
+      nulls+= (nulls.empty() ? "" : " OR ") +
+              quote_duckdb_identifier(old->field_name.str) + " IS NULL";
+  }
+  if (nulls.empty())
+    return false;
+  if (!strict)
+    return true;
+  auto found= myduck::duckdb_query(
+      get_duckdb_context(thd)->get_connection(),
+      "SELECT 1 FROM " +
+          quote_duckdb_identifier(
+              std::string(table->s->db.str, table->s->db.length)) +
+          "." +
+          quote_duckdb_identifier(std::string(table->s->table_name.str,
+                                              table->s->table_name.length)) +
+          " WHERE " + nulls + " LIMIT 1");
+  if (found->HasError())
+    return true;
+  auto chunk= found->Fetch();
+  return chunk && chunk->size();
+}
+
+/** Whether DuckDB refuses the ALTER for a table that has FOREIGN KEYs */
+static bool changes_columns(duckdb::Connection &con, const TABLE *table,
+                            const Alter_inplace_info *ha_alter_info)
+{
+  const std::string db(table->s->db.str, table->s->db.length),
+      name(table->s->table_name.str, table->s->table_name.length);
+  const bool referenced= !myduck::dependent_tables(con, db, name).empty();
+  std::set<std::string> keys;
+  for (const auto &column : myduck::foreign_key_columns(con, db, name, true))
+    keys.insert(duckdb::StringUtil::Lower(column));
+  if (ha_alter_info->handler_flags & ALTER_DROP_COLUMN)
+  {
+    if (referenced)
+      return true;
+    int last_key_field= -1;
+    for (Field **field= table->field; *field; field++)
+      if (keys.count(duckdb::StringUtil::Lower((*field)->field_name.str)))
+        last_key_field= (*field)->field_index;
+    for (Field **field= table->field; *field; field++)
+      if (((*field)->flags & FIELD_IS_DROPPED) &&
+          (*field)->field_index <= last_key_field)
+        return true;
+  }
+  List_iterator<Create_field> it(ha_alter_info->alter_info->create_list);
+  while (const Create_field *column= it++)
+  {
+    const Field *old= column->field;
+    if (!old)
+    {
+      if (referenced && column->flags & NOT_NULL_FLAG)
+        return true;
+      continue;
+    }
+    if (!referenced &&
+        !keys.count(duckdb::StringUtil::Lower(old->field_name.str)))
+      continue;
+    if (!old->is_equal(*column) ||
+        system_charset_info->strnncoll(
+            old->field_name.str, old->field_name.length,
+            column->field_name.str, column->field_name.length) ||
+        (referenced && (old->flags ^ column->flags) & NOT_NULL_FLAG))
+      return true;
+  }
+  return false;
 }
 
 enum_alter_inplace_result
@@ -5203,6 +5983,36 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
   if (ha_alter_info->error_if_not_empty)
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
+  /* The server checks a new constraint only for rows that it copies */
+  if ((ha_alter_info->alter_info->flags | ha_alter_info->handler_flags) &
+      ALTER_ADD_CHECK_CONSTRAINT)
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
+  if (changes_values(ha_thd(), table, altered_table, ha_alter_info))
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+
+  bool has_keys= false;
+  if (table_in_foreign_key(ha_thd(), table, &has_keys))
+    DBUG_RETURN(HA_ALTER_ERROR);
+  if (has_keys)
+  {
+    try
+    {
+      if (changes_columns(get_duckdb_context(ha_thd())->get_connection(),
+                          table, ha_alter_info))
+        DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+    }
+    catch (const std::exception &e)
+    {
+      push_duckdb_query_error(duckdb::ErrorData(e).Message());
+      DBUG_RETURN(HA_ALTER_ERROR);
+    }
+  }
+
+  if (!AddColumnConvertor::has_constant_values(altered_table,
+                                               ha_alter_info->alter_info))
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
   if (ha_alter_info->handler_flags &
@@ -5255,8 +6065,7 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
     std::string db(table->s->db.str, table->s->db.length);
     std::string name(table->s->table_name.str, table->s->table_name.length);
     THD *thd= ha_thd();
-    if (duckdb_register_trx(thd) ||
-        duckdb_fk_count(thd, db, name, true, {}, &as_child) ||
+    if (duckdb_fk_count(thd, db, name, true, {}, &as_child) ||
         duckdb_fk_count(thd, db, name, false, {}, &as_parent))
       DBUG_RETURN(HA_ALTER_ERROR);
     if (as_child > 0 || as_parent > 0)
@@ -5266,6 +6075,30 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
                       "FOREIGN KEY",
                       MYF(0), name.c_str());
       DBUG_RETURN(HA_ALTER_ERROR);
+    }
+
+    std::string new_name(thd->lex->name.str, thd->lex->name.length);
+    if (lower_case_table_names)
+      new_name= duckdb::StringUtil::Lower(new_name);
+    if (!duckdb::StringUtil::CIEquals(name, new_name))
+    {
+      if (table->found_next_number_field)
+        DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+      try
+      {
+        const auto found= myduck::find_in_catalog(
+            get_duckdb_context(thd)->get_connection(), db, new_name);
+        if (found.taken)
+        {
+          report_name_taken(db, new_name, found);
+          DBUG_RETURN(HA_ALTER_ERROR);
+        }
+      }
+      catch (const std::exception &e)
+      {
+        push_duckdb_query_error(duckdb::ErrorData(e).Message());
+        DBUG_RETURN(HA_ALTER_ERROR);
+      }
     }
   }
 
@@ -5332,7 +6165,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     When adding a primary key, set NOT NULL on the corresponding columns
     in DuckDB (DuckDB doesn't have indexes, but needs the constraint).
   */
-  if (sql_flags & ALTER_ADD_INDEX)
+  if (handler_flags & ALTER_ADD_PK_INDEX)
   {
     convertor= std::make_unique<ChangeColumnForPrimaryKeyConvertor>(
         schema_name, table_name, altered_table);
@@ -5345,9 +6178,6 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       (create_info->used_fields & HA_CREATE_USED_AUTO) &&
       create_info->auto_increment_value && autoinc_field;
 
-  if (convertors.empty() && !sets_next_id)
-    DBUG_RETURN(false);
-
   std::vector<std::string> statements;
   for (auto &conv : convertors)
   {
@@ -5359,8 +6189,7 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       statements.push_back(std::move(sql));
   }
 
-  if (statements.empty() && !sets_next_id)
-    DBUG_RETURN(false);
+  const bool changes= !statements.empty();
 
   /* A single MariaDB ALTER TABLE can produce multiple DuckDB statements.
      Execute the generated operations atomically on a dedicated connection. */
@@ -5372,10 +6201,13 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     DBUG_RETURN(true);
   }
 
+  if (table->found_next_number_field)
+    return_ids(*con);
+
   std::string pk_exprs;
   if (get_pk_index_exprs(*con, schema_name, table_name, pk_exprs))
     DBUG_RETURN(true);
-  if (!pk_exprs.empty() && !statements.empty())
+  if (changes && !pk_exprs.empty())
   {
     statements.insert(statements.begin(),
                       pk_index_drop_stmt(schema_name, table_name));
@@ -5418,6 +6250,21 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
     share->forget_ids();
   }
 
+  bool has_keys= false;
+  if (table_in_foreign_key(thd, table, &has_keys))
+    DBUG_RETURN(true);
+  try
+  {
+    if (has_keys && lock_own_parents(thd, *con, schema_name, table_name,
+                                     MDL_SHARED_UPGRADABLE))
+      DBUG_RETURN(true);
+  }
+  catch (const std::exception &e)
+  {
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(true);
+  }
+
   auto query_result= myduck::duckdb_query(*con, "BEGIN");
   if (query_result->HasError())
   {
@@ -5436,6 +6283,19 @@ bool ha_duckdb::commit_inplace_alter_table(TABLE *altered_table,
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error.c_str(), "DuckDB");
       DBUG_RETURN(true);
     }
+  }
+
+  try
+  {
+    myduck::set_table_comment(
+        *con, schema_name, table_name,
+        definition_version(altered_table->s->tabledef_version));
+  }
+  catch (const std::exception &e)
+  {
+    myduck::duckdb_query(*con, "ROLLBACK");
+    push_duckdb_query_error(duckdb::ErrorData(e).Message());
+    DBUG_RETURN(true);
   }
 
   if (drops_autoinc &&

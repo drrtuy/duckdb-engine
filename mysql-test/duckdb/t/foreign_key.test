@@ -138,13 +138,6 @@ REFERENCES students(id);
 ALTER TABLE c_child ADD CONSTRAINT fk_name FOREIGN KEY (id)
 REFERENCES students(id), ALGORITHM=COPY;
 
---echo # A table rebuild would drop the existing FOREIGN KEY, so it is rejected
---error ER_ALTER_OPERATION_NOT_SUPPORTED
-ALTER TABLE exams FORCE, ALGORITHM=COPY;
---echo # The referenced parent cannot be rebuilt either
---error ER_ALTER_OPERATION_NOT_SUPPORTED
-ALTER TABLE students MODIFY name VARCHAR(64), ALGORITHM=COPY;
-
 --echo # A table with a FOREIGN KEY cannot move to another engine
 --error ER_ALTER_OPERATION_NOT_SUPPORTED
 ALTER TABLE exams ENGINE=InnoDB;

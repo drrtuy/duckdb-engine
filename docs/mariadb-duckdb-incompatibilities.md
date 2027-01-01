@@ -174,7 +174,8 @@ MariaDB runs a SELECT, and changes rows of an UPDATE or DELETE one by one, when 
 
 - a number with a string that is not exactly a number of its type, with bytes or with a date or time;
 - YEAR with a value other than 0 outside 1901..2155, and BIT with anything but a BIT of the same width or a bit literal;
-- DATE, TIME and DATETIME with other types or with strings that are not such values, and DATE with a string that has a time where the time changes the result;
+- DATE, TIME and DATETIME with other types or with strings that are not such values;
+- in an UPDATE or DELETE, DATE with a string that has a time where the time changes the result. A SELECT stays in DuckDB and answers like MariaDB;
 - ENUM and SET as numbers or with `<`, `>` and BETWEEN, sorting of them unless the labels of an ENUM are declared in the order of the strings, and MIN/MAX of them unless DuckDB orders the labels as their collation does. A column of an ENUM in the ORDER BY of a single SELECT stays in DuckDB and sorts by the position of the label;
 - INET4 and INET6 ordered, sorted or compared with a string not in the form MariaDB prints, UUID ordered or sorted;
 - a column that is not a number used alone as a condition.

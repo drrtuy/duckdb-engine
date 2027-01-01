@@ -1,0 +1,18 @@
+--source ../include/have_duckdb.inc
+
+--echo # A new name that differs only in case reaches DuckDB
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 2);
+let $names= SELECT run_in_duckdb("SELECT table_name, column_name FROM duckdb_columns() WHERE schema_name = 'test' ORDER BY column_index") AS n;
+ALTER TABLE t CHANGE v V INT;
+eval $names;
+ALTER TABLE t RENAME COLUMN V TO v;
+eval $names;
+ALTER TABLE t CHANGE id ID INT, ALGORITHM=COPY;
+eval $names;
+RENAME TABLE t TO T;
+eval $names;
+ALTER TABLE T RENAME TO t;
+eval $names;
+SELECT * FROM t;
+DROP TABLE t;

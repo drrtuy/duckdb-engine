@@ -493,6 +493,25 @@ commit_inplace_alter_table()
   → all generated operations execute in one explicit DuckDB transaction
 ```
 
+A type changes in place only if every value stays the same (`changes_values()`
+in `ha_duckdb.cc`). For all other types, for names that columns swap, for a new
+`CHECK` and for an added column whose rows need different values, the server
+copies the table, so the values are those that MariaDB would give, with its
+errors and `sql_mode`. Other sessions can read the table meanwhile but not write
+to it (`HA_NO_ONLINE_ALTER`), and `LOCK=NONE` gives error 1846. DT asks for a
+shared lock instead (`replace_lock_none()`).
+
+A copy continues the ids of `AUTO_INCREMENT` (`next_id()`, `return_ids()`).
+DuckDB cannot drop, rename or change a table that a FOREIGN KEY references, so
+the copy of a table with FOREIGN KEYs gets them when it takes the place of the
+table: `replace_table()` in `runtime/duckdb_foreign_key_tables.cc` creates the
+tables that depend on it again, with their rows, in one DuckDB transaction.
+Before it begins, `lock_changed_tables()` waits for the transactions that write
+to those tables or to their parents. A transaction that began before such an
+ALTER of a parent ended and then writes to its child gets error 1213 and has to
+be run again.
+Such a table cannot be renamed, and a column that a key uses cannot be dropped.
+
 Table partitioning is disabled with `HTON_NO_PARTITION`; both
 `CREATE TABLE ... PARTITION BY` and `ALTER TABLE ... PARTITION BY` are rejected
 before MariaDB creates a partition handler or starts the table-copy protocol.
@@ -542,6 +561,34 @@ TABLE`), ids of deleted or rolled-back rows can be given again, also after the
 transaction has ended. An id
 set by UPDATE can be given again after the table is closed, if its row is not
 committed or was deleted.
+
+#### Table names
+
+DuckDB keeps the case of a name but compares names without it. With
+`lower_case_table_names=0` MariaDB can ask for `orders` when DuckDB has `Orders`.
+`find_in_catalog()` returns the stored name, and only an exact match is dropped.
+Databases that differ only in case share a DuckDB schema, which
+keeps the name of the first one. A match belongs to the other database if
+MariaDB has a DuckDB table of that name there, and is not exact then. Before it
+drops a table that MariaDB does not know in one of them, `DROP TABLE` takes a
+metadata lock on the name in the others, without waiting: a table of that name
+there may be in the middle of a rename.
+
+MariaDB's DDL log decides what a crash leaves. So every step of `CREATE`,
+`DROP` and `RENAME` commits in DuckDB at once, and the log's undo or redo after
+a restart does the rest. `CREATE TABLE ... SELECT` commits with its rows at
+the end of the copy, before the log closes. `CREATE TABLE` over a table that only DuckDB has is
+refused through `discover_table_existence`, before the log knows of it: the
+undo would drop that table.
+
+`ALTER TABLE` in place changes the DuckDB table and writes the version of the new
+definition into its comment, in one DuckDB transaction. After a crash the log
+asks `check_version` which definition DuckDB has.
+
+`CREATE TABLE`, and `ALTER TABLE` with a table copy, refuse a name that DuckDB
+already has. So rows left over from a crash do not come back in a new table.
+`DROP TABLE` removes such a table, or a view, if MariaDB has no DuckDB table of
+that name in this database or in one that differs only in case.
 
 ### Path 3: Row-by-Row DML
 
@@ -737,8 +784,8 @@ syntax. Fetching single rows from compressed text columns is much slower than
 scanning them.
 
 A statement that writes reads rows by key or position only if it can then name
-the row: by a primary key that DuckDB enforces, or by the row id. Tables with an
-`INET4`/`INET6` column are not read this way. An UPDATE of several tables or of a join view stays
+the row: by a primary key that DuckDB enforces, or by the row id. A table
+with an `INET4`/`INET6` column needs such a primary key. An UPDATE of several tables or of a join view stays
 refused with ORDER BY or LIMIT, and so does an UPDATE or DELETE that writes the same table
 through two aliases.
 
@@ -1013,9 +1060,15 @@ DuckDB enforces FOREIGN KEYs; ha_duckdb only passes them on.
   RESTRICT / NO ACTION, MATCH FULL / PARTIAL, self-references, parents in
   another database or not in DuckDB, parents whose `PRIMARY KEY` uses a
   case- or accent-insensitive collation index, `ADD FOREIGN KEY`,
-  copy-ALTER and engine switch of a child or parent, renaming either, and a
+  engine switch of a child or parent, renaming either, and a
   multi-table `DROP TABLE` that drops a parent before its child or without
   it.
+- **Parallel DDL.** DuckDB changes the entry of the parent when a child is
+  created, altered or dropped, and two such changes at once are a conflict. So
+  each takes a metadata lock on the parents before its DuckDB transaction
+  begins (`lock_parents()`, `lock_own_parents()`). Do not look up an index in
+  `duckdb_indexes()`: it lists the whole catalog and fails while another session
+  renames any table with an index. Use `myduck::key_index()`.
 - **Limitation.** Deleting a child row and then its parent row in one
   transaction fails; commit between the two deletes.
 - **Batching.** Tables in an FK are never batched, so a violation is

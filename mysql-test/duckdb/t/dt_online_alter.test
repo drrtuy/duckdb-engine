@@ -1,0 +1,33 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # ALTER that has to copy a DuckDB table
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+ALTER TABLE t ENGINE=DuckDB;
+ALTER TABLE t ADD COLUMN b INT DEFAULT 5 AFTER id, ALGORITHM=COPY;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER ONLINE TABLE t MODIFY a BIGINT FIRST;
+ALTER TABLE t MODIFY a BIGINT FIRST;
+UPDATE t SET a = 7 WHERE id = 1;
+SHOW CREATE TABLE t;
+SELECT * FROM t ORDER BY id;
+
+--echo # It waits for a session that has changed the table
+connect (writer, localhost, root,,);
+BEGIN;
+DELETE FROM t WHERE id = 2;
+INSERT INTO t VALUES (3, 3, 3);
+connection default;
+--send ALTER TABLE t MODIFY b INT FIRST
+connection writer;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = 'Waiting for table metadata lock';
+--source include/wait_condition.inc
+COMMIT;
+connection default;
+--reap
+SELECT * FROM t ORDER BY id;
+
+DROP TABLE t;
+--source ../include/restore_test_db.inc

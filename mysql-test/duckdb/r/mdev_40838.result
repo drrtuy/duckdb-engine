@@ -13,7 +13,7 @@ DROP TABLE t;
 CREATE TABLE t (id INT PRIMARY KEY, c SET('a','b')) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO t VALUES (1, 1);
 ALTER TABLE t CHANGE IF EXISTS c c FLOAT, ALGORITHM=INPLACE;
-ERROR HY000: Got error 168 'Conversion Error: Could not convert string 'a' to FLOAT' from DuckDB
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
 SELECT * FROM t;
 id	c
 1	a

@@ -8,6 +8,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   duckdb_checkpoint.cc
   duckdb_mariadb_date.cc
   duckdb_mariadb_json.cc
+  duckdb_foreign_key_tables.cc
   duckdb_query.cc
   duckdb_row_claims.cc
   duckdb_null_order.cc
@@ -22,6 +23,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   dt_native_stage.cc
   dt_stage_catalog.cc
   delta_appender.cc
+  duckdb_names.cc
   cross_engine_scan.cc
   duckdb_mysql_compat.cc
   duckdb_mariadb_tz.cc

@@ -188,7 +188,7 @@ INSERT INTO a(v) VALUES (2);
 SELECT * FROM a ORDER BY id;
 id	v
 1	1
-1001	2
+2	2
 DROP TABLE a;
 # A session with an older snapshot does not leak ids of the other table
 CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;

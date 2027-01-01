@@ -300,3 +300,55 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
     }
   }
 }
+
+/**
+  Whether a DATE, DATETIME, TIMESTAMP or TIME is in the range of the field
+  that it was stored in. Storing one that is not leaves a zero or the largest
+  value without saying so.
+  @param field            the field that has the stored value
+  @param value            the DuckDB value
+*/
+bool duckdb_time_is_in_range(Field *field, const duckdb::Value &value)
+{
+  if (value.IsNull())
+    return true;
+
+  constexpr long long micros_per_day= 86400LL * 1000000LL;
+  constexpr long long first_day= -719162;
+  constexpr long long last_day= 2932896;
+
+  const duckdb::LogicalTypeId type_id= value.type().id();
+  if (type_id == duckdb::LogicalTypeId::DATE)
+  {
+    const long long days= value.GetValueUnsafe<duckdb::date_t>().days;
+    return (days >= first_day && days <= last_day) ||
+           myduck::get_date_days(field) == days;
+  }
+  if (type_id == duckdb::LogicalTypeId::TIMESTAMP)
+  {
+    const long long micros=
+        value.GetValueUnsafe<duckdb::timestamp_t>().value;
+    if (micros >= first_day * micros_per_day &&
+        micros < (last_day + 1) * micros_per_day)
+      return true;
+    const long long left= micros - myduck::get_datetime_micros(field);
+    return left >= 0 && left < 1000000;
+  }
+  if (type_id == duckdb::LogicalTypeId::TIMESTAMP_TZ &&
+      field->type() == MYSQL_TYPE_TIMESTAMP)
+  {
+    const long long micros=
+        value.GetValueUnsafe<duckdb::timestamp_tz_t>().value;
+    return (micros >= 1000000LL &&
+            micros < ((long long) TIMESTAMP_MAX_VALUE + 1) * 1000000LL) ||
+           myduck::get_timestamp_epoch_us(field) == micros;
+  }
+  if (type_id == duckdb::LogicalTypeId::TIME)
+  {
+    const long long micros= value.GetValueUnsafe<duckdb::dtime_t>().value;
+    const long long limit=
+        (long long) TIME_MAX_VALUE_SECONDS * 1000000LL + TIME_MAX_SECOND_PART;
+    return micros >= -limit && micros <= limit;
+  }
+  return true;
+}

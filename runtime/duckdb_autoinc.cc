@@ -6,6 +6,7 @@
 #include "ddl_convertor.h"
 
 #include "duckdb.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/sequence_catalog_entry.hpp"
@@ -71,7 +72,7 @@ static bool sequence_in_use(duckdb::ClientContext &context,
                             const std::string &sequence)
 {
   auto schema= duckdb::Catalog::GetSchema(
-      context, duckdb::Identifier::InvalidCatalog(),
+      context, duckdb::DatabaseManager::GetDefaultDatabase(context),
       duckdb::Identifier(schema_name), duckdb::OnEntryNotFound::RETURN_NULL);
   if (!schema)
     return false;
@@ -137,9 +138,10 @@ std::string current_autoinc_sequence(duckdb::Connection &con,
 std::string choose_autoinc_sequence(duckdb::Connection &con,
                                     const std::string &schema_name,
                                     const std::string &table_name,
+                                    const std::string &lasting_name,
                                     bool *replace)
 {
-  const std::string base= autoinc_sequence_name(table_name);
+  const std::string base= autoinc_sequence_name(lasting_name);
   std::string sequence= base;
   auto &context= *con.context;
   context.RunFunctionInTransaction([&]() {

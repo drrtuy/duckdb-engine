@@ -75,7 +75,7 @@ std::string pk_index_exprs(const TABLE *table, bool *collated= nullptr);
 
 /**
   Statements creating the index. The expressions are also stored as the
-  index comment, for callers that have no TABLE (see pk_index_lookup_stmt()).
+  index comment, for callers that have no TABLE (see myduck::key_index()).
 */
 std::string pk_index_create_stmt(const std::string &schema_name,
                                  const std::string &table_name,
@@ -85,9 +85,7 @@ std::string pk_index_create_stmt(const std::string &schema_name,
 std::string pk_index_drop_stmt(const std::string &schema_name,
                                const std::string &table_name);
 
-/** Query returning the expressions of the index; no row if there is none. */
-std::string pk_index_lookup_stmt(const std::string &schema_name,
-                                 const std::string &table_name);
+std::string pk_index_name(const std::string &table_name);
 
 class BaseConvertor
 {
@@ -134,8 +132,9 @@ enum class ddl_error_context
 class FieldConvertor : public BaseConvertor
 {
 public:
-  FieldConvertor(Field *field, ddl_error_context ctx= ddl_error_context::ALTER)
-      : m_field(field), m_ctx(ctx)
+  FieldConvertor(Field *field, ddl_error_context ctx= ddl_error_context::ALTER,
+                 bool new_name= true)
+      : m_field(field), m_ctx(ctx), m_new_name(new_name)
   {
   }
 
@@ -148,6 +147,7 @@ public:
 private:
   Field *m_field;
   ddl_error_context m_ctx;
+  bool m_new_name;
 };
 
 /** Convertor to translate "ALTER TABLE ..." */
@@ -270,6 +270,13 @@ public:
   }
 
   ~AddColumnConvertor() override= default;
+
+  /**
+    Whether each added column has one value in all rows that DuckDB can take as
+    a constant. If not, the table has to be copied.
+  */
+  static bool has_constant_values(const TABLE *altered_table,
+                                  Alter_info *alter_info);
 
   bool check() override;
 

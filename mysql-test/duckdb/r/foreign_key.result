@@ -133,12 +133,6 @@ ERROR 0A000: ALTER TABLE ADD FOREIGN KEY operation not supported
 ALTER TABLE c_child ADD CONSTRAINT fk_name FOREIGN KEY (id)
 REFERENCES students(id), ALGORITHM=COPY;
 ERROR 0A000: ALTER TABLE ADD FOREIGN KEY operation not supported
-# A table rebuild would drop the existing FOREIGN KEY, so it is rejected
-ALTER TABLE exams FORCE, ALGORITHM=COPY;
-ERROR 0A000: DuckDB: ALTER TABLE of 'exams' that takes part in a FOREIGN KEY needs a table rebuild, which would drop the constraint or fail on the dependency
-# The referenced parent cannot be rebuilt either
-ALTER TABLE students MODIFY name VARCHAR(64), ALGORITHM=COPY;
-ERROR 0A000: DuckDB: ALTER TABLE of 'students' that takes part in a FOREIGN KEY needs a table rebuild, which would drop the constraint or fail on the dependency
 # A table with a FOREIGN KEY cannot move to another engine
 ALTER TABLE exams ENGINE=InnoDB;
 ERROR 0A000: DuckDB: cannot change the engine of 'exams': it is the child or the referenced parent of a FOREIGN KEY

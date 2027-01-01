@@ -1,0 +1,82 @@
+--source ../include/have_duckdb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo # DDL of other tables does not disturb a transaction or another DDL
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE t (k VARCHAR(9) PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE l (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES ('a', 0);
+INSERT INTO p VALUES (1);
+--delimiter |
+CREATE PROCEDURE renames(n INT)
+BEGIN
+  CREATE TABLE a (k VARCHAR(9) PRIMARY KEY) ENGINE=DuckDB;
+  WHILE n DO
+    RENAME TABLE a TO b;
+    RENAME TABLE b TO a;
+    SET n= n - 1;
+  END WHILE;
+  DROP TABLE a;
+END|
+CREATE PROCEDURE children(name CHAR(2), n INT)
+BEGIN
+  WHILE n DO
+    EXECUTE IMMEDIATE CONCAT('CREATE TABLE ', name, ' (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB');
+    EXECUTE IMMEDIATE CONCAT('ALTER TABLE ', name, ' ADD COLUMN z INT');
+    EXECUTE IMMEDIATE CONCAT('DROP TABLE ', name);
+    SET n= n - 1;
+  END WHILE;
+END|
+CREATE PROCEDURE updates(n INT)
+BEGIN
+  WHILE n DO
+    START TRANSACTION;
+    INSERT INTO l VALUES (n);
+    UPDATE t SET v = v + 1 WHERE k = 'A';
+    COMMIT;
+    FLUSH TABLES t;
+    SET n= n - 1;
+  END WHILE;
+END|
+--delimiter ;
+connect (c1, localhost, root,,);
+--send CALL renames(60)
+connect (c2, localhost, root,,);
+--send CALL children('c2', 25)
+connect (c3, localhost, root,,);
+--send CALL children('c3', 25)
+connection default;
+CALL updates(60);
+connection c1;
+--reap
+disconnect c1;
+connection c2;
+--reap
+disconnect c2;
+connection c3;
+--reap
+disconnect c3;
+connection default;
+SELECT v, (SELECT COUNT(*) FROM l) AS l FROM t;
+
+--echo # DROP of a child waits for a transaction that has changed the parent
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)) ENGINE=DuckDB;
+connect (c4, localhost, root,,);
+BEGIN;
+INSERT INTO p VALUES (2);
+connection default;
+--send DROP TABLE c
+connection c4;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info = 'DROP TABLE c' AND state LIKE 'Waiting%';
+--source include/wait_condition.inc
+COMMIT;
+disconnect c4;
+connection default;
+--reap
+SELECT * FROM p ORDER BY id;
+
+DROP PROCEDURE renames;
+DROP PROCEDURE children;
+DROP PROCEDURE updates;
+DROP TABLE p, t, l;
+--source ../include/restore_test_db.inc
