@@ -30,6 +30,7 @@
 #include "duckdb_types.h"
 #include "duckdb_handler_errors.h"
 #include "duckdb_timezone.h"
+#include "../ha_duckdb.h"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/valid_checker.hpp"
 
@@ -500,8 +501,7 @@ bool DuckdbThdContext::rewrite_table(TABLE *table)
   if (m_appenders->flush_one(dt.db_name, dt.table_name, error_msg))
   {
     lose_transaction("the batch could not be written");
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(),
-             "DuckDB");
+    report_batch_error(current_thd, error_msg, HA_DUCKDB_APPEND_ERROR);
     return true;
   }
   if (!replaces)
@@ -510,6 +510,33 @@ bool DuckdbThdContext::rewrite_table(TABLE *table)
   if (delta)
     delta->allow_replace();
   return !delta;
+}
+
+static ulonglong cache_id(const TABLE *table)
+{
+  return table->s->tmp_table ? DeltaAppenders::NO_TABLE
+                             : table->s->table_map_id;
+}
+
+DeltaAppender *DuckdbThdContext::find_appender(TABLE *table) const
+{
+  if (!m_appenders)
+    return nullptr;
+  if (DeltaAppender *last= m_appenders->last_of(cache_id(table)))
+    return last;
+  DatabaseTableNames names(table->s->normalized_path.str);
+  DeltaAppender *found= m_appenders->find(names.db_name, names.table_name);
+  if (found)
+    m_appenders->remember(cache_id(table), found);
+  return found;
+}
+
+void DuckdbThdContext::record_keys(TABLE *table)
+{
+  if (!m_appenders)
+    m_appenders= std::make_unique<DeltaAppenders>(m_con);
+  DatabaseTableNames names(table->s->normalized_path.str);
+  m_appenders->record_keys(names.db_name, names.table_name);
 }
 
 DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
@@ -521,13 +548,19 @@ DeltaAppender *DuckdbThdContext::get_appender(TABLE *table)
     if (!m_appenders)
       m_appenders= std::make_unique<DeltaAppenders>(m_con);
 
+    if (DeltaAppender *last= m_appenders->last_of(cache_id(table)))
+      return last;
+
     DatabaseTableNames dt(table->s->normalized_path.str);
     std::string db= dt.db_name;
     std::string tb= dt.table_name;
 
-    return m_appenders->get_appender(
+    DeltaAppender *appender= m_appenders->get_appender(
         db, tb, batch_state == BatchState::IN_INSERT_ONLY_BATCH,
         m_rows_in_order, table);
+    if (appender)
+      m_appenders->remember(cache_id(table), appender);
+    return appender;
   }
   catch (const std::exception &e)
   {

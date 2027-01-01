@@ -1,0 +1,212 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # duckdb_checkpoint(1) waits for write transactions without blocking them
+--echo #
+
+SET @saved_cache= @@GLOBAL.duckdb_autoinc_cache_size;
+SET GLOBAL duckdb_autoinc_cache_size= 1;
+
+CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+
+connect (writer, localhost, root,,);
+connect (other, localhost, root,,);
+connect (ckpt, localhost, root,,);
+let $ckpt_id= `SELECT CONNECTION_ID()`;
+let $waiting= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $ckpt_id AND state = 'Waiting for DuckDB write transactions';
+
+--echo #
+--echo # Two sessions insert into one AUTO_INCREMENT table
+--echo #
+connection writer;
+BEGIN;
+INSERT INTO t (v) VALUES (1);
+connection ckpt;
+--send SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done
+connection default;
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+connection other;
+INSERT INTO t (v) VALUES (2);
+connection writer;
+INSERT INTO t (v) VALUES (3);
+COMMIT;
+connection ckpt;
+--reap
+connection default;
+SELECT v FROM t ORDER BY v;
+
+--echo #
+--echo # DDL next to an open transaction
+--echo #
+let $i= 4;
+while ($i)
+{
+  if ($i == 4)
+  {
+    let $ddl= RENAME TABLE t TO t2, t2 TO t;
+  }
+  if ($i == 3)
+  {
+    let $ddl= ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INPLACE;
+  }
+  if ($i == 2)
+  {
+    let $ddl= DROP TABLE t;
+  }
+  if ($i == 1)
+  {
+    let $ddl= CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+  }
+  connection writer;
+  BEGIN;
+  --eval INSERT INTO u (v) VALUES ($i)
+  connection ckpt;
+  --send SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done
+  connection default;
+  let $wait_condition= $waiting;
+  --source include/wait_condition.inc
+  connection other;
+  --eval $ddl
+  connection writer;
+  COMMIT;
+  connection ckpt;
+  --reap
+  dec $i;
+}
+connection default;
+SELECT v FROM u ORDER BY v;
+
+--echo #
+--echo # A checkpoint gets its turn between overlapping writers
+--echo #
+delimiter |;
+CREATE PROCEDURE write_rows()
+BEGIN
+  WHILE IS_FREE_LOCK('stop') DO
+    INSERT INTO u (v) VALUES (100);
+  END WHILE;
+END|
+CREATE PROCEDURE write_slowly()
+BEGIN
+  WHILE IS_FREE_LOCK('stop') DO
+    START TRANSACTION;
+    INSERT INTO u (v) VALUES (100);
+    DO SLEEP(0.3);
+    COMMIT;
+  END WHILE;
+END|
+delimiter ;|
+let $i= 2;
+while ($i)
+{
+  let $writes= write_rows;
+  if ($i == 1)
+  {
+    let $writes= write_slowly;
+  }
+  connection writer;
+  --send_eval CALL $writes()
+  connection other;
+  --send_eval CALL $writes()
+  connection default;
+  let $rows= `SELECT COUNT(*) FROM u`;
+  let $wait_condition= SELECT COUNT(*) > $rows + 4 FROM u;
+  --source include/wait_condition.inc
+  connection ckpt;
+  SET lock_wait_timeout= 60;
+  SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+  SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+  SET lock_wait_timeout= DEFAULT;
+  connection default;
+  SELECT GET_LOCK('stop', 10);
+  connection writer;
+  --reap
+  connection other;
+  --reap
+  connection default;
+  SELECT RELEASE_LOCK('stop');
+  dec $i;
+}
+SELECT COUNT(*) = COUNT(DISTINCT id) AS ids_unique FROM u;
+
+--echo #
+--echo # The wait ends at lock_wait_timeout and at KILL QUERY
+--echo #
+connection writer;
+BEGIN;
+INSERT INTO u (v) VALUES (10);
+connection ckpt;
+--error ER_GET_ERRMSG
+SELECT duckdb_checkpoint();
+SET lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+SELECT duckdb_checkpoint(1);
+SET lock_wait_timeout= DEFAULT;
+--send SELECT duckdb_checkpoint(1)
+connection default;
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+--replace_result $ckpt_id ID
+--eval KILL QUERY $ckpt_id
+connection ckpt;
+--error ER_QUERY_INTERRUPTED
+--reap
+connection writer;
+COMMIT;
+
+--echo #
+--echo # A statement cannot wait for its own transaction or locks
+--echo #
+connection default;
+--error ER_GET_ERRMSG
+SELECT duckdb_checkpoint(1) FROM u;
+LOCK TABLES u READ;
+--error ER_GET_ERRMSG
+SELECT duckdb_checkpoint(1);
+UNLOCK TABLES;
+FLUSH TABLES WITH READ LOCK;
+--error ER_GET_ERRMSG
+SELECT duckdb_checkpoint(1);
+UNLOCK TABLES;
+CREATE TABLE inno (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO inno VALUES (1);
+--error ER_GET_ERRMSG
+SELECT duckdb_checkpoint(1) FROM inno;
+HANDLER inno OPEN;
+--error ER_GET_ERRMSG
+SELECT duckdb_checkpoint(1);
+HANDLER inno CLOSE;
+SELECT GET_LOCK('mine', 0);
+--error ER_GET_ERRMSG
+SELECT duckdb_checkpoint(1);
+SELECT RELEASE_LOCK('mine');
+CREATE PROCEDURE do_checkpoint()
+  SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+CALL do_checkpoint();
+SELECT duckdb_checkpoint(1) LIKE 'size_before=%' AS done;
+
+--echo #
+--echo # FORCE CHECKPOINT would stop the engine until all writers are gone
+--echo #
+--error ER_GET_ERRMSG
+SELECT run_in_duckdb('FORCE CHECKPOINT');
+--error ER_GET_ERRMSG
+SELECT run_in_duckdb('SELECT 1; CALL Force_Checkpoint()');
+--error ER_GET_ERRMSG
+SELECT run_in_duckdb('FORCE CHECKPOINT; not a statement (');
+SELECT run_in_duckdb('SELECT ''force a checkpoint'' IS NULL AS x') LIKE '%false%' AS allowed;
+
+disconnect writer;
+disconnect other;
+disconnect ckpt;
+DROP PROCEDURE write_rows;
+DROP PROCEDURE write_slowly;
+DROP PROCEDURE do_checkpoint;
+DROP TABLE t, u, inno;
+SET GLOBAL duckdb_autoinc_cache_size= @saved_cache;
+--source include/wait_until_count_sessions.inc

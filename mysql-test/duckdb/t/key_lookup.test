@@ -1,0 +1,143 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source ../include/utf8mb4_test_db.inc
+
+--echo #
+--echo # Queries that MariaDB runs row by row can look up rows by key
+--echo #
+--echo # The same statements on DuckDB and on InnoDB give the same results
+--write_file $MYSQLTEST_VARDIR/tmp/key_lookup.sql
+CREATE TABLE t (id INT PRIMARY KEY, i INT, s VARCHAR(20), a VARCHAR(15));
+INSERT INTO t VALUES (1, 1, 'a', '1.1.1.1'), (2, NULL, NULL, NULL), (3, 0, '', '3.3.3.3'), (4, -3, 'zz', NULL), (5, 2, 'b', '10.0.0.1');
+select i into @x from t where id=1;
+select @x;
+set @y=(select i from t where id=5);
+select @y, (select i from t where id=99);
+select * from t where id=1 and sleep(0)=0;
+select id from t where id=5 and a > '9.0.0.1';
+select max(a) from t where id=3;
+select a.id,b.id from t a, t b where a.id=1 and b.id=a.i+1 and sleep(0)=0;
+select a.id,b.i from t a join t b on b.id=a.i where sleep(0)=0 order by 1;
+select a.id,(select b.i from t b where b.id=a.i) x from t a where sleep(0)=0 order by 1;
+create table t2 (id int primary key, v int);
+insert into t2 select id, i from t where id=5;
+create table n (id int primary key, v int) engine=innodb;
+insert into n values(1,0),(2,0);
+update n set v=(select i from t where id=5) where id=1;
+update n set v=v+7 where id=(select i from t where id=5);
+select * from n;
+select * from t2;
+create table u (a int, b varchar(9) collate utf8mb4_nopad_bin, c int, primary key(a,b), unique(c));
+insert into u values(1,'x',10),(1,'y',20),(2,'x',null),(2,'y ',null);
+select c into @c from u where a=1 and b='y';
+select @c, count(*) from u where a=1 and sleep(0)=0;
+select n.id, count(u.a) from n left join u on u.a=n.id and sleep(0)=0 group by n.id;
+select count(*) from u where c is null and sleep(0)=0;
+create table d (d date primary key, n decimal(10,2), unique(n));
+insert into d values('2026-01-01',1.5),('2026-01-02',2.5);
+select (select n from d where d='2026-01-02' and sleep(0)=0) x;
+create table b (id bigint unsigned primary key, t tinyint, unique(t));
+insert into b values(18446744073709551615,-128),(0,127);
+select t into @t from b where id=18446744073709551615;
+select @t;
+begin;
+insert into t values(50,5,'n',null);
+update t set i=6 where id=1;
+select i into @x from t where id=50;
+set @y=(select i from t where id=1);
+select @x, @y;
+rollback;
+set @x=(select i from t where id=50), @y=(select i from t where id=1);
+select @x, @y;
+prepare p from 'select i from t where id=5 and sleep(0)=0';
+execute p;
+execute p;
+create table h (id char(5) collate utf8mb4_bin primary key, v int);
+insert into h values('a',1),('b',2);
+select v into @v from h where id='a ';
+select @v, (select v from h where id='b' and sleep(0)=0) x;
+create table dk (id decimal(38,0) primary key, v int);
+insert into dk values(12345678901234567890123456789012345678,7);
+select v into @v from dk where id=12345678901234567890123456789012345678;
+select @v;
+create table ni (id int, v int) engine=innodb;
+delimiter |
+create trigger ni_bi before insert on ni for each row
+  set new.v= (select i from t where id=new.id)|
+create function look(k int) returns int reads sql data
+begin
+  declare x int;
+  select i into x from t where id=k;
+  return x;
+end|
+delimiter ;
+insert into ni select id, i from t;
+select * from ni order by id;
+select id, look(id) from ni where sleep(0)=0 order by id;
+drop function look;
+DROP TABLE t, t2, n, u, d, b, h, dk, ni;
+EOF
+--exec $MYSQL --init-command="SET default_storage_engine=DuckDB" test < $MYSQLTEST_VARDIR/tmp/key_lookup.sql > $MYSQLTEST_VARDIR/tmp/key_lookup.duckdb
+--exec $MYSQL --init-command="SET default_storage_engine=InnoDB" test < $MYSQLTEST_VARDIR/tmp/key_lookup.sql > $MYSQLTEST_VARDIR/tmp/key_lookup.innodb
+--diff_files $MYSQLTEST_VARDIR/tmp/key_lookup.innodb $MYSQLTEST_VARDIR/tmp/key_lookup.duckdb
+--remove_file $MYSQLTEST_VARDIR/tmp/key_lookup.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/key_lookup.duckdb
+--remove_file $MYSQLTEST_VARDIR/tmp/key_lookup.innodb
+
+--echo # A key that DuckDB does not enforce cannot find one row
+SET @saved_ignore= @@GLOBAL.duckdb_ignore_pk;
+CREATE TABLE s (id INT PRIMARY KEY, c INT, UNIQUE(c)) ENGINE=DuckDB;
+INSERT INTO s VALUES (1,5),(2,5);
+--disable_result_log
+--error ER_ILLEGAL_HA
+SELECT id FROM s WHERE c=5 AND sleep(0)=0;
+--enable_result_log
+SET GLOBAL duckdb_ignore_pk= ON;
+CREATE TABLE p (id INT PRIMARY KEY, c INT) ENGINE=DuckDB;
+INSERT INTO p VALUES (1,5),(1,6);
+--disable_result_log
+--error ER_ILLEGAL_HA
+SELECT c FROM p WHERE id=1 AND sleep(0)=0;
+--enable_result_log
+SET GLOBAL duckdb_ignore_pk= @saved_ignore;
+DROP TABLE s, p;
+
+--echo # Rows without a primary key are found again, rows with an INET column are not
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE k (id INT, c INT) ENGINE=DuckDB;
+INSERT INTO k VALUES (1,5),(2,6);
+CREATE TABLE m (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO m VALUES (1),(2);
+UPDATE m JOIN k ON k.id=m.id SET k.c=k.c+1;
+SELECT * FROM k ORDER BY id;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+CREATE TABLE i (id INT PRIMARY KEY, a INET6) ENGINE=DuckDB;
+INSERT INTO i VALUES (1,'::1');
+--disable_result_log
+--error ER_ILLEGAL_HA
+SELECT a FROM i WHERE id=1 AND sleep(0)=0;
+--enable_result_log
+DROP TABLE k, i, m;
+
+--echo # A key that DuckDB compares other than MariaDB cannot find all its rows
+CREATE TABLE c1 (id VARCHAR(9) COLLATE utf8mb4_bin PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO c1 VALUES ('a',1),('a ',2);
+CREATE TABLE c2 (id VARCHAR(9) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO c2 VALUES ('a',1),('a ',2);
+CREATE TABLE c3 (id CHAR(9) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO c3 VALUES ('a',1);
+CREATE TABLE c4 (id DECIMAL(40,0) PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO c4 VALUES (1234567890123456789012345678901234567891,1);
+--disable_result_log
+--error ER_ILLEGAL_HA
+SELECT v FROM c1 WHERE id='a' AND sleep(0)=0;
+--error ER_ILLEGAL_HA
+SELECT v FROM c2 WHERE id='a' AND sleep(0)=0;
+--error ER_ILLEGAL_HA
+SELECT v FROM c3 WHERE id='a' AND sleep(0)=0;
+--error ER_ILLEGAL_HA
+SELECT v FROM c4 WHERE id=1234567890123456789012345678901234567891 AND sleep(0)=0;
+--enable_result_log
+DROP TABLE c1, c2, c3, c4;
+--source ../include/restore_test_db.inc

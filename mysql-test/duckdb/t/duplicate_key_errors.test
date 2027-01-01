@@ -1,0 +1,314 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # A duplicate key is error 1062 in the statement that adds the row,
+--echo # a write conflict is error 1213
+--echo #
+
+call mtr.add_suppression("DuckDB: .*Appender.* error");
+call mtr.add_suppression("DuckDB: DeltaAppender flush error");
+SET @saved_dml_in_batch= @@global.duckdb_dml_in_batch;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+
+--echo # Key values as InnoDB shows them
+CREATE TABLE k (a INT, b VARCHAR(20) COLLATE utf8mb4_bin, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO k VALUES (1, 'x');
+--error ER_DUP_ENTRY
+INSERT INTO k VALUES (1, 'x');
+DROP TABLE k;
+
+let $batch= 2;
+while ($batch)
+{
+  let $b= `SELECT ELT($batch, 'OFF', 'ON')`;
+  --echo # duckdb_dml_in_batch=$b
+  eval SET GLOBAL duckdb_dml_in_batch= $b;
+  CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+  INSERT INTO t VALUES (1, 10), (2, 20);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (1, 11);
+  --error ER_DUP_ENTRY
+  INSERT INTO t VALUES (3, 30), (1, 11);
+  --error ER_DUP_ENTRY
+  INSERT INTO t SELECT * FROM t;
+  --error ER_DUP_ENTRY
+  UPDATE t SET id= 1 WHERE id= 2;
+  SELECT * FROM t ORDER BY id;
+
+  BEGIN;
+  if ($batch == 2)
+  {
+    INSERT INTO t VALUES (1, 11);
+    --error ER_GET_ERRMSG
+    COMMIT;
+  }
+  if ($batch == 1)
+  {
+    --error ER_DUP_ENTRY
+    INSERT INTO t VALUES (1, 11);
+    ROLLBACK;
+  }
+  SELECT * FROM t ORDER BY id;
+
+  --echo # A read row by row or an UPDATE sends the batch and reports it
+  BEGIN;
+  if ($batch == 2)
+  {
+    INSERT INTO t VALUES (1, 11);
+    --error ER_GET_ERRMSG
+    SELECT id, v FROM t WHERE SLEEP(0) = 0;
+    ROLLBACK;
+    BEGIN;
+    INSERT INTO t VALUES (1, 11);
+    --error ER_GET_ERRMSG
+    UPDATE t SET v= v + 1 WHERE id= 2;
+  }
+  ROLLBACK;
+
+  --echo # Two sessions insert the same new key
+  --connect (con1,localhost,root,,test)
+  BEGIN;
+  SELECT COUNT(*) FROM t;
+  --connection default
+  INSERT INTO t VALUES (5, 50);
+  --connection con1
+  if ($batch == 2)
+  {
+    INSERT INTO t VALUES (5, 51);
+    --error ER_GET_ERRMSG
+    COMMIT;
+  }
+  if ($batch == 1)
+  {
+    --error ER_DUP_ENTRY
+    INSERT INTO t VALUES (5, 51);
+    ROLLBACK;
+  }
+
+  --echo # A write conflict rolls back the whole transaction, InnoDB too
+  BEGIN;
+  INSERT INTO i VALUES (1);
+  INSERT INTO t VALUES (9, 90);
+  SELECT COUNT(*) FROM t;
+  --connection default
+  BEGIN;
+  UPDATE t SET v= v + 1 WHERE id= 1;
+  --connection con1
+  --error ER_LOCK_DEADLOCK
+  UPDATE t SET v= v + 100 WHERE id= 1;
+  SELECT @@in_transaction;
+  SELECT * FROM i;
+  --connection default
+  COMMIT;
+  --connection con1
+  --echo # The retry works
+  BEGIN;
+  INSERT INTO i VALUES (1);
+  INSERT INTO t VALUES (9, 90);
+  UPDATE t SET v= v + 100 WHERE id= 1;
+  COMMIT;
+  SELECT * FROM i;
+  SELECT * FROM t ORDER BY id;
+  --disconnect con1
+  --connection default
+  DELETE FROM i;
+  DROP TABLE t;
+  dec $batch;
+}
+
+--echo # A handler for 1062 gets the duplicate of its own statement only
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+--delimiter |
+CREATE PROCEDURE p()
+BEGIN
+  DECLARE CONTINUE HANDLER FOR 1062 SELECT 'the row exists';
+  INSERT INTO t VALUES (1);
+  INSERT INTO t VALUES (2);
+END|
+--delimiter ;
+CALL p();
+SELECT * FROM t ORDER BY id;
+DELETE FROM t WHERE id= 2;
+BEGIN;
+CALL p();
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM t ORDER BY id;
+DROP PROCEDURE p;
+DROP TABLE t;
+
+--echo # Only the first error of a statement decides about the rollback
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE o (id INT PRIMARY KEY) ENGINE=DuckDB;
+--connect (con1,localhost,root,,test)
+BEGIN;
+INSERT INTO i VALUES (1);
+INSERT INTO o VALUES (1);
+--connection default
+ALTER TABLE t ADD w INT;
+--connection con1
+--replace_regex /Got error 168 '.*' from DuckDB Appender/Got error from DuckDB Appender/
+--error ER_GET_ERRMSG
+INSERT INTO t (id, v) VALUES (7, 7);
+COMMIT;
+SELECT * FROM i;
+SELECT * FROM t;
+--disconnect con1
+--connection default
+DROP TABLE t, o;
+DELETE FROM i;
+
+--echo # A duplicate found by DuckDB's own COMMIT is 1296: InnoDB has committed
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE l (id INT) ENGINE=InnoDB;
+--delimiter |
+CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW
+BEGIN
+  INSERT INTO l VALUES (NEW.id);
+  DO GET_LOCK('g', 60);
+  DO RELEASE_LOCK('g');
+END|
+--delimiter ;
+SELECT GET_LOCK('g', 60);
+--connect (con1,localhost,root,,test)
+--send INSERT INTO t VALUES (5, 1)
+--connection default
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = 'User lock';
+--source include/wait_condition.inc
+--disable_result_log
+SELECT run_in_duckdb('INSERT INTO test.t VALUES (5, 2)');
+--enable_result_log
+SELECT RELEASE_LOCK('g');
+--connection con1
+--replace_regex /Got error 168 '.*' from DuckDB/Got error from DuckDB/
+--error ER_GET_ERRMSG
+--reap
+SELECT * FROM l;
+SELECT * FROM t;
+--disconnect con1
+--connection default
+DROP TABLE t, l;
+
+--echo # A conflict first found at COMMIT is 1213
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE o (id INT PRIMARY KEY) ENGINE=DuckDB;
+--connect (con1,localhost,root,,test)
+BEGIN;
+INSERT INTO o VALUES (1);
+--connection default
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+--connection con1
+INSERT INTO t VALUES (7);
+--replace_regex /TransactionContext Error: .*; try/TransactionContext Error: ...; try/
+--error ER_LOCK_DEADLOCK
+COMMIT;
+SELECT * FROM o;
+--disconnect con1
+--connection default
+DROP TABLE t, o;
+
+--echo # CONTINUE HANDLERs run for an UPDATE row by row
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 1), (2, 2);
+CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW SET NEW.v= NEW.v;
+--delimiter |
+CREATE PROCEDURE p(k INT)
+BEGIN
+  DECLARE CONTINUE HANDLER FOR 1062 SELECT 'the row exists';
+  DECLARE CONTINUE HANDLER FOR 1213 SELECT 'deadlock';
+  UPDATE t SET id= k, v= v + 1 WHERE id= 2;
+  SELECT 'next';
+END|
+--delimiter ;
+CALL p(1);
+--connect (con1,localhost,root,,test)
+BEGIN;
+UPDATE t SET v= 9 WHERE id= 2;
+--connection default
+BEGIN;
+UPDATE t SET v= 8 WHERE id= 1;
+CALL p(2);
+ROLLBACK;
+--connection con1
+ROLLBACK;
+--disconnect con1
+--connection default
+DROP PROCEDURE p;
+DROP TABLE t;
+
+--echo # A batch written inside a trigger
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+CREATE TABLE l (id INT) ENGINE=InnoDB;
+--delimiter |
+CREATE TRIGGER g AFTER INSERT ON l FOR EACH ROW
+BEGIN
+  DECLARE n INT;
+  INSERT INTO t VALUES (NEW.id);
+  SELECT COUNT(*) INTO n FROM t WHERE SLEEP(0) = 0;
+END|
+--delimiter ;
+--replace_regex /Got error 168 '.*' from DuckDB/Got error from DuckDB/
+--error ER_GET_ERRMSG
+INSERT INTO l VALUES (1);
+SELECT COUNT(*) FROM l;
+DROP TABLE t, l;
+
+--echo # A large INSERT writes blocks before its end
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t VALUES (1);
+--error ER_DUP_ENTRY
+INSERT INTO t SELECT seq FROM seq_1_to_300000;
+SELECT COUNT(*) FROM t;
+BEGIN;
+--replace_regex /Got error 168 '.*' from DuckDB Appender/Got error from DuckDB Appender/
+--error ER_GET_ERRMSG
+INSERT INTO t SELECT seq FROM seq_1_to_300000;
+ROLLBACK;
+DROP TABLE t;
+
+--echo # A value with "Duplicate key" in it
+CREATE TABLE t (id VARCHAR(40) CHARACTER SET utf8mb4 PRIMARY KEY, n INT) ENGINE=DuckDB;
+INSERT INTO t VALUES ('Duplicate key "x"', 0);
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES ('Duplicate key "x"', 0);
+--replace_regex /Got error 168 '.*' from DuckDB/Got error from DuckDB/
+--error ER_GET_ERRMSG
+UPDATE t SET n= CAST(id AS INT);
+DROP TABLE t;
+
+--echo # Other errors keep their number
+--echo # A name with "conflict" in it does not make an error 1213
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE o (id INT PRIMARY KEY) ENGINE=DuckDB;
+--connect (con1,localhost,root,,test)
+BEGIN;
+SELECT * FROM o;
+--connection default
+RENAME TABLE t TO conflicts;
+CREATE TABLE t LIKE conflicts;
+--connection con1
+INSERT INTO t VALUES (7);
+--replace_regex /Got error 168 '.*' from DuckDB/Got error from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+--disconnect con1
+--connection default
+DROP TABLE t, o, conflicts;
+
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p(id)) ENGINE=DuckDB;
+--error ER_GET_ERRMSG
+INSERT INTO c VALUES (1, 9);
+DROP TABLE c, p, i;
+SET GLOBAL duckdb_dml_in_batch= @saved_dml_in_batch;

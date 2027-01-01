@@ -1,0 +1,112 @@
+#
+# On a table whose only UNIQUE key is an integer primary key of one column,
+# REPLACE, INSERT IGNORE, ON DUPLICATE KEY UPDATE and UPDATE IGNORE give the
+# same rows in both engines, with and without duckdb_dml_in_batch
+#
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= 3 > 2;
+SET GLOBAL duckdb_dml_in_batch= 2 > 2;
+SET GLOBAL duckdb_dml_in_batch= 1 > 2;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+#
+# Other tables: new rows are written, a taken primary key is an error
+# and a secondary UNIQUE key is not checked
+#
+CREATE TABLE tk (k VARCHAR(20) PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE ck (a INT, b INT, v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+CREATE TABLE su (id INT PRIMARY KEY, u INT, UNIQUE KEY uu (u)) ENGINE=DuckDB;
+INSERT INTO tk VALUES ('a', 1);
+INSERT INTO ck VALUES (1, 1, 1);
+INSERT INTO su VALUES (1, 1);
+REPLACE INTO tk VALUES ('b', 2);
+REPLACE INTO ck VALUES (1, 2, 2);
+REPLACE INTO su VALUES (2, 2);
+INSERT IGNORE INTO tk VALUES ('c', 3);
+INSERT IGNORE INTO ck VALUES (1, 3, 3);
+INSERT IGNORE INTO su VALUES (3, 3);
+INSERT INTO tk VALUES ('d', 4) ON DUPLICATE KEY UPDATE v= 0;
+INSERT INTO ck VALUES (1, 4, 4) ON DUPLICATE KEY UPDATE v= 0;
+INSERT INTO su VALUES (4, 4) ON DUPLICATE KEY UPDATE u= 0;
+REPLACE INTO tk VALUES ('A', 9);
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+INSERT IGNORE INTO tk VALUES ('a', 9);
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+INSERT INTO tk VALUES ('a', 9) ON DUPLICATE KEY UPDATE v= 0;
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+REPLACE INTO ck VALUES (1, 1, 9);
+ERROR 23000: Duplicate entry '1-1' for key 'PRIMARY'
+INSERT IGNORE INTO ck VALUES (1, 1, 9);
+ERROR 23000: Duplicate entry '1-1' for key 'PRIMARY'
+INSERT INTO ck VALUES (1, 1, 9) ON DUPLICATE KEY UPDATE v= 0;
+ERROR 23000: Duplicate entry '1-1' for key 'PRIMARY'
+REPLACE INTO su VALUES (1, 9);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT IGNORE INTO su VALUES (1, 9);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO su VALUES (1, 9) ON DUPLICATE KEY UPDATE u= 0;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+UPDATE IGNORE tk SET k= 'a' WHERE k = 'b';
+ERROR 23000: Duplicate entry 'a' for key 'PRIMARY'
+UPDATE IGNORE ck SET b= 1 WHERE b = 2;
+ERROR 23000: Duplicate entry '1-1' for key 'PRIMARY'
+INSERT IGNORE INTO su VALUES (5, 1);
+SELECT * FROM tk ORDER BY k;
+k	v
+a	1
+b	2
+c	3
+d	4
+SELECT * FROM ck ORDER BY a, b;
+a	b	v
+1	1	1
+1	2	2
+1	3	3
+1	4	4
+SELECT * FROM su ORDER BY id;
+id	u
+1	1
+2	2
+3	3
+4	4
+5	1
+DROP TABLE tk, ck, su;
+#
+# A statement that finds two stored rows with one key is refused
+#
+SET GLOBAL duckdb_ignore_pk= ON;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk= DEFAULT;
+INSERT INTO t VALUES (1, 1);
+INSERT INTO t VALUES (1, 2);
+REPLACE INTO t VALUES (1, 3);
+ERROR HY000: Got error 168 'more than one stored row has the same value for the UNIQUE key PRIMARY' from DuckDB
+INSERT IGNORE INTO t VALUES (1, 3);
+ERROR HY000: Got error 168 'more than one stored row has the same value for the UNIQUE key PRIMARY' from DuckDB
+INSERT INTO t VALUES (1, 3) ON DUPLICATE KEY UPDATE v= 0;
+ERROR HY000: Got error 168 'more than one stored row has the same value for the UNIQUE key PRIMARY' from DuckDB
+SELECT * FROM t ORDER BY v;
+id	v
+1	1
+1	2
+DROP TABLE t;
+#
+# Two sessions that add the same key: the second one waits for the first
+#
+create table a(id int primary key, u int) engine=DuckDB;
+connect  con1,localhost,root,,test;
+begin;
+insert ignore into a values (3,30);
+connection default;
+begin;
+insert ignore into a values (3,31);
+connection con1;
+commit;
+connection default;
+Warnings:
+Warning	1062	Duplicate entry '3' for key 'PRIMARY'
+commit;
+disconnect con1;
+select * from a order by id;
+id	u
+3	30
+drop table a;

@@ -47,6 +47,7 @@
 #include "dml_convertor.h"
 #include "duckdb_timezone.h"
 #include "duckdb_handler_errors.h"
+#include "../ha_duckdb.h"
 #include "my_decimal.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -196,6 +197,7 @@ bool DeltaAppender::undo_statement()
 
 bool DeltaAppenders::undo_statement()
 {
+  forget();
   for (auto it= m_append_infos.begin(); it != m_append_infos.end();)
   {
     if (it->second->undo_statement())
@@ -216,6 +218,7 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
                                      bool replaces_old)
 {
   ++m_row_count;
+  note_key(table);
   m_has_insert= true;
 
   try
@@ -246,9 +249,9 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
   }
   catch (std::exception &ex)
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-             appender_error_message(ex, "Appender error").c_str(),
-             "DuckDB Appender");
+    report_batch_error(current_thd,
+                       appender_error_message(ex, "Appender error"),
+                       HA_DUCKDB_APPEND_ERROR, "DuckDB Appender");
     return HA_DUCKDB_APPEND_ERROR;
   }
 
@@ -334,7 +337,7 @@ bool DeltaAppender::refuses_update(TABLE *table, const uchar *old_row,
   }
   error+= "\": the UPDATE gives it to a row while another row has it; use a "
           "free key range, or change the rows in separate statements";
-  my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR, error.c_str(), "DuckDB");
+  report_duckdb_error(current_thd, error, HA_DUCKDB_DML_ERROR);
   return true;
 }
 
@@ -396,6 +399,7 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
   }
 
   ++m_row_count;
+  note_key(table);
   m_has_delete= true;
 
   try
@@ -441,9 +445,9 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
   }
   catch (std::exception &ex)
   {
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
-             appender_error_message(ex, "Appender error").c_str(),
-             "DuckDB Appender");
+    report_batch_error(current_thd,
+                       appender_error_message(ex, "Appender error"),
+                       HA_DUCKDB_APPEND_ERROR, "DuckDB Appender");
     return HA_DUCKDB_APPEND_ERROR;
   }
 
@@ -880,6 +884,7 @@ void DeltaAppender::cleanup()
 
 void DeltaAppenders::delete_appender(std::string &db, std::string &tb)
 {
+  forget();
   auto key= std::make_pair(db, tb);
   auto it= m_append_infos.find(key);
   if (it == m_append_infos.end())
@@ -890,6 +895,7 @@ void DeltaAppenders::delete_appender(std::string &db, std::string &tb)
 
 void DeltaAppenders::discard_all()
 {
+  forget();
   for (auto &pair : m_append_infos)
     pair.second->discard();
   m_append_infos.clear();
@@ -899,6 +905,7 @@ void DeltaAppenders::discard_all()
 bool DeltaAppenders::flush_one(const std::string &db, const std::string &tb,
                                std::string &error_msg)
 {
+  forget();
   auto it= m_append_infos.find(std::make_pair(db, tb));
   try
   {
@@ -921,6 +928,7 @@ bool DeltaAppenders::flush_one(const std::string &db, const std::string &tb,
 
 bool DeltaAppenders::flush_all(bool idempotent_flag, std::string &error_msg)
 {
+  forget();
   try
   {
     for (auto &pair : m_append_infos)
@@ -967,6 +975,10 @@ DeltaAppender *DeltaAppenders::get_appender(std::string &db, std::string &tb,
   }
 
   auto *raw= appender.get();
+  if (m_keyed_tables.count(key))
+    raw->record_keys(table->key_info[table->s->primary_key]
+                         .key_part[0]
+                         .field->field_index);
   if (!insert_only || myduck::CdcStage::Active())
     m_orders[in_order]= true;
   m_append_infos[key]= std::move(appender);

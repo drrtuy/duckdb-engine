@@ -545,22 +545,22 @@ ha_duckdb::write_row() / update_row() / delete_row()
 
 `UpdateConvertor` / `DeleteConvertor` identify the row by the primary key
 (`DMLConvertor::fill_index_fields_for_where()` in `convertor/dml_convertor.cc`).
-**Tables without a primary key are not reliably supported on this path**
-(reached e.g. when the table has triggers, or when a replica applies row
-events): the WHERE clause then lists every column, and
-
-- a NULL value is emitted as `col = NULL`, which never matches, so the row is
-  not updated or deleted although MariaDB counts it as changed;
-- the NULL flag is read from the new row while the value comes from the old
-  row, so `value → NULL` updates are not applied either;
-- exact duplicate rows are all deleted or updated at once.
-
-Keep `duckdb_require_primary_key=ON` (the default) for such workloads.
+In a table without a primary key they use the DuckDB row id of the row that the
+server has read, so only that row changes, also among equal rows and with NULL
+values. Such changes are not batched. A `NOT NULL UNIQUE` key of a table without
+a declared primary key is the primary key for MariaDB, so this does not apply:
+rows are found by that key, and statements that have to read a row again by
+position or key stay refused, since DuckDB does not enforce it. A table with a column named `rowid` or
+with an `INET4`/`INET6` column has no usable row id or values: its rows are
+found by the values of all columns, which skips rows with NULL values and
+changes all copies of equal rows.
 
 The rows of a batch are written set by set: first the old keys of the statement
 go, then its new rows come. Rows of row events are valid one after another
 instead, so there the last image of a key wins (`DeltaAppender::m_in_order`).
-A batched REPLACE row drops the rows buffered for its key before it
+On a table where REPLACE does not look for the taken key itself (see
+[Statements that meet a taken key](#statements-that-meet-a-taken-key)), a
+batched REPLACE row drops the rows buffered for its key before it
 (`DeltaAppender::append_row_replace()`). It also takes the place of a stored row
 only when the batch of that table already has updates or deletes; otherwise the
 stored key is a duplicate error. If such a batch has inserted rows or changed
@@ -614,6 +614,11 @@ Update_rows_log_event::do_exec_row()
         otherwise: UPDATE … WHERE <before-image PK>
 ```
 
+For a table without a primary key the server looks for the row itself: it scans
+the table and compares all columns. `ha_duckdb::find_row_of_event()` lets DuckDB
+find the candidates first, by the columns of simple types. The row is then
+changed by its DuckDB row id, so one event changes one of several equal rows.
+
 Requirements and limitations:
 
 - **The master must log full row images (`binlog_row_image=FULL`, the
@@ -659,14 +664,14 @@ rnd_init()
   → end any previous scan; register the THD's DuckDB transaction
   → flush pending appenders into that transaction
   → resolve the table and retain its DataTable storage
-  → create per-handler NativeScan / TableScanState and shared checkpoint lock
+  → create per-handler NativeScan / TableScanState
   → DataTable::InitializeScan() over mapped non-system-invisible columns
 rnd_next()
   → check the THD kill state
   → reset the exhausted DataChunk; DataTable::Scan() fetches the next chunk
   → convert one row to MariaDB Field values; return EOF for an empty chunk
 rnd_end() / close()
-  → release the current chunk, cursor, storage reference and checkpoint lock
+  → release the current chunk, cursor and storage reference
 ```
 
 `rnd_init()` and `rnd_next()` call the storage APIs under
@@ -692,8 +697,87 @@ cursors still consume memory. DuckDB's shared buffer pool, MariaDB join/sort
 buffers and write buffers are additional consumers. This removes the known
 full-result materialization source of OOM, not every possible OOM. The path
 still scans and converts all mapped columns; MariaDB evaluates the remaining
-query logic. It does not add handler index access or analytical filter pushdown,
-and a fallback plan can still request an unsupported row-interface operation.
+query logic. It does not offer indexes to the optimizer or add analytical filter
+pushdown, and a fallback plan can still request an unsupported row-interface
+operation.
+
+#### Key lookups
+
+The server reads a table with a constant key, and some joins, through
+`index_read_map()` even though `index_flags()` offers no index. The engine
+answers only equality on the leading columns of the primary key, and only if
+DuckDB enforces that key and compares it as MariaDB does: not a `VARCHAR` key
+with a PAD SPACE or case-insensitive collation, not a `CHAR` key with a
+non-binary collation and not a `DECIMAL` of more than 38 digits. Integer key
+columns become DuckDB filters, so whole row groups are skipped, and
+`key_cmp_if_same()` checks every row that is left. A lookup by a string key reads
+the whole table. Other index calls still return `HA_ERR_WRONG_COMMAND`.
+
+#### Row positions
+
+A sort with a TEXT column, a join in UPDATE or DELETE and similar plans read a row
+again through `rnd_pos()`. The position is the DuckDB row id, so `position()`
+copies nothing, and `rnd_pos()` fetches the row from the table. UPDATE and DELETE
+with ORDER BY or LIMIT run this way in MariaDB, because DuckDB has no such
+syntax. Fetching single rows from compressed text columns is much slower than
+scanning them.
+
+A statement that writes reads rows by key or position only if it can then name
+the row: by a primary key that DuckDB enforces, or by the row id. Tables with an
+`INET4`/`INET6` column are not read this way. An UPDATE of several tables or of a join view stays
+refused with ORDER BY or LIMIT, and so does an UPDATE or DELETE that writes the same table
+through two aliases.
+
+#### Checkpoints and row ids
+
+A full checkpoint can move rows and give them other row ids. An UPDATE, a DELETE
+or a row event that writes a DuckDB table therefore
+takes DuckDB's checkpoint lock before it reads a row, and holds it until the
+transaction ends, also if no row changes. No full checkpoint starts meanwhile,
+and a manual `CHECKPOINT` fails.
+
+Any other statement only has to keep positions valid until it ends. Only the
+scans of a table that MariaDB sorts by position (`filesort_use_addons()` refuses
+to keep the rows in the sort buffer, or the sort has a LIMIT, where MariaDB may
+pick either way) or uses to remove
+the duplicates of a semi-join, and the copy of ALTER TABLE, take DuckDB's vacuum lock, as DuckDB's own index scans do; once a
+position was taken the handler keeps it until `reset()`. A checkpoint only tries
+that lock and does not wait for it: while it is held it runs as a concurrent
+checkpoint, which leaves row ids as they are and does not reclaim deleted rows.
+Other scans take no such lock, and `position()` gives them no row id.
+`rnd_pos()` holds the table lock while it fetches one row.
+
+A full checkpoint that already runs holds the vacuum lock until it is done with
+every table. A statement that needs that lock and starts meanwhile waits for it,
+on any table, and `KILL` does not end that wait. So does an UPDATE or a DELETE,
+which waits for the checkpoint lock.
+
+#### Scans and checkpoints
+
+A checkpoint takes the database checkpoint lock and then, table by table, the
+table lock. An UPDATE, a DDL and a `nextval()` share the database lock until
+their transaction ends. An open scan must therefore not hold a table lock: a
+statement that scans first and writes later would wait for the checkpoint while
+the checkpoint waits for the scan, and `KILL` does not reach either of them.
+
+DuckDB does not change the data under a scan: a checkpoint builds a new row
+group tree and puts it in place of the old one, and a scan keeps the tree it
+started with. But that tree protects only the parts that are already loaded.
+Delete marks and column metadata that are still on disk are read through plain
+pointers, and later checkpoints overwrite those places.
+
+So `open_native_scan()` in `ha_duckdb.cc` holds the table lock only while it
+opens the scan, and loads both for every row group before it lets the lock go.
+It waits for nothing else meanwhile, so it can delay a checkpoint but not
+deadlock with it. The first scan of a big table after a restart starts a little
+later because of this, also with LIMIT; a handler does not repeat it until a
+checkpoint has replaced the tree. DuckDB's own table scans, used by pushed-down queries, take no
+table lock at all (since v1.5, duckdb/duckdb#19867) and do not load the metadata
+in advance.
+
+After an UPDATE, a DDL or a `nextval()` commits, DuckDB keeps its share of the
+database lock until every older transaction has ended. A long SELECT therefore
+still holds checkpoints back once something was updated during it.
 
 #### Fallback warning
 
@@ -793,9 +877,114 @@ INSERT/UPDATE/DELETE within a transaction:
 
 1. Creates a **temporary table** cloning the target schema + 3 auxiliary columns (`#mdb_delete_flag`, `#mdb_row_no`, `#mdb_trx_no`).
 2. Writes inserted row versions and delete markers via the `duckdb::Appender` API.
-3. On `flush()` (at commit/prepare or before the table is read), deletes target rows by primary key: for row events and tables without a unique index every key in the temporary table, otherwise the keys of updated, deleted and REPLACE rows.
-4. Inserts the new rows: for row events and tables without a unique index the row with the greatest `#mdb_row_no` of each key, unless it is a delete marker; otherwise every row that is not a delete marker (after a REPLACE, only rows later than the last marker of their key), so a taken key is a constraint error.
+3. On `flush()` (at commit/prepare or before the table is read), deletes target rows by primary key: for row events and tables without a unique index every key in the temporary table, otherwise the keys of updated and deleted rows, and on those other tables of REPLACE rows.
+4. Inserts the new rows: for row events and tables without a unique index the row with the greatest `#mdb_row_no` of each key, unless it is a delete marker; otherwise every row that is not a delete marker (after such a REPLACE, only rows later than the last marker of their key), so a taken key is a constraint error.
 5. The temp table lives in the connection-local temporary catalog — invisible to other sessions.
+
+## Rows changed by other transactions
+
+DuckDB finds a write conflict only if two transactions change the same column of
+a row or both delete it, so an UPDATE of one column and an UPDATE of another one,
+or a DELETE, would both succeed and one change would be lost. The engine
+therefore claims every row before it is changed: an operator is put into the
+finished plan below each UPDATE and DELETE (`runtime/duckdb_row_claims.cc`), so
+that no optimizer setting of a session removes it. A claim
+lasts until its transaction ends, and for transactions that started before that
+end. It takes one bit per row in blocks of 2048 rows, so a change of 10 million
+rows takes a few megabytes.
+
+A statement that meets a claim waits for the other transaction and starts again
+on a new snapshot if its own transaction holds nothing: the statement started
+it, has written nothing and no other engine takes part. This covers autocommit
+statements and the first statement of a transaction, but not one in a trigger or
+a function. It waits at most `duckdb_lock_wait_timeout` seconds and then gets error 1205; KILL and
+`max_statement_time` end the wait. In every other case the statement gets error
+1213 at once. A waiting transaction holds nothing, so two transactions cannot
+wait for each other.
+
+On the tables where they look for a taken key (see the next section), REPLACE,
+`INSERT ... ON DUPLICATE KEY UPDATE` and INSERT IGNORE claim the row they find
+before they use it, or the primary key they are about to add.
+Only the first row of a statement can wait this way; INSERT IGNORE does not
+claim a row it only skips. A later row of a multi-row upsert or REPLACE only
+checks that nobody holds the new key. A plain INSERT claims nothing.
+
+When the server updates or deletes rows one by one, as with row-based logging or
+ORDER BY, it cannot start again once it has changed a row. So before it gets the
+first row the engine reads the table once, claims every row that matches the
+WHERE clause, and waits and starts again while nothing has been done. A held row
+that does not match is not waited for. While it waits it holds no claim, so a
+statement that changes many rows can be held up for a long time by steady small
+changes; `duckdb_lock_wait_timeout` ends that. With LIMIT and no ORDER BY only
+the first matching row is claimed, so that such a statement does not hold rows
+it leaves alone. A statement whose WHERE clause gives the first primary key
+column no value does not read twice: if nobody else holds a claim in the table,
+it holds the whole table while it runs, and claims the rows it changes. Other
+changes of its rows wait until the statement ends, or get error 1213 if their
+transaction cannot wait, also for rows it leaves alone. New rows are not
+stopped. This needs a
+single-table UPDATE or DELETE that opens no other table and has no WHERE clause
+or one that can be evaluated twice and does not ask whether a NOT NULL column IS
+NULL. Every other row is claimed as it is changed, and a conflict there is error
+1213.
+
+### Claims and the order of locks
+
+Claims live in memory, in one set for the whole server, behind one mutex. A
+transaction is an owner with a start and an end number on one timeline. A claim
+of another owner stands against a transaction while that owner runs, and also
+if it committed after the transaction started. Claims of rolled-back owners, and
+of owners that ended before every running transaction started, are dropped.
+
+A stored row is claimed by its DuckDB row id, one bit in a block of 2048 rows. A
+primary key that is about to be added is claimed by its integer value, one bit
+in a block of 64 keys, apart from the rows, so two different keys never stand
+against each other. A check that keeps no claim adds no entry. One owner at a
+time can hold all rows of a table, only if no claim of another owner on a row of
+it stands; while it does, claiming a row of that table fails.
+
+A statement that meets a claim notes its owner. If it may wait, it closes its
+scan and rolls its transaction back, so it holds no claim and no DuckDB lock,
+waits for that owner to end, checking KILL and the time limit every 100 ms, and
+starts again.
+
+Locks are taken in this order:
+
+1. MariaDB metadata locks
+2. DuckDB's checkpoint lock, shared, held until the transaction ends
+3. DuckDB's vacuum lock, while row positions are in use
+4. DuckDB's table lock, while a scan is opened or one row is fetched
+5. the claims mutex, held briefly; no other lock is taken under it
+
+## Statements that meet a taken key
+
+INSERT IGNORE, REPLACE, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA` with
+IGNORE or REPLACE and UPDATE IGNORE must hear about a taken key before DuckDB
+does, because a violated constraint would end the DuckDB transaction. The server
+announces them with `HA_EXTRA_IGNORE_DUP_KEY`. The engine answers only for a
+table whose single UNIQUE key is a primary key of one integer column
+(`has_only_integer_key()`): `find_duplicate()` looks for a row with the same key
+before each new row, and before an update that changes the key. Other tables are
+written as by a plain statement. A statement that finds two stored rows with one
+key, possible only with `duckdb_ignore_pk=ON`, is refused.
+
+A new row needs no query if the index of the primary key does not hold its key,
+apart from entries the transaction has deleted (`new_primary_key()`). The index
+does not hold rows that are still buffered, so the appender notes their keys; if
+rows were buffered before the first such statement of the transaction, they are
+flushed first.
+
+Without an index (`duckdb_ignore_pk=ON`), and before an update that changes the
+key, a query is needed. It can be avoided in two ways. A new row whose key is
+above all values the column has had, by the statistics of DuckDB and by the rows
+of the statement, needs none; this holds only for a statement that comes before
+any other write of its transaction, is not in a trigger or a function and has not
+updated a row. And once the queries of a statement have taken as long as reading
+all keys of the table would, `fill_key_filter()` puts the keys into a Bloom
+filter. It takes about 8 MB for a million rows and 512 MB at 50 million rows,
+the largest table that gets one; `duckdb_memory_limit` does not include it. The
+filter lasts for one statement, and there is none inside a trigger or a function.
+A row that does meet a taken key is written on its own.
 
 ## FOREIGN KEY constraints
 
@@ -868,6 +1057,7 @@ storage/duckdb/
 │   ├── duckdb_context.h/cc       — DuckdbThdContext: per-THD connection + transactions
 │   ├── duckdb_macro.h/cc         — creates the SQL functions at startup, also when column defaults use them
 │   ├── duckdb_autoinc.h/cc       — finds, names and drops AUTO_INCREMENT sequences
+│   ├── duckdb_checkpoint.h/cc    — one attempt at a checkpoint, and its turn before new transactions
 │   ├── duckdb_query.h/cc         — base text wrappers and dedicated MariaDB AST stream
 │   ├── mariadb_dialect.h/cc      — registration, scoped variable lookup, SELECT AST extraction
 │   ├── mariadb_dialect_expression.cc — expression grammar/transformers

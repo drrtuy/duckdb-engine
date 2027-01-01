@@ -20,6 +20,7 @@
 #ifndef HA_DUCKDB_H
 #define HA_DUCKDB_H
 
+#include <chrono>
 #include <sys/types.h>
 #include <atomic>
 #include <memory>
@@ -39,6 +40,13 @@
 
 #include "duckdb_handler_errors.h"
 
+namespace duckdb
+{
+class DuckTransaction;
+class RowGroupSegmentTree;
+struct StorageIndex;
+} // namespace duckdb
+
 extern handlerton *duckdb_hton;
 
 /*
@@ -49,7 +57,12 @@ extern handlerton *duckdb_hton;
 void duckdb_mark_side_effect_call(THD *thd);
 
 /* Raises a DuckDB error, or the kill message if the THD was killed. */
-void report_duckdb_error(THD *thd, const std::string &error);
+void report_duckdb_error(THD *thd, const std::string &error,
+                         int number= HA_ERR_INTERNAL_ERROR,
+                         const char *from= "DuckDB");
+void report_batch_error(THD *thd, const std::string &error,
+                        int number= HA_ERR_INTERNAL_ERROR,
+                        const char *from= "DuckDB");
 
 /** @brief
   Duckdb_share is a class that will be shared among all open handlers.
@@ -92,6 +105,11 @@ public:
     mysql_mutex_destroy(&autoinc_refill_mutex);
   }
 };
+
+namespace myduck
+{
+struct Session;
+}
 
 /** @brief
   Class definition for the DuckDB storage engine (MariaDB port)
@@ -137,6 +155,12 @@ public:
 
   uint max_supported_key_length() const override { return 10240; }
 
+  /* As InnoDB */
+  uint max_supported_key_part_length() const override
+  {
+    return MAX_DATA_LENGTH_FOR_KEY;
+  }
+
   IO_AND_CPU_COST scan_time() override
   {
     IO_AND_CPU_COST cost;
@@ -165,7 +189,9 @@ public:
 
   int index_read_map(uchar *buf, const uchar *key, key_part_map keypart_map,
                      enum ha_rkey_function find_flag) override;
-  int index_next(uchar *buf) override;
+  int index_next_same(uchar *buf, const uchar *key, uint length) override;
+  int index_end() override;
+  int index_next(uchar *) override;
   int index_prev(uchar *buf) override;
   int index_first(uchar *buf) override;
   int index_last(uchar *buf) override;
@@ -179,6 +205,16 @@ public:
   void position(const uchar *record) override;
   int info(uint) override;
   int extra(enum ha_extra_function operation) override;
+  void print_error(int error, myf errflag) override
+  {
+    THD *thd= ha_thd();
+    if (thd->is_error() &&
+        (thd->get_stmt_da()->sql_errno() == ER_DUP_ENTRY ||
+         thd->get_stmt_da()->sql_errno() == ER_LOCK_DEADLOCK ||
+         thd->get_stmt_da()->sql_errno() == ER_LOCK_WAIT_TIMEOUT))
+      errflag&= ~ME_FATAL;
+    handler::print_error(error, errflag);
+  }
   int external_lock(THD *thd, int lock_type) override;
   /** Under LOCK TABLES the server calls this instead of external_lock(). */
   int start_stmt(THD *thd, thr_lock_type lock_type) override;
@@ -217,14 +253,82 @@ public:
                                   bool commit) override;
 
 private:
+  struct DuplicateRow;
+  std::unique_ptr<DuplicateRow> m_duplicate;
+  struct KeyFilter;
+  std::unique_ptr<KeyFilter> m_key_filter;
+  struct KeyProbe;
+  std::unique_ptr<KeyProbe> m_key_probe;
+  bool new_primary_key(THD *thd);
+  bool m_reports_duplicates= false;
+  bool m_changes_found_row= false;
+  int find_duplicate(THD *thd);
+  int read_key(THD *thd, const std::vector<Field *> &fields,
+               bool claim= false);
+  int store_duplicate(uchar *buf);
+  bool may_wait_for_rows(THD *thd);
+  bool claim_key(THD *thd, bool keep);
+  int claim_new_key(THD *thd, bool keep);
+  duckdb::shared_ptr<myduck::Session> m_key_claims;
+  uint64_t m_key_claims_table= 0;
+  query_id_t m_key_claims_query= 0;
+  int read_row(uchar *buf);
+  int claim_first_row(uchar *buf);
+  int claim_statement_rows(uchar *buf);
+  int wait_for_claimed_row();
+  bool m_holds_table= false;
+  void let_table_go();
+  int claim_changed_row();
+  int read_first_row_with_key(uchar *buf);
+  duckdb::shared_ptr<myduck::Session> m_claims;
+  uint64_t m_claims_table= 0;
+  bool m_claims_first_row= false;
+  query_id_t m_claimed_query= 0;
+  std::chrono::steady_clock::time_point m_lock_deadline;
+  key_part_map m_lookup_parts= 0;
+  int find_duplicate_after_row_locks(THD *thd);
+  void read_highest_keys(THD *thd);
+  int fill_key_filter(THD *thd);
+  int check_key_filter(THD *thd, bool *may_be_taken, bool *added);
   struct NativeScan;
+  int start_scan(key_part_map lookup_parts);
+  int next_row_with_key(uchar *buf);
+  std::string m_lookup_key;
+  std::vector<String> m_read_blobs;
+  struct RowSource;
+  std::unique_ptr<RowSource> m_row_source;
+  static constexpr longlong NO_ROW= -1;
+  longlong current_row_id() const;
+  void keep_row_ids();
+  longlong m_last_lookup_row= NO_ROW;
+  /** DuckDB row id of the row in record[0], -1 if not known */
+  longlong m_row_id= -1;
+  const int64_t *m_chunk_row_ids= nullptr;
+  longlong ambiguous_row_id();
+  signed char m_names_rows= -1;
+  signed char m_enforced_key= -1;
+  bool enforces_primary_key();
+  bool can_name_rows();
+  bool can_read_again();
+  bool needs_single_rows();
+  void find_row_of_event(NativeScan &scan);
+  void read_by_row_ids(NativeScan &scan, const std::string &query);
+  void use_row_ids(NativeScan &scan);
+  bool fetch_chunk();
+  bool fetch_matching_rows(NativeScan &scan);
+  void store_row(const duckdb::DataChunk &chunk, size_t row,
+                 const std::vector<Field *> &fields, uchar *buf);
   std::unique_ptr<NativeScan> scan_state;
+  duckdb::weak_ptr<duckdb::RowGroupSegmentTree> m_loaded_row_groups;
   void note_given_id();
   void note_highest_id();
   void move_sequence();
   ulonglong m_highest_written_id= 0;
   bool m_in_bulk_insert= false;
-  std::unique_ptr<duckdb::DataChunk> current_chunk;
+  void open_native_scan(duckdb::ClientContext &context,
+                        duckdb::DuckTransaction &transaction, NativeScan &scan,
+                        const duckdb::vector<duckdb::StorageIndex> &columns);
+  duckdb::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;
   MY_BITMAP m_blob_map;
   bool m_first_write{true};

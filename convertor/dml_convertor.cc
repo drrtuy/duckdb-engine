@@ -304,10 +304,41 @@ void DMLConvertor::fill_index_fields_for_where(std::vector<Field *> &fields)
   }
 }
 
+bool hides_row_id(const TABLE *table)
+{
+  for (Field **field= table->field; *field; field++)
+    if ((*field)->field_name.length == 5 &&
+        !strncasecmp((*field)->field_name.str, "rowid", 5))
+      return true;
+  return false;
+}
+
+bool has_inet_column(const TABLE *table)
+{
+  for (Field **field= table->field; *field; field++)
+    if (!strncasecmp((*field)->type_handler()->name().ptr(), "inet", 4))
+      return true;
+  return false;
+}
+
+bool names_rows_by_id(const TABLE *table)
+{
+  return table->s->primary_key == MAX_KEY && !hides_row_id(table) &&
+         !has_inet_column(table);
+}
+
 void DMLConvertor::generate_where_clause(String &query)
 {
+  if (m_row_id >= 0)
+  {
+    query.append(STRING_WITH_LEN(" WHERE rowid = "));
+    query.append_longlong(m_row_id);
+    return;
+  }
+
   std::vector<Field *> fields;
   fill_index_fields_for_where(fields);
+  const bool may_be_null= names_rows_by_id(m_table);
   assert(fields.size());
 
   if (!fields.size())
@@ -317,11 +348,28 @@ void DMLConvertor::generate_where_clause(String &query)
 
   for (auto field : fields)
   {
-    append_quoted_identifier(query, field->field_name.str,
-                             field->field_name.length);
-    query.append(STRING_WITH_LEN(" = "));
-
-    append_where_value(query, field);
+    if (!may_be_null)
+    {
+      append_quoted_identifier(query, field->field_name.str,
+                               field->field_name.length);
+      query.append(STRING_WITH_LEN(" = "));
+      append_where_value(query, field);
+    }
+    else
+    {
+      const bool text= field->has_charset() && !is_uuid_field(field);
+      if (text)
+        query.append(STRING_WITH_LEN("encode("));
+      append_quoted_identifier(query, field->field_name.str,
+                               field->field_name.length);
+      if (text)
+        query.append(STRING_WITH_LEN("::VARCHAR) IS NOT DISTINCT FROM encode(("));
+      else
+        query.append(STRING_WITH_LEN(" IS NOT DISTINCT FROM "));
+      append_where_value(query, field);
+      if (text)
+        query.append(STRING_WITH_LEN(")::VARCHAR)"));
+    }
 
     query.append(STRING_WITH_LEN(" AND "));
   }
@@ -384,6 +432,63 @@ void UpdateConvertor::generate_fields_and_values(String &query)
     query.append(STRING_WITH_LEN(", "));
   }
   query.length(query.length() - sizeof_trailing_comma);
+}
+
+FindRowConvertor::FindRowConvertor(TABLE *table)
+    : DMLConvertor(table)
+{
+  /* Types whose values are the same text in MariaDB and in DuckDB */
+  for (Field **field= table->field; *field; field++)
+    switch ((*field)->real_type()) {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+    case MYSQL_TYPE_LONGLONG:
+    case MYSQL_TYPE_NEWDATE:
+    case MYSQL_TYPE_DATETIME2:
+      m_fields.push_back(*field);
+      break;
+    case MYSQL_TYPE_VARCHAR:
+      if ((*field)->has_charset())
+        m_fields.push_back(*field);
+      break;
+    default:
+      break;
+    }
+}
+
+void FindRowConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT rowid FROM "));
+  append_table_name(m_table, query);
+}
+
+void ReadByKeyConvertor::generate_prefix(String &query)
+{
+  query.append(STRING_WITH_LEN("SELECT "));
+  for (const Field *field : m_fields)
+  {
+    append_quoted_identifier(query, field->field_name.str,
+                             field->field_name.length);
+    query.append(STRING_WITH_LEN(", "));
+  }
+  query.length(query.length() - sizeof_trailing_comma);
+  if (m_select_row_id)
+    query.append(STRING_WITH_LEN(", rowid"));
+  query.append(STRING_WITH_LEN(" FROM "));
+  append_table_name(m_table, query);
+}
+
+void ReadByKeyConvertor::generate_where_clause(String &query)
+{
+  Field *field= m_key.key_part[0].field;
+  query.append(STRING_WITH_LEN(" WHERE "));
+  append_quoted_identifier(query, field->field_name.str,
+                           field->field_name.length);
+  query.append(STRING_WITH_LEN(" = "));
+  append_field_value_to_sql(query, field);
+  query.append(STRING_WITH_LEN(" LIMIT 2"));
 }
 
 void DeleteConvertor::generate_prefix(String &query)

@@ -19,7 +19,7 @@ DROP TABLE t;
 SET GLOBAL duckdb_ignore_pk= OFF;
 CREATE TABLE t (c1 INT KEY) ENGINE=DuckDB;
 INSERT INTO t VALUES (1),(1);
-ERROR HY000: Got error 168 'Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "1"' from DuckDB
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
 INSERT INTO t VALUES (1),(2);
 ALTER TABLE t ADD c2 INT NOT NULL;
 SELECT * FROM t ORDER BY c1, c2;

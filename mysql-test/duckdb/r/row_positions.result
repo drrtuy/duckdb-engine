@@ -1,0 +1,172 @@
+#
+# Statements that read a row again by its position: sorting with TEXT
+# columns, UPDATE and DELETE with ORDER BY, LIMIT, joins and subqueries
+#
+# The same statements on DuckDB and on InnoDB give the same results
+# UPDATE with a subquery and ORDER BY changes the rows of the subquery
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT) ENGINE=DuckDB;
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO t SELECT seq, 5000 - seq, CONCAT('t', seq) FROM seq_1_to_5000;
+INSERT INTO t2 SELECT seq * 7 FROM seq_1_to_900;
+UPDATE t SET a= a + 1 WHERE id IN (SELECT id FROM t2) ORDER BY b LIMIT 3;
+UPDATE t SET a= a + 1 WHERE id IN (SELECT id FROM t2) ORDER BY b;
+SELECT COUNT(*), SUM(a) FROM t;
+COUNT(*)	SUM(a)
+5000	12498217
+SELECT a - (5000 - id) AS added, COUNT(*) FROM t GROUP BY added ORDER BY added;
+added	COUNT(*)
+0	4286
+1	711
+2	3
+DROP TABLE t, t2;
+# LOAD DATA and a DELETE from both sides of a self join
+CREATE TABLE d (id INT PRIMARY KEY, a INT, b TEXT) ENGINE=DuckDB;
+CREATE TABLE l (id INT PRIMARY KEY, c TEXT) ENGINE=DuckDB;
+INSERT INTO d SELECT seq, 1000 - seq, CONCAT('t', seq) FROM seq_1_to_1000;
+SELECT * FROM l ORDER BY id;
+id	c
+1	t1000
+2	t1000
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+DELETE x, y FROM d x JOIN d y ON y.id = x.id + 1 WHERE x.id < 500;
+SELECT COUNT(*), SUM(id) FROM d;
+COUNT(*)	SUM(id)
+1000	500500
+SET GLOBAL duckdb_dml_in_batch= OFF;
+DELETE x, y FROM d x JOIN d y ON y.id = x.id + 1 WHERE x.id < 500;
+SELECT COUNT(*), SUM(id) FROM d;
+COUNT(*)	SUM(id)
+1000	500500
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+DROP TABLE d, l;
+# Without a primary key one of two equal rows is changed
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+CREATE TABLE t (a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1), (1), (2);
+DELETE FROM t WHERE a = 1 LIMIT 1;
+SELECT * FROM t ORDER BY a;
+a
+1
+2
+INSERT INTO t VALUES (1), (2);
+UPDATE t SET a = a * 10 ORDER BY a DESC LIMIT 1;
+SELECT * FROM t ORDER BY a;
+a
+1
+1
+2
+20
+DROP TABLE t;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+# A CHAR key read with its padding finds its row
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id CHAR(5) PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET @x= 1;
+SET sql_mode= 'PAD_CHAR_TO_FULL_LENGTH';
+UPDATE t SET a = a + 10 WHERE a = 1;
+UPDATE t SET a = a + 100 ORDER BY id LIMIT 1;
+BEGIN;
+UPDATE t SET a = a + 1000 WHERE a > 2;
+COMMIT;
+SET sql_mode= DEFAULT;
+SELECT * FROM t ORDER BY id, a;
+id	a
+a	1111
+b	2
+c	1003
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id CHAR(5) PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET @x= 1;
+SET sql_mode= 'PAD_CHAR_TO_FULL_LENGTH';
+UPDATE t SET a = a + 10 WHERE a = 1;
+UPDATE t SET a = a + 100 ORDER BY id LIMIT 1;
+BEGIN;
+UPDATE t SET a = a + 1000 WHERE a > 2;
+COMMIT;
+SET sql_mode= DEFAULT;
+SELECT * FROM t ORDER BY id, a;
+id	a
+a	1111
+b	2
+c	1003
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+# Joined UPDATE that could go wrong stays an error
+CREATE TABLE a (id INT PRIMARY KEY, c INT, s VARCHAR(10)) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, aid INT, c INT) ENGINE=DuckDB;
+INSERT INTO a VALUES (1, 1, 'a'), (2, 2, 'b');
+INSERT INTO b VALUES (1, 1, 10), (2, 2, 20);
+UPDATE a x JOIN a y ON x.id = y.id SET x.c = 100, y.s = 'new';
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c ORDER BY b.id LIMIT 2;
+CREATE VIEW j AS SELECT a.id, a.c, b.c AS bc FROM a JOIN b ON b.aid = a.id;
+UPDATE j SET c = c + bc ORDER BY bc;
+UPDATE j SET c = bc ORDER BY id LIMIT 2;
+UPDATE a JOIN b ON a.id = b.aid SET a.c = b.c;
+SELECT * FROM a ORDER BY id;
+id	c	s
+1	10	a
+2	20	b
+DROP VIEW j;
+DROP TABLE a, b;
+# A CHECKPOINT of another session during a row by row UPDATE does not hang
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES (1, 0), (2, 0), (3, 0);
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW
+SET @x= IF(NEW.id = 1, SLEEP(3), 0);
+connect  con1,localhost,root,,;
+UPDATE t SET a = a + 1;
+connection default;
+SELECT run_in_duckdb('CHECKPOINT');
+connection con1;
+disconnect con1;
+connection default;
+SELECT SUM(a) FROM t;
+SUM(a)
+3
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+# Rows keep their positions under LOCK TABLES during a CHECKPOINT
+CREATE TABLE t (id INT PRIMARY KEY, s TEXT) ENGINE=DuckDB;
+SELECT run_in_duckdb('INSERT INTO test.t SELECT i, lpad(i::VARCHAR, 7, ''0'') FROM range(1, 250001) r(i)');
+SELECT run_in_duckdb('CHECKPOINT');
+DELETE FROM t WHERE id <= 150000 AND id % 10 <> 0;
+connect  con1,localhost,root,,;
+SELECT GET_LOCK('row_positions', 0);
+GET_LOCK('row_positions', 0)
+1
+connection default;
+LOCK TABLES t WRITE;
+SET @rows= 0, @bad= 0, @last= '';
+SELECT id, s, IF(@rows = 0, GET_LOCK('row_positions', 60), 0), @bad:= @bad + (s <= @last OR s <> LPAD(id, 7, '0')), @last:= s, @rows:= @rows + 1 FROM t ORDER BY s;
+connection con1;
+connect  con2,localhost,root,,;
+SELECT run_in_duckdb('CHECKPOINT');
+connection con1;
+SELECT RELEASE_LOCK('row_positions');
+connection default;
+UNLOCK TABLES;
+SELECT RELEASE_LOCK('row_positions');
+RELEASE_LOCK('row_positions')
+1
+connection con2;
+disconnect con1;
+disconnect con2;
+connection default;
+SELECT @rows, @bad;
+@rows	@bad
+115000	0
+LOCK TABLES t WRITE;
+ALTER TABLE t ORDER BY s;
+UNLOCK TABLES;
+SELECT COUNT(*), SUM(id) FROM t;
+COUNT(*)	SUM(id)
+115000	21125125000
+DROP TABLE t;
