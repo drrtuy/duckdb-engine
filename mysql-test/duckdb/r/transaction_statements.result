@@ -1,0 +1,271 @@
+#
+# A transaction sees its own writes, and a failed statement leaves nothing
+#
+CREATE DATABASE db_trx_stmt;
+USE db_trx_stmt;
+CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=DuckDB;
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO i VALUES (11,1),(12,NULL),(13,3);
+BEGIN;
+INSERT INTO t VALUES (1,1),(2,2);
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2
+INSERT INTO u SELECT * FROM t;
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+INSERT INTO i SELECT * FROM t;
+DELETE FROM t WHERE id = 1;
+SELECT * FROM t;
+id	v
+2	2
+COMMIT;
+SELECT * FROM t;
+id	v
+2	2
+SELECT * FROM u ORDER BY id;
+id	v
+1	1
+2	2
+SELECT * FROM i ORDER BY id;
+id	v
+1	1
+2	2
+11	1
+12	NULL
+13	3
+# The rows of a failed statement go, the others stay
+BEGIN;
+INSERT INTO t VALUES (3,3);
+INSERT INTO t VALUES (4,4),(5,NULL);
+ERROR 23000: Column 'v' cannot be null
+INSERT INTO t VALUES (6,6);
+INSERT INTO t VALUES (7,NULL);
+ERROR 23000: Column 'v' cannot be null
+INSERT INTO t SELECT * FROM i WHERE id > 10 ORDER BY id;
+ERROR 23000: Column 'v' cannot be null
+UPDATE t SET v = 30 WHERE id = 3;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+2	2
+3	30
+6	6
+# A trigger fails the statement: its rows go from both tables
+CREATE TABLE au (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TRIGGER t_copy AFTER INSERT ON t FOR EACH ROW
+BEGIN
+INSERT INTO au VALUES (NEW.id);
+IF NEW.id = 83 THEN SIGNAL SQLSTATE '45000'; END IF;
+END|
+BEGIN;
+INSERT INTO t VALUES (80,80);
+INSERT INTO t VALUES (81,81),(82,82),(83,83);
+ERROR 45000: Unhandled user-defined exception condition
+INSERT INTO t VALUES (84,84);
+COMMIT;
+SELECT * FROM t WHERE id >= 80 ORDER BY id;
+id	v
+80	80
+84	84
+SELECT * FROM au ORDER BY id;
+id
+80
+84
+DROP TRIGGER t_copy;
+DROP TABLE au;
+DELETE FROM t WHERE id >= 80;
+# The first statement fails after it changed DuckDB
+SET GLOBAL duckdb_dml_in_batch = OFF;
+BEGIN;
+INSERT INTO t VALUES (8,8),(9,NULL);
+ERROR 23000: Column 'v' cannot be null
+INSERT INTO t VALUES (10,10);
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+2	2
+3	30
+6	6
+10	10
+# A later statement fails after it changed DuckDB: the transaction is lost, and says so
+BEGIN;
+INSERT INTO t VALUES (20,20);
+INSERT INTO t VALUES (21,21),(22,NULL);
+ERROR 23000: Column 'v' cannot be null
+INSERT INTO t VALUES (23,23);
+ERROR HY000: Got error 168 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
+USE test;
+SELECT * FROM db_trx_stmt.t;
+ERROR HY000: Got error 122 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
+USE db_trx_stmt;
+SELECT * FROM t;
+ERROR HY000: Got error 122 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
+COMMIT;
+ERROR HY000: Got error 168 'the transaction was aborted by an earlier error and is rolled back, its changes in DuckDB are lost: TransactionContext Error: Current transaction is aborted' from DuckDB
+SELECT * FROM t ORDER BY id;
+id	v
+2	2
+3	30
+6	6
+10	10
+SET GLOBAL duckdb_dml_in_batch = ON;
+# TRUNCATE in another database keeps the current one
+CREATE DATABASE db_trx_other;
+CREATE TABLE db_trx_other.t (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=DuckDB;
+CREATE TABLE db_trx_other.z (id INT PRIMARY KEY) ENGINE=DuckDB;
+USE db_trx_other;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+0
+USE db_trx_stmt;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+4
+TRUNCATE TABLE db_trx_other.z;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+4
+DROP DATABASE db_trx_other;
+# USE in a lost transaction does not leave the tables of another database behind
+CREATE DATABASE db_trx_other;
+CREATE TABLE db_trx_other.t (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO db_trx_other.t VALUES (99,99);
+USE db_trx_other;
+SELECT * FROM t;
+id	v
+99	99
+USE db_trx_stmt;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+4
+SET GLOBAL duckdb_dml_in_batch = OFF;
+BEGIN;
+INSERT INTO t VALUES (40,40);
+INSERT INTO t VALUES (41,41),(42,NULL);
+ERROR 23000: Column 'v' cannot be null
+USE db_trx_other;
+SELECT * FROM t;
+ERROR HY000: Got error 122 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
+ROLLBACK;
+SELECT * FROM t;
+id	v
+99	99
+USE db_trx_stmt;
+SET GLOBAL duckdb_dml_in_batch = ON;
+DROP DATABASE db_trx_other;
+# A value that cannot go into the batch undoes its statement only
+SET GLOBAL duckdb_use_double_for_decimal = OFF;
+CREATE TABLE d (id INT PRIMARY KEY, v DECIMAL(45,2)) ENGINE=DuckDB;
+INSERT INTO d VALUES (1,1),(2,2);
+BEGIN;
+INSERT INTO d VALUES (3,3);
+INSERT INTO d VALUES (4,4),(5,1234567890123456789012345678901234567890),(6,6);
+ERROR HY000: Got error 168 'Decimal value out of range for DECIMAL(38,...)' from DuckDB Appender
+INSERT INTO d VALUES (7,7);
+COMMIT;
+SELECT * FROM d ORDER BY id;
+id	v
+1	1.00
+2	2.00
+3	3.00
+7	7.00
+SET GLOBAL duckdb_use_double_for_decimal = DEFAULT;
+DROP TABLE d;
+# Only a SELECT that reads a table with batched rows writes the batch
+CREATE TABLE other (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE VIEW w AS SELECT * FROM t;
+BEGIN;
+INSERT INTO t VALUES (50,50);
+SELECT COUNT(*) FROM other;
+COUNT(*)
+0
+SELECT COUNT(*) FROM w WHERE v = 50;
+COUNT(*)
+1
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query references a view)
+INSERT INTO t VALUES (51,51);
+SELECT COUNT(*) FROM other WHERE EXISTS (SELECT 1 FROM t WHERE v = 51);
+COUNT(*)
+0
+SELECT (SELECT COUNT(*) FROM t WHERE v > 49) AS in_t FROM DUAL;
+in_t
+2
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (query was not selected for pushdown)
+INSERT INTO t VALUES (50,50);
+SELECT COUNT(*) FROM other;
+COUNT(*)
+0
+SELECT COUNT(*) FROM t;
+ERROR HY000: Got error 122 'Constraint Error: Failed to append: PRIMARY KEY or UNIQUE constraint violation: duplicate key "50"' from DuckDB
+SELECT COUNT(*) FROM other;
+ERROR HY000: Got error 122 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)' from DuckDB
+COMMIT;
+ERROR HY000: Got error 168 'the transaction was aborted by an earlier error and is rolled back, its changes in DuckDB are lost: TransactionContext Error: Current transaction is aborted' from DuckDB
+SELECT COUNT(*) FROM t WHERE id > 49;
+COUNT(*)
+0
+DROP VIEW w;
+DROP TABLE other;
+# A failed statement of more rows than go into one flush
+CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, s VARCHAR(20)) ENGINE=DuckDB;
+BEGIN;
+INSERT INTO big SELECT seq, IF(seq = 250000, NULL, seq), 'first' FROM seq_1_to_250000;
+ERROR 23000: Column 'v' cannot be null
+INSERT INTO big VALUES (1,1,'kept');
+COMMIT;
+SELECT COUNT(*), MIN(s), MAX(s) FROM big;
+COUNT(*)	MIN(s)	MAX(s)
+1	kept	kept
+DELETE FROM big;
+# A failed statement of more rows than a chunk, after more rows than a chunk
+BEGIN;
+INSERT INTO big SELECT seq, seq, IF(seq % 3 = 0, NULL, CONCAT('kept', seq)) FROM seq_1_to_3000;
+INSERT INTO big SELECT seq, IF(seq = 9000, NULL, seq), CONCAT('gone', seq) FROM seq_3001_to_9000;
+ERROR 23000: Column 'v' cannot be null
+INSERT INTO big SELECT seq, seq, IF(seq % 2 = 0, NULL, 'after') FROM seq_3001_to_3100;
+COMMIT;
+SELECT COUNT(*), SUM(v), COUNT(s), SUM(s LIKE 'kept%'), SUM(s = 'after'), SUM(s LIKE 'gone%') FROM big;
+COUNT(*)	SUM(v)	COUNT(s)	SUM(s LIKE 'kept%')	SUM(s = 'after')	SUM(s LIKE 'gone%')
+3100	4806550	2050	2000	50	0
+SELECT COUNT(*) AS wrong FROM big
+WHERE id <= 3000 AND (id % 3 = 0 AND s IS NOT NULL OR id % 3 <> 0 AND IFNULL(s <> CONCAT('kept', id), 1));
+wrong
+0
+DROP TABLE big;
+# A failed statement after an UPDATE and a DELETE that wrote to DuckDB
+INSERT INTO u VALUES (5,5),(6,6);
+BEGIN;
+UPDATE u SET v = 50 WHERE id = 5;
+DELETE FROM u WHERE id = 6;
+INSERT INTO t VALUES (60,60),(61,NULL);
+ERROR 23000: Column 'v' cannot be null
+COMMIT;
+SELECT * FROM u ORDER BY id;
+id	v
+1	1
+2	2
+5	50
+SELECT COUNT(*) FROM t WHERE id >= 60;
+COUNT(*)
+0
+# A lost transaction takes its InnoDB rows with it
+SET GLOBAL duckdb_dml_in_batch = OFF;
+BEGIN;
+INSERT INTO i VALUES (70,70);
+INSERT INTO t VALUES (70,70);
+INSERT INTO t VALUES (71,71),(72,NULL);
+ERROR 23000: Column 'v' cannot be null
+COMMIT;
+ERROR HY000: Got error 168 'the transaction was aborted by an earlier error and is rolled back, its changes in DuckDB are lost: TransactionContext Error: Current transaction is aborted' from DuckDB
+SELECT COUNT(*) FROM i WHERE id = 70;
+COUNT(*)
+0
+SELECT COUNT(*) FROM t WHERE id >= 70;
+COUNT(*)
+0
+SET GLOBAL duckdb_dml_in_batch = ON;
+DROP DATABASE db_trx_stmt;

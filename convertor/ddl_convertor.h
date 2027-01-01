@@ -50,9 +50,9 @@ static inline bool is_uuid_field(const Field *field)
 }
 
 /**
-  Name of the DuckDB sequence backing the AUTO_INCREMENT column of a table.
-  MariaDB allows at most one AUTO_INCREMENT column per table, so the table
-  name alone identifies the sequence.
+  Default name of the DuckDB sequence backing the AUTO_INCREMENT column of a
+  new table. After RENAME TABLE the sequence keeps its name, so the sequence
+  of an existing table comes from myduck::find_autoinc_sequence().
 */
 std::string autoinc_sequence_name(const std::string &table_name);
 
@@ -180,11 +180,18 @@ public:
                        const std::string &schema_name,
                        const std::string &table_name)
       : m_schema_name(schema_name), m_table_name(table_name), m_thd(thd),
-        m_table(table), m_create_info(create_info)
+        m_table(table), m_create_info(create_info),
+        m_autoinc_sequence(autoinc_sequence_name(table_name))
   {
   }
 
   ~CreateTableConvertor() override= default;
+
+  void set_autoinc_sequence(const std::string &name, bool replace)
+  {
+    m_autoinc_sequence= name;
+    m_replace_sequence= replace;
+  }
 
   bool check() override;
 
@@ -202,6 +209,9 @@ private:
 
   /** Create info */
   const HA_CREATE_INFO *m_create_info;
+
+  std::string m_autoinc_sequence;
+  bool m_replace_sequence= false;
 
   /** Append column definition to output.
   @param[in, out]  output  output stream */

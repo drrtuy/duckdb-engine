@@ -300,6 +300,24 @@ DROP TABLE big;
 SET GLOBAL duckdb_allow_run_in_duckdb= @saved_run;
 
 --echo #
+--echo # An INSERT after a load does not get an id that the file has
+--echo #
+CREATE TABLE ids (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO ids (v) VALUES (1);
+--let $ids= $MYSQLTEST_VARDIR/tmp/ids.csv
+--write_file $ids
+2,20
+3,30
+EOF
+--disable_query_log
+--eval SELECT duckdb_load_csv('ids', '$ids') AS loaded
+--enable_query_log
+--remove_file $ids
+INSERT INTO ids (v) VALUES (4), (5);
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(v), MAX(v) FROM ids;
+DROP TABLE ids;
+
+--echo #
 --echo # 11) Cleanup
 --echo #
 --remove_file $pq

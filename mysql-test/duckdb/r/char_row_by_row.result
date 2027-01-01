@@ -1,0 +1,73 @@
+#
+# A CHAR value read with its padding is the value that DuckDB has
+#
+CREATE DATABASE db_char;
+USE db_char;
+SET @saved_batch= @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch= ON;
+CREATE TABLE t (id CHAR(5) PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET @x= 1;
+CREATE TRIGGER td BEFORE DELETE ON t FOR EACH ROW SET @x= 1;
+SET sql_mode= 'PAD_CHAR_TO_FULL_LENGTH';
+UPDATE t SET a = a + 10 WHERE a = 1;
+DELETE FROM t WHERE a = 2;
+BEGIN;
+UPDATE t SET a = a + 100 WHERE a > 2;
+COMMIT;
+SET sql_mode= DEFAULT;
+SELECT id, a FROM t ORDER BY id, a;
+id	a
+a	111
+c	103
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= OFF;
+CREATE TABLE t (id CHAR(5) PRIMARY KEY, a INT) ENGINE=DuckDB;
+INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET @x= 1;
+CREATE TRIGGER td BEFORE DELETE ON t FOR EACH ROW SET @x= 1;
+SET sql_mode= 'PAD_CHAR_TO_FULL_LENGTH';
+UPDATE t SET a = a + 10 WHERE a = 1;
+DELETE FROM t WHERE a = 2;
+BEGIN;
+UPDATE t SET a = a + 100 WHERE a > 2;
+COMMIT;
+SET sql_mode= DEFAULT;
+SELECT id, a FROM t ORDER BY id, a;
+id	a
+a	111
+c	103
+DROP TABLE t;
+SET GLOBAL duckdb_dml_in_batch= @saved_batch;
+# INSERT, a CHAR column in SET and the empty string
+SET sql_mode= 'PAD_CHAR_TO_FULL_LENGTH';
+CREATE TABLE t (id INT PRIMARY KEY, c CHAR(5)) ENGINE=DuckDB;
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET @x= 1;
+INSERT INTO t VALUES (1, 'a'), (2, ''), (3, 'b ');
+UPDATE t SET c= 'z' WHERE c= 'a';
+UPDATE t SET c= '' WHERE id = 3;
+UPDATE t SET c= 'e' WHERE c= '' AND id = 2;
+SET sql_mode= DEFAULT;
+SELECT id, HEX(c) FROM t ORDER BY id;
+id	HEX(c)
+1	7A
+2	65
+3	
+DROP TABLE t;
+# A CHAR default is stored without padding
+SET @saved_require= @@GLOBAL.duckdb_require_primary_key;
+SET GLOBAL duckdb_require_primary_key= OFF;
+SET sql_mode= 'PAD_CHAR_TO_FULL_LENGTH';
+CREATE TABLE t (a INT, c CHAR(6) DEFAULT 'cc', e CHAR(4) DEFAULT '') ENGINE=DuckDB;
+INSERT INTO t (a) VALUES (1), (2);
+ALTER TABLE t ADD COLUMN d CHAR(6) DEFAULT 'dd';
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET @x= 1;
+UPDATE t SET a= a + 10;
+SET sql_mode= DEFAULT;
+SELECT a, HEX(c), HEX(e), HEX(d) FROM t ORDER BY a;
+a	HEX(c)	HEX(e)	HEX(d)
+11	6363		6464
+12	6363		6464
+DROP TABLE t;
+SET GLOBAL duckdb_require_primary_key= @saved_require;
+DROP DATABASE db_char;

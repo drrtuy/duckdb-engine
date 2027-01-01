@@ -75,6 +75,15 @@ public:
     ulonglong end;  ///< one past the last id of the cached block
   };
   alignas(16) std::atomic<Autoinc_range> autoinc_range{{0, 0}};
+  /** The highest id that a statement gave a row itself */
+  std::atomic<ulonglong> highest_given_id{0};
+  /** The sequence is known to stand here or further, 0 if not known */
+  std::atomic<ulonglong> sequence_next{0};
+  std::atomic<uint64_t> loaded_files{0};
+  std::atomic<uint64_t> stored_checked{0};
+  void note_given_id(ulonglong id);
+  void forget_ids();
+  ulonglong autoinc_block{0};
   mysql_mutex_t autoinc_refill_mutex;
   Duckdb_share();
   ~Duckdb_share()
@@ -146,6 +155,8 @@ public:
   int close(void) override;
 
   int write_row(const uchar *buf) override;
+  void start_bulk_insert(ha_rows rows, uint flags) override;
+  int end_bulk_insert() override;
   void get_auto_increment(ulonglong offset, ulonglong increment,
                           ulonglong nb_desired_values, ulonglong *first_value,
                           ulonglong *nb_reserved_values) override;
@@ -159,6 +170,7 @@ public:
   int index_first(uchar *buf) override;
   int index_last(uchar *buf) override;
 
+  int reset() override;
   int rnd_init(bool scan) override;
   int rnd_end() override;
   int rnd_next(uchar *buf) override;
@@ -207,6 +219,11 @@ public:
 private:
   struct NativeScan;
   std::unique_ptr<NativeScan> scan_state;
+  void note_given_id();
+  void note_highest_id();
+  void move_sequence();
+  ulonglong m_highest_written_id= 0;
+  bool m_in_bulk_insert= false;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index= 0;
   MY_BITMAP m_blob_map;

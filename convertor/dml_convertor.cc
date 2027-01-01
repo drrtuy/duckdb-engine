@@ -53,6 +53,13 @@ static void append_quoted_identifier(String &target, const char *name,
   target.append(STRING_WITH_LEN("\""));
 }
 
+void trim_char(const Field *field, String &value)
+{
+  if (field->real_type() == MYSQL_TYPE_STRING && field->has_charset())
+    value.length((uint32) field->charset()->lengthsp(value.ptr(),
+                                                     value.length()));
+}
+
 void append_field_value_to_sql(String &target_str, Field *field)
 {
   if (field->is_null())
@@ -207,6 +214,7 @@ void append_field_value_to_sql(String &target_str, Field *field)
   case MYSQL_TYPE_MEDIUM_BLOB:
   case MYSQL_TYPE_LONG_BLOB: {
     field->val_str(&field_value);
+    trim_char(field, field_value);
 
     if (is_uuid_field(field))
     {

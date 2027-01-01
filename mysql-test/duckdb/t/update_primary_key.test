@@ -1,0 +1,319 @@
+--source ../include/have_duckdb.inc
+--source include/have_sequence.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # UPDATE of a primary key, written row by row
+--echo #
+
+SELECT @@binlog_format;
+call mtr.add_suppression("BINLOG_BASE64_EVENT");
+CREATE DATABASE db_update_key;
+USE db_update_key;
+CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE=DuckDB;
+INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three'),(4,'four');
+
+--echo # A new key that another row still has is refused, as in InnoDB
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+UPDATE t SET id = id + 1;
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+UPDATE t SET id = 5 - id;
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+UPDATE t SET id = 2 WHERE id = 1;
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+UPDATE t SET id = 7;
+SELECT * FROM t ORDER BY id;
+
+--echo # Free keys, and keys that an earlier row of the statement gave up
+UPDATE t SET id = id + 10, v = CONCAT(v, '!') WHERE id > 2;
+UPDATE t SET v = 'TWO' WHERE id = 2;
+UPDATE t SET id = id - 1 WHERE id = 1;
+UPDATE t SET id = id - 1 WHERE id = 2;
+UPDATE t SET id = id - 1 WHERE id = 13;
+UPDATE t SET id = id - 1 WHERE id = 14;
+SELECT * FROM t ORDER BY id;
+
+--echo # INSERT of a taken key after an UPDATE in the same transaction
+BEGIN;
+UPDATE t SET v = 'x' WHERE id = 0;
+INSERT INTO t VALUES (12,'dup');
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # A row may not take the key of a row that is written later
+CREATE TABLE o (a INT, b VARCHAR(5), v INT, PRIMARY KEY (a, b)) ENGINE=DuckDB;
+INSERT INTO o VALUES (4,'x',4),(2,'x',2),(3,'x',3),(1,'x',1);
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+UPDATE o SET a = 5 - a;
+SELECT * FROM o ORDER BY a;
+UPDATE o SET a = a + 10;
+SELECT * FROM o ORDER BY a;
+DROP TABLE o;
+
+--echo # Several statements on the same rows
+BEGIN;
+INSERT INTO t VALUES (20,'new');
+UPDATE t SET id = 21 WHERE id = 20;
+DELETE FROM t WHERE id = 0;
+INSERT INTO t VALUES (0,'again');
+UPDATE t SET v = 'last' WHERE id = 0;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # Refused at the UPDATE itself: the transaction goes on, InnoDB rows stay
+CREATE TABLE k (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE i (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO k VALUES (1,1),(2,2),(3,3);
+BEGIN;
+INSERT INTO i VALUES (1);
+--error ER_GET_ERRMSG
+UPDATE k SET id = 3 - id WHERE id < 3;
+SELECT * FROM k ORDER BY id;
+UPDATE k SET v = 10 WHERE id = 1;
+COMMIT;
+SELECT * FROM k ORDER BY id;
+SELECT * FROM i;
+
+--echo # The key of a row that the UPDATE leaves alone is refused only at COMMIT, and takes all
+BEGIN;
+INSERT INTO i VALUES (2);
+UPDATE k SET id = 3 WHERE id = 1;
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+COMMIT;
+SELECT * FROM k ORDER BY id;
+SELECT * FROM i;
+
+--echo # REPLACE after UPDATE overwrites the row
+BEGIN;
+UPDATE k SET v = 20 WHERE id = 2;
+REPLACE INTO k VALUES (1,11),(3,33);
+REPLACE INTO k VALUES (3,34);
+COMMIT;
+SELECT * FROM k ORDER BY id;
+BEGIN;
+UPDATE k SET id = 4 WHERE id = 1;
+REPLACE INTO k VALUES (4,44),(1,12);
+COMMIT;
+SELECT * FROM k ORDER BY id;
+
+--echo # A plain INSERT of a taken key is an error also next to a REPLACE
+BEGIN;
+UPDATE k SET v = 0 WHERE id = 2;
+INSERT INTO k VALUES (3,0);
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+REPLACE INTO k VALUES (4,0);
+--error ER_GET_ERRMSG
+COMMIT;
+BEGIN;
+UPDATE k SET v = 0 WHERE id = 2;
+REPLACE INTO k VALUES (4,0);
+INSERT INTO k VALUES (3,0);
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+COMMIT;
+BEGIN;
+UPDATE k SET v = 0 WHERE id = 2;
+REPLACE INTO k VALUES (5,1);
+INSERT INTO k VALUES (5,2);
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+COMMIT;
+BEGIN;
+UPDATE k SET v = 21 WHERE id = 2;
+INSERT INTO k VALUES (6,1);
+REPLACE INTO k VALUES (6,2);
+REPLACE INTO k VALUES (6,3),(3,35),(6,4);
+COMMIT;
+SELECT * FROM k ORDER BY id;
+
+--echo # A REPLACE does not hide a duplicate that was not reported yet
+DELETE FROM k;
+INSERT INTO k VALUES (1,1),(2,2),(3,3);
+BEGIN;
+UPDATE k SET id = 3 WHERE id = 1;
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+REPLACE INTO k VALUES (3,33);
+--error ER_GET_ERRMSG
+COMMIT;
+BEGIN;
+UPDATE k SET v = 0 WHERE id = 2;
+INSERT INTO k VALUES (3,0),(8,8);
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+REPLACE INTO k VALUES (3,35);
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM k ORDER BY id;
+BEGIN;
+UPDATE k SET id = 5 WHERE id = 1;
+REPLACE INTO k VALUES (3,33),(5,55);
+COMMIT;
+SELECT * FROM k ORDER BY id;
+
+--echo # Updates of another table do not let a REPLACE overwrite a stored row
+CREATE TABLE m (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO m VALUES (1,1);
+BEGIN;
+UPDATE m SET v = 2;
+REPLACE INTO k VALUES (3,99);
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+COMMIT;
+SELECT * FROM k ORDER BY id;
+SELECT * FROM m;
+DROP TABLE m;
+
+--echo # Row events of two rows after an UPDATE, with duckdb_dml_in_batch switched off
+CREATE TABLE ev (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO ev VALUES (1,1),(2,2);
+RESET MASTER;
+UPDATE ev SET v = v + 100;
+let $MYSQLD_DATADIR= `SELECT @@datadir`;
+let $binlog= query_get_value(SHOW MASTER STATUS, File, 1);
+FLUSH BINARY LOGS;
+--exec $MYSQL_BINLOG $MYSQLD_DATADIR/$binlog > $MYSQLTEST_VARDIR/tmp/ev.sql
+perl;
+  my $dir= $ENV{MYSQLTEST_VARDIR} . '/tmp';
+  open(my $in, '<', "$dir/ev.sql") or die;
+  my $log= do { local $/; <$in> };
+  my @blocks= $log =~ /BINLOG '\n(.*?)\n'/gs;
+  open(my $out, '>', "$dir/ev.inc") or die;
+  print $out "BINLOG '\n", join("\n", @blocks), "\n';\n";
+EOF
+DROP TABLE ev;
+CREATE TABLE ev (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+INSERT INTO ev VALUES (1,1),(2,2);
+BEGIN;
+UPDATE ev SET v = v + 1;
+SET GLOBAL duckdb_dml_in_batch = OFF;
+--disable_query_log
+--source $MYSQLTEST_VARDIR/tmp/ev.inc
+--enable_query_log
+REPLACE INTO ev VALUES (2,7);
+COMMIT;
+SET GLOBAL duckdb_dml_in_batch = ON;
+SELECT * FROM ev ORDER BY id;
+DROP TABLE ev;
+--remove_file $MYSQLTEST_VARDIR/tmp/ev.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/ev.inc
+
+--echo # Keys are compared as their collation compares them
+CREATE TABLE c (id VARCHAR(5) PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO c VALUES ('a'),('B');
+--error ER_GET_ERRMSG
+UPDATE c SET id = IF(id = 'a', 'b', 'd');
+SELECT * FROM c ORDER BY id;
+UPDATE c SET id = UPPER(id);
+SELECT * FROM c ORDER BY id;
+CREATE TABLE l (id VARCHAR(5) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY) ENGINE=DuckDB;
+INSERT INTO l VALUES ('a'),('A');
+UPDATE l SET id = CONCAT(id, 'x');
+SELECT * FROM l ORDER BY id;
+DROP TABLE k, i, c, l;
+
+--echo # Without batches, and with a table that has no key in DuckDB
+SET GLOBAL duckdb_ignore_pk = ON;
+CREATE TABLE n (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE=DuckDB;
+SET GLOBAL duckdb_ignore_pk = DEFAULT;
+INSERT INTO n VALUES (1,'one'),(2,'two'),(3,'three');
+UPDATE n SET id = 3 WHERE id = 1;
+SELECT * FROM n ORDER BY id;
+UPDATE n SET id = id + 10;
+SET GLOBAL duckdb_dml_in_batch = OFF;
+--error ER_GET_ERRMSG,ER_DUP_ENTRY
+UPDATE t SET id = id + 1 WHERE id = 12;
+UPDATE n SET id = id - 1 WHERE id = 12;
+SET GLOBAL duckdb_dml_in_batch = ON;
+SELECT * FROM n ORDER BY id;
+SELECT * FROM t ORDER BY id;
+
+--echo # Writing a batch of another database keeps the current one
+CREATE DATABASE db_update_other;
+CREATE TABLE db_update_other.x (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TABLE db_update_other.t (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE=DuckDB;
+CREATE TABLE copy (id INT, v VARCHAR(10)) ENGINE=InnoDB;
+INSERT INTO db_update_other.x VALUES (1,1);
+INSERT INTO db_update_other.t VALUES (99,'other');
+USE db_update_other;
+SELECT v FROM x;
+USE db_update_key;
+SELECT MAX(id) FROM t;
+BEGIN;
+UPDATE db_update_other.x SET v = 2;
+SELECT v FROM db_update_other.x;
+SELECT MAX(id) FROM t;
+UPDATE db_update_other.x SET v = 3;
+INSERT INTO copy SELECT * FROM t;
+COMMIT;
+SELECT MAX(id) FROM t;
+SELECT COUNT(*), MAX(id) FROM copy;
+DROP DATABASE db_update_other;
+DROP TABLE copy;
+
+--echo # A failed statement of more rows than go into one flush, after an UPDATE
+CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, s VARCHAR(20)) ENGINE=DuckDB;
+INSERT INTO big VALUES (1,1,'kept');
+BEGIN;
+UPDATE big SET s = 'updated' WHERE id = 1;
+INSERT INTO big VALUES (2,2,'kept');
+--error ER_BAD_NULL_ERROR
+INSERT INTO big SELECT seq, IF(seq = 250000, NULL, seq), 'gone' FROM seq_3_to_250000;
+INSERT INTO big VALUES (3,3,'kept');
+COMMIT;
+SELECT * FROM big ORDER BY id;
+DROP TABLE big;
+
+--echo # A failed statement that applies recorded rows is undone too
+CREATE TABLE bl (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+RESET MASTER;
+INSERT INTO bl VALUES (1,1),(2,2),(3,3);
+let $MYSQLD_DATADIR= `SELECT @@datadir`;
+let $binlog= query_get_value(SHOW MASTER STATUS, File, 1);
+FLUSH BINARY LOGS;
+--exec $MYSQL_BINLOG $MYSQLD_DATADIR/$binlog > $MYSQLTEST_VARDIR/tmp/bl.sql
+perl;
+  my $dir= $ENV{MYSQLTEST_VARDIR} . '/tmp';
+  open(my $in, '<', "$dir/bl.sql") or die;
+  my $log= do { local $/; <$in> };
+  my @blocks= $log =~ /BINLOG '\n(.*?)\n'/gs;
+  open(my $out, '>', "$dir/bl.inc") or die;
+  print $out "BINLOG '\n$blocks[0]\n';\n--error ER_SIGNAL_EXCEPTION\nBINLOG '\n",
+             join("\n", @blocks[1..$#blocks]), "\n';\n";
+EOF
+DELETE FROM bl;
+SET @old_triggers= @@GLOBAL.slave_run_triggers_for_rbr;
+SET GLOBAL slave_run_triggers_for_rbr = YES;
+delimiter |;
+CREATE TRIGGER bl_stop BEFORE INSERT ON bl FOR EACH ROW
+  IF NEW.id = 3 THEN SIGNAL SQLSTATE '45000'; END IF|
+delimiter ;|
+BEGIN;
+INSERT INTO bl VALUES (9,9);
+--disable_query_log
+--source $MYSQLTEST_VARDIR/tmp/bl.inc
+--enable_query_log
+INSERT INTO bl VALUES (10,10);
+COMMIT;
+SELECT * FROM bl ORDER BY id;
+
+--echo # Recorded rows that fire a trigger
+DROP TRIGGER bl_stop;
+CREATE TABLE au (id INT PRIMARY KEY, v INT) ENGINE=DuckDB;
+CREATE TRIGGER bl_copy AFTER INSERT ON bl FOR EACH ROW INSERT INTO au VALUES (NEW.id, NEW.v);
+DELETE FROM bl;
+perl;
+  my $dir= $ENV{MYSQLTEST_VARDIR} . '/tmp';
+  open(my $in, '<', "$dir/bl.sql") or die;
+  my $log= do { local $/; <$in> };
+  my @blocks= $log =~ /BINLOG '\n(.*?)\n'/gs;
+  open(my $out, '>', "$dir/bl2.inc") or die;
+  print $out "BINLOG '\n", join("\n", @blocks), "\n';\n";
+EOF
+--disable_query_log
+--source $MYSQLTEST_VARDIR/tmp/bl2.inc
+--enable_query_log
+SELECT * FROM bl ORDER BY id;
+SELECT * FROM au ORDER BY id;
+--remove_file $MYSQLTEST_VARDIR/tmp/bl2.inc
+SET GLOBAL slave_run_triggers_for_rbr = @old_triggers;
+--remove_file $MYSQLTEST_VARDIR/tmp/bl.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/bl.inc
+
+DROP DATABASE db_update_key;
