@@ -21,6 +21,7 @@
 #include <my_global.h>
 #include "sql_class.h"
 #include "sql_lex.h"
+#include "item_func.h"
 #include "log.h"
 
 #undef UNKNOWN
@@ -33,6 +34,10 @@
 #include "mariadb_dialect.h"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/result_modifier.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 
 namespace myduck
 {
@@ -317,6 +322,108 @@ duckdb_query(THD *thd, const std::string &query, bool need_config)
     return duckdb::make_uniq<duckdb::QueryResult>(
         duckdb::ErrorData("unknown exception"));
   }
+}
+
+bool sort_by_position(duckdb::SQLStatement &statement, size_t index,
+                      duckdb::vector<duckdb::Value> labels)
+{
+  auto &node= *statement.Cast<duckdb::SelectStatement>().node;
+  for (auto &modifier : node.modifiers)
+  {
+    if (modifier->type != duckdb::ResultModifierType::ORDER_MODIFIER)
+      continue;
+    auto &orders= modifier->Cast<duckdb::OrderModifier>().orders;
+    if (index >= orders.size() ||
+        orders[index].expression->GetExpressionClass() !=
+            duckdb::ExpressionClass::COLUMN_REF)
+      return false;
+    duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> arguments;
+    arguments.push_back(duckdb::ConstantExpression::FromValue(
+        duckdb::Value::LIST(duckdb::LogicalType::VARCHAR, std::move(labels))));
+    arguments.push_back(std::move(orders[index].expression));
+    orders[index].expression= duckdb::make_uniq<duckdb::FunctionExpression>(
+        "list_position", std::move(arguments));
+    return true;
+  }
+  return false;
+}
+
+namespace
+{
+void find_text_cast(const Item *item, void *found)
+{
+  Item *node= const_cast<Item *>(item);
+  if (!node || node->type() != Item::FUNC_ITEM)
+    return;
+  Item_func *function= static_cast<Item_func *>(node);
+  if (!function->argument_count() ||
+      function->arguments()[0]->cmp_type() != STRING_RESULT)
+    return;
+  const LEX_CSTRING name= function->func_name_cstring();
+  for (const char *cast :
+       {"cast_as_signed", "cast_as_unsigned", "decimal_typecast",
+        "float_typecast", "double_typecast"})
+    if (!strcmp(name.str, cast))
+      *static_cast<bool *>(found)= true;
+}
+
+bool has_text_cast(Item *item)
+{
+  bool found= false;
+  if (item)
+    item->traverse_cond(find_text_cast, &found, Item::PREFIX);
+  return found;
+}
+
+bool has_text_cast(List<Item> &items)
+{
+  List_iterator_fast<Item> it(items);
+  while (Item *item= it++)
+    if (has_text_cast(item))
+      return true;
+  return false;
+}
+
+bool has_text_cast(const SQL_I_List<ORDER> &orders)
+{
+  for (ORDER *order= orders.first; order; order= order->next)
+    if (has_text_cast(*order->item))
+      return true;
+  return false;
+}
+
+}
+
+bool statement_casts_explicitly()
+{
+  THD *thd= current_thd;
+  if (!thd)
+    return false;
+  LEX *lex= thd->lex;
+  if (has_text_cast(lex->value_list) || has_text_cast(lex->update_list))
+    return true;
+  for (SELECT_LEX *sl= lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
+  {
+    if (has_text_cast(sl->item_list) || has_text_cast(sl->where) ||
+        has_text_cast(sl->having) || has_text_cast(sl->group_list) ||
+        has_text_cast(sl->order_list))
+      return true;
+    List_iterator_fast<TABLE_LIST> tables(sl->leaf_tables);
+    while (TABLE_LIST *table= tables++)
+      for (TABLE_LIST *joined= table; joined; joined= joined->embedding)
+        if (has_text_cast(joined->on_expr))
+          return true;
+  }
+  return false;
+}
+
+bool statement_stops_at_bad_text()
+{
+  const THD *thd= current_thd;
+  return !thd || (thd->lex->sql_command != SQLCOM_SELECT &&
+                  thd->lex->sql_command != SQLCOM_DELETE &&
+                  thd->lex->sql_command != SQLCOM_DELETE_MULTI);
 }
 
 /*

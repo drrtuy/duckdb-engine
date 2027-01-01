@@ -23,12 +23,14 @@
 #include "sql_class.h"
 #include "sql_select.h"
 #include "sql_window.h"
+#include "sql_cte.h"
 #include "log.h"
 
 #undef UNKNOWN
 
 #include "ha_duckdb.h"
 #include "ha_duckdb_pushdown.h"
+#include "duckdb_compare.h"
 #include "duckdb_select.h"
 #include "duckdb_query.h"
 #include "duckdb_context.h"
@@ -45,10 +47,22 @@
 #include "item_sum.h"
 #include "item_timefunc.h"
 #include "item_windowfunc.h"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 
 #include <cmath>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_set>
 
@@ -498,7 +512,8 @@ static bool computes_differently(Item *item, bool fixed_offset,
     List_iterator_fast<Item> arguments(
         *static_cast<Item_cond *>(item)->argument_list());
     while (Item *argument= arguments++)
-      if (computes_differently(argument, fixed_offset, in_text))
+      if (computes_differently(argument, fixed_offset, in_text) ||
+          duckdb_condition_differs(argument))
         return true;
     return false;
   }
@@ -516,7 +531,12 @@ static bool computes_differently(Item *item, bool fixed_offset,
                 : sum->get_arg_count()))
       return true;
     for (uint i= 0; i < sum->get_arg_count(); i++)
-      if (computes_differently(sum->get_arg(i), fixed_offset, in_text))
+      if (computes_differently(sum->get_arg(i), fixed_offset, in_text) ||
+          ((sum->sum_func() == Item_sum::MIN_FUNC ||
+            sum->sum_func() == Item_sum::MAX_FUNC) &&
+           duckdb_extremes_differ(sum->get_arg(i))) ||
+          (sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC &&
+           duckdb_sorts_differently(sum->get_arg(i))))
         return true;
     return false;
   }
@@ -534,6 +554,8 @@ static bool computes_differently(Item *item, bool fixed_offset,
       function->arguments()[0]->field_type() == MYSQL_TYPE_TIMESTAMP &&
       static_cast<Item_date_add_interval *>(function)->date_sub_interval &&
       query_mentions(current_thd, {"date_sub", "subdate"}))
+    return true;
+  if (duckdb_compares_differently(function))
     return true;
   if (reads_escaped_json(function) || uses_json_path_of_mariadb(function))
     return true;
@@ -578,20 +600,104 @@ static bool computes_differently(const SQL_I_List<ORDER> *list,
   return false;
 }
 
-static bool joins_differently(List<TABLE_LIST> &tables,
-                                    bool fixed_offset)
+static const Field_enum *enum_sort_key(Item *item)
 {
-  List_iterator<TABLE_LIST> li(tables);
-  while (TABLE_LIST *tbl= li++)
-    if (computes_differently(tbl->on_expr, fixed_offset) ||
-        (tbl->nested_join &&
-         joins_differently(tbl->nested_join->join_list, fixed_offset)))
+  item= item->real_item();
+  if (item->type() != Item::FIELD_ITEM || !duckdb_sorts_differently(item))
+    return nullptr;
+  Field *field= static_cast<Item_field *>(item)->field;
+  return field->real_type() == MYSQL_TYPE_ENUM
+             ? static_cast<const Field_enum *>(field)
+             : nullptr;
+}
+
+static bool sorts_differently(const SQL_I_List<ORDER> *list,
+                              bool enums_by_position= false)
+{
+  for (ORDER *order= list ? list->first : nullptr; order; order= order->next)
+    if (duckdb_sorts_differently(*order->item) &&
+        !(enums_by_position && enum_sort_key(*order->item)))
       return true;
   return false;
 }
 
-static bool query_computes_differently(THD *thd, bool fixed_offset)
+static SELECT_LEX *select_sorted_by_position(THD *thd, SELECT_LEX *sl)
 {
+  if (thd->lex->sql_command != SQLCOM_SELECT || thd->lex->unit.is_unit_op() ||
+      sl != thd->lex->first_select_lex())
+    return nullptr;
+  for (ORDER *order= sl->order_list.first; order; order= order->next)
+    if (enum_sort_key(*order->item))
+      return sl;
+  return nullptr;
+}
+
+static bool sort_enums_by_position(
+    THD *thd, const std::string &query, SELECT_LEX *sl,
+    duckdb::unique_ptr<duckdb::SQLStatement> &statement)
+{
+  std::string error;
+  if (!statement &&
+      !myduck::duckdb_can_bind(thd, query, false, statement, error))
+    return false;
+  size_t index= 0;
+  for (ORDER *order= sl->order_list.first; order;
+       order= order->next, index++)
+  {
+    const Field_enum *field= enum_sort_key(*order->item);
+    if (!field)
+      continue;
+    const TYPELIB *labels= duckdb_enum_labels(field);
+    duckdb::vector<duckdb::Value> values{duckdb::Value("")};
+    for (uint i= 0; i < labels->count; i++)
+      values.emplace_back(
+          std::string(labels->type_names[i], labels->type_lengths[i]));
+    if (!myduck::sort_by_position(*statement, index, std::move(values)))
+      return false;
+  }
+  return true;
+}
+
+static void split_conjunction(Item *cond, std::vector<Item *> &parts);
+static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd);
+
+static bool condition_computes_differently(
+    Item *condition, bool fixed_offset,
+    const std::unordered_set<const Item *> &scanned)
+{
+  std::vector<Item *> parts;
+  split_conjunction(condition, parts);
+  return std::any_of(parts.begin(), parts.end(), [&](Item *part) {
+    return !scanned.count(part) &&
+           (computes_differently(part, fixed_offset) ||
+            duckdb_condition_differs(part));
+  });
+}
+
+static bool joins_differently(
+    List<TABLE_LIST> &tables, bool fixed_offset,
+    const std::unordered_set<const Item *> &scanned)
+{
+  List_iterator<TABLE_LIST> li(tables);
+  while (TABLE_LIST *tbl= li++)
+    if (condition_computes_differently(tbl->on_expr, fixed_offset, scanned) ||
+        (tbl->nested_join &&
+         joins_differently(tbl->nested_join->join_list, fixed_offset, scanned)))
+      return true;
+  return false;
+}
+
+static bool query_computes_differently(THD *thd, bool fixed_offset,
+                                       const SELECT_LEX *by_position= nullptr)
+{
+  bool joins_engines= false;
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+    joins_engines|= tbl->table && !tbl->derived && !tbl->view &&
+                    tbl->table->file->ht != duckdb_hton &&
+                    (tbl != thd->lex->query_tables ||
+                     thd->lex->sql_command == SQLCOM_SELECT);
+  const Duckdb_collation_check collations(joins_engines);
+  const std::unordered_set<const Item *> scanned= conditions_left_to_scan(thd);
   for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
        sl= sl->next_select_in_list())
   {
@@ -601,19 +707,23 @@ static bool query_computes_differently(THD *thd, bool fixed_offset)
     while (Item *item= items++)
       if (computes_differently(item, fixed_offset))
         return true;
-    if (computes_differently(sl->where, fixed_offset) ||
-        computes_differently(sl->having, fixed_offset) ||
+    if (condition_computes_differently(sl->where, fixed_offset, scanned) ||
+        condition_computes_differently(sl->having, fixed_offset, scanned) ||
         computes_differently(&sl->group_list, fixed_offset) ||
         computes_differently(&sl->order_list, fixed_offset) ||
-        joins_differently(sl->top_join_list, fixed_offset))
+        duckdb_subquery_compares_differently(sl) ||
+        sorts_differently(&sl->order_list, sl == by_position) ||
+        joins_differently(sl->top_join_list, fixed_offset, scanned))
       return true;
     List_iterator_fast<Window_spec> windows(sl->window_specs);
     while (Window_spec *window= windows++)
       if (computes_differently(window->partition_list, fixed_offset) ||
-          computes_differently(window->order_list, fixed_offset))
+          computes_differently(window->order_list, fixed_offset) ||
+          sorts_differently(window->order_list))
         return true;
   }
-  return false;
+  SELECT_LEX *global= thd->lex->unit.global_parameters();
+  return global && sorts_differently(&global->order_list, global == by_position);
 }
 
 bool duckdb_dml_differs_from_mariadb(THD *thd)
@@ -639,7 +749,9 @@ bool duckdb_dml_differs_from_mariadb(THD *thd)
 static bool query_has_explicit_system_time(THD *thd)
 {
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
-    if (tbl->vers_conditions.was_set())
+    if (tbl->vers_conditions.was_set() ||
+        (tbl->table && tbl->table->versioned() &&
+         thd->variables.vers_asof_timestamp.type != SYSTEM_TIME_UNSPECIFIED))
       return true;
   return false;
 }
@@ -675,22 +787,36 @@ static bool has_supported_field_layout(TABLE *table,
   return true;
 }
 
-/**
-  Check whether a SELECT_LEX can be pushed down to DuckDB.
+static TABLE_LIST *first_source_table(THD *thd)
+{
+  TABLE_LIST *first= thd->lex->query_tables;
+  return first && thd->lex->sql_command == SQLCOM_INSERT_SELECT
+             ? first->next_global
+             : first;
+}
 
-  Returns true if at least one table is DuckDB.  Non-DuckDB tables are
-  collected in @p external_tables so they can be registered with the
+static bool is_source_table(const TABLE_LIST *table)
+{
+  return table->table && !table->derived && !table->parent_l &&
+         !table->prelocking_placeholder;
+}
+
+/**
+  Check whether the tables of a statement can be read by DuckDB.
+
+  Returns true if at least one of them is a DuckDB table.  Non-DuckDB tables
+  are collected in @p external_tables so they can be registered with the
   replacement-scan mechanism before executing the DuckDB query.
 */
 
-static bool can_pushdown_to_duckdb(SELECT_LEX *sel_lex,
+static bool can_pushdown_to_duckdb(THD *thd,
                                    std::vector<std::string> &external_tables,
                                    bool &has_duckdb_table,
                                    bool allow_trailing_invisible)
 {
-  for (TABLE_LIST *tbl= sel_lex->get_table_list(); tbl; tbl= tbl->next_global)
+  for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
   {
-    if (tbl->derived || !tbl->table)
+    if (!is_source_table(tbl))
       continue;
 
     if (tbl->table->file->ht == duckdb_hton)
@@ -701,39 +827,6 @@ static bool can_pushdown_to_duckdb(SELECT_LEX *sel_lex,
                                       allow_trailing_invisible))
         return false;
       external_tables.emplace_back(tbl->table_name.str);
-    }
-  }
-
-  return has_duckdb_table;
-}
-
-/**
-  Check whether a SELECT_LEX_UNIT (UNION/EXCEPT/INTERSECT) can be
-  pushed down to DuckDB.  Walks every SELECT_LEX in the unit.
-*/
-
-static bool
-can_pushdown_unit_to_duckdb(SELECT_LEX_UNIT *unit,
-                            std::vector<std::string> &external_tables,
-                            bool &has_duckdb_table,
-                            bool allow_trailing_invisible)
-{
-  for (SELECT_LEX *sl= unit->first_select(); sl; sl= sl->next_select())
-  {
-    for (TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_global)
-    {
-      if (tbl->derived || !tbl->table)
-        continue;
-
-      if (tbl->table->file->ht == duckdb_hton)
-        has_duckdb_table= true;
-      else
-      {
-        if (!has_supported_field_layout(tbl->table,
-                                        allow_trailing_invisible))
-          return false;
-        external_tables.emplace_back(tbl->table_name.str);
-      }
     }
   }
 
@@ -855,10 +948,20 @@ static bool reads_locked_insert_target(THD *thd)
   const TABLE_LIST *target= thd->lex->query_tables;
   if (!target || !target->table || target->table->file->has_transactions())
     return false;
+  auto is_written= [target](const TABLE_LIST *table) {
+    return table == target || table->parent_l == target;
+  };
   for (const TABLE_LIST *read= target->next_global; read;
        read= read->next_global)
-    if (read->table && !read->derived && read->table->s == target->table->s)
-      return true;
+  {
+    if (is_written(read) || !read->table || read->derived)
+      continue;
+    for (const TABLE_LIST *written= target; written;
+         written= written->next_global)
+      if (is_written(written) && written->table &&
+          written->table->s == read->table->s)
+        return true;
+  }
   return false;
 }
 
@@ -1339,66 +1442,526 @@ static bool use_direct_cross_engine_scan(THD *thd)
          thd->locked_tables_mode != LTM_NONE;
 }
 
-/*
-  MDEV-43098: remove subquery-bearing predicates from a per-table condition
-  before printing it into the external scan's synthetic SELECT.  An
-  uncorrelated subquery has used_tables() == 0, so make_cond_for_table()
-  retains it; executing it inside the fiber's SELECT can read a DuckDB table,
-  push the synthetic SELECT down to DuckDB again, and recurse without bound.
-*/
-static COND *prune_subqueries_from_cond(THD *thd, COND *cond)
-{
-  if (!cond || !cond->with_subquery())
-    return cond;
+using Column_map= std::map<const Field *, Field *>;
 
-  if (cond->type() == Item::COND_ITEM)
+static Field *base_column(Field *column, const Column_map &columns)
+{
+  auto found= columns.find(column);
+  return found == columns.end() ? column : found->second;
+}
+
+static bool can_run_in_background_scan(Item *item, const TABLE *table,
+                                       const Column_map &columns)
+{
+  if (item->type() == Item::REF_ITEM &&
+      item->real_item()->type() != Item::FIELD_ITEM)
+    return false;
+  item= item->real_item();
+  if (item->basic_const_item())
   {
-    Item_cond *icond= static_cast<Item_cond *>(cond);
-    if (icond->functype() == Item_func::COND_AND_FUNC)
+    if (item->result_type() != STRING_RESULT)
+      return true;
+    StringBuffer<256> buffer;
+    const String *text= item->val_str(&buffer);
+    return text ? text->well_formed_length() == text->length()
+                : item->null_value;
+  }
+  auto all= [table, &columns](Item **items, uint count) {
+    for (uint i= 0; i < count; i++)
+      if (!can_run_in_background_scan(items[i], table, columns))
+        return false;
+    return true;
+  };
+  switch (item->type())
+  {
+  case Item::FIELD_ITEM:
+    return static_cast<Item_field *>(item)->field &&
+           base_column(static_cast<Item_field *>(item)->field, columns)
+                   ->table == table;
+  case Item::CACHE_ITEM: {
+    Item *example= static_cast<Item_cache *>(item)->get_example();
+    return example && can_run_in_background_scan(example, table, columns);
+  }
+  case Item::ROW_ITEM:
+    for (uint i= 0; i < item->cols(); i++)
+      if (!can_run_in_background_scan(item->element_index(i), table, columns))
+        return false;
+    return true;
+  case Item::COND_ITEM: {
+    List_iterator_fast<Item> parts(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *part= parts++)
+      if (!can_run_in_background_scan(part, table, columns))
+        return false;
+    return true;
+  }
+  case Item::FUNC_ITEM: {
+    auto *function= static_cast<Item_func *>(item);
+    switch (function->functype())
     {
-      Item_cond_and *new_cond= new (thd->mem_root) Item_cond_and(thd);
-      if (!new_cond)
-        return nullptr;
-      List_iterator<Item> li(*icond->argument_list());
-      Item *item;
-      while ((item= li++))
+    case Item_func::SUSERVAR_FUNC:
+    case Item_func::GUSERVAR_FUNC:
+    case Item_func::GSYSVAR_FUNC:
+    case Item_func::FUNC_SP:
+    case Item_func::UDF_FUNC:
+      return false;
+    default:
+      break;
+    }
+    Item::vcol_func_processor_result result;
+    function->check_vcol_func_processor(&result);
+    if ((result.errors & (VCOL_NON_DETERMINISTIC | VCOL_IMPOSSIBLE |
+                          VCOL_NEXTVAL | VCOL_AUTO_INC)) ||
+        ((result.errors & VCOL_SESSION_FUNC) && function->const_item()))
+      return false;
+    return all(function->arguments(), function->argument_count());
+  }
+  default:
+    return false;
+  }
+}
+
+static bool is_null_complemented(const TABLE_LIST *table)
+{
+  for (; table; table= table->embedding)
+    if (table->outer_join)
+      return true;
+  return false;
+}
+
+static void split_conjunction(Item *cond, std::vector<Item *> &parts)
+{
+  if (!cond)
+    return;
+  if (cond->type() == Item::COND_ITEM &&
+      static_cast<Item_cond *>(cond)->functype() == Item_func::COND_AND_FUNC)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(cond)->argument_list());
+    while (Item *argument= arguments++)
+      split_conjunction(argument, parts);
+    return;
+  }
+  parts.push_back(cond);
+}
+
+static bool is_on_table_alone(Item *cond, const TABLE *table)
+{
+  List<Item_field> fields;
+  user_variable_walk(cond, &Item::collect_item_field_processor, &fields);
+  List_iterator_fast<Item_field> columns(fields);
+  while (Item_field *column= columns++)
+    if (!column->field || column->field->table != table)
+      return false;
+  return !fields.is_empty();
+}
+
+using Saved_names= std::vector<std::pair<LEX_CSTRING *, LEX_CSTRING>>;
+
+static void set_name(LEX_CSTRING &name, const LEX_CSTRING &column,
+                     Saved_names &saved)
+{
+  saved.push_back({&name, name});
+  name= column;
+}
+
+static void name_base_columns(Item *item, const Column_map &columns,
+                              Saved_names &saved)
+{
+  Item *real= item->real_item();
+  if (real->type() == Item::FIELD_ITEM)
+  {
+    auto *column= static_cast<Item_field *>(real);
+    const LEX_CSTRING &base=
+        base_column(column->field, columns)->field_name;
+    while (item->type() == Item::REF_ITEM)
+    {
+      set_name(item->name, base, saved);
+      set_name(static_cast<Item_ident *>(item)->field_name, base, saved);
+      item= *static_cast<Item_ref *>(item)->ref;
+    }
+    set_name(column->name, base, saved);
+    set_name(column->field_name, base, saved);
+  }
+  else if (real->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> parts(
+        *static_cast<Item_cond *>(real)->argument_list());
+    while (Item *part= parts++)
+      name_base_columns(part, columns, saved);
+  }
+  else if (real->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(real);
+    for (uint i= 0; i < function->argument_count(); i++)
+      name_base_columns(function->arguments()[i], columns, saved);
+  }
+  else if (real->type() == Item::ROW_ITEM)
+    for (uint i= 0; i < real->cols(); i++)
+      name_base_columns(real->element_index(i), columns, saved);
+}
+
+static void print_with_base_columns(Item *cond, const Column_map &columns,
+                                    String &text)
+{
+  Saved_names saved;
+  name_base_columns(cond, columns, saved);
+  cond->print(&text, enum_query_type(QT_ITEM_IDENT_DISABLE_DB_TABLE_NAMES |
+                                     QT_NO_DATA_EXPANSION));
+  for (auto name= saved.rbegin(); name != saved.rend(); ++name)
+    *name->first= name->second;
+}
+
+struct Printed_condition
+{
+  std::string text;
+  std::vector<Item *> items;
+  Column_map columns;
+  bool whole= false;
+};
+
+static bool print_scan_condition(Item *cond, const TABLE *table,
+                                 table_map rejected, bool must_reject_null,
+                                 const Column_map &columns,
+                                 Printed_condition &printed)
+{
+  if (!cond->with_subquery() && !(cond->used_tables() & RAND_TABLE_BIT) &&
+      can_run_in_background_scan(cond, table, columns) &&
+      (!must_reject_null || (cond->not_null_tables() & rejected)))
+  {
+    StringBuffer<1024> part(&my_charset_utf8mb4_general_ci);
+    print_with_base_columns(cond, columns, part);
+    printed.text= std::string(part.ptr(), part.length());
+    printed.items.push_back(cond);
+    printed.whole= true;
+    return true;
+  }
+  if (cond->type() != Item::COND_ITEM ||
+      static_cast<Item_cond *>(cond)->functype() != Item_func::COND_OR_FUNC)
+    return false;
+  Printed_condition any;
+  List_iterator_fast<Item> branches(
+      *static_cast<Item_cond *>(cond)->argument_list());
+  while (Item *branch= branches++)
+  {
+    std::vector<Item *> parts;
+    split_conjunction(branch, parts);
+    std::string every;
+    for (Item *part : parts)
+    {
+      Printed_condition one;
+      if (print_scan_condition(part, table, rejected, must_reject_null, columns,
+                               one))
       {
-        Item *fix= prune_subqueries_from_cond(thd, item);
-        if (fix)
-          new_cond->argument_list()->push_back(fix, thd->mem_root);
-      }
-      switch (new_cond->argument_list()->elements)
-      {
-      case 0:
-        return nullptr;
-      case 1:
-        return new_cond->argument_list()->head();
-      default:
-        if (new_cond->fix_fields(thd, nullptr))
-          return nullptr;
-        return new_cond;
+        every+= (every.empty() ? "(" : " AND (") + one.text + ")";
+        any.items.insert(any.items.end(), one.items.begin(), one.items.end());
       }
     }
-    if (icond->functype() == Item_func::COND_OR_FUNC)
+    if (every.empty())
+      return false;
+    any.text+= (any.text.empty() ? "(" : " OR (") + every + ")";
+  }
+  printed= std::move(any);
+  return true;
+}
+
+static bool is_grouped(Item *item, const SELECT_LEX *select)
+{
+  List<Item_field> fields;
+  if (select->olap != UNSPECIFIED_OLAP_TYPE || item->with_sum_func())
+    return false;
+  user_variable_walk(item, &Item::collect_item_field_processor, &fields);
+  List_iterator_fast<Item_field> used(fields);
+  while (Item_field *column= used++)
+  {
+    bool grouped= false;
+    for (ORDER *order= select->group_list.first; order; order= order->next)
     {
-      Item_cond_or *new_cond= new (thd->mem_root) Item_cond_or(thd);
-      if (!new_cond)
-        return nullptr;
-      List_iterator<Item> li(*icond->argument_list());
-      Item *item;
-      while ((item= li++))
+      Item *group= (*order->item)->real_item();
+      grouped|= group->type() == Item::FIELD_ITEM &&
+                static_cast<Item_field *>(group)->field == column->field;
+    }
+    if (!grouped)
+      return false;
+  }
+  return true;
+}
+
+static Column_map columns_below_derived(SELECT_LEX *select, const TABLE *table)
+{
+  Column_map columns;
+  SELECT_LEX_UNIT *unit= select->master_unit();
+  TABLE_LIST *derived= unit->derived;
+  if (!derived || derived->is_merged_derived() || !derived->table ||
+      unit->with_element || unit->first_select()->next_select() ||
+      unit->global_parameters()->limit_params.explicit_limit ||
+      select->have_window_funcs() || select->olap != UNSPECIFIED_OLAP_TYPE)
+    return columns;
+  const bool grouped= select->group_list.elements || select->with_sum_func;
+  const bool deduplicated= grouped || (select->options & SELECT_DISTINCT);
+  List_iterator_fast<Item> items(select->item_list);
+  uint position= 0;
+  while (Item *item= items++)
+  {
+    Item *real= item->real_item();
+    if (position < derived->table->s->fields &&
+        real->type() == Item::FIELD_ITEM)
+    {
+      Field *column= static_cast<Item_field *>(real)->field;
+      const bool collated=
+          column && column->cmp_type() == STRING_RESULT &&
+          column->type_handler() ==
+              Type_handler::get_handler_by_real_type(column->real_type());
+      if (column && column->table == table && !(deduplicated && collated) &&
+          (!grouped || is_grouped(item, select)))
+        columns[derived->table->field[position]]= column;
+    }
+    position++;
+  }
+  return columns;
+}
+
+static std::vector<Printed_condition>
+external_scan_condition(TABLE_LIST *table)
+{
+  std::vector<Printed_condition> printed;
+  SELECT_LEX *select= table->select_lex;
+  bool null_complemented= is_null_complemented(table);
+  std::vector<Item *> parts;
+  Column_map columns;
+  table_map rejected= table->table->map;
+  auto print= [&](Item *part, bool must_reject_null) {
+    Printed_condition condition;
+    if (!print_scan_condition(part, table->table, rejected, must_reject_null,
+                              columns, condition))
+      return;
+    condition.columns= columns;
+    for (Printed_condition &other : printed)
+      if (other.text == condition.text)
       {
-        Item *fix= prune_subqueries_from_cond(thd, item);
-        if (!fix)
-          return nullptr;
-        new_cond->argument_list()->push_back(fix, thd->mem_root);
+        other.items.insert(other.items.end(), condition.items.begin(),
+                           condition.items.end());
+        other.columns.insert(columns.begin(), columns.end());
+        return;
       }
-      if (new_cond->fix_fields(thd, nullptr))
-        return nullptr;
-      return new_cond;
+    printed.push_back(std::move(condition));
+  };
+  while (select)
+  {
+    parts.clear();
+    split_conjunction(select->where, parts);
+    for (Item *part : parts)
+      print(part, null_complemented);
+    TABLE_LIST *derived= select->master_unit()->derived;
+    if (!derived || !derived->is_merged_derived())
+      break;
+    null_complemented|= is_null_complemented(derived);
+    select= select->outer_select();
+  }
+  if (select)
+    columns= columns_below_derived(select, table->table);
+  if (!columns.empty())
+  {
+    TABLE_LIST *derived= select->master_unit()->derived;
+    rejected= derived->table->map;
+    parts.clear();
+    split_conjunction(select->outer_select()->where, parts);
+    for (Item *part : parts)
+      print(part, null_complemented || is_null_complemented(derived));
+    columns.clear();
+    rejected= table->table->map;
+  }
+  std::vector<const TABLE_LIST *> seen;
+  bool complemented_below= false;
+  auto print_on= [&](const TABLE_LIST *join) {
+    for (; join; join= join->embedding)
+    {
+      if (std::find(seen.begin(), seen.end(), join) != seen.end())
+        continue;
+      seen.push_back(join);
+      parts.clear();
+      split_conjunction(join->on_expr, parts);
+      for (Item *part : parts)
+        if (is_on_table_alone(part, table->table) ||
+            part->type() == Item::COND_ITEM)
+          print(part, complemented_below);
+      complemented_below|= join->outer_join && join->on_expr;
+    }
+  };
+  print_on(table);
+  for (SELECT_LEX *inner= table->select_lex; inner;
+       inner= inner->outer_select())
+  {
+    TABLE_LIST *derived= inner->master_unit()->derived;
+    if (!derived || !derived->is_merged_derived())
+      break;
+    print_on(derived);
+  }
+  if (select && select->having)
+  {
+    parts.clear();
+    split_conjunction(select->having, parts);
+    for (Item *part : parts)
+      if (is_on_table_alone(part, table->table) && !part->with_sum_func() &&
+          is_grouped(part, select) && !is_null_complemented(table))
+        print(part, false);
+  }
+  return printed;
+}
+
+static std::string
+where_of(const std::vector<Printed_condition> &printed)
+{
+  std::string text;
+  for (const Printed_condition &condition : printed)
+    text+= (text.empty() ? "(" : " AND (") + condition.text + ")";
+  return text;
+}
+
+static std::vector<Field *> columns_of(Item *item)
+{
+  List<Item_field> fields;
+  user_variable_walk(item, &Item::collect_item_field_processor, &fields);
+  std::vector<Field *> columns;
+  List_iterator_fast<Item_field> found(fields);
+  while (Item_field *column= found++)
+    if (column->field)
+      columns.push_back(column->field);
+  return columns;
+}
+
+static bool is_column_equality(Item *part)
+{
+  if (part->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(part);
+  return (function->functype() == Item_func::EQ_FUNC ||
+          function->functype() == Item_func::EQUAL_FUNC) &&
+         function->arguments()[0]->real_item()->type() == Item::FIELD_ITEM &&
+         function->arguments()[1]->real_item()->type() == Item::FIELD_ITEM;
+}
+
+static void split_condition(Item *cond, std::vector<Item *> &parts)
+{
+  std::vector<Item *> conjuncts;
+  split_conjunction(cond, conjuncts);
+  for (Item *part : conjuncts)
+    if (part->type() == Item::COND_ITEM)
+    {
+      List_iterator_fast<Item> branches(
+          *static_cast<Item_cond *>(part)->argument_list());
+      while (Item *branch= branches++)
+        split_condition(branch, parts);
+    }
+    else
+      parts.push_back(part);
+}
+
+static std::vector<std::string>
+columns_filtered_by_scan(THD *thd, const TABLE_LIST *table,
+                         const std::vector<Printed_condition> &printed,
+                         bool through_limit= false)
+{
+  std::vector<std::string> filtered(table->table->s->fields);
+  std::map<Field *, Field *> parent;
+  std::vector<Field *> open;
+  std::function<Field *(Field *)> root= [&](Field *column) {
+    auto found= parent.find(column);
+    return found == parent.end() ? column
+                                 : (found->second= root(found->second));
+  };
+  auto join_columns= [&](const std::vector<Field *> &columns) {
+    for (size_t i= 1; i < columns.size(); i++)
+    {
+      Field *left= root(columns[0]), *right= root(columns[i]);
+      if (left != right)
+        parent[right]= left;
+    }
+  };
+  std::vector<Item *> parts;
+  std::vector<const TABLE_LIST *> seen;
+  auto add_on= [&](const TABLE_LIST *join) {
+    for (; join; join= join->embedding)
+      if (std::find(seen.begin(), seen.end(), join) == seen.end())
+      {
+        seen.push_back(join);
+        split_condition(join->on_expr, parts);
+      }
+  };
+  for (const TABLE_LIST *other= first_source_table(thd); other;
+       other= other->next_global)
+    add_on(other);
+  for (SELECT_LEX *select= thd->lex->all_selects_list; select;
+       select= select->next_select_in_list())
+  {
+    SELECT_LEX_UNIT *unit= select->master_unit();
+    if (unit->with_element && unit->with_element->is_recursive)
+      return filtered;
+    split_condition(select->where, parts);
+    split_condition(select->having, parts);
+    TABLE_LIST *derived= unit->derived;
+    add_on(derived);
+    const bool unmerged=
+        derived && !derived->is_merged_derived() &&
+        (through_limit ||
+         !unit->global_parameters()->limit_params.explicit_limit);
+    if (unmerged && !derived->table)
+      return filtered;
+    const bool subquery=
+        unit->item && unit->item->substype() != Item_subselect::EXISTS_SUBS;
+    List_iterator_fast<Item> items(select->item_list);
+    uint position= 0;
+    while (Item *item= items++)
+    {
+      std::vector<Field *> columns= columns_of(item);
+      if (subquery)
+        open.insert(open.end(), columns.begin(), columns.end());
+      if (unmerged && position < derived->table->s->fields)
+      {
+        columns.push_back(derived->table->field[position]);
+        join_columns(columns);
+      }
+      position++;
     }
   }
-  return nullptr;
+  std::set<Item *> applied;
+  for (const Printed_condition &condition : printed)
+    applied.insert(condition.items.begin(), condition.items.end());
+  for (Item *part : parts)
+  {
+    const std::vector<Field *> columns= columns_of(part);
+    join_columns(columns);
+    if (!is_column_equality(part) && !applied.count(part))
+      open.insert(open.end(), columns.begin(), columns.end());
+  }
+  std::set<Field *> reached;
+  for (Field *column : open)
+    reached.insert(root(column));
+  for (const Printed_condition &condition : printed)
+  {
+    std::set<uint> columns;
+    for (Item *item : condition.items)
+      for (Field *column : columns_of(item))
+      {
+        Field *source= base_column(column, condition.columns);
+        if (source->table->s != table->table->s)
+          continue;
+        Field *applied_to= source->table == table->table
+                               ? column
+                               : table->table->field[source->field_index];
+        if (!reached.count(root(applied_to)))
+          columns.insert(source->field_index);
+      }
+    for (uint column : columns)
+      filtered[column]+= "(" + condition.text + ")";
+  }
+  return filtered;
+}
+
+static bool is_read_by_session(THD *thd, const TABLE_LIST *table)
+{
+  return use_direct_cross_engine_scan(thd) ||
+         table->table->s->tmp_table != NO_TMP_TABLE;
 }
 
 enum class PlainKind { OTHER, NUMBER, TEXT, BYTES, DATE, CLOCK, BOOL, NUL };
@@ -1940,9 +2503,11 @@ static void remember_bound(const std::string &shape)
 
 static void register_external_tables(THD *thd)
 {
+  myduck::set_external_default_db(
+      thd->db.str ? std::string(thd->db.str, thd->db.length) : std::string());
   for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
     if (!tbl->derived && tbl->table && tbl->table->file->ht != duckdb_hton)
-      myduck::register_external_table(tbl->table_name.str, tbl->table);
+      myduck::register_external_table(tbl->table, std::string(), false, {}, {}, std::string());
 }
 
 static bool
@@ -1969,6 +2534,908 @@ duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
   return result;
 }
 
+static bool duckdb_has_table(THD *thd, const TABLE_LIST *table)
+{
+  auto &thd_context= *myduck::get_thd_context(thd);
+  if (!table->is_fqtn && thd->db.str)
+    thd_context.config_duckdb_env(std::string(thd->db.str, thd->db.length));
+  auto &context= *thd_context.get_connection().context;
+  bool found= false;
+  context.RunFunctionInTransaction([&]() {
+    const duckdb::QualifiedName path(
+        duckdb::Identifier::InvalidCatalog(),
+        table->is_fqtn ? duckdb::Identifier(
+                             std::string(table->db.str, table->db.length))
+                       : duckdb::Identifier::InvalidSchema(),
+        duckdb::Identifier(
+            std::string(table->table_name.str, table->table_name.length)));
+    found= duckdb::Catalog::GetEntry(
+               context,
+               duckdb::EntryLookupInfo(duckdb::CatalogType::TABLE_ENTRY, path),
+               duckdb::OnEntryNotFound::RETURN_NULL) != nullptr;
+  });
+  return found;
+}
+
+static bool has_column_by_database(const std::string &query,
+                                   const TABLE_LIST *table)
+{
+  std::string text;
+  for (char c : query)
+  {
+    if (c == '`' || (c == ' ' && !text.empty() && text.back() == '.'))
+      continue;
+    if (c == '.' && !text.empty() && text.back() == ' ')
+      text.pop_back();
+    text+= (char) my_tolower(&my_charset_latin1, c);
+  }
+  std::string name= std::string(table->db.str, table->db.length) + "." +
+                    std::string(table->table_name.str, table->table_name.length) +
+                    ".";
+  for (char &c : name)
+    c= (char) my_tolower(&my_charset_latin1, c);
+  return text.find(name) != std::string::npos;
+}
+
+static const char *external_name_conflict(THD *thd, const std::string &query)
+{
+  TABLE_LIST *first= first_source_table(thd);
+  for (TABLE_LIST *tbl= first; tbl; tbl= tbl->next_global)
+  {
+    if (!is_source_table(tbl) || tbl->table->file->ht == duckdb_hton)
+      continue;
+    if (duckdb_has_table(thd, tbl))
+      return "DuckDB has another table with the name of an external table";
+    for (TABLE_LIST *other= first; other; other= other->next_global)
+      if (other != tbl && is_source_table(other) &&
+          other->select_lex == tbl->select_lex &&
+          !strcasecmp(other->alias.str, tbl->alias.str) &&
+          (other->table->file->ht != duckdb_hton ||
+           has_column_by_database(query, tbl) ||
+           has_column_by_database(query, other)))
+        return "two tables have the same name";
+  }
+  return nullptr;
+}
+
+struct External_use
+{
+  TABLE_LIST *table;
+  std::vector<Printed_condition> printed;
+  std::string where;
+  std::vector<std::string> filtered;
+  bool by_session;
+  std::string name;
+  External_use *copy_of;
+  std::vector<Item *> session_conditions;
+};
+
+static const SELECT_LEX_UNIT *enclosing_cte_unit(const TABLE_LIST *table)
+{
+  for (SELECT_LEX *select= table->select_lex; select;
+       select= select->outer_select())
+    if (select->master_unit()->with_element)
+      return select->master_unit();
+  return nullptr;
+}
+
+static const With_element *enclosing_cte(const TABLE_LIST *table)
+{
+  const SELECT_LEX_UNIT *unit= enclosing_cte_unit(table);
+  return unit ? unit->with_element : nullptr;
+}
+
+static bool is_kept_as_cte(THD *thd, const TABLE_LIST *table)
+{
+  for (SELECT_LEX *select= table->select_lex; select;
+       select= select->outer_select())
+  {
+    const SELECT_LEX_UNIT *unit= select->master_unit();
+    if (!unit->with_element)
+      continue;
+    if (unit->with_element->is_recursive)
+      return true;
+    for (SELECT_LEX *other= thd->lex->all_selects_list; other;
+         other= other->next_select_in_list())
+    {
+      const SELECT_LEX_UNIT *other_unit= other->master_unit();
+      if (other_unit->with_element == unit->with_element &&
+          (other_unit != unit || other->first_inner_unit()))
+        return true;
+    }
+  }
+  return false;
+}
+
+static std::vector<External_use *>
+written_uses(const std::vector<External_use *> &uses)
+{
+  std::vector<External_use *> written;
+  for (External_use *use : uses)
+  {
+    const With_element *cte= enclosing_cte(use->table);
+    use->copy_of= nullptr;
+    for (External_use *first : written)
+      if (cte && enclosing_cte(first->table) == cte &&
+          first->where == use->where && first->filtered == use->filtered &&
+          !strcmp(first->table->alias.str, use->table->alias.str))
+        use->copy_of= first;
+    if (!use->copy_of)
+      written.push_back(use);
+  }
+  return written;
+}
+
+static void collect_table_refs(duckdb::QueryNode &node,
+                               std::vector<duckdb::BaseTableRef *> &refs,
+                               std::set<std::string> ctes= {})
+{
+  using Expression= duckdb::unique_ptr<duckdb::ParsedExpression>;
+  for (auto &cte : node.cte_map.map)
+  {
+    const std::string name=
+        duckdb::StringUtil::Lower(cte.first.GetIdentifierName());
+    if (cte.second->query_node)
+    {
+      auto visible= ctes;
+      if (cte.second->query_node->type ==
+          duckdb::QueryNodeType::RECURSIVE_CTE_NODE)
+        visible.insert(name);
+      collect_table_refs(*cte.second->query_node, refs, visible);
+    }
+    ctes.insert(name);
+  }
+
+  std::function<void(Expression &)> visit= [&](Expression &expr) {
+    if (expr->GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY)
+      collect_table_refs(*expr->Cast<duckdb::SubqueryExpression>()
+                              .SubqueryMutable()
+                              ->node,
+                         refs, ctes);
+    duckdb::ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+  };
+  std::function<void(duckdb::TableRef &)> visit_table=
+      [&](duckdb::TableRef &ref) {
+        if (ref.type == duckdb::TableReferenceType::JOIN)
+        {
+          auto &join= ref.Cast<duckdb::JoinRef>();
+          visit_table(*join.left);
+          visit_table(*join.right);
+          if (join.condition)
+            visit(join.condition);
+        }
+        else if (ref.type == duckdb::TableReferenceType::SUBQUERY)
+          collect_table_refs(*ref.Cast<duckdb::SubqueryRef>().subquery->node,
+                             refs, ctes);
+        else if (ref.type == duckdb::TableReferenceType::BASE_TABLE)
+        {
+          auto &table= ref.Cast<duckdb::BaseTableRef>();
+          if (!table.GetQualifiedName().Schema().empty() ||
+              !ctes.count(duckdb::StringUtil::Lower(
+                  table.Table().GetIdentifierName())))
+            refs.push_back(&table);
+        }
+        else
+          duckdb::ParsedExpressionIterator::EnumerateTableRefChildren(
+              ref, visit, [](duckdb::TableRef &) {});
+      };
+
+  if (node.type == duckdb::QueryNodeType::SELECT_NODE)
+  {
+    auto &select= node.Cast<duckdb::SelectNode>();
+    for (Expression &expr : select.select_list)
+      visit(expr);
+    for (Expression &expr : select.groups.group_expressions)
+      visit(expr);
+    for (Expression *expr :
+         {&select.where_clause, &select.having, &select.qualify})
+      if (*expr)
+        visit(*expr);
+    if (select.from_table)
+      visit_table(*select.from_table);
+  }
+  else if (node.type == duckdb::QueryNodeType::SET_OPERATION_NODE)
+  {
+    for (auto &child : node.Cast<duckdb::SetOperationNode>().children)
+      collect_table_refs(*child, refs, ctes);
+  }
+  else if (node.type == duckdb::QueryNodeType::RECURSIVE_CTE_NODE)
+  {
+    auto &recursive= node.Cast<duckdb::RecursiveCTENode>();
+    collect_table_refs(*recursive.left, refs, ctes);
+    collect_table_refs(*recursive.right, refs, ctes);
+  }
+  duckdb::ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, visit);
+}
+
+static bool name_each_use(const std::string &default_db,
+                          const std::string &key,
+                          const std::vector<duckdb::BaseTableRef *> &all_refs,
+                          std::vector<External_use *> &uses)
+{
+  for (const External_use *use : uses)
+    for (const External_use *other : uses)
+      if (enclosing_cte(use->table) &&
+          enclosing_cte(use->table) == enclosing_cte(other->table) &&
+          enclosing_cte_unit(use->table) != enclosing_cte_unit(other->table))
+        return false;
+
+  std::vector<duckdb::BaseTableRef *> refs;
+  for (auto *ref : all_refs)
+  {
+    const auto &schema= ref->GetQualifiedName().Schema().GetIdentifierName();
+    if (myduck::external_table_key(schema.empty() ? default_db : schema,
+                                   ref->Table().GetIdentifierName()) == key)
+      refs.push_back(ref);
+  }
+  if (refs.size() != uses.size())
+    return false;
+  std::sort(refs.begin(), refs.end(),
+            [](const duckdb::BaseTableRef *a, const duckdb::BaseTableRef *b) {
+              return a->query_location.offset < b->query_location.offset;
+            });
+  for (size_t i= 0; i < refs.size(); i++)
+  {
+    const auto &alias= refs[i]->alias.empty() ? refs[i]->Table() : refs[i]->alias;
+    if (refs[i]->query_location.offset == duckdb::QueryLocation::INVALID_OFFSET ||
+        !duckdb::StringUtil::CIEquals(alias.GetIdentifierName(),
+                                      uses[i]->table->alias.str))
+      return false;
+  }
+  for (size_t i= 0; i < refs.size(); i++)
+  {
+    size_t same= 0;
+    while (uses[same]->where != uses[i]->where ||
+           uses[same]->filtered != uses[i]->filtered)
+      same++;
+    uses[i]->name= "\x01" + std::to_string(same);
+    if (refs[i]->alias.empty())
+      refs[i]->alias= refs[i]->Table();
+    refs[i]->SetTable(duckdb::Identifier(
+        refs[i]->Table().GetIdentifierName() + uses[i]->name));
+  }
+  return true;
+}
+
+static bool is_date_compared_with_time(Item *condition, const Field *column)
+{
+  if (condition->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> parts(
+        *static_cast<Item_cond *>(condition)->argument_list());
+    while (Item *part= parts++)
+      if (is_date_compared_with_time(part, column))
+        return true;
+    return false;
+  }
+  if (column->type() != MYSQL_TYPE_DATE ||
+      condition->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(condition);
+  for (uint i= 0; i < function->argument_count(); i++)
+  {
+    Item *constant= function->arguments()[i];
+    if (!constant->const_item() || constant->result_type() != STRING_RESULT ||
+        constant->cmp_type() == TIME_RESULT)
+      continue;
+    StringBuffer<64> buffer;
+    const String *text= constant->val_str(&buffer);
+    if (text && text->length() > 10 &&
+        std::string(text->ptr() + 10, text->length() - 10) != " 00:00:00")
+      return true;
+  }
+  return false;
+}
+
+static bool has_temporary_condition_for_mariadb(THD *thd)
+{
+  if (use_direct_cross_engine_scan(thd))
+    return false;
+  for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
+    if (is_source_table(tbl) && tbl->table->file->ht != duckdb_hton &&
+        tbl->table->s->tmp_table != NO_TMP_TABLE)
+      for (const Printed_condition &condition : external_scan_condition(tbl))
+        for (Item *item : condition.items)
+          for (Field *read : columns_of(item))
+          {
+            const Field *column= base_column(read, condition.columns);
+            if (column->table == tbl->table &&
+                (column->type() == MYSQL_TYPE_YEAR ||
+                 column->cmp_type() == TIME_RESULT ||
+                 column->type_handler() !=
+                     Type_handler::get_handler_by_real_type(
+                         column->real_type())))
+              return true;
+          }
+  return false;
+}
+
+static bool has_only_full_years(Item *item)
+{
+  item= item->real_item();
+  if (item->basic_const_item())
+    return item->type() == Item::NULL_ITEM ||
+           (item->result_type() == INT_RESULT &&
+            (item->val_int() == 0 ||
+             (item->val_int() >= 1901 && item->val_int() <= 2155)));
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> parts(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *part= parts++)
+      if (!has_only_full_years(part))
+        return false;
+  }
+  else if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (!has_only_full_years(function->arguments()[i]))
+        return false;
+  }
+  return true;
+}
+
+static bool duckdb_reads_differently(Item *condition, const Field *column)
+{
+  return (column->type() == MYSQL_TYPE_YEAR &&
+          !has_only_full_years(condition)) ||
+         column->type_handler() !=
+             Type_handler::get_handler_by_real_type(column->real_type()) ||
+         is_date_compared_with_time(condition, column);
+}
+
+static std::vector<Printed_condition>
+conditions_of_session_read(const TABLE *table,
+                           const std::vector<Printed_condition> &printed)
+{
+  std::vector<Printed_condition> evaluated;
+  for (const Printed_condition &condition : printed)
+  {
+    if (!condition.whole)
+      continue;
+    bool own= true, misread= false;
+    for (Field *column : columns_of(condition.items[0]))
+    {
+      own&= column->table == table;
+      misread|= duckdb_reads_differently(condition.items[0], column);
+    }
+    if (own && misread)
+      evaluated.push_back(condition);
+  }
+  return evaluated;
+}
+
+static SELECT_LEX *merged_into(SELECT_LEX *select)
+{
+  for (TABLE_LIST *derived= select->master_unit()->derived;
+       derived && derived->is_merged_derived();
+       derived= select->master_unit()->derived)
+    select= select->outer_select();
+  return select;
+}
+
+static bool is_rejected_by_where(const TABLE_LIST *table)
+{
+  if (!table->table || !table->outer_join ||
+      is_null_complemented(table->embedding))
+    return false;
+  std::vector<Item *> parts;
+  split_conjunction(table->select_lex->where, parts);
+  return std::any_of(parts.begin(), parts.end(), [&](Item *part) {
+    return part->not_null_tables() & table->table->map;
+  });
+}
+
+static bool is_complemented_in_select(const TABLE_LIST *table)
+{
+  for (;;)
+  {
+    if (is_null_complemented(table) && !is_rejected_by_where(table))
+      return true;
+    TABLE_LIST *derived= table->select_lex->master_unit()->derived;
+    if (!derived || !derived->is_merged_derived())
+      return false;
+    table= derived;
+  }
+}
+
+static void add_column_equality(
+    Item *left, Item *right, const Column_map &columns,
+    std::vector<std::pair<const Field *, const Field *>> &equal)
+{
+  left= left->real_item();
+  right= right->real_item();
+  if (left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM)
+    return;
+  Field *a= static_cast<Item_field *>(left)->field;
+  Field *b= static_cast<Item_field *>(right)->field;
+  if (a && b)
+    equal.push_back({base_column(a, columns), base_column(b, columns)});
+}
+
+static std::vector<Item *> conditions_of_select(THD *thd, SELECT_LEX *joined)
+{
+  std::vector<Item *> parts;
+  split_conjunction(joined->where, parts);
+  for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
+  {
+    if (merged_into(tbl->select_lex) != joined ||
+        is_complemented_in_select(tbl))
+      continue;
+    for (const TABLE_LIST *join= tbl; join; join= join->embedding)
+      split_conjunction(join->on_expr, parts);
+    for (SELECT_LEX *select= tbl->select_lex; select != joined;
+         select= select->outer_select())
+      split_conjunction(select->where, parts);
+  }
+  return parts;
+}
+
+static void add_equalities(
+    const std::vector<Item *> &parts, const Column_map &columns,
+    bool skip_complemented,
+    std::vector<std::pair<const Field *, const Field *>> &equal)
+{
+  for (Item *part : parts)
+  {
+    if (!is_column_equality(part) ||
+        static_cast<Item_func *>(part)->functype() != Item_func::EQ_FUNC)
+      continue;
+    Item **arguments= static_cast<Item_func *>(part)->arguments();
+    if (skip_complemented)
+    {
+      bool complemented= false;
+      for (uint i= 0; i < 2; i++)
+      {
+        const Field *column=
+            static_cast<Item_field *>(arguments[i]->real_item())->field;
+        complemented|=
+            column && column->table->pos_in_table_list &&
+            is_complemented_in_select(column->table->pos_in_table_list);
+      }
+      if (complemented)
+        continue;
+    }
+    add_column_equality(arguments[0], arguments[1], columns, equal);
+  }
+}
+
+static void add_in_equality(
+    THD *thd, SELECT_LEX *subquery, SELECT_LEX *outer,
+    std::vector<std::pair<const Field *, const Field *>> &equal)
+{
+  SELECT_LEX_UNIT *unit= subquery->master_unit();
+  Item_subselect *item= unit->item;
+  if (item->substype() != Item_subselect::IN_SUBS ||
+      unit->first_select()->next_select() || subquery->group_list.elements ||
+      subquery->with_sum_func || subquery->have_window_funcs() ||
+      unit->global_parameters()->limit_params.explicit_limit ||
+      subquery->item_list.elements != 1)
+    return;
+  Item *left= static_cast<Item_in_subselect *>(item)->left_exp();
+  Item *column= subquery->item_list.head();
+  const bool never_null= !left->maybe_null() && !column->maybe_null();
+  auto is_in= [item](Item *part) {
+    auto *function= part->type() == Item::FUNC_ITEM
+                        ? static_cast<Item_func *>(part)
+                        : nullptr;
+    return part == item || (function && function->argument_count() == 2 &&
+                            function->arguments()[1] == item);
+  };
+  for (Item *part : conditions_of_select(thd, outer))
+  {
+    auto *function= part->type() == Item::FUNC_ITEM
+                        ? static_cast<Item_func *>(part)
+                        : nullptr;
+    if (is_in(part) ||
+        (never_null && function &&
+         function->functype() == Item_func::NOT_FUNC &&
+         is_in(function->arguments()[0])))
+    {
+      add_column_equality(left, column, {}, equal);
+      return;
+    }
+  }
+}
+
+struct Binding
+{
+  std::vector<std::pair<const Field *, const Field *>> equal;
+  std::set<const SELECT_LEX *> within;
+};
+
+static Binding binding_of_rows(THD *thd, const TABLE_LIST *table)
+{
+  Binding binding;
+  Column_map columns;
+  bool complemented= false;
+  SELECT_LEX *select= merged_into(table->select_lex);
+  const TABLE_LIST *joined= table;
+  while (select)
+  {
+    std::vector<Item *> own;
+    for (const TABLE_LIST *part= joined; part;)
+    {
+      for (const TABLE_LIST *join= part; join; join= join->embedding)
+        split_conjunction(join->on_expr, own);
+      TABLE_LIST *derived= part->select_lex->master_unit()->derived;
+      part= derived && derived->is_merged_derived() ? derived : nullptr;
+    }
+    add_equalities(own, columns, false, binding.equal);
+    complemented|= joined && is_complemented_in_select(joined);
+    add_equalities(conditions_of_select(thd, select), columns, complemented,
+                   binding.equal);
+    binding.within.insert(select);
+
+    SELECT_LEX_UNIT *unit= select->master_unit();
+    if (unit->item)
+    {
+      SELECT_LEX *outer= merged_into(select->outer_select());
+      add_in_equality(thd, select, outer, binding.equal);
+      select= outer;
+      joined= nullptr;
+    }
+    else if (unit->derived && columns.empty())
+    {
+      columns= columns_below_derived(select, table->table);
+      if (columns.empty())
+        break;
+      joined= unit->derived;
+      select= merged_into(unit->derived->select_lex);
+    }
+    else
+      break;
+  }
+  return binding;
+}
+
+static bool is_integer_column(const Field *column)
+{
+  return column->cmp_type() == INT_RESULT && column->type() != MYSQL_TYPE_YEAR;
+}
+
+static std::map<const Field *, const Field *> equal_columns(
+    const std::vector<std::pair<const Field *, const Field *>> &equal)
+{
+  std::map<const Field *, const Field *> parent;
+  std::function<const Field *(const Field *)> root= [&](const Field *column) {
+    auto found= parent.find(column);
+    return found == parent.end() ? column
+                                 : (found->second= root(found->second));
+  };
+  for (const auto &pair : equal)
+  {
+    if (!(is_integer_column(pair.first) && is_integer_column(pair.second)) &&
+        !(pair.first->table->s == pair.second->table->s &&
+          pair.first->field_index == pair.second->field_index))
+      continue;
+    const Field *left= root(pair.first), *right= root(pair.second);
+    if (left != right)
+      parent[right]= left;
+  }
+  std::map<const Field *, const Field *> roots;
+  for (const auto &column : parent)
+    roots[column.first]= root(column.first);
+  for (const auto &column : parent)
+    roots[root(column.first)]= root(column.first);
+  return roots;
+}
+
+static bool same_rows_by_key(const TABLE *table,
+                             const std::set<uint> &equal_columns)
+{
+  for (uint key= 0; key < table->s->keys; key++)
+  {
+    const KEY &index= table->key_info[key];
+    if (!(index.flags & HA_NOSAME) || (index.flags & HA_NULL_PART_KEY))
+      continue;
+    uint part= 0;
+    while (part < index.user_defined_key_parts &&
+           !(index.key_part[part].key_part_flag & HA_PART_KEY_SEG) &&
+           equal_columns.count(index.key_part[part].fieldnr - 1))
+      part++;
+    if (part == index.user_defined_key_parts)
+      return true;
+  }
+  return false;
+}
+
+struct Scan_conditions
+{
+  TABLE_LIST *table;
+  std::vector<Printed_condition> printed;
+};
+
+static std::vector<Scan_conditions> external_scan_conditions(THD *thd)
+{
+  std::vector<Scan_conditions> scans;
+  for (TABLE_LIST *tbl= first_source_table(thd); tbl; tbl= tbl->next_global)
+    if (is_source_table(tbl) && tbl->table->file->ht != duckdb_hton)
+      scans.push_back({tbl, external_scan_condition(tbl)});
+
+  std::vector<std::vector<Printed_condition>> written;
+  for (const Scan_conditions &scan : scans)
+    written.push_back(scan.printed);
+
+  for (size_t i= 0; i < scans.size(); i++)
+  {
+    TABLE *own= scans[i].table->table;
+    if (is_read_by_session(thd, scans[i].table) ||
+        std::none_of(scans.begin(), scans.end(), [&](const Scan_conditions &s) {
+          return s.table != scans[i].table && s.table->table->s == own->s;
+        }))
+      continue;
+    const Binding binding= binding_of_rows(thd, scans[i].table);
+    const auto roots= equal_columns(binding.equal);
+    for (size_t j= 0; j < scans.size(); j++)
+    {
+      TABLE *other= scans[j].table->table;
+      if (i == j || other->s != own->s || written[j].empty() ||
+          is_complemented_in_select(scans[j].table) ||
+          is_read_by_session(thd, scans[j].table) ||
+          !binding.within.count(merged_into(scans[j].table->select_lex)))
+        continue;
+      std::set<uint> equal;
+      for (uint column= 0; column < own->s->fields; column++)
+      {
+        auto a= roots.find(own->field[column]);
+        auto b= roots.find(other->field[column]);
+        if (a != roots.end() && b != roots.end() && a->second == b->second)
+          equal.insert(column);
+      }
+      const bool same_row= same_rows_by_key(own, equal);
+      for (const Printed_condition &condition : written[j])
+      {
+        bool holds= !equal.empty();
+        for (Item *item : condition.items)
+          for (Field *read : columns_of(item))
+          {
+            const Field *column= base_column(read, condition.columns);
+            holds&= column->table == other &&
+                    (same_row || (equal.count(column->field_index) &&
+                                  column->cmp_type() != STRING_RESULT));
+          }
+        if (holds && std::none_of(scans[i].printed.begin(),
+                                  scans[i].printed.end(),
+                                  [&](const Printed_condition &have) {
+                                    return have.text == condition.text;
+                                  }))
+          scans[i].printed.push_back(condition);
+      }
+    }
+  }
+  return scans;
+}
+
+static void
+register_external_tables(THD *thd, const std::string &query,
+                         duckdb::unique_ptr<duckdb::SQLStatement> &statement)
+{
+  const std::string default_db=
+      thd->db.str ? std::string(thd->db.str, thd->db.length) : std::string();
+  myduck::set_external_default_db(default_db);
+  std::vector<External_use> uses;
+  std::map<std::string, std::vector<size_t>> tables;
+  const std::vector<Scan_conditions> scans= external_scan_conditions(thd);
+  for (const Scan_conditions &scan : scans)
+    {
+      TABLE_LIST *tbl= scan.table;
+      const std::vector<Printed_condition> &printed= scan.printed;
+      const std::string where= where_of(printed);
+      const bool by_session= is_read_by_session(thd, tbl);
+      std::vector<std::string> filtered;
+      std::vector<Item *> session_conditions;
+      if (!by_session)
+        filtered= columns_filtered_by_scan(thd, tbl, printed);
+      else
+      {
+        const std::vector<Printed_condition> evaluated=
+            conditions_of_session_read(tbl->table, printed);
+        if (!evaluated.empty())
+        {
+          filtered= columns_filtered_by_scan(thd, tbl, evaluated, true);
+          for (const Printed_condition &condition : evaluated)
+            session_conditions.push_back(condition.items[0]);
+        }
+      }
+      const TABLE_SHARE *share= tbl->table->s;
+      tables[myduck::external_table_key(
+                 std::string(share->db.str, share->db.length),
+                 std::string(share->table_name.str, share->table_name.length))]
+          .push_back(uses.size());
+      uses.push_back(
+          {tbl, printed, where, std::move(filtered), by_session, {}, nullptr,
+           std::move(session_conditions)});
+    }
+
+
+  std::vector<duckdb::BaseTableRef *> refs;
+  for (auto &table : tables)
+  {
+    std::vector<External_use *> same;
+    bool any_condition= false, differ= false;
+    for (size_t i : table.second)
+    {
+      same.push_back(&uses[i]);
+      any_condition|= !uses[i].by_session && !uses[i].where.empty();
+      for (const std::string &column : uses[i].filtered)
+        any_condition|= !column.empty();
+      differ|= uses[i].where != same[0]->where ||
+               uses[i].filtered != same[0]->filtered;
+    }
+    if (same.size() < 2 || !any_condition || !differ)
+      continue;
+    if (!statement)
+    {
+      auto *ctx= myduck::get_thd_context(thd);
+      if (!ctx || !ctx->has_connection())
+        break;
+      try
+      {
+        statement= myduck::parse_mariadb_statement(ctx->get_connection(), query);
+      }
+      catch (...)
+      {
+        break;
+      }
+    }
+    if (refs.empty())
+      collect_table_refs(
+          *statement->Cast<duckdb::SelectStatement>().node, refs);
+    std::vector<External_use *> written= written_uses(same);
+    if (name_each_use(default_db, table.first, refs, written))
+      for (External_use *use : same)
+        if (use->copy_of)
+          use->name= use->copy_of->name;
+  }
+
+  for (auto &use : uses)
+  {
+    if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
+      sql_print_information("CROSS-ENGINE: WHERE for '%s': %s",
+                            use.table->table_name.str, use.where.c_str());
+    myduck::register_external_table(use.table->table, use.where,
+                                    use.by_session, use.filtered,
+                                    use.session_conditions, use.name);
+  }
+}
+
+static bool has_integer_constants(Item *item)
+{
+  item= item->real_item();
+  if (item->basic_const_item())
+    return item->result_type() == INT_RESULT || item->type() == Item::NULL_ITEM;
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> parts(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *part= parts++)
+      if (!has_integer_constants(part))
+        return false;
+  }
+  else if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (!has_integer_constants(function->arguments()[i]))
+        return false;
+  }
+  return true;
+}
+
+static bool compares_integers(Item *condition)
+{
+  for (const Field *column : columns_of(condition))
+    switch (column->real_type())
+    {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+    case MYSQL_TYPE_LONGLONG:
+      break;
+    case MYSQL_TYPE_YEAR:
+      if (!has_only_full_years(condition))
+        return false;
+      break;
+    default:
+      return false;
+    }
+  return has_integer_constants(condition);
+}
+
+static bool has_cte_copies_for_mariadb(THD *thd)
+{
+  using Conditions= std::multimap<std::string, Item *>;
+  struct Copy
+  {
+    TABLE_LIST *table;
+    Conditions conditions;
+    std::string written;
+    bool misread;
+  };
+  std::vector<Copy> seen;
+  for (const Scan_conditions &scan : external_scan_conditions(thd))
+  {
+    TABLE_LIST *tbl= scan.table;
+    if (!enclosing_cte(tbl))
+      continue;
+    const std::string written= where_of(external_scan_condition(tbl));
+    bool misread= false;
+    Conditions conditions;
+    for (const Printed_condition &printed : scan.printed)
+      for (Item *item : printed.items)
+        for (Field *read : columns_of(item))
+          misread|= duckdb_reads_differently(
+              item, base_column(read, printed.columns));
+    for (const Printed_condition &printed : scan.printed)
+      for (Item *item : printed.items)
+        conditions.insert({printed.text, item});
+    for (const auto &other : seen)
+    {
+      if (other.table->table->s != tbl->table->s ||
+          enclosing_cte(other.table) != enclosing_cte(tbl) ||
+          enclosing_cte_unit(other.table) == enclosing_cte_unit(tbl) ||
+          strcmp(other.table->alias.str, tbl->alias.str))
+        continue;
+      if (written != other.written && (misread || other.misread))
+        return true;
+      for (const Conditions *side :
+           {static_cast<const Conditions *>(&conditions),
+            static_cast<const Conditions *>(&other.conditions)})
+        for (const auto &condition : *side)
+          if (conditions.count(condition.first) !=
+                  other.conditions.count(condition.first) &&
+              !compares_integers(condition.second))
+            return true;
+    }
+    seen.push_back({tbl, std::move(conditions), written, misread});
+  }
+  return false;
+}
+
+static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd)
+{
+  std::unordered_set<const Item *> left;
+  if (thd->lex->sql_command != SQLCOM_SELECT &&
+      thd->lex->sql_command != SQLCOM_INSERT_SELECT)
+    return left;
+  for (const Scan_conditions &scan : external_scan_conditions(thd))
+  {
+    TABLE_LIST *tbl= scan.table;
+    const bool kept_as_cte= is_kept_as_cte(thd, tbl);
+    std::vector<Item *> own;
+    if (kept_as_cte)
+      split_conjunction(tbl->select_lex->where, own);
+    const bool by_session= is_read_by_session(thd, tbl);
+    const std::vector<Printed_condition> evaluated=
+        by_session ? conditions_of_session_read(tbl->table, scan.printed)
+                   : scan.printed;
+    const std::vector<std::string> filtered=
+        columns_filtered_by_scan(thd, tbl, evaluated, by_session);
+    for (const Printed_condition &condition : evaluated)
+    {
+      if (!condition.whole)
+        continue;
+      for (Item *item : condition.items)
+      {
+        if (kept_as_cte &&
+            std::find(own.begin(), own.end(), item) == own.end())
+          continue;
+        const std::vector<Field *> columns= columns_of(item);
+        if (std::all_of(columns.begin(), columns.end(), [&](Field *column) {
+              const Field *base= base_column(column, condition.columns);
+              return base->table == tbl->table &&
+                     !filtered[base->field_index].empty();
+            }))
+          left.insert(item);
+      }
+    }
+  }
+  return left;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -1983,6 +3450,8 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
   {
     if (!sel_lex)
       return reject_select_pushdown(thd, "SELECT query block is unavailable");
+    if (sel_lex != thd->lex->first_select_lex() || sel_lex->next_select())
+      return reject_select_pushdown(thd, "part of a larger query");
     if (has_duckdb_insert_target(thd))
       return reject_select_pushdown(
           thd, "INSERT ... SELECT target is not eligible for pushdown");
@@ -1997,8 +3466,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "query references invisible fields");
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
-    if (query_computes_differently(thd,
-                                         time_zone_has_fixed_offset(thd)))
+    SELECT_LEX *by_position= select_sorted_by_position(thd, sel_lex);
+    if (query_computes_differently(thd, time_zone_has_fixed_offset(thd),
+                                   by_position))
       return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     std::string query;
@@ -2009,7 +3479,7 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     std::vector<std::string> external_tables;
     bool has_duckdb_table= false;
 
-    if (!can_pushdown_to_duckdb(sel_lex, external_tables, has_duckdb_table,
+    if (!can_pushdown_to_duckdb(thd, external_tables, has_duckdb_table,
                                 !use_direct_cross_engine_scan(thd)))
       return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
@@ -2017,10 +3487,25 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     if (!has_duckdb_table)
       return reject_select_pushdown(thd, "no participating DuckDB table");
 
+    if (!external_tables.empty())
+    {
+      if (const char *conflict= external_name_conflict(thd, query))
+        return reject_select_pushdown(thd, conflict);
+      if (has_cte_copies_for_mariadb(thd))
+        return reject_select_pushdown(
+            thd, "a repeated CTE needs different conditions on one table");
+      if (has_temporary_condition_for_mariadb(thd))
+        return reject_select_pushdown(
+            thd, "a temporary table condition needs MariaDB's comparison");
+    }
+
     /* Do not push down queries with side-effects (e.g. user variables) */
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    if (by_position &&
+        !sort_enums_by_position(thd, query, by_position, statement))
+      return reject_select_pushdown(thd, "ORDER BY of an ENUM");
     std::string error;
     if (!(thd->stmt_arena && thd->stmt_arena->is_stmt_prepare()) &&
         !duckdb_can_bind(thd, query, !external_tables.empty(),
@@ -2088,13 +3573,24 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     std::vector<std::string> external_tables;
     bool has_duckdb_table= false;
 
-    if (!can_pushdown_unit_to_duckdb(
-            sel_unit, external_tables, has_duckdb_table,
-            !use_direct_cross_engine_scan(thd)))
+    if (!can_pushdown_to_duckdb(thd, external_tables, has_duckdb_table,
+                                !use_direct_cross_engine_scan(thd)))
       return reject_select_pushdown(thd, "tables are not eligible for pushdown");
 
     if (!has_duckdb_table)
       return reject_select_pushdown(thd, "no participating DuckDB table");
+
+    if (!external_tables.empty())
+    {
+      if (const char *conflict= external_name_conflict(thd, query))
+        return reject_select_pushdown(thd, conflict);
+      if (has_cte_copies_for_mariadb(thd))
+        return reject_select_pushdown(
+            thd, "a repeated CTE needs different conditions on one table");
+      if (has_temporary_condition_for_mariadb(thd))
+        return reject_select_pushdown(
+            thd, "a temporary table condition needs MariaDB's comparison");
+    }
 
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
@@ -2287,61 +3783,23 @@ int ha_duckdb_select_handler::init_scan()
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   }
 
+  const std::string sql(query_string.ptr(), query_string.length());
+
   /* Register external tables with the thread-local replacement scan registry
    */
   if (has_cross_engine)
   {
-    myduck::register_cross_engine_ryow(use_direct_cross_engine_scan(thd));
-
-    auto register_tables_from_sel= [this](SELECT_LEX *sl) {
-      for (TABLE_LIST *tbl= sl->get_table_list(); tbl; tbl= tbl->next_global)
-      {
-        if (tbl->derived || !tbl->table)
-          continue;
-        if (tbl->table->file->ht != duckdb_hton)
-        {
-          myduck::register_external_table(tbl->table_name.str, tbl->table);
-
-          if (sl->where)
-          {
-            COND *table_cond=
-                make_cond_for_table(thd, sl->where, tbl->table->map,
-                                    tbl->table->map, -1, false, false);
-            if (table_cond && table_cond->with_subquery())
-            {
-              myduck::disable_external_filter_pushdown(tbl->table_name.str);
-              table_cond= prune_subqueries_from_cond(thd, table_cond);
-            }
-            if (table_cond)
-            {
-              StringBuffer<1024> buf;
-              table_cond->print(&buf,
-                  QT_ITEM_IDENT_DISABLE_DB_TABLE_NAMES);
-              if (myduck::duckdb_log_options & LOG_DUCKDB_QUERY)
-                sql_print_information(
-                    "CROSS-ENGINE: WHERE for '%s': %.*s",
-                    tbl->table_name.str, (int) buf.length(), buf.ptr());
-              myduck::register_external_where(
-                  tbl->table_name.str,
-                  std::string(buf.ptr(), buf.length()));
-            }
-          }
-        }
-      }
-    };
-
-    if (select_lex)
+    try
     {
-      register_tables_from_sel(select_lex);
+      register_external_tables(thd, sql, user_variable_statement);
     }
-    else if (lex_unit)
+    catch (const std::exception &e)
     {
-      for (SELECT_LEX *sl= lex_unit->first_select(); sl; sl= sl->next_select())
-        register_tables_from_sel(sl);
+      myduck::clear_external_tables();
+      report_duckdb_error(thd, e.what());
+      DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
     }
   }
-
-  const std::string sql(query_string.ptr(), query_string.length());
 
   interruptible_ctx= myduck::get_thd_context(thd);
 

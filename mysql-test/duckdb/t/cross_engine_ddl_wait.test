@@ -38,8 +38,37 @@ while ($n)
   dec $n;
 }
 
---echo # A failed online ALTER marks the table as old while this query has it open
+--echo # The same with a table lock
 connection default;
+LOCK TABLES d READ, a READ;
+connection other;
+send UPDATE a SET v = v + 1;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE info LIKE 'UPDATE a%' AND state LIKE 'Waiting for table%';
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+UNLOCK TABLES;
+connection other;
+reap;
+
+--echo # Aria tables read by the session itself
+connection default;
+SET duckdb_cross_engine_ryow = 1;
+--disable_query_log
+--disable_result_log
+let $n= 50;
+while ($n)
+{
+  SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+  dec $n;
+}
+--enable_result_log
+--enable_query_log
+SELECT COUNT(*) FROM d JOIN a ON d.id = a.id;
+SET duckdb_cross_engine_ryow = DEFAULT;
+
+--echo # A failed online ALTER marks the table as old while this query has it open
 CREATE TABLE f (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
 INSERT INTO f VALUES (1, 1), (2, 1);
 let $id= `SELECT CONNECTION_ID()`;

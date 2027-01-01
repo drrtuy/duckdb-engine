@@ -6,7 +6,7 @@ SELECT * FROM t2 UNION SELECT * FROM t1;
 ERROR HY000: Got error 122 'Invalid Input Error: _mdb_scan of `test`.`t1` failed: Got error 168 'Failed to cast value: timestamp field value out of range: "0000-00-00 00:00:00"' from DuckDB' from DuckDB
 SET SESSION duckdb_cross_engine_ryow=1;
 SELECT * FROM t2 UNION SELECT * FROM t1;
-ERROR HY000: Got error 122 'Invalid Input Error: Failed to cast value: timestamp field value out of range: "0000-00-00 00:00:00"' from DuckDB
+ERROR HY000: Got error 122 'Invalid Input Error: _mdb_scan of `test`.`t1` failed: column `c2`: timestamp field value out of range: "0000-00-00 00:00:00"' from DuckDB
 SET SESSION duckdb_cross_engine_ryow=DEFAULT;
 SELECT 1 AS still_alive;
 still_alive

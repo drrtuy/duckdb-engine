@@ -1,0 +1,56 @@
+#
+# Queries that join DuckDB with other tables: the same statements with
+# table d, t2 and w in InnoDB and in DuckDB must give the same rows
+#
+# Only what differs between the two runs is printed
+--- InnoDB
++++ DuckDB
+@@ -283,2 +283,3 @@
+ 3	33
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB has another table with the name of an external table)
+ --------------
+@@ -346,2 +347,3 @@
+ 2
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (query references a view)
+ --------------
+@@ -462,2 +464,3 @@
+ 4
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ --------------
+@@ -475,2 +478,3 @@
+ 4
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (user variables or side effects)
+ --------------
+@@ -1032,2 +1036,3 @@
+ 
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+ --------------
+@@ -1053,2 +1058,3 @@
+ 
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT clauses are not supported for pushdown)
+ --------------
+@@ -1229,2 +1235,3 @@
+ 3
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+ --------------
+@@ -1250,2 +1257,3 @@
+ 4
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a repeated CTE needs different conditions on one table)
+ --------------
+@@ -1261,2 +1269,3 @@
+ 2
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (a temporary table condition needs MariaDB's comparison)
+ --------------
+@@ -1268,2 +1277,3 @@
+ 2
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+ --------------
+@@ -1298,2 +1308,3 @@
+ 2
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+ --------------
+@@ -1320,2 +1331,3 @@
+ 
++Warning (Code 1105): DuckDB: falling back to MariaDB row-by-row execution (DuckDB would answer differently)
+ --------------
+USE test;

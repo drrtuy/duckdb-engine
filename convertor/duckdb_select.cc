@@ -123,13 +123,18 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
       auto str= duckdb_value_as_string(value);
       auto varchar= str.c_str();
       auto varchar_len= str.size();
-      field->store(varchar, varchar_len, &my_charset_bin);
+      field->store(varchar, varchar_len,
+                   field->has_charset() && value.type().id() ==
+                                               duckdb::LogicalTypeId::VARCHAR
+                       ? &my_charset_utf8mb4_general_ci
+                       : &my_charset_bin);
       break;
     }
     case MYSQL_TYPE_VARCHAR:
     case MYSQL_TYPE_STRING:
     case MYSQL_TYPE_VAR_STRING: {
-      if (is_uuid_field(field))
+      if (is_uuid_field(field) ||
+          !strncasecmp(field->type_handler()->name().ptr(), "inet", 4))
       {
         auto str= duckdb_value_as_string(value);
         field->store(str.c_str(), str.size(), system_charset_info);
@@ -141,7 +146,7 @@ void store_duckdb_field_in_mysql_format(Field *field, duckdb::Value &value,
         auto str= duckdb_value_as_string(value);
         auto varchar= str.c_str();
         auto varchar_len= str.size();
-        field->store(varchar, varchar_len, field->charset());
+        field->store(varchar, varchar_len, &my_charset_utf8mb4_general_ci);
         break;
       }
       else

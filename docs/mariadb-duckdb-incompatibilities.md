@@ -148,49 +148,7 @@ claim that prepared pushdown or the underlying crash has been fixed.
 Read-only eligible variables do not themselves cause a fallback warning. A
 supported actual SELECT/source handler scan emits Warning 1105 once per query;
 `SHOW WARNINGS` shows the recorded reason. Missing warnings do not prove
-correctness or universal pushdown eligibility; in particular, the following
-cross-engine defect is currently accepted rather than refused.
-
-#### Cross-engine predicate caveat
-
-**Known wrong-result case with `duckdb_cross_engine_ryow=OFF` (the default):** an
-external-table WHERE fragment containing `@var` is printed separately in
-`ha_duckdb_select_handler::init_scan()` (`ha_duckdb_pushdown.cc`).
-`build_synthetic_select()` / `fiber_scan_func()` (`runtime/fiber_scan.cc`) execute
-it in a background THD. `FiberScanState::init()` in that file copies the time
-zone, not the parent user variables. The typed snapshot in the outer DuckDB AST
-does not populate that THD, so an otherwise valid variable predicate can see
-NULL and lose rows without a fallback warning.
-
-Reproduced locally in an isolated scratch database with committed rows:
-
-```sql
-CREATE TABLE uv_duck (id INT PRIMARY KEY) ENGINE=DuckDB;
-CREATE TABLE uv_inno (id INT PRIMARY KEY) ENGINE=InnoDB;
-INSERT INTO uv_duck VALUES (1),(2),(3);
-INSERT INTO uv_inno VALUES (1),(2),(3);
-SET @cut=1;
-SET SESSION duckdb_cross_engine_ryow=OFF;
-SELECT COUNT(*) AS literal_count
-FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>1;
-SELECT COUNT(*) AS variable_fiber_count
-FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>@cut;
-SET SESSION duckdb_cross_engine_ryow=ON;
-SELECT COUNT(*) AS variable_direct_count
-FROM uv_duck d JOIN uv_inno i ON d.id=i.id WHERE i.id>@cut;
-```
-
-Observed counts were **2, 0, 2**; the second must be 2 and is a defect. Do not
-rely on variable-bearing external predicates in the default fiber path
-(`duckdb_cross_engine_ryow=OFF`) until this is fixed. Workaround: set
-`SET SESSION duckdb_cross_engine_ryow=ON` so `_mdb_scan_direct`
-(`filter_pushdown=false`) is used and DuckDB evaluates the snapshot predicate
-directly instead of passing `@var` in the synthetic fiber query. This changes
-transaction visibility and loses external range/index access; it is not a
-transparent or universally certified workaround. See
-[the two scan modes](architecture.md#pushdown-modes-duckdb_cross_engine_ryow).
-The passing automated suite did not cover this case; the manual probe does not
-fix it or establish complete cross-engine variable compatibility.
+correctness or universal pushdown eligibility.
 
 ### Deliberate refusals and remaining gaps
 
@@ -209,6 +167,19 @@ A SELECT that DuckDB cannot parse or bind (a function, type or syntax that it do
 Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora.
 
 ---
+
+### Comparisons of different types
+
+MariaDB runs a SELECT, and changes rows of an UPDATE or DELETE one by one, when DuckDB would compare in another way:
+
+- a number with a string that is not exactly a number of its type, with bytes or with a date or time;
+- YEAR with a value other than 0 outside 1901..2155, and BIT with anything but a BIT of the same width or a bit literal;
+- DATE, TIME and DATETIME with other types or with strings that are not such values, and DATE with a string that has a time where the time changes the result;
+- ENUM and SET as numbers or with `<`, `>` and BETWEEN, sorting of them unless the labels of an ENUM are declared in the order of the strings, and MIN/MAX of them unless DuckDB orders the labels as their collation does. A column of an ENUM in the ORDER BY of a single SELECT stays in DuckDB and sorts by the position of the label;
+- INET4 and INET6 ordered, sorted or compared with a string not in the form MariaDB prints, UUID ordered or sorted;
+- a column that is not a number used alone as a condition.
+
+A text column compared with a number is compared as DOUBLE, as in MariaDB. SELECT and DELETE take the number that the text starts with; UPDATE and INSERT ... SELECT stop at a text that is not a number. A statement that casts a text to a number keeps the conversion of DuckDB, and runs in MariaDB when it also compares a text with a number.
 
 ## 4. Data Type Handling
 
