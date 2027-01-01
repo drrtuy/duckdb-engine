@@ -684,7 +684,9 @@ static bool sort_enums_by_position(
 }
 
 static void split_conjunction(Item *cond, std::vector<Item *> &parts);
-static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd);
+struct Scan_conditions;
+static std::unordered_set<const Item *>
+conditions_left_to_scan(THD *thd, const std::vector<Scan_conditions> *scans);
 
 static bool condition_computes_differently(
     Item *condition, bool fixed_offset,
@@ -713,6 +715,7 @@ static bool joins_differently(
 }
 
 static bool query_computes_differently(THD *thd, bool fixed_offset,
+                                       const std::vector<Scan_conditions> *scans= nullptr,
                                        const SELECT_LEX *by_position= nullptr,
                                        Duckdb_datetime_texts *texts= nullptr)
 {
@@ -724,7 +727,7 @@ static bool query_computes_differently(THD *thd, bool fixed_offset,
                     (tbl != thd->lex->query_tables ||
                      thd->lex->sql_command == SQLCOM_SELECT);
   const Duckdb_collation_check collations(joins_engines);
-  const std::unordered_set<const Item *> scanned= conditions_left_to_scan(thd);
+  const std::unordered_set<const Item *> scanned= conditions_left_to_scan(thd, scans);
   for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
        sl= sl->next_select_in_list())
   {
@@ -3046,27 +3049,37 @@ static bool has_temporary_condition_for_mariadb(THD *thd)
   return false;
 }
 
-static bool has_only_full_years(Item *item)
+static bool is_integer_constant(Item *item)
+{
+  return item->result_type() == INT_RESULT || item->type() == Item::NULL_ITEM;
+}
+
+static bool is_full_year_constant(Item *item)
+{
+  return item->type() == Item::NULL_ITEM ||
+         (item->result_type() == INT_RESULT &&
+          (item->val_int() == 0 ||
+           (item->val_int() >= 1901 && item->val_int() <= 2155)));
+}
+
+static bool has_only_constants(Item *item, bool (*allowed)(Item *))
 {
   item= item->real_item();
   if (item->basic_const_item())
-    return item->type() == Item::NULL_ITEM ||
-           (item->result_type() == INT_RESULT &&
-            (item->val_int() == 0 ||
-             (item->val_int() >= 1901 && item->val_int() <= 2155)));
+    return allowed(item);
   if (item->type() == Item::COND_ITEM)
   {
     List_iterator_fast<Item> parts(
         *static_cast<Item_cond *>(item)->argument_list());
     while (Item *part= parts++)
-      if (!has_only_full_years(part))
+      if (!has_only_constants(part, allowed))
         return false;
   }
   else if (item->type() == Item::FUNC_ITEM)
   {
     auto *function= static_cast<Item_func *>(item);
     for (uint i= 0; i < function->argument_count(); i++)
-      if (!has_only_full_years(function->arguments()[i]))
+      if (!has_only_constants(function->arguments()[i], allowed))
         return false;
   }
   return true;
@@ -3075,7 +3088,7 @@ static bool has_only_full_years(Item *item)
 static bool duckdb_reads_differently(Item *condition, const Field *column)
 {
   return (column->type() == MYSQL_TYPE_YEAR &&
-          !has_only_full_years(condition)) ||
+          !has_only_constants(condition, is_full_year_constant)) ||
          column->type_handler() !=
              Type_handler::get_handler_by_real_type(column->real_type()) ||
          is_date_compared_with_time(condition, column);
@@ -3341,6 +3354,7 @@ struct Scan_conditions
 {
   TABLE_LIST *table;
   std::vector<Printed_condition> printed;
+  std::string written;
 };
 
 static std::vector<Scan_conditions> external_scan_conditions(THD *thd)
@@ -3351,8 +3365,11 @@ static std::vector<Scan_conditions> external_scan_conditions(THD *thd)
       scans.push_back({tbl, external_scan_condition(tbl)});
 
   std::vector<std::vector<Printed_condition>> written;
-  for (const Scan_conditions &scan : scans)
+  for (Scan_conditions &scan : scans)
+  {
     written.push_back(scan.printed);
+    scan.written= where_of(scan.printed);
+  }
 
   for (size_t i= 0; i < scans.size(); i++)
   {
@@ -3497,29 +3514,6 @@ register_external_tables(THD *thd, const std::string &query,
   }
 }
 
-static bool has_integer_constants(Item *item)
-{
-  item= item->real_item();
-  if (item->basic_const_item())
-    return item->result_type() == INT_RESULT || item->type() == Item::NULL_ITEM;
-  if (item->type() == Item::COND_ITEM)
-  {
-    List_iterator_fast<Item> parts(
-        *static_cast<Item_cond *>(item)->argument_list());
-    while (Item *part= parts++)
-      if (!has_integer_constants(part))
-        return false;
-  }
-  else if (item->type() == Item::FUNC_ITEM)
-  {
-    auto *function= static_cast<Item_func *>(item);
-    for (uint i= 0; i < function->argument_count(); i++)
-      if (!has_integer_constants(function->arguments()[i]))
-        return false;
-  }
-  return true;
-}
-
 static bool compares_integers(Item *condition)
 {
   for (const Field *column : columns_of(condition))
@@ -3532,16 +3526,16 @@ static bool compares_integers(Item *condition)
     case MYSQL_TYPE_LONGLONG:
       break;
     case MYSQL_TYPE_YEAR:
-      if (!has_only_full_years(condition))
+      if (!has_only_constants(condition, is_full_year_constant))
         return false;
       break;
     default:
       return false;
     }
-  return has_integer_constants(condition);
+  return has_only_constants(condition, is_integer_constant);
 }
 
-static bool has_cte_copies_for_mariadb(THD *thd)
+static bool has_cte_copies_for_mariadb(const std::vector<Scan_conditions> &scans)
 {
   using Conditions= std::multimap<std::string, Item *>;
   struct Copy
@@ -3552,12 +3546,12 @@ static bool has_cte_copies_for_mariadb(THD *thd)
     bool misread;
   };
   std::vector<Copy> seen;
-  for (const Scan_conditions &scan : external_scan_conditions(thd))
+  for (const Scan_conditions &scan : scans)
   {
     TABLE_LIST *tbl= scan.table;
     if (!enclosing_cte(tbl))
       continue;
-    const std::string written= where_of(external_scan_condition(tbl));
+    const std::string &written= scan.written;
     bool misread= false;
     Conditions conditions;
     for (const Printed_condition &printed : scan.printed)
@@ -3591,13 +3585,13 @@ static bool has_cte_copies_for_mariadb(THD *thd)
   return false;
 }
 
-static std::unordered_set<const Item *> conditions_left_to_scan(THD *thd)
+static std::unordered_set<const Item *>
+conditions_left_to_scan(THD *thd, const std::vector<Scan_conditions> *scans)
 {
   std::unordered_set<const Item *> left;
-  if (thd->lex->sql_command != SQLCOM_SELECT &&
-      thd->lex->sql_command != SQLCOM_INSERT_SELECT)
+  if (!scans)
     return left;
-  for (const Scan_conditions &scan : external_scan_conditions(thd))
+  for (const Scan_conditions &scan : *scans)
   {
     TABLE_LIST *tbl= scan.table;
     const bool kept_as_cte= is_kept_as_cte(thd, tbl);
@@ -3664,8 +3658,9 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "names of lc_time_names");
     SELECT_LEX *by_position= select_sorted_by_position(thd, sel_lex);
     Duckdb_datetime_texts datetimes;
+    const std::vector<Scan_conditions> scans= external_scan_conditions(thd);
     if (query_computes_differently(thd, time_zone_has_fixed_offset(thd),
-                                   by_position, &datetimes))
+                                   &scans, by_position, &datetimes))
       return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     std::string query;
@@ -3688,7 +3683,7 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     {
       if (const char *conflict= external_name_conflict(thd, query))
         return reject_select_pushdown(thd, conflict);
-      if (has_cte_copies_for_mariadb(thd))
+      if (has_cte_copies_for_mariadb(scans))
         return reject_select_pushdown(
             thd, "a repeated CTE needs different conditions on one table");
       if (has_temporary_condition_for_mariadb(thd))
@@ -3758,8 +3753,9 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     if (query_names_days(thd))
       return reject_select_pushdown(thd, "names of lc_time_names");
     Duckdb_datetime_texts datetimes;
+    const std::vector<Scan_conditions> scans= external_scan_conditions(thd);
     if (query_computes_differently(thd, time_zone_has_fixed_offset(thd),
-                                   nullptr, &datetimes))
+                                   &scans, nullptr, &datetimes))
       return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
@@ -3787,7 +3783,7 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     {
       if (const char *conflict= external_name_conflict(thd, query))
         return reject_select_pushdown(thd, conflict);
-      if (has_cte_copies_for_mariadb(thd))
+      if (has_cte_copies_for_mariadb(scans))
         return reject_select_pushdown(
             thd, "a repeated CTE needs different conditions on one table");
       if (has_temporary_condition_for_mariadb(thd))
