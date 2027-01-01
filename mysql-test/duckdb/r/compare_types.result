@@ -23,6 +23,23 @@ id
 1
 2
 5
+select id from t where da >= '2026-01-02 10:00:00' order by id;
+id
+3
+4
+select id from t where da = '2026-01-02 10:00:00' order by id;
+id
+select x.id from t x join c on c.id=x.id where x.da between '2026-01-02 00:00:01' and '2026-01-10 23:59:59' order by 1;
+id
+3
+prepare p from 'select id from t where da < ? order by id';
+set @a='2026-01-02 10:00:00';
+execute p using @a;
+id
+1
+2
+5
+deallocate prepare p;
 select id from t where tm = '10:00:00' order by id;
 id
 2

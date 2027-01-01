@@ -1,0 +1,51 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # sql_select_limit cuts a SELECT without LIMIT, and FOUND_ROWS() counts the
+# rows of a SELECT
+--echo #
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  --echo # $e
+  eval create table t(id int primary key, a int) engine=$e;
+  create table r(id int) engine=innodb;
+  insert into t values(1,1),(2,1),(3,2),(4,2),(5,3);
+  select id from t order by id;
+  select found_rows();
+  select id from t order by id limit 3 offset 1;
+  select found_rows();
+  select id from t where id=1 order by id limit 2 offset 9;
+  select found_rows();
+  select a,count(*) from t group by a order by a;
+  select found_rows();
+  --disable_warnings
+  select sql_calc_found_rows id from t order by id limit 2;
+  --enable_warnings
+  select found_rows();
+  --disable_warnings
+  select sql_calc_found_rows id from t order by id limit 2 offset 9;
+  select found_rows();
+  select sql_calc_found_rows a,count(*) from t group by a order by a limit 1;
+  select found_rows();
+  select sql_calc_found_rows id from t union select id+10 from t order by 1 limit 3 offset 2;
+  select found_rows();
+  --enable_warnings
+  set sql_select_limit=2;
+  select id from t order by id;
+  select found_rows();
+  select id from t order by id limit 3;
+  select count(*) from (select id from t) x;
+  select id from t union all select 9 order by 1;
+  --disable_warnings
+  select sql_calc_found_rows id from t order by id;
+  --enable_warnings
+  select found_rows();
+  insert into r select id from t;
+  set sql_select_limit=default;
+  select count(*) from r;
+  drop table t,r;
+  dec $n;
+}

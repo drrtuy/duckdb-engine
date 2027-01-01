@@ -20,11 +20,27 @@
 #ifndef DUCKDB_COMPARE_H
 #define DUCKDB_COMPARE_H
 
+#include <set>
+#include <string>
+
 class Item;
 class Item_func;
 class st_select_lex;
 class Field_enum;
 struct st_typelib;
+
+struct Duckdb_datetime_texts
+{
+  std::set<std::string> against_dates;
+  std::set<std::string> elsewhere;
+};
+
+class Duckdb_datetime_collection
+{
+public:
+  explicit Duckdb_datetime_collection(Duckdb_datetime_texts *texts);
+  ~Duckdb_datetime_collection();
+};
 
 class Duckdb_collation_check
 {

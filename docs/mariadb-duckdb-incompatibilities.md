@@ -181,6 +181,10 @@ MariaDB runs a SELECT, and changes rows of an UPDATE or DELETE one by one, when 
 
 A text column compared with a number is compared as DOUBLE, as in MariaDB. SELECT and DELETE take the number that the text starts with; UPDATE and INSERT ... SELECT stop at a text that is not a number. A statement that casts a text to a number keeps the conversion of DuckDB, and runs in MariaDB when it also compares a text with a number.
 
+### Prepared statements
+
+The values of `?` are put into the parsed SELECT as constants. MariaDB orders a text against a parameter that has more than ASCII letters, digits, spaces and the punctuation before the digits. It also runs statements with `ORDER BY ?`, `GROUP BY ?`, `LIMIT NULL`, binary values or other character sets, and UPDATE and DELETE unless MariaDB has already put the values into the text.
+
 ## 4. Data Type Handling
 
 ### DECIMAL Appender

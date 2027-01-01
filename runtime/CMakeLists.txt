@@ -15,6 +15,7 @@ SET(DUCKDB_RUNTIME_SOURCES
   mariadb_dialect.cc
   mariadb_dialect_expression.cc
   mariadb_dialect_select.cc
+  mariadb_shape.cc
   duckdb_context.cc
   dt_checkpointer.cc
   dt_copy_size.cc

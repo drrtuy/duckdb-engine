@@ -86,3 +86,47 @@ SELECT d.id FROM d JOIN c x ON x.id=d.id JOIN c z ON z.id=d.id+1
   WHERE x.y<>2024 ORDER BY 1;
 
 DROP TABLE d, i;
+
+--echo # DuckDB keeps its own IS NOT NULL after a restart
+CREATE TABLE o (id INT PRIMARY KEY, cust INT) ENGINE=DuckDB;
+CREATE TABLE r (id INT PRIMARY KEY, cust INT) ENGINE=InnoDB;
+INSERT INTO o VALUES (1,1),(2,NULL);
+INSERT INTO r VALUES (1,1),(2,NULL);
+--source include/restart_mysqld.inc
+SELECT id FROM o WHERE EXISTS
+  (SELECT 1 FROM r WHERE r.cust=o.cust AND r.cust IS NULL) ORDER BY id;
+
+--echo # A row of a table with an INET column is read by its primary key
+CREATE TABLE a (id INT PRIMARY KEY, ip INET6, v INT) ENGINE=DuckDB;
+INSERT INTO a VALUES (5,'::1',1),(6,'10::1',2);
+SELECT * FROM a WHERE id='5 ';
+UPDATE a SET v=v+10 WHERE id='5 ';
+DELETE FROM a WHERE id='6 ';
+SELECT * FROM a ORDER BY id;
+
+--echo # A value DuckDB cannot take goes to MariaDB
+--echo # The server writes the values into the text while it logs statements
+SET @general= @@global.general_log;
+SET GLOBAL general_log=0;
+--connect(plain,localhost,root,,test)
+SET SESSION slow_query_log=0;
+PREPARE p FROM 'SELECT cust*? FROM o ORDER BY id';
+SET @a='a';
+--disable_warnings
+EXECUTE p USING @a;
+--enable_warnings
+DEALLOCATE PREPARE p;
+--connection default
+--disconnect plain
+SET GLOBAL general_log=@general;
+
+--echo # A condition that ends in IS NOT NULL on a function stays with MariaDB's rules
+SELECT o.id FROM o JOIN r ON r.id=o.id
+  WHERE STR_TO_DATE(CONCAT(r.id+9,''),'%Y-%m-%d') IS NOT NULL ORDER BY 1;
+
+--echo # A string parameter inside a function in a join
+PREPARE p FROM 'SELECT CONCAT(o.id, ?) FROM o JOIN r ON r.id=o.id ORDER BY o.id';
+SET @a='x';
+EXECUTE p USING @a;
+DEALLOCATE PREPARE p;
+DROP TABLE o, r, a;

@@ -76,6 +76,9 @@ private:
   duckdb::unique_ptr<duckdb::SQLStatement> user_variable_statement;
   std::unique_ptr<duckdb::DataChunk> current_chunk;
   size_t current_row_index;
+  ha_rows returned_rows= 0;
+  ha_rows counted_rows= HA_POS_ERROR;
+  bool count_found_rows(const std::string &sql, std::string &error);
 
   StringBuffer<4096> query_string;
 

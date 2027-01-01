@@ -50,6 +50,19 @@ const TYPELIB *duckdb_enum_labels(const Field_enum *field)
   return labels_of(field, 0);
 }
 
+static thread_local Duckdb_datetime_texts *datetime_texts;
+
+Duckdb_datetime_collection::Duckdb_datetime_collection(
+    Duckdb_datetime_texts *texts)
+{
+  datetime_texts= texts;
+}
+
+Duckdb_datetime_collection::~Duckdb_datetime_collection()
+{
+  datetime_texts= nullptr;
+}
+
 static thread_local bool collations_cross_engines;
 
 Duckdb_collation_check::Duckdb_collation_check(bool joins_engines)
@@ -414,7 +427,45 @@ bool compares_differently(Operand a, Operand b, Op op)
   }
 }
 
-bool items_differ(Item *left, Item *right, Op op)
+bool written_text(Item *item, std::string &text)
+{
+  item= item->real_item();
+  if (item->type() == Item::CACHE_ITEM)
+  {
+    Item *cached= static_cast<Item_cache *>(item)->get_item();
+    if (!cached)
+      return false;
+    item= cached->real_item();
+  }
+  if ((item->type() != Item::CONST_ITEM && item->type() != Item::PARAM_ITEM) ||
+      item->cmp_type() != STRING_RESULT)
+    return false;
+  StringBuffer<64> buffer;
+  const String *value= item->val_str(&buffer);
+  if (!value)
+    return false;
+  text.assign(value->ptr(), value->length());
+  return true;
+}
+
+bool compares_date_with_datetime(Item *date, Item *constant)
+{
+  date= date->real_item();
+  std::string text;
+  if (date->type() != Item::FIELD_ITEM ||
+      kind_of(date, static_cast<Item_field *>(date)->field) != Kind::DATE ||
+      !written_text(constant, text) || text.size() < 16 || text.size() > 26 ||
+      !has_only(text, "0123456789-:. T") || text[4] != '-' ||
+      text[7] != '-' || (text[10] != ' ' && text[10] != 'T') ||
+      text[13] != ':' || text.find_first_of("123456789", 11) == std::string::npos ||
+      !converts(text, duckdb::LogicalType::TIMESTAMP))
+    return false;
+  datetime_texts->against_dates.insert(text);
+  return true;
+}
+
+bool items_differ(Item *left, Item *right, Op op, bool rewritable= false,
+                  bool either_side= false)
 {
   if (left->cols() > 1 || right->cols() > 1)
   {
@@ -426,6 +477,16 @@ bool items_differ(Item *left, Item *right, Op op)
       if (items_differ(a->element_index(i), b->element_index(i), op))
         return true;
     return false;
+  }
+  if (datetime_texts)
+  {
+    if (rewritable && (compares_date_with_datetime(left, right) ||
+                       (either_side && compares_date_with_datetime(right, left))))
+      return false;
+    std::string text;
+    for (Item *side : {left, right})
+      if (written_text(side, text))
+        datetime_texts->elsewhere.insert(text);
   }
   return compares_differently(operand(left), operand(right), op);
 }
@@ -595,24 +656,24 @@ bool duckdb_compares_differently(Item_func *function)
   case Item_func::EQ_FUNC:
   case Item_func::EQUAL_FUNC:
   case Item_func::NE_FUNC:
-    return items_differ(args[0], args[1], Op::EQUAL);
+    return items_differ(args[0], args[1], Op::EQUAL, true, true);
   case Item_func::LT_FUNC:
-    return items_differ(args[0], args[1], Op::LESS);
+    return items_differ(args[0], args[1], Op::LESS, true, true);
   case Item_func::LE_FUNC:
-    return items_differ(args[0], args[1], Op::LESS_EQUAL);
+    return items_differ(args[0], args[1], Op::LESS_EQUAL, true, true);
   case Item_func::GT_FUNC:
-    return items_differ(args[0], args[1], Op::GREATER);
+    return items_differ(args[0], args[1], Op::GREATER, true, true);
   case Item_func::GE_FUNC:
-    return items_differ(args[0], args[1], Op::GREATER_EQUAL);
+    return items_differ(args[0], args[1], Op::GREATER_EQUAL, true, true);
   case Item_func::BETWEEN:
     return mixes_texts_and_numbers(args, count) ||
-           items_differ(args[0], args[1], Op::GREATER_EQUAL) ||
-           items_differ(args[0], args[2], Op::LESS_EQUAL);
+           items_differ(args[0], args[1], Op::GREATER_EQUAL, true) ||
+           items_differ(args[0], args[2], Op::LESS_EQUAL, true);
   case Item_func::IN_FUNC:
     if (mixes_texts_and_numbers(args, count))
       return true;
     for (uint i= 1; i < count; i++)
-      if (items_differ(args[0], args[i], Op::EQUAL))
+      if (items_differ(args[0], args[i], Op::EQUAL, true))
         return true;
     return false;
   case Item_func::CASE_SIMPLE_FUNC:
