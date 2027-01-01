@@ -784,8 +784,8 @@ syntax. Fetching single rows from compressed text columns is much slower than
 scanning them.
 
 A statement that writes reads rows by key or position only if it can then name
-the row: by a primary key that DuckDB enforces, or by the row id. Tables with an
-`INET4`/`INET6` column are not read this way. An UPDATE of several tables or of a join view stays
+the row: by a primary key that DuckDB enforces, or by the row id. A table
+with an `INET4`/`INET6` column needs such a primary key. An UPDATE of several tables or of a join view stays
 refused with ORDER BY or LIMIT, and so does an UPDATE or DELETE that writes the same table
 through two aliases.
 
