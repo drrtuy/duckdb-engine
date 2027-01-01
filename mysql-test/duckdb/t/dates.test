@@ -1,0 +1,58 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # DATE_FORMAT, weeks and DATE arithmetic as in MariaDB
+--echo #
+
+--disable_query_log
+create database d_both;
+create database i_both;
+set global duckdb_require_primary_key= 0;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  let $db= `SELECT ELT($n, 'd_both', 'i_both')`;
+  eval create table $db.t(id int primary key, d date, dt datetime, tm time, s varchar(20), u bigint) engine=$e;
+  eval insert into $db.t values (1,'2026-12-23','2026-12-23 04:05:06.000007','23:59:59','%d %b',1766462706), (2,'2024-02-29','2024-02-29 13:00:00','-01:00:00','',0), (3,'2024-12-30','2024-12-30 00:30:00','10:00:00','%Y',100), (4,null,null,null,null,null), (5,'2021-01-03','2021-01-03 23:00:00','838:00:00','%W',-1), (6,'2024-01-01','2024-01-01 12:00:00','00:00:00','x',2147483647);
+  eval create table $db.w(id int primary key, ts timestamp null, d date, tm time, s varchar(40)) engine=$e;
+  eval insert into $db.w values (1,'2024-03-30 12:30:00','2024-01-01','10:00:00',''), (2,'2024-03-31 12:00:00','2024-12-30','23:00:00',''), (3,'2024-10-27 12:00:00','2024-03-05','-01:00:00',''), (4,null,null,null,null);
+  eval create table $db.k(id int primary key, d date, dt datetime, tm time, ts timestamp null, j longtext, s varchar(40)) engine=$e;
+  eval insert into $db.k values (1,'2024-01-05','2024-01-05 10:00:00','10:00:00','2024-03-31 12:00:00','abc',''), (2,'2023-12-31','2023-12-31 23:00:00','-02:00:00','2024-04-01 10:00:00','def','');
+  eval create table $db.n(id int, d date, dt datetime, tm time, ts timestamp null, j longtext, s varchar(40)) engine=$e;
+  eval insert into $db.n select * from $db.k;
+  eval insert into $db.n select * from $db.k where id=1;
+  eval create table $db.idx(i int primary key) engine=$e;
+  eval insert into $db.idx values (1),(2);
+  dec $n;
+}
+--enable_query_log
+
+let $both_sql= $MTR_SUITE_DIR/include/dates.sql;
+--source ../include/both_engines.inc
+
+use d_both;
+--echo # DuckDB runs these itself
+select id, date_format(d,'%Y-%m'), week(d), yearweek(d,1), date_add(d, interval 1 day) from t order by id;
+show warnings;
+
+--echo # A date with a zero part stops the statement instead of giving a wrong text
+set @sql_mode= @@sql_mode;
+set sql_mode= '';
+create table z(id int primary key, d date, dt datetime) engine=duckdb;
+insert into z values (1,'0000-00-00','0000-00-00 00:00:00'), (2,'2024-00-00','2024-03-00 00:00:00');
+select * from z order by id;
+--error ER_GET_ERRMSG
+select date_format(d,'%Y-%m-%d') from z;
+--error ER_GET_ERRMSG
+select date_format(dt,'%Y-%m-%d') from z where id=2;
+--error ER_GET_ERRMSG
+select date_sub(d, interval 1 day) from z;
+select count(*) from z;
+set sql_mode= @sql_mode;
+
+use test;
+drop database d_both;
+drop database i_both;
+set global duckdb_require_primary_key= default;

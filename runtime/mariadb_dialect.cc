@@ -1,4 +1,8 @@
 #include "mariadb_dialect.h"
+#include "duckdb_mariadb_json.h"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/connection.hpp"
@@ -163,6 +167,23 @@ void register_mariadb_dialect(duckdb::DBConfig &config)
       config, duckdb::make_uniq<MariadbDialect>());
 }
 
+static void use_mariadb_functions(
+    duckdb::unique_ptr<duckdb::ParsedExpression> &expression)
+{
+  if (expression->GetExpressionClass() == duckdb::ExpressionClass::FUNCTION)
+  {
+    auto &function= expression->Cast<duckdb::FunctionExpression>();
+    if (duckdb::StringUtil::CIEquals(
+            function.FunctionName().GetIdentifierName(), "json_extract") &&
+        function.GetArguments().size() == 2)
+      function.SetFunctionName(MARIADB_JSON_EXTRACT);
+  }
+  duckdb::ParsedExpressionIterator::EnumerateChildren(
+      *expression, [](duckdb::unique_ptr<duckdb::ParsedExpression> &child) {
+        use_mariadb_functions(child);
+      });
+}
+
 duckdb::unique_ptr<duckdb::SQLStatement>
 parse_mariadb_statement(duckdb::Connection &connection, const std::string &query)
 {
@@ -179,6 +200,11 @@ parse_mariadb_statement(duckdb::Connection &connection, const std::string &query
       statements[0]->type != duckdb::StatementType::SELECT_STATEMENT)
     throw duckdb::InvalidInputException(
         "MariaDB dialect parsing requires exactly one SELECT statement");
+  duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+      *statements[0]->Cast<duckdb::SelectStatement>().node,
+      [](duckdb::unique_ptr<duckdb::ParsedExpression> &child) {
+        use_mariadb_functions(child);
+      });
   return std::move(statements[0]);
 }
 

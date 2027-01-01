@@ -37,6 +37,10 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `bin()` | Not in DuckDB | Full implementation with all numeric + string overloads |
 | `locate(substr, str [, pos])` | DuckDB has `instr(str, substr)` with reversed arg order | Custom 2-arg and 3-arg implementations |
 | `mid(s, p [, n])` | Not in DuckDB | SQL macro delegating to `substr()` |
+| `date_format()`, `from_unixtime()`, `date_sub()` | Not in DuckDB | `duckdb_mariadb_date.cc`, `from_unixtime` in `duckdb_mariadb_tz.cc` and SQL macros. Other `lc_time_names` are left to MariaDB |
+| `week(d)`, `yearweek(d)`, `EXTRACT(WEEK ...)` | ISO week | The MariaDB week of `default_week_format` |
+| DATE plus or minus an interval of days, months or years | TIMESTAMP | DATE |
+| `addtime()`, `subtime()`, `TIME + INTERVAL` | A time of day | Left to MariaDB when the result is a TIME |
 | `addtime(TIMESTAMP/TIME, VARCHAR)` | DuckDB INTERVAL doesn't parse MariaDB `'D H:M:S.us'` format | Custom implementation parsing MariaDB interval strings |
 | `subtime(TIMESTAMP/TIME, VARCHAR)` | Same as addtime | Custom implementation |
 | `rtrim(VARCHAR, VARCHAR)` | DuckDB removes individual chars from set; MariaDB removes substring | Overridden for substring semantics |
@@ -197,10 +201,10 @@ fix it or establish complete cross-engine variable compatibility.
 | Executable/versioned comments (`/*!...*/`, `/*M!...*/`) | Pushdown declined, including version-gated forms. No silent treatment as an ordinary DuckDB block comment. |
 | Quote-boundary backslash mismatches, malformed regions, NUL in SQL source, E-prefixed or charset-introduced literals | Pushdown declined according to the session's actual quote flags. `NO_BACKSLASH_ESCAPES` does not bypass the other safety checks. |
 | Non-ASCII text | Bare non-ASCII tokens and non-ASCII in non-UTF8 client charsets are declined. Quoted UTF-8 text must also survive DuckDB normalization byte-for-byte, so an authorized identifier cannot change during parsing. |
-| Reserved-word aliases | No blanket keyword unreservation or text-based alias repair; use an explicit backtick-quoted alias. A dialect parse failure is an error, not a late fallback. |
+| Reserved-word aliases | No blanket keyword unreservation or text-based alias repair; use an explicit backtick-quoted alias. MariaDB runs a query that DuckDB cannot parse. |
 | `sql_mode` operators, literal values, regex/coercion/collation semantics | Fixed-profile parity only; no general mode propagation. `\|\|` keeps the baseline DuckDB AST interpretation, not a new logical-OR transform. N/X/B literals and boundary-preserving backslashes retain existing value-semantic gaps. |
 
-A factory refusal, including failure of variable-aware preparsing before admission, permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. After pushdown acceptance, runtime parse/bind/execute failures are reported without retrying either the old text executor or MariaDB execution. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
+A SELECT that DuckDB cannot parse or bind (a function, type or syntax that it does not have, or arguments of a type that it does not take) is refused before pushdown: MariaDB runs it, reading the DuckDB tables row by row, and a warning says why. A factory refusal, including failure of variable-aware preparsing before admission, permits MariaDB's normal row-interface path; it does not guarantee that every fallback plan is supported. After pushdown acceptance, runtime parse/bind/execute failures are reported without retrying either the old text executor or MariaDB execution. Cross-engine WHERE fragments and generated DDL/DML remain separate text channels, not reasons to restore top-level rewrites.
 
 Regression coverage: `duckdb_lexical_guard`, `duckdb_peg_pushdown`, `duckdb_identifier_escaping`, `pushdown_rewrite`, and the standalone AST/result/metadata/error corpora.
 

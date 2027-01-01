@@ -44,25 +44,13 @@ SELECT * FROM xor_dest ORDER BY id;
 
 CREATE TABLE xor_bad (id INT PRIMARY KEY, f DOUBLE, d DECIMAL(10,2), v VARCHAR(10)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO xor_bad VALUES (1,1.5,1.5,'1');
---disable_result_log
---error ER_GET_ERRMSG
 SELECT f^1 FROM xor_bad;
---enable_result_log
 SELECT c1^64 AS recovered FROM t1;
---disable_result_log
---error ER_GET_ERRMSG
 SELECT 1^d FROM xor_bad;
---enable_result_log
 SELECT c1^64 AS recovered FROM t1;
---disable_result_log
---error ER_GET_ERRMSG
 SELECT v^1 FROM xor_bad;
---enable_result_log
 SELECT c1^64 AS recovered FROM t1;
---disable_result_log
---error ER_GET_ERRMSG
 SELECT 1^v FROM xor_bad;
---enable_result_log
 SELECT c1^64 AS recovered FROM t1;
 
 CREATE USER xor_column_user@localhost;

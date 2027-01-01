@@ -272,6 +272,37 @@ duckdb::arena_ptr<duckdb::TransformProcess> start_xor(
       transformer, duckdb::TransformInput(parse_result), operations);
 }
 
+/* EXTRACT(WEEK FROM date) is WEEK(date) */
+void initialize_extract(duckdb::PEGTransformer &,
+                        duckdb::GeneratedTransformProcess &process)
+{
+  auto &list= process.parse_result.Cast<duckdb::ListParseResult>();
+  process.ReserveChildSlots(1);
+  process.PushChild(list.GetChild(4), 0);
+}
+
+duckdb::arena_ptr<duckdb::TransformResultValue> finalize_extract(
+    duckdb::PEGTransformer &transformer,
+    duckdb::GeneratedTransformProcess &process)
+{
+  duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> children;
+  children.push_back(
+      process.TakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(0));
+  return transformer.MakeResult<duckdb::unique_ptr<duckdb::ParsedExpression>>(
+      duckdb::make_uniq<duckdb::FunctionExpression>(
+          "week", std::move(children)));
+}
+
+duckdb::arena_ptr<duckdb::TransformProcess> start_extract(
+    duckdb::PEGTransformer &transformer, duckdb::ParseResult &parse_result)
+{
+  static const duckdb::TransformFrameOps operations{
+      "MariadbExtractWeekExpression",
+      initialize_extract, finalize_extract, nullptr};
+  return transformer.MakeProcess<duckdb::GeneratedTransformProcess>(
+      transformer, duckdb::TransformInput(parse_result), operations);
+}
+
 void initialize_convert(duckdb::PEGTransformer &,
                         duckdb::GeneratedTransformProcess &process)
 {
@@ -426,6 +457,12 @@ void add_mariadb_expression_grammar(duckdb::ParsedGrammar &grammar)
   grammar.SetExpressionDepth("MariadbConvertExpression",
                              duckdb::ExpressionDepthKind::NESTING);
   grammar.PrependChoice("SingleExpression", "MariadbConvertExpression");
+  grammar.AddRule(
+      "MariadbExtractWeekExpression <- 'EXTRACT' '(' 'WEEK' 'FROM' Expression ')'",
+      start_extract);
+  grammar.SetExpressionDepth("MariadbExtractWeekExpression",
+                             duckdb::ExpressionDepthKind::NESTING);
+  grammar.PrependChoice("SingleExpression", "MariadbExtractWeekExpression");
   grammar.AddChoice("RegexMatchToken", "'REGEXP'");
   grammar.AddChoice("RegexMatchToken", "'RLIKE'");
   grammar.AddRule("MariadbInvalidRegexExpression <- 'REGEXP' / 'RLIKE'",

@@ -39,6 +39,8 @@ namespace myduck
 class DuckdbThdContext;
 }
 
+bool duckdb_dml_differs_from_mariadb(THD *thd);
+
 /**
   select_handler implementation for DuckDB.
 

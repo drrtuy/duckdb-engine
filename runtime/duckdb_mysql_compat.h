@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include <string>
+#include <cstdint>
+
 namespace duckdb
 {
 class DatabaseInstance;
@@ -21,5 +24,12 @@ namespace myduck
   Called once during DuckdbManager::Initialize().
 */
 void register_mariadb_compat_functions(duckdb::DatabaseInstance &db);
+
+/*
+  The week number for %U %u %V %v and the year for %X %x of DATE_FORMAT(),
+  calculated as MariaDB does
+*/
+uint32_t mariadb_format_week(uint32_t year, uint32_t month, uint32_t day,
+                             char specifier, uint32_t *week_year);
 
 } /* namespace myduck */

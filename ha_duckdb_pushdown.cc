@@ -34,14 +34,23 @@
 #include "duckdb_context.h"
 #include "cross_engine_scan.h"
 #include "duckdb_config.h"
+#include "duckdb_timezone.h"
 #include "duckdb_log.h"
+#include "duckdb_mariadb_json.h"
 #include "mariadb_dialect.h"
 #include "item_func.h"
+#include "sql_locale.h"
+#include <algorithm>
 #include "item_cmpfunc.h"
 #include "item_sum.h"
+#include "item_timefunc.h"
+#include "item_windowfunc.h"
 #include "duckdb/parser/sql_statement.hpp"
 
 #include <cmath>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 
 extern handlerton *duckdb_hton;
 
@@ -134,6 +143,497 @@ static bool query_references_invisible_fields(THD *thd)
   }
 
   return enumerator.found();
+}
+
+static std::string query_code(THD *thd)
+{
+  const std::string sql(thd->query(), thd->query_length());
+  const bool ansi_quotes= thd->variables.sql_mode & MODE_ANSI_QUOTES;
+  std::string code;
+  size_t i= 0;
+  while (i < sql.size())
+  {
+    const bool literal= sql[i] == '\'' || (sql[i] == '"' && !ansi_quotes);
+    size_t end;
+    const myduck::SqlRegionType region= myduck::scan_sql_region(
+        sql, i, literal && thd->backslash_escapes(), end);
+    if (region == myduck::SqlRegionType::COMMENT &&
+        sql.compare(i, 3, "/*!") && sql.compare(i, 4, "/*M!"))
+      code+= ' ';
+    else if (region == myduck::SqlRegionType::QUOTED)
+      code+= literal ? std::string(" ") : sql.substr(i + 1, end - i - 2);
+    else
+    {
+      code+= sql[i++];
+      continue;
+    }
+    i= end;
+  }
+  std::transform(code.begin(), code.end(), code.begin(),
+                 [](unsigned char c) { return (char) std::tolower(c); });
+  return code;
+}
+
+static const char *const code_space= " \t\r\n\v\f";
+
+static bool in_a_name(char c)
+{
+  return std::isalnum((unsigned char) c) || c == '_' || c == '$' ||
+         (unsigned char) c >= 0x80;
+}
+
+static bool calls(const std::string &code, const char *name,
+                  const char *first_word= nullptr)
+{
+  const size_t length= strlen(name);
+  for (size_t at= code.find(name); at != std::string::npos;
+       at= code.find(name, at + 1))
+  {
+    if (at && in_a_name(code[at - 1]))
+      continue;
+    size_t next= code.find_first_not_of(code_space, at + length);
+    if (next == std::string::npos || code[next] != '(')
+      continue;
+    if (!first_word)
+      return true;
+    next= code.find_first_not_of(code_space, next + 1);
+    if (next == std::string::npos ||
+        code.compare(next, strlen(first_word), first_word))
+      continue;
+    next+= strlen(first_word);
+    if (next >= code.size() || !in_a_name(code[next]))
+      return true;
+  }
+  return false;
+}
+
+static bool query_mentions(THD *thd, std::initializer_list<const char *> names)
+{
+  const std::string code= query_code(thd);
+  for (const char *name : names)
+    if (calls(code, name))
+      return true;
+  return false;
+}
+
+static bool query_names_days(THD *thd)
+{
+  return thd->variables.lc_time_names != &my_locale_en_US &&
+         query_mentions(thd, {"date_format", "from_unixtime", "dayname",
+                              "monthname"});
+}
+
+static bool query_extracts_week(THD *thd)
+{
+  return calls(query_code(thd), "extract", "week");
+}
+
+static bool time_zone_has_fixed_offset(THD *thd)
+{
+  const std::string zone= myduck::get_timezone_according_thd(thd);
+  return zone == "UTC" || !zone.compare(0, 3, "GMT") ||
+         !zone.compare(0, 4, "Etc/");
+}
+
+static bool is_function(Item_func *function, const char *name)
+{
+  return !strcmp(function->func_name(), name);
+}
+
+static bool prints_fixed_scale(Item_func *function)
+{
+  if (function->cmp_type() != DECIMAL_RESULT)
+    return false;
+  if (is_function(function, "decimal_typecast"))
+    return true;
+  if (!is_function(function, "round") && !is_function(function, "truncate"))
+    return false;
+  if (function->argument_count() != 2)
+    return false;
+  Item *scale= function->arguments()[1];
+  return scale->const_item() && !scale->is_expensive() && scale->val_int() == 1;
+}
+
+static bool shows_other_digits(Item *item, bool shown_as_is= true)
+{
+  item= item->real_item();
+  if (item->type() == Item::FUNC_ITEM)
+  {
+    auto *function= static_cast<Item_func *>(item);
+    if (item->type_handler() == &type_handler_bool ||
+        (shown_as_is && prints_fixed_scale(function)))
+      return false;
+  }
+  if (item->cmp_type() == REAL_RESULT &&
+      !(item->type() == Item::FUNC_ITEM &&
+        (is_function(static_cast<Item_func *>(item), "if") ||
+         is_function(static_cast<Item_func *>(item), "ifnull") ||
+         is_function(static_cast<Item_func *>(item), "coalesce"))))
+    return true;
+  if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    if (sum->sum_func() == Item_sum::AVG_FUNC ||
+        sum->sum_func() == Item_sum::AVG_DISTINCT_FUNC)
+      return true;
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      if (shows_other_digits(sum->get_arg(i), false))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  if (is_function(function, "/"))
+    return true;
+  const bool chooses= is_function(function, "if") ||
+                      is_function(function, "ifnull") ||
+                      is_function(function, "coalesce");
+  for (uint i= is_function(function, "if"); i < function->argument_count(); i++)
+    if (shows_other_digits(function->arguments()[i], shown_as_is && chooses))
+      return true;
+  return false;
+}
+
+static bool prints_fraction(Item *item)
+{
+  item= item->real_item();
+  const enum_field_types type= item->field_type();
+  return (type == MYSQL_TYPE_TIME || type == MYSQL_TYPE_DATETIME ||
+          type == MYSQL_TYPE_TIMESTAMP) &&
+         item->decimals > 0;
+}
+
+static bool writes_fraction(Item_func_or_sum *function, Item **arguments,
+                            uint count)
+{
+  if (function->cmp_type() != STRING_RESULT)
+    return false;
+  for (uint i= 0; i < count; i++)
+    if (prints_fraction(arguments[i]))
+      return true;
+  return false;
+}
+
+static bool unites_time_with_text(SELECT_LEX *sl)
+{
+  SELECT_LEX *first= sl->master_unit()->first_select();
+  if (sl == first)
+    return false;
+  List_iterator_fast<Item> items(sl->item_list), others(first->item_list);
+  Item *item, *other;
+  while ((item= items++) && (other= others++))
+    if ((prints_fraction(item) && other->cmp_type() == STRING_RESULT) ||
+        (prints_fraction(other) && item->cmp_type() == STRING_RESULT))
+      return true;
+  return false;
+}
+
+static bool compares_as_the_same_text(Item *item)
+{
+  item= item->real_item();
+  if (item->type() == Item::NULL_ITEM)
+    return true;
+  const bool constant= item->type() == Item::CONST_ITEM;
+  Field *column= item->type() == Item::FIELD_ITEM
+                     ? static_cast<Item_field *>(item)->field
+                     : nullptr;
+  if (column && column->table->s->tmp_table != NO_TMP_TABLE)
+    return false;
+  switch (item->field_type())
+  {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+    return (constant && item->type_handler() != &type_handler_bool) ||
+           (column && !(column->flags & ZEROFILL_FLAG));
+  case MYSQL_TYPE_STRING:
+  case MYSQL_TYPE_VARCHAR:
+  case MYSQL_TYPE_VAR_STRING:
+  case MYSQL_TYPE_TINY_BLOB:
+  case MYSQL_TYPE_BLOB:
+  case MYSQL_TYPE_MEDIUM_BLOB:
+  case MYSQL_TYPE_LONG_BLOB:
+    break;
+  default:
+    return false;
+  }
+  if (item->collation.collation == &my_charset_bin)
+    return false;
+  if (column)
+    return column->real_type() != MYSQL_TYPE_ENUM &&
+           column->real_type() != MYSQL_TYPE_SET;
+  if (constant)
+    return true;
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  bool known= false;
+  for (const char *name : {"lcase", "ucase", "trim", "ltrim", "rtrim", "left",
+                           "right", "substr", "concat", "concat_ws", "replace",
+                           "substring_index"})
+    known|= is_function(function, name);
+  if (!known)
+    return false;
+  for (uint i= 0; i < function->argument_count(); i++)
+    if (!compares_as_the_same_text(function->arguments()[i]))
+      return false;
+  return true;
+}
+
+static bool reads_escaped_json(Item_func *function)
+{
+  THD *thd= current_thd;
+  if (strncmp(function->func_name(), "json_", 5) || !function->argument_count() ||
+      !memchr(thd->query(), '\\', thd->query_length()))
+    return false;
+  Item *document= function->arguments()[0]->real_item();
+  return document->type() == Item::CONST_ITEM &&
+         document->cmp_type() == STRING_RESULT;
+}
+
+static bool uses_json_path_of_mariadb(Item_func *function)
+{
+  const char *name= function->func_name();
+  if (strcmp(name, "json_value") && strcmp(name, "json_extract"))
+    return false;
+  if (function->argument_count() != 2)
+    return true;
+  Item *path= function->arguments()[1]->real_item();
+  if (path->type() == Item::NULL_ITEM)
+    return false;
+  if (path->type() != Item::CONST_ITEM || path->cmp_type() != STRING_RESULT)
+    return true;
+  StringBuffer<64> buffer;
+  const String *value= path->val_str(&buffer);
+  return !value || !myduck::is_simple_json_path(
+                       std::string(value->ptr(), value->length()));
+}
+
+static bool has_short_year(Item *item)
+{
+  item= item->real_item();
+  if (item->type() != Item::CONST_ITEM || item->cmp_type() != STRING_RESULT)
+    return false;
+  StringBuffer<64> buffer;
+  const String *value= item->val_str(&buffer);
+  if (!value)
+    return false;
+  uint at= 0;
+  auto digits= [&]() {
+    const uint from= at;
+    while (at < value->length() &&
+           my_isdigit(&my_charset_latin1, value->ptr()[at]))
+      at++;
+    return at - from;
+  };
+  auto separator= [&]() {
+    return at < value->length() && value->ptr()[at] &&
+           strchr("-/.", value->ptr()[at++]);
+  };
+  const uint year= digits();
+  if (year != 1 && year != 2)
+    return false;
+  if (!separator())
+    return false;
+  const uint month= digits();
+  return (month == 1 || month == 2) && separator() && digits();
+}
+
+static bool reads_two_digit_year(Item_func *function)
+{
+  bool temporal= false, short_year= false;
+  for (uint i= 0; i < function->argument_count(); i++)
+  {
+    Item *argument= function->arguments()[i];
+    temporal|= argument->cmp_type() == TIME_RESULT;
+    short_year|= has_short_year(argument);
+  }
+  return temporal && short_year;
+}
+
+static bool is_a_date(Item *item)
+{
+  return item->cmp_type() == TIME_RESULT &&
+         item->field_type() != MYSQL_TYPE_TIME;
+}
+
+static bool formats_differently(Item_func *function)
+{
+  if (!is_a_date(function->arguments()[0]))
+    return true;
+  Item *format= function->arguments()[1];
+  if (!format->const_item() || format->is_expensive())
+    return true;
+  StringBuffer<64> buffer;
+  const String *value= format->val_str(&buffer);
+  if (!value)
+    return false;
+  for (uint i= 0; i + 1 < value->length(); i++)
+    if (value->ptr()[i] == '%')
+    {
+      i++;
+      if (value->ptr()[i] == 'z' || value->ptr()[i] == 'Z')
+        return true;
+    }
+  return false;
+}
+
+static bool computes_differently(Item *item, bool fixed_offset,
+                                       bool in_text= false)
+{
+  if (!item)
+    return false;
+  item= item->real_item();
+  auto any= [&](Item **arguments, uint count) {
+    for (uint i= 0; i < count; i++)
+      if (computes_differently(arguments[i], fixed_offset, in_text))
+        return true;
+    return false;
+  };
+  if (item->type() == Item::COND_ITEM)
+  {
+    List_iterator_fast<Item> arguments(
+        *static_cast<Item_cond *>(item)->argument_list());
+    while (Item *argument= arguments++)
+      if (computes_differently(argument, fixed_offset, in_text))
+        return true;
+    return false;
+  }
+  if (item->type() == Item::WINDOW_FUNC_ITEM)
+    return computes_differently(
+        static_cast<Item_window_func *>(item)->window_func(), fixed_offset,
+        in_text);
+  if (item->type() == Item::SUM_FUNC_ITEM)
+  {
+    auto *sum= static_cast<Item_sum *>(item);
+    if (writes_fraction(
+            sum, sum->get_args(),
+            sum->sum_func() == Item_sum::GROUP_CONCAT_FUNC
+                ? static_cast<Item_func_group_concat *>(sum)->get_count_field()
+                : sum->get_arg_count()))
+      return true;
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+      if (computes_differently(sum->get_arg(i), fixed_offset, in_text))
+        return true;
+    return false;
+  }
+  if (item->type() != Item::FUNC_ITEM)
+    return false;
+  auto *function= static_cast<Item_func *>(item);
+  const LEX_CSTRING name= function->func_name_cstring();
+  const bool adds= !strcmp(name.str, "date_add_interval");
+  if (function->field_type() == MYSQL_TYPE_TIME &&
+      (adds || !strcmp(name.str, "addtime") || !strcmp(name.str, "subtime")))
+    return true;
+  if (adds && function->arguments()[0]->field_type() == MYSQL_TYPE_TIME)
+    return true;
+  if (adds && (!fixed_offset || in_text) &&
+      function->arguments()[0]->field_type() == MYSQL_TYPE_TIMESTAMP &&
+      static_cast<Item_date_add_interval *>(function)->date_sub_interval &&
+      query_mentions(current_thd, {"date_sub", "subdate"}))
+    return true;
+  if (reads_escaped_json(function) || uses_json_path_of_mariadb(function))
+    return true;
+  if (reads_two_digit_year(function))
+    return true;
+  if (strcmp(name.str, "date_format") && strcmp(name.str, "dayname") &&
+      strcmp(name.str, "monthname") &&
+      writes_fraction(function, function->arguments(),
+                      function->argument_count()))
+    return true;
+  if (!strcmp(name.str, "extract") &&
+      static_cast<Item_extract *>(function)->int_type == INTERVAL_WEEK &&
+      !is_a_date(function->arguments()[0]))
+    return true;
+  if ((!strcmp(name.str, "greatest") || !strcmp(name.str, "least")) &&
+      function->maybe_null())
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (function->arguments()[i]->field_type() == MYSQL_TYPE_TIME)
+        return true;
+  if (!strcmp(name.str, "date_format") && formats_differently(function))
+    return true;
+  if (!strcmp(name.str, "strcmp") &&
+      !(compares_as_the_same_text(function->arguments()[0]) &&
+        compares_as_the_same_text(function->arguments()[1])))
+    return true;
+  if (!strcmp(name.str, "concat") || !strcmp(name.str, "concat_ws") ||
+      !strcmp(name.str, "cast_as_char"))
+    for (uint i= 0; i < function->argument_count(); i++)
+      if (shows_other_digits(function->arguments()[i]))
+        return true;
+  in_text= in_text || (function->cmp_type() == STRING_RESULT &&
+                       strcmp(name.str, "date_format"));
+  return any(function->arguments(), function->argument_count());
+}
+
+static bool computes_differently(const SQL_I_List<ORDER> *list,
+                                       bool fixed_offset)
+{
+  for (ORDER *order= list ? list->first : nullptr; order; order= order->next)
+    if (computes_differently(*order->item, fixed_offset))
+      return true;
+  return false;
+}
+
+static bool joins_differently(List<TABLE_LIST> &tables,
+                                    bool fixed_offset)
+{
+  List_iterator<TABLE_LIST> li(tables);
+  while (TABLE_LIST *tbl= li++)
+    if (computes_differently(tbl->on_expr, fixed_offset) ||
+        (tbl->nested_join &&
+         joins_differently(tbl->nested_join->join_list, fixed_offset)))
+      return true;
+  return false;
+}
+
+static bool query_computes_differently(THD *thd, bool fixed_offset)
+{
+  for (SELECT_LEX *sl= thd->lex->all_selects_list; sl;
+       sl= sl->next_select_in_list())
+  {
+    if (unites_time_with_text(sl))
+      return true;
+    List_iterator_fast<Item> items(sl->item_list);
+    while (Item *item= items++)
+      if (computes_differently(item, fixed_offset))
+        return true;
+    if (computes_differently(sl->where, fixed_offset) ||
+        computes_differently(sl->having, fixed_offset) ||
+        computes_differently(&sl->group_list, fixed_offset) ||
+        computes_differently(&sl->order_list, fixed_offset) ||
+        joins_differently(sl->top_join_list, fixed_offset))
+      return true;
+    List_iterator_fast<Window_spec> windows(sl->window_specs);
+    while (Window_spec *window= windows++)
+      if (computes_differently(window->partition_list, fixed_offset) ||
+          computes_differently(window->order_list, fixed_offset))
+        return true;
+  }
+  return false;
+}
+
+bool duckdb_dml_differs_from_mariadb(THD *thd)
+{
+  const bool fixed_offset= time_zone_has_fixed_offset(thd);
+  if (query_names_days(thd) || query_extracts_week(thd) ||
+      query_computes_differently(thd, fixed_offset))
+    return true;
+  List_iterator_fast<Item> fields(thd->lex->first_select_lex()->item_list);
+  List_iterator_fast<Item> values(thd->lex->value_list);
+  while (Item *value= values++)
+  {
+    Item *field= fields++;
+    if (field && field->cmp_type() == STRING_RESULT && prints_fraction(value))
+      return true;
+    if (computes_differently(value, fixed_offset,
+                             !field || field->cmp_type() == STRING_RESULT))
+      return true;
+  }
+  return false;
 }
 
 static bool query_has_explicit_system_time(THD *thd)
@@ -901,6 +1401,574 @@ static COND *prune_subqueries_from_cond(THD *thd, COND *cond)
   return nullptr;
 }
 
+enum class PlainKind { OTHER, NUMBER, TEXT, BYTES, DATE, CLOCK, BOOL, NUL };
+
+struct PlainItem
+{
+  PlainKind kind= PlainKind::OTHER;
+  bool constant= false;
+  CHARSET_INFO *collation= nullptr;
+};
+
+static bool plain_same_collation(const PlainItem &a, const PlainItem &b)
+{
+  return !a.collation || !b.collation || a.collation == b.collation;
+}
+
+static bool plain_comparable(const PlainItem &a, const PlainItem &b)
+{
+  if (a.kind == PlainKind::OTHER || b.kind == PlainKind::OTHER ||
+      a.kind == PlainKind::BOOL || b.kind == PlainKind::BOOL ||
+      !plain_same_collation(a, b))
+    return false;
+  if (a.kind == b.kind || a.kind == PlainKind::NUL || b.kind == PlainKind::NUL)
+    return true;
+  auto reads_text= [](const PlainItem &typed, const PlainItem &text) {
+    return (typed.kind == PlainKind::DATE || typed.kind == PlainKind::CLOCK ||
+            typed.kind == PlainKind::BYTES) &&
+           text.kind == PlainKind::TEXT && text.constant;
+  };
+  return reads_text(a, b) || reads_text(b, a);
+}
+
+static PlainItem plain_common(const PlainItem &a, const PlainItem &b)
+{
+  if (a.kind == PlainKind::OTHER || b.kind == PlainKind::OTHER ||
+      !plain_same_collation(a, b))
+    return {};
+  if (a.kind == PlainKind::NUL)
+    return b;
+  if (b.kind != PlainKind::NUL && a.kind != b.kind)
+    return {};
+  return {a.kind, a.constant && b.constant,
+          a.collation ? a.collation : b.collation};
+}
+
+static PlainItem plain_leaf(Item *item, bool constant)
+{
+  switch (item->cmp_type())
+  {
+  case INT_RESULT:
+  case REAL_RESULT:
+  case DECIMAL_RESULT:
+    return {PlainKind::NUMBER, constant};
+  case STRING_RESULT:
+    if (item->collation.collation == &my_charset_bin)
+      return {PlainKind::BYTES, constant};
+    return {PlainKind::TEXT, constant,
+            constant ? nullptr : item->collation.collation};
+  case TIME_RESULT:
+    return {item->field_type() == MYSQL_TYPE_TIME ? PlainKind::CLOCK
+                                                  : PlainKind::DATE,
+            constant};
+  default:
+    return {};
+  }
+}
+
+struct PlainFunction
+{
+  const char *name;
+  const char *args;
+  uint min, max;
+  PlainKind result;
+};
+
+static const PlainFunction plain_functions[]= {
+    {"abs", "N", 1, 1, PlainKind::NUMBER},
+    {"floor", "N", 1, 1, PlainKind::NUMBER},
+    {"ceiling", "N", 1, 1, PlainKind::NUMBER},
+    {"round", "NI", 1, 2, PlainKind::NUMBER},
+    {"MOD", "NN", 2, 2, PlainKind::NUMBER},
+    {"lcase", "T", 1, 1, PlainKind::TEXT},
+    {"ucase", "T", 1, 1, PlainKind::TEXT},
+    {"trim", "TT", 1, 2, PlainKind::TEXT},
+    {"ltrim", "TT", 1, 2, PlainKind::TEXT},
+    {"rtrim", "TT", 1, 2, PlainKind::TEXT},
+    {"replace", "TTT", 3, 3, PlainKind::TEXT},
+    {"left", "TI", 2, 2, PlainKind::TEXT},
+    {"right", "TI", 2, 2, PlainKind::TEXT},
+    {"concat", "A", 1, 64, PlainKind::TEXT},
+    {"octet_length", "T", 1, 1, PlainKind::NUMBER},
+    {"char_length", "T", 1, 1, PlainKind::NUMBER},
+    {"md5", "T", 1, 1, PlainKind::TEXT},
+    {"sha", "T", 1, 1, PlainKind::TEXT},
+    {"to_base64", "T", 1, 1, PlainKind::TEXT},
+    {"year", "D", 1, 1, PlainKind::NUMBER},
+    {"month", "D", 1, 1, PlainKind::NUMBER},
+    {"dayofmonth", "D", 1, 1, PlainKind::NUMBER},
+    {"hour", "C", 1, 1, PlainKind::NUMBER},
+    {"dayname", "D", 1, 1, PlainKind::TEXT},
+    {"to_days", "O", 1, 1, PlainKind::NUMBER},
+    {"monthname", "D", 1, 1, PlainKind::TEXT},
+    {"quarter", "D", 1, 1, PlainKind::NUMBER},
+    {"datediff", "DD", 2, 2, PlainKind::NUMBER},
+    {"time_to_sec", "C", 1, 1, PlainKind::NUMBER},
+    {"unix_timestamp", "D", 1, 1, PlainKind::NUMBER},
+    {"week", "DI", 1, 2, PlainKind::NUMBER},
+    {"yearweek", "DI", 1, 2, PlainKind::NUMBER},
+    {"date_format", "DF", 2, 2, PlainKind::TEXT},
+    {"convert_tz", "DFF", 3, 3, PlainKind::DATE},
+    {"addtime", "DF", 2, 2, PlainKind::DATE},
+    {"subtime", "DF", 2, 2, PlainKind::DATE},
+    {"substr", "TII", 2, 3, PlainKind::TEXT},
+    {"/", "NN", 2, 2, PlainKind::NUMBER},
+    {"cast_as_signed", "N", 1, 1, PlainKind::NUMBER},
+};
+
+static bool plain_argument(const PlainItem &arg, Item *item, char wanted)
+{
+  if (arg.kind == PlainKind::OTHER || arg.kind == PlainKind::BOOL)
+    return false;
+  switch (wanted)
+  {
+  case 'N':
+    return arg.kind == PlainKind::NUMBER;
+  case 'I':
+    return arg.kind == PlainKind::NUMBER && arg.constant &&
+           item->cmp_type() == INT_RESULT;
+  case 'T':
+    return arg.kind == PlainKind::TEXT;
+  case 'D':
+    return arg.kind == PlainKind::DATE;
+  case 'F':
+    return arg.kind == PlainKind::TEXT && arg.constant;
+  case 'O':
+    return arg.kind == PlainKind::DATE &&
+           (item->field_type() == MYSQL_TYPE_DATE ||
+            item->field_type() == MYSQL_TYPE_NEWDATE);
+  case 'C':
+    return arg.kind == PlainKind::DATE || arg.kind == PlainKind::CLOCK;
+  default:
+    return arg.kind != PlainKind::BYTES;
+  }
+}
+
+static PlainItem plain_item(Item *item, const SQL_I_List<ORDER> *grouped);
+
+static PlainItem plain_choice(Item_func *func,
+                              const SQL_I_List<ORDER> *grouped, uint from,
+                              uint values, uint last)
+{
+  PlainItem result{PlainKind::NUL, true};
+  for (uint i= from; i < from + values; i++)
+    result= plain_common(result, plain_item(func->arguments()[i], grouped));
+  if (last)
+    result= plain_common(result, plain_item(func->arguments()[last], grouped));
+  return result;
+}
+
+static PlainItem plain_function(Item_func *func,
+                                const SQL_I_List<ORDER> *grouped)
+{
+  const uint count= func->argument_count();
+  if (!count || count > 64)
+    return {};
+  Item **args= func->arguments();
+  auto arg= [&](uint i) { return plain_item(args[i], grouped); };
+  const auto type= func->functype();
+  const PlainItem boolean{PlainKind::BOOL};
+
+  switch (type)
+  {
+  case Item_func::ISNULL_FUNC:
+  case Item_func::ISNOTNULL_FUNC:
+    return arg(0).kind == PlainKind::OTHER ? PlainItem{} : boolean;
+  case Item_func::NOT_FUNC:
+    return arg(0).kind == PlainKind::BOOL ? boolean : PlainItem{};
+  case Item_func::EQ_FUNC:
+  case Item_func::NE_FUNC:
+  case Item_func::LT_FUNC:
+  case Item_func::LE_FUNC:
+  case Item_func::GE_FUNC:
+  case Item_func::GT_FUNC:
+  case Item_func::BETWEEN:
+  case Item_func::IN_FUNC:
+  {
+    const PlainItem first= arg(0);
+    for (uint i= 1; i < count; i++)
+      if (!plain_comparable(first, arg(i)))
+        return {};
+    return boolean;
+  }
+  case Item_func::LIKE_FUNC:
+  {
+    const PlainItem first= arg(0), second= arg(1);
+    return first.kind == PlainKind::TEXT && second.kind == PlainKind::TEXT &&
+                   plain_same_collation(first, second)
+               ? boolean
+               : PlainItem{};
+  }
+  case Item_func::CASE_SEARCHED_FUNC:
+  {
+    const uint whens= count / 2;
+    for (uint i= 0; i < whens; i++)
+      if (arg(i).kind != PlainKind::BOOL)
+        return {};
+    return plain_choice(func, grouped, whens, whens,
+                        count % 2 ? count - 1 : 0);
+  }
+  case Item_func::CASE_SIMPLE_FUNC:
+  {
+    const uint whens= (count - 1) / 2;
+    const PlainItem first= arg(0);
+    for (uint i= 1; i <= whens; i++)
+      if (!plain_comparable(first, arg(i)))
+        return {};
+    return plain_choice(func, grouped, whens + 1, whens,
+                        (count - 1) % 2 ? count - 1 : 0);
+  }
+  default:
+    break;
+  }
+
+  const LEX_CSTRING name= func->func_name_cstring();
+  if (!strcmp(name.str, "date_add_interval") && count == 2)
+  {
+    const PlainItem value= arg(0), amount= arg(1);
+    const interval_type unit=
+        static_cast<Item_date_add_interval *>(func)->int_type;
+    if (value.kind != PlainKind::DATE ||
+        !plain_argument(amount, args[1], 'I') ||
+        (unit != INTERVAL_YEAR && unit != INTERVAL_QUARTER &&
+         unit != INTERVAL_MONTH && unit != INTERVAL_WEEK &&
+         unit != INTERVAL_DAY && unit != INTERVAL_HOUR &&
+         unit != INTERVAL_MINUTE && unit != INTERVAL_SECOND))
+      return {};
+    return {PlainKind::DATE};
+  }
+  if (name.length == 1 && strchr("+-*%", name.str[0]))
+  {
+    if (name.str[0] == '*' && func->result_type() == DECIMAL_RESULT &&
+        args[0]->decimals + args[1]->decimals > 38)
+      return {};
+    for (uint i= 0; i < count; i++)
+      if (arg(i).kind != PlainKind::NUMBER)
+        return {};
+    return {PlainKind::NUMBER};
+  }
+  if (!strcmp(name.str, "coalesce") || !strcmp(name.str, "ifnull"))
+    return plain_choice(func, grouped, 0, count, 0);
+  if (!strcmp(name.str, "nullif"))
+    return plain_choice(func, grouped, 0, 2, 0);
+  if (!strcmp(name.str, "if") && count == 3)
+  {
+    const PlainKind condition= arg(0).kind;
+    return condition == PlainKind::BOOL || condition == PlainKind::NUMBER
+               ? plain_choice(func, grouped, 1, 2, 0)
+               : PlainItem{};
+  }
+
+  for (const PlainFunction &known : plain_functions)
+  {
+    if (strcmp(name.str, known.name) || count < known.min || count > known.max)
+      continue;
+    if ((!strcmp(known.name, "addtime") || !strcmp(known.name, "subtime")) &&
+        args[0]->field_type() == MYSQL_TYPE_TIMESTAMP)
+      return {};
+    PlainItem result{known.result};
+    for (uint i= 0; i < count; i++)
+    {
+      const PlainItem value= arg(i);
+      const char wanted= known.args[std::min<size_t>(i, strlen(known.args) - 1)];
+      if (!plain_argument(value, args[i], wanted))
+        return {};
+      if (known.result == PlainKind::TEXT && value.collation)
+      {
+        if (result.collation && result.collation != value.collation)
+          return {};
+        result.collation= value.collation;
+      }
+    }
+    return result;
+  }
+  return {};
+}
+
+static PlainItem plain_item(Item *item, const SQL_I_List<ORDER> *grouped)
+{
+  Item *real= item->real_item();
+  switch (real->type())
+  {
+  case Item::FIELD_ITEM:
+  {
+    Field *field= static_cast<Item_field *>(real)->field;
+    if (!field || field->real_type() == MYSQL_TYPE_ENUM ||
+        field->real_type() == MYSQL_TYPE_SET ||
+        field->real_type() == MYSQL_TYPE_BIT ||
+        field->type_handler() !=
+            Type_handler::get_handler_by_real_type(field->real_type()))
+      return {};
+    if (grouped)
+    {
+      ORDER *group= grouped->first;
+      for (; group; group= group->next)
+      {
+        Item *by= (*group->item)->real_item();
+        if (by->type() == Item::FIELD_ITEM &&
+            static_cast<Item_field *>(by)->field == field)
+          break;
+      }
+      if (!group)
+        return {};
+    }
+    return plain_leaf(real, false);
+  }
+  case Item::NULL_ITEM:
+    return {PlainKind::NUL, true};
+  case Item::CONST_ITEM:
+    return plain_leaf(real, true);
+  case Item::COND_ITEM:
+  {
+    List_iterator<Item> li(*static_cast<Item_cond *>(real)->argument_list());
+    while (Item *arg= li++)
+      if (plain_item(arg, grouped).kind != PlainKind::BOOL)
+        return {};
+    return {PlainKind::BOOL, false};
+  }
+  case Item::SUM_FUNC_ITEM:
+  {
+    auto *sum= static_cast<Item_sum *>(real);
+    const auto type= sum->sum_func();
+    const bool adds= type == Item_sum::SUM_FUNC ||
+                     type == Item_sum::SUM_DISTINCT_FUNC ||
+                     type == Item_sum::AVG_FUNC ||
+                     type == Item_sum::AVG_DISTINCT_FUNC;
+    if (type == Item_sum::SUM_BIT_FUNC)
+      return sum->get_arg(0)->cmp_type() == INT_RESULT &&
+                     plain_item(sum->get_arg(0), nullptr).kind ==
+                         PlainKind::NUMBER
+                 ? PlainItem{PlainKind::NUMBER}
+                 : PlainItem{};
+    const bool counts= type == Item_sum::COUNT_FUNC ||
+                       type == Item_sum::COUNT_DISTINCT_FUNC;
+    if (!adds && !counts && type != Item_sum::MIN_FUNC &&
+        type != Item_sum::MAX_FUNC)
+      return {};
+    PlainItem value;
+    for (uint i= 0; i < sum->get_arg_count(); i++)
+    {
+      value= plain_item(sum->get_arg(i), nullptr);
+      if (value.kind == PlainKind::OTHER ||
+          (adds && value.kind != PlainKind::NUMBER))
+        return {};
+    }
+    if (adds || counts)
+      return {PlainKind::NUMBER};
+    value.constant= false;
+    return value;
+  }
+  case Item::FUNC_ITEM:
+    return plain_function(static_cast<Item_func *>(real), grouped);
+  default:
+    return {};
+  }
+}
+
+static bool plain_join_conditions(List<TABLE_LIST> &tables)
+{
+  List_iterator<TABLE_LIST> li(tables);
+  while (TABLE_LIST *tbl= li++)
+  {
+    if (tbl->on_expr &&
+        plain_item(tbl->on_expr, nullptr).kind != PlainKind::BOOL)
+      return false;
+    if (tbl->nested_join && !plain_join_conditions(tbl->nested_join->join_list))
+      return false;
+  }
+  return true;
+}
+
+static bool plain_select(SELECT_LEX *sl)
+{
+  if (sl->first_inner_unit() || sl->window_funcs.elements ||
+      ((sl->options & SELECT_DISTINCT) && sl->order_list.elements))
+    return false;
+  if (!plain_join_conditions(sl->top_join_list) ||
+      (sl->where && plain_item(sl->where, nullptr).kind != PlainKind::BOOL))
+    return false;
+
+  const SQL_I_List<ORDER> *grouped=
+      sl->group_list.elements || sl->with_sum_func ? &sl->group_list : nullptr;
+  for (ORDER *group= sl->group_list.first; group; group= group->next)
+    if ((*group->item)->real_item()->type() != Item::FIELD_ITEM ||
+        plain_item(*group->item, nullptr).kind == PlainKind::OTHER)
+      return false;
+  List_iterator<Item> li(sl->item_list);
+  while (Item *item= li++)
+    if ((grouped || item->real_item()->type() != Item::FIELD_ITEM) &&
+        plain_item(item, grouped).kind == PlainKind::OTHER)
+      return false;
+  for (ORDER *order= sl->order_list.first; order; order= order->next)
+    if (plain_item(*order->item, grouped).kind == PlainKind::OTHER)
+      return false;
+  return !sl->having ||
+         plain_item(sl->having, grouped).kind == PlainKind::BOOL;
+}
+
+static bool surely_plans(THD *thd, SELECT_LEX *sel_lex,
+                         SELECT_LEX_UNIT *sel_unit)
+{
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+    if (tbl->derived || tbl->view || tbl->schema_table || !tbl->table)
+      return false;
+  if (query_mentions(thd, {"adddate", "subdate"}))
+    return false;
+  if (sel_lex)
+    return plain_select(sel_lex);
+  if (sel_unit->global_parameters()->order_list.elements)
+    return false;
+  for (SELECT_LEX *sl= sel_unit->first_select(); sl; sl= sl->next_select())
+    if (!plain_select(sl))
+      return false;
+  return true;
+}
+
+static bool in_a_word(char c)
+{
+  return std::isalnum((unsigned char) c) || c == '_' || c == '.';
+}
+
+static void append_shape_of_text(const std::string &text, std::string &shape)
+{
+  if (text.find('\\') != std::string::npos ||
+      text.find('#') != std::string::npos ||
+      text.find("/*") != std::string::npos ||
+      text.find("--") != std::string::npos)
+  {
+    shape+= text;
+    return;
+  }
+  std::string last;
+  char quote= 0;
+  bool in_list= false, between= false;
+  for (size_t i= 0; i < text.size();)
+  {
+    const char c= text[i];
+    size_t end= i + 1;
+    if (quote)
+    {
+      if (c == quote)
+        quote= 0;
+    }
+    else if (c == '\'' || c == '"' || c == '`')
+    {
+      quote= c;
+      last= c;
+      in_list= false;
+    }
+    else if (std::isalnum((unsigned char) c) || c == '_')
+    {
+      while (end < text.size() && in_a_word(text[end]))
+        end++;
+      size_t digits= i;
+      while (digits < end && std::isdigit((unsigned char) text[digits]))
+        digits++;
+      const bool follows_comparison=
+          last == "=" || last == "<" || last == ">" || last == "BETWEEN" ||
+          (between && last == "AND") ||
+          (in_list && (last == "(" || last == ","));
+      if (digits == end && end - i <= 9 && follows_comparison &&
+          text[i - 1] != '.')
+      {
+        shape.append(end - i, '0');
+        between= last == "BETWEEN";
+        last= "0";
+        i= end;
+        continue;
+      }
+      last= text.substr(i, end - i);
+      for (char &letter : last)
+        letter= std::toupper((unsigned char) letter);
+      if (last != "AND" && last != "IN")
+        in_list= false;
+    }
+    else if (!std::isspace((unsigned char) c))
+    {
+      in_list= (c == '(' && last == "IN") || (c == ',' && in_list);
+      last= c;
+    }
+    shape.append(text, i, end - i);
+    i= end;
+  }
+}
+
+static std::string shape_of_query(THD *thd)
+{
+  const std::string text(thd->query(), thd->query_length());
+  if (text.size() > 4096 || text.find('@') != std::string::npos)
+    return std::string();
+  std::string shape= std::to_string(thd->variables.collation_connection->number);
+  shape+= ' ';
+  shape+= std::to_string(thd->variables.sql_mode);
+  shape+= ' ';
+  shape+= std::to_string(myduck::get_thd_force_no_collation(thd));
+  shape+= ' ';
+  shape+= thd->db.str ? thd->db.str : "";
+  shape+= ' ';
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+  {
+    if (tbl->view || tbl->schema_table)
+      return std::string();
+    if (tbl->derived || !tbl->table)
+      continue;
+    const LEX_CUSTRING &version= tbl->table->s->tabledef_version;
+    if (!version.length)
+      return std::string();
+    shape.append(reinterpret_cast<const char *>(version.str), version.length);
+  }
+  append_shape_of_text(text, shape);
+  return shape;
+}
+
+static std::mutex bound_shapes_mutex;
+static std::unordered_set<std::string> bound_shapes;
+
+static bool bound_before(const std::string &shape)
+{
+  std::lock_guard<std::mutex> guard(bound_shapes_mutex);
+  return bound_shapes.count(shape);
+}
+
+static void remember_bound(const std::string &shape)
+{
+  std::lock_guard<std::mutex> guard(bound_shapes_mutex);
+  if (bound_shapes.size() >= 4096)
+    bound_shapes.clear();
+  bound_shapes.insert(shape);
+}
+
+static void register_external_tables(THD *thd)
+{
+  for (TABLE_LIST *tbl= thd->lex->query_tables; tbl; tbl= tbl->next_global)
+    if (!tbl->derived && tbl->table && tbl->table->file->ht != duckdb_hton)
+      myduck::register_external_table(tbl->table_name.str, tbl->table);
+}
+
+static bool
+duckdb_can_bind(THD *thd, const std::string &query, bool has_external_tables,
+                bool bind,
+                duckdb::unique_ptr<duckdb::SQLStatement> &statement,
+                std::string &error)
+{
+  std::string shape;
+  if (bind)
+  {
+    shape= shape_of_query(thd);
+    bind= shape.empty() || !bound_before(shape);
+  }
+  has_external_tables&= bind;
+  if (has_external_tables)
+    register_external_tables(thd);
+  const bool result=
+      myduck::duckdb_can_bind(thd, query, bind, statement, error);
+  if (has_external_tables)
+    myduck::clear_external_tables();
+  if (result && bind && !shape.empty())
+    remember_bound(shape);
+  return result;
+}
+
 select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
                                              SELECT_LEX_UNIT *sel_unit)
 {
@@ -927,6 +1995,11 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
+    if (query_names_days(thd))
+      return reject_select_pushdown(thd, "names of lc_time_names");
+    if (query_computes_differently(thd,
+                                         time_zone_has_fixed_offset(thd)))
+      return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     std::string query;
     if (!extract_source_query(thd, query))
@@ -948,6 +2021,12 @@ select_handler *create_duckdb_select_handler(THD *thd, SELECT_LEX *sel_lex,
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    std::string error;
+    if (!(thd->stmt_arena && thd->stmt_arena->is_stmt_prepare()) &&
+        !duckdb_can_bind(thd, query, !external_tables.empty(),
+                         !surely_plans(thd, sel_lex, nullptr), statement,
+                         error))
+      return reject_select_pushdown(thd, error.c_str());
 
     auto *handler=
         new ha_duckdb_select_handler(thd, sel_lex, sel_unit, std::move(query));
@@ -989,6 +2068,11 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
       return reject_select_pushdown(thd, "query references a view");
     if (query_references_invisible_fields(thd))
       return reject_select_pushdown(thd, "query references invisible fields");
+    if (query_names_days(thd))
+      return reject_select_pushdown(thd, "names of lc_time_names");
+    if (query_computes_differently(thd,
+                                         time_zone_has_fixed_offset(thd)))
+      return reject_select_pushdown(thd, "DuckDB would answer differently");
 
     if (thd->stmt_arena && thd->stmt_arena->is_stmt_prepare())
       return reject_select_pushdown(thd, "query unit is being prepared");
@@ -1015,6 +2099,11 @@ select_handler *create_duckdb_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit)
     duckdb::unique_ptr<duckdb::SQLStatement> statement;
     if (!prepare_user_variable_statement(thd, query, statement))
       return reject_select_pushdown(thd, "user variables or side effects");
+    std::string error;
+    if (!duckdb_can_bind(thd, query, !external_tables.empty(),
+                         !surely_plans(thd, nullptr, sel_unit), statement,
+                         error))
+      return reject_select_pushdown(thd, error.c_str());
 
     auto *handler=
         new ha_duckdb_select_handler(thd, sel_unit, std::move(query));

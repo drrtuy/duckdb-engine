@@ -1,0 +1,53 @@
+#
+# Functions, ORDER BY and JSON answer as MariaDB does
+#
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+Warnings:
+Warning	1105	DuckDB: falling back to MariaDB row-by-row execution (INSERT ... SELECT target is not eligible for pushdown)
+lines of output: 156
+use d_both;
+# DuckDB runs these itself
+select id, substring_index(s,'.',2), json_value(j,'$.a'), json_extract(j,'$.arr') from t order by g, id;
+id	substring_index(s,'.',2)	json_value(j,'$.a')	json_extract(j,'$.arr')
+3	NULL	NULL	NULL
+4	NULL	NULL	NULL
+1	[1, 2]	SALE	[1, 2]
+2	NULL	x	NULL
+show warnings;
+Level	Code	Message
+select id, json_value(j,'$.blast'), json_value(j,'$.last_name'), concat(round(a/3,1),'%'), strcmp(s,g), strcmp(a,b) from t order by id;
+id	json_value(j,'$.blast')	json_value(j,'$.last_name')	concat(round(a/3,1),'%')	strcmp(s,g)	strcmp(a,b)
+1	NULL	NULL	1.7%	-1	1
+2	NULL	NULL	NULL	NULL	NULL
+3	NULL	NULL	2.3%	NULL	1
+4	NULL	NULL	-2.3%	NULL	1
+show warnings;
+Level	Code	Message
+select concat(round(sum(a=5)/count(*)*100,1),'%') from t;
+concat(round(sum(a=5)/count(*)*100,1),'%')
+25.0%
+show warnings;
+Level	Code	Message
+# A fraction is written with the digits of its column
+create table f(id int primary key, m time(3), d datetime(6)) engine=duckdb;
+insert into f values (1,'13:45:06.120','2024-03-15 10:00:00.500'),(2,'-00:00:01.500','2024-03-15 10:00:00');
+select concat(m), cast(d as char), json_object('a',m), concat_ws(',',d,m) from f order by id;
+concat(m)	cast(d as char)	json_object('a',m)	concat_ws(',',d,m)
+13:45:06.120	2024-03-15 10:00:00.500000	{"a": "13:45:06.120"}	2024-03-15 10:00:00.500000,13:45:06.120
+-00:00:01.500	2024-03-15 10:00:00.000000	{"a": "-00:00:01.500"}	2024-03-15 10:00:00.000000,-00:00:01.500
+select group_concat(m order by id) from f;
+group_concat(m order by id)
+13:45:06.120,-00:00:01.500
+select group_concat(id order by d), dayname(min(d)) from f;
+group_concat(id order by d)	dayname(min(d))
+2,1	Friday
+select m from f union select 'a' order by 1;
+m
+-00:00:01.500
+13:45:06.120
+a
+use test;
+drop database d_both;
+drop database i_both;
+set global duckdb_require_primary_key= default;

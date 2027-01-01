@@ -29,6 +29,7 @@
 #include "tztime.h"
 
 #include "ddl_convertor.h"
+#include "../runtime/duckdb_time_cast.h"
 #include "duckdb_timezone.h"
 
 /**
@@ -49,6 +50,8 @@ static duckdb::string duckdb_value_as_string(const duckdb::Value &value)
 {
   if (value.type().InternalType() == duckdb::PhysicalType::VARCHAR)
     return value.GetValueUnsafe<duckdb::string>();
+  if (value.type().id() == duckdb::LogicalTypeId::TIME)
+    return myduck::long_time_to_text(value.GetValueUnsafe<duckdb::dtime_t>());
   return value.ToString();
 }
 

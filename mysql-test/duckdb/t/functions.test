@@ -1,0 +1,57 @@
+--source ../include/have_duckdb.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # Functions, ORDER BY and JSON answer as MariaDB does
+--echo #
+
+--disable_query_log
+create database d_both;
+create database i_both;
+set global duckdb_require_primary_key= 0;
+let $n= 2;
+while ($n)
+{
+  let $e= `SELECT ELT($n, 'duckdb', 'innodb')`;
+  let $db= `SELECT ELT($n, 'd_both', 'i_both')`;
+  eval create table $db.t(id int primary key, a int, b int, s varchar(30), c varchar(30) collate utf8mb4_bin, dec2 decimal(10,2), f double, d date, j json, g varchar(10)) engine=$e;
+  eval insert into $db.t values (1,5,0,'Hello World','abc',1.50,0.1,'2024-01-05','{"a":"SALE","n":1.50,"m":0.1300,"b":true,"nl":null,"arr":[1,2],"o":{"x":1}}','x'),(2,null,3,'a.b.c','ABC',2.00,1e20,'1970-01-01','{"a":"x","n":2}','X'),(3,7,2,'ß Straße','',0.00,-1.5,null,null,null),(4,-7,-2,'  pad  ','Ab',-3.25,100,'2024-12-31','{}','y ');
+  eval create table $db.r(id int primary key, s varchar(10)) engine=$e;
+  eval insert into $db.r values (1,'aaaaa'), (2,'xaaay'), (3,'aaaa'), (4,null);
+  eval create table $db.k(id int primary key, a int, dec2 decimal(12,3), d date, j json, s varchar(40)) engine=$e;
+  eval insert into $db.k values (1,3,1.000,'2024-01-05','{"a":[1,2]}',''), (2,4,2.500,'2023-12-31','{"a":[3]}','');
+  eval create table $db.n(id int, a int, dec2 decimal(12,3), d date, j json, s varchar(40)) engine=$e;
+  eval insert into $db.n select * from $db.k;
+  eval insert into $db.n select * from $db.k where id=1;
+  eval create table $db.idx(i int primary key) engine=$e;
+  eval insert into $db.idx values (1),(2);
+  dec $n;
+}
+--enable_query_log
+
+let $both_sql= $MTR_SUITE_DIR/include/functions.sql;
+--source ../include/both_engines.inc
+
+use d_both;
+--echo # DuckDB runs these itself
+select id, substring_index(s,'.',2), json_value(j,'$.a'), json_extract(j,'$.arr') from t order by g, id;
+show warnings;
+select id, json_value(j,'$.blast'), json_value(j,'$.last_name'), concat(round(a/3,1),'%'), strcmp(s,g), strcmp(a,b) from t order by id;
+show warnings;
+select concat(round(sum(a=5)/count(*)*100,1),'%') from t;
+show warnings;
+
+--echo # A fraction is written with the digits of its column
+create table f(id int primary key, m time(3), d datetime(6)) engine=duckdb;
+insert into f values (1,'13:45:06.120','2024-03-15 10:00:00.500'),(2,'-00:00:01.500','2024-03-15 10:00:00');
+--disable_warnings
+select concat(m), cast(d as char), json_object('a',m), concat_ws(',',d,m) from f order by id;
+select group_concat(m order by id) from f;
+select group_concat(id order by d), dayname(min(d)) from f;
+select m from f union select 'a' order by 1;
+--enable_warnings
+
+use test;
+drop database d_both;
+drop database i_both;
+set global duckdb_require_primary_key= default;

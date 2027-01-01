@@ -1773,6 +1773,12 @@ int ha_duckdb::write_row(const uchar *buf)
   DBUG_ASSERT(table_share != nullptr && table != nullptr);
   MY_BITMAP *org_bitmap= dbug_tmp_use_all_columns(table, &table->read_set);
 
+  if ((ret= refuse_time_key()))
+  {
+    dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
+    DBUG_RETURN(ret);
+  }
+
   ret= duckdb_register_trx(thd);
   if (ret)
   {
@@ -2484,6 +2490,12 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
   }
 
   ret= duckdb_register_trx(thd);
+  if (ret)
+    DBUG_RETURN(ret);
+
+  MY_BITMAP *org_bitmap= dbug_tmp_use_all_columns(table, &table->read_set);
+  ret= refuse_time_key();
+  dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -3736,7 +3748,9 @@ bool ha_duckdb::needs_single_rows()
 int ha_duckdb::direct_delete_rows_init()
 {
   DBUG_ENTER("ha_duckdb::direct_delete_rows_init");
-  DBUG_RETURN(needs_single_rows() ? HA_ERR_WRONG_COMMAND : 0);
+  DBUG_RETURN(duckdb_dml_differs_from_mariadb(ha_thd()) || needs_single_rows()
+                  ? HA_ERR_WRONG_COMMAND
+                  : 0);
 }
 
 int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
@@ -3813,11 +3827,21 @@ int ha_duckdb::direct_delete_rows(ha_rows *delete_rows)
   DBUG_RETURN(0);
 }
 
-int ha_duckdb::direct_update_rows_init(List<Item> *update_fields
-                                       __attribute__((unused)))
+int ha_duckdb::direct_update_rows_init(List<Item> *update_fields)
 {
   DBUG_ENTER("ha_duckdb::direct_update_rows_init");
-  DBUG_RETURN(needs_single_rows() ? HA_ERR_WRONG_COMMAND : 0);
+  List_iterator_fast<Item> fields(*update_fields);
+  while (Item *item= fields++)
+  {
+    Field *field= static_cast<Item_field *>(item->real_item())->field;
+    bool is_key;
+    if (field->type() == MYSQL_TYPE_TIME &&
+        (is_in_printed_key(ha_thd(), field, &is_key) || is_key))
+      DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  }
+  DBUG_RETURN(duckdb_dml_differs_from_mariadb(ha_thd()) || needs_single_rows()
+                  ? HA_ERR_WRONG_COMMAND
+                  : 0);
 }
 
 int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
@@ -4063,6 +4087,90 @@ static bool duckdb_fk_count(THD *thd, const std::string &db,
     return true;
   *count= counts[0];
   return false;
+}
+
+static bool duckdb_prints_time(Field *field)
+{
+  if (field->is_null())
+    return true;
+  const double value= field->val_real();
+  return value >= 0 && value < 1000000;
+}
+
+static bool is_in_primary_key(const TABLE *table, const Field *field)
+{
+  if (myduck::ignore_pk || table->s->primary_key == MAX_KEY)
+    return false;
+  const KEY &key= table->key_info[table->s->primary_key];
+  if (strcasecmp(key.name.str, "PRIMARY"))
+    return false;
+  for (uint i= 0; i < key.user_defined_key_parts; i++)
+    if (key.key_part[i].fieldnr == field->field_index + 1)
+      return true;
+  return false;
+}
+
+bool ha_duckdb::is_in_printed_key(THD *thd, Field *field, bool *is_key)
+{
+  *is_key= is_in_primary_key(table, field);
+  if (*is_key)
+    return false;
+  bool in_fk= false;
+  if (table_in_foreign_key(thd, table, &in_fk))
+    return true;
+  if (!in_fk)
+    return false;
+  if (m_time_keys_query_id != thd->query_id)
+  {
+    const std::string db(table->s->db.str, table->s->db.length);
+    const std::string name(table->s->table_name.str,
+                           table->s->table_name.length);
+    std::string columns;
+    for (Field **each= table->field; *each; each++)
+      columns+= std::string(columns.empty() ? "" : ",") +
+                "count(*) FILTER (WHERE list_contains(list_transform("
+                "constraint_column_names, lambda x: lower(x)), " +
+                duckdb_lower_literal((*each)->field_name.str) + "))";
+    m_time_keys.assign(table->s->fields, 0);
+    if (duckdb_query_counts(
+            thd,
+            "SELECT " + columns +
+                " FROM duckdb_constraints() WHERE database_name = "
+                "current_database() AND constraint_type IN "
+                "('PRIMARY KEY', 'FOREIGN KEY') AND lower(schema_name) = " +
+                duckdb_lower_literal(db) +
+                " AND lower(table_name) = " + duckdb_lower_literal(name),
+            &m_time_keys))
+      return true;
+    m_time_keys_query_id= thd->query_id;
+  }
+  *is_key= m_time_keys[field->field_index] > 0;
+  return false;
+}
+
+int ha_duckdb::refuse_time_key()
+{
+  for (Field **field= table->field; *field; field++)
+  {
+    if ((*field)->type() != MYSQL_TYPE_TIME || duckdb_prints_time(*field))
+      continue;
+    bool is_key;
+    if (is_in_printed_key(ha_thd(), *field, &is_key))
+      return HA_ERR_GENERIC;
+    if (!is_key)
+      continue;
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_DML_ERROR,
+             "a TIME below 00:00:00 or over 99:59:59 cannot be stored in a "
+             "PRIMARY KEY or FOREIGN KEY column",
+             "DuckDB");
+    if (thd_sql_command(ha_thd()) == SQLCOM_ALTER_TABLE)
+    {
+      std::string error;
+      get_duckdb_context(ha_thd())->duckdb_trans_rollback(error);
+    }
+    return HA_DUCKDB_DML_ERROR;
+  }
+  return 0;
 }
 
 /* See the forward declaration above get_batch_state(). */

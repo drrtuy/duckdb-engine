@@ -32,6 +32,8 @@
 #include "cross_engine_scan.h"
 #include "duckdb_mysql_compat.h"
 #include "duckdb_row_claims.h"
+#include "duckdb_null_order.h"
+#include "duckdb_time_cast.h"
 #include "duckdb_macro.h"
 #include "duckdb_mariadb_tz.h"
 #include "mariadb_dialect.h"
@@ -101,6 +103,8 @@ duckdb::DuckDB *open_database(const std::string &path,
   auto &instance= *empty->instance;
   register_mariadb_compat_functions(instance);
   register_row_claims(instance);
+  register_mariadb_casts(instance);
+  register_null_order_optimizer(instance);
   register_mariadb_time_zone_functions(instance);
 
   auto &manager= duckdb::DatabaseManager::Get(instance);
@@ -268,6 +272,7 @@ bool DuckdbManager::Initialize()
     init_query("SET allow_community_extensions=false");
     /* MariaDB returns NULL (with a warning) for x DIV 0 and x MOD 0. */
     init_query("SET GLOBAL error_on_division_by_zero=false");
+    init_query("SET GLOBAL default_null_order='nulls_first_on_asc_last_on_desc'");
 
     /*
       Register MariaDB-compatible SQL macros for functions that DuckDB
@@ -287,6 +292,14 @@ bool DuckdbManager::Initialize()
                "timezone('UTC', now())::TIME");
     create_macro(*con, "utc_date", "() AS "
                "timezone('UTC', now())::DATE");
+    create_macro(*con, "hour",
+                 "(t) AS system.main.hour(mariadb_unsigned_time(t))");
+    create_macro(*con, "minute",
+                 "(t) AS system.main.minute(mariadb_unsigned_time(t))");
+    create_macro(*con, "second",
+                 "(t) AS system.main.second(mariadb_unsigned_time(t))");
+    create_macro(*con, "microsecond",
+                 "(t) AS system.main.microsecond(mariadb_unsigned_time(t))");
     /* time_to_sec(t) — seconds since midnight */
     create_macro(*con, "time_to_sec", "(t) AS "
                "(date_part('hour', t)*3600 + date_part('minute', t)*60 "
@@ -300,14 +313,13 @@ bool DuckdbManager::Initialize()
                "base64(encode(x))");
     /* substring_index(str, delim, count) */
     create_macro(*con, "substring_index", "(s, d, c) AS "
-               "CASE WHEN c > 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), 1, c), d) "
-               "WHEN c < 0 THEN "
-               "array_to_string(list_slice(string_split(s, d), c, NULL), d) "
-               "ELSE '' END");
-    /* strcmp(s1, s2) — returns 0, -1 or 1 */
+               "mariadb_substring_index(s, d, c)");
+    /* strcmp(s1, s2) — returns 0, -1 or 1, for numbers as text, too */
     create_macro(*con, "strcmp", "(a, b) AS "
-               "CASE WHEN a = b THEN 0 WHEN a < b THEN -1 ELSE 1 END");
+               "CASE WHEN a::VARCHAR = b::VARCHAR THEN 0 "
+               "WHEN a::VARCHAR < b::VARCHAR THEN -1 "
+               "WHEN a IS NOT NULL AND b IS NOT NULL THEN 1 END");
+    create_macro(*con, "json_value", "(j, p) AS mariadb_json_value(j, p)");
     create_macro(*con, "mid", "(s, p, n := NULL) AS "
                "CASE WHEN n IS NULL THEN substr(s, p) "
                "ELSE substr(s, p, n) END");
@@ -330,6 +342,28 @@ bool DuckdbManager::Initialize()
                "mariadb_unix_timestamp(mariadb_datetime(now(), current_date)), "
                "(ts) AS "
                "mariadb_unix_timestamp(mariadb_datetime(ts, current_date))");
+    create_macro(*con, "week", "(d) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "mariadb_week_format()), "
+               "(d, m) AS system.main.week("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
+    create_macro(*con, "yearweek", "(d) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, 0), "
+               "(d, m) AS system.main.yearweek("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, "
+               "coalesce(m, 0)::INTEGER)");
+    create_macro(*con, "date_format", "(d, format) AS "
+               "mariadb_date_format("
+               "mariadb_datetime(d, current_date)::TIMESTAMP, format)");
+    create_macro(*con, "from_unixtime", "(ts) AS mariadb_from_unixtime(ts), "
+               "(ts, format) AS "
+               "mariadb_date_format(mariadb_from_unixtime(ts), format)");
+    create_macro(*con, "date_sub",
+               "(d, i) AS CASE WHEN try_cast(d AS TIMESTAMP) < "
+               "TIMESTAMP '0001-01-01' "
+               "THEN error('date_sub() of a date with a zero part') "
+               "WHEN year(d - i) BETWEEN 0 AND 9999 THEN d - i END");
     /* convert_tz(ts, from_tz, to_tz) — MariaDB zone names and DST rules,
        see mariadb_convert_tz() in duckdb_mariadb_tz.cc */
     create_macro(*con, "convert_tz", "(ts, from_tz, to_tz) AS "

@@ -337,6 +337,22 @@ static void unix_timestamp_local_func(duckdb::DataChunk &args,
       });
 }
 
+static void from_unixtime_func(duckdb::DataChunk &args,
+                               duckdb::ExpressionState &state,
+                               duckdb::Vector &result)
+{
+  /* MariaDB 11.4 has a time for 0 */
+  constexpr int64_t FIRST= MYSQL_VERSION_ID < 110500 ? 0 : 1;
+  const auto &zone= *bind_data(state).zone;
+  duckdb::UnaryExecutor::Execute<int64_t, duckdb::timestamp_t>(
+      args.data[0], result, args.size(),
+      [&](int64_t seconds) -> duckdb::optional<duckdb::timestamp_t> {
+        if (seconds < FIRST || seconds > (int64_t) TIMESTAMP_MAX_VALUE)
+          return {};
+        return epoch_to_local(zone, seconds * 1000000);
+      });
+}
+
 static const char *const TO_TIMESTAMPTZ= "mariadb_to_timestamptz";
 static const char *const TRY_TO_TIMESTAMPTZ= "mariadb_try_to_timestamptz";
 
@@ -1058,6 +1074,13 @@ void register_mariadb_time_zone_functions(duckdb::DatabaseInstance &db)
     set.AddFunction(duckdb::ScalarFunction(
         {LogicalType::TIMESTAMP}, LogicalType::BIGINT,
         unix_timestamp_local_func, session_zone_bind));
+    register_function(db, std::move(set));
+  }
+  {
+    duckdb::ScalarFunctionSet set("mariadb_from_unixtime");
+    set.AddFunction(duckdb::ScalarFunction(
+        {LogicalType::BIGINT}, LogicalType::TIMESTAMP, from_unixtime_func,
+        session_zone_bind));
     register_function(db, std::move(set));
   }
   {
